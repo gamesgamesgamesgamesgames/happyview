@@ -504,22 +504,50 @@ pub async fn get_blob_as_host_via(
                     authority_key,
                     kid,
                 )?;
-                let authorization = format!("Atproto-Space-Credential {token}");
-                let headers =
-                    crate::spaces::http_signature::sign(&bound, &authorization, author_did);
-
-                let resp = state
-                    .http
-                    .get(url)
-                    .query(&[
-                        ("space", space_ref.as_str()),
-                        ("repo", author_did),
-                        ("cid", cid),
-                    ])
-                    .headers(headers)
-                    .send()
+                // The Nov 12 scheme first. A host from before it names the
+                // credential `Atproto-Space`, signed as simplespace syncers
+                // sign, and refuses the newer scheme by name.
+                let send = |legacy: bool| {
+                    let authorization = if legacy {
+                        format!("Atproto-Space {token}")
+                    } else {
+                        format!("Atproto-Space-Credential {token}")
+                    };
+                    let headers = if legacy {
+                        crate::spaces::http_signature::sign_legacy(
+                            &bound,
+                            &authorization,
+                            Some(author_did),
+                        )
+                    } else {
+                        crate::spaces::http_signature::sign(&bound, &authorization, author_did)
+                    };
+                    state
+                        .http
+                        .get(url)
+                        .query(&[
+                            ("space", space_ref.as_str()),
+                            ("repo", author_did),
+                            ("cid", cid),
+                        ])
+                        .headers(headers)
+                        .send()
+                };
+                let mut resp = send(false)
                     .await
                     .map_err(|e| AppError::BadGateway(format!("blob fetch failed: {e}")))?;
+                if resp.status().is_client_error() {
+                    let status = resp.status();
+                    let body = resp.text().await.unwrap_or_default();
+                    if !body.contains("Unsupported authorization type") {
+                        return Err(AppError::Internal(format!(
+                            "PDS query failed: {status} {body}"
+                        )));
+                    }
+                    resp = send(true)
+                        .await
+                        .map_err(|e| AppError::BadGateway(format!("blob fetch failed: {e}")))?;
+                }
                 let status = resp.status();
                 if !status.is_success() {
                     let body = resp.text().await.unwrap_or_default();
