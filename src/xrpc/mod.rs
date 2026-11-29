@@ -161,7 +161,7 @@ fn check_repo_matches_caller(body: &Value, caller_did: &str) -> Result<(), AppEr
 /// header the PDS handles the request itself, and with one it relays onwards.
 /// Either way the destination is a function of *who is asking*, not of the
 /// NSID — which is the distinction [`proxy_to_authority`] gets wrong.
-async fn forward_to_caller_pds(
+pub(crate) async fn forward_to_caller_pds(
     state: &AppState,
     claims: &Claims,
     method: &str,
@@ -228,7 +228,7 @@ async fn enforce_granted_scopes(
 ///
 /// The GET counterpart of [`forward_to_caller_pds`]. There is no `repo` check
 /// here because a query has no body to name one, and repo *reads* are public.
-async fn forward_query_to_caller_pds(
+pub(crate) async fn forward_query_to_caller_pds(
     state: &AppState,
     claims: &Claims,
     method: &str,
