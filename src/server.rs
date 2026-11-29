@@ -20,20 +20,30 @@ use crate::xrpc;
 pub fn router(state: AppState) -> Router {
     let domain_routes = Router::new()
         .merge(
-            crate::spaces::routes::space_routes().layer(axum::middleware::from_fn_with_state(
-                state.clone(),
-                crate::feature_middleware::require_spaces,
-            )),
+            crate::spaces::routes::space_routes()
+                .layer(axum::middleware::from_fn_with_state(
+                    state.clone(),
+                    crate::spaces::forward::forward_unhosted,
+                ))
+                .layer(axum::middleware::from_fn_with_state(
+                    state.clone(),
+                    crate::feature_middleware::require_spaces,
+                )),
         )
         // Public and unauthenticated: detection happens before authorization,
         // and must also answer on a build with spaces disabled.
         .merge(crate::spaces::describe::describe_routes())
-        .merge(crate::spaces::simplespace::simplespace_routes().layer(
-            axum::middleware::from_fn_with_state(
-                state.clone(),
-                crate::feature_middleware::require_spaces,
-            ),
-        ))
+        .merge(
+            crate::spaces::simplespace::simplespace_routes()
+                .layer(axum::middleware::from_fn_with_state(
+                    state.clone(),
+                    crate::spaces::forward::forward_unhosted,
+                ))
+                .layer(axum::middleware::from_fn_with_state(
+                    state.clone(),
+                    crate::feature_middleware::require_spaces,
+                )),
+        )
         .nest("/auth", crate::auth::routes::routes())
         .route(
             "/auth/linked-repo/start",

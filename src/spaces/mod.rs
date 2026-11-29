@@ -8,6 +8,7 @@ pub mod credential;
 pub mod db;
 pub mod delegation_key;
 pub mod describe;
+pub mod forward;
 pub mod host_mode;
 pub mod http_signature;
 pub mod lifecycle;
