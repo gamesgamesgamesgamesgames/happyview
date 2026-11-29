@@ -974,6 +974,28 @@ async fn a_session_without_a_refresh_token_holds_only_atproto() {
     assert_eq!(token_requests(&server).await, 0);
 }
 
+/// Make the mock PDS for `did` answer HappyView's spaces probe as a PDS that
+/// serves spaces does: the auth-gated method with 401, a method that can't
+/// exist with 400.
+async fn mock_pds_with_spaces(app: &common::app::TestApp, did: &str) {
+    use wiremock::matchers::{method, path};
+    use wiremock::{Mock, ResponseTemplate};
+    Mock::given(method("GET"))
+        .and(path(format!(
+            "/pds/{did}/xrpc/com.atproto.space.listSpaces"
+        )))
+        .respond_with(ResponseTemplate::new(401))
+        .mount(&app.mock_server)
+        .await;
+    Mock::given(method("GET"))
+        .and(path(format!(
+            "/pds/{did}/xrpc/com.atproto.space.zzzProbeControlDoesNotExist"
+        )))
+        .respond_with(ResponseTemplate::new(400))
+        .mount(&app.mock_server)
+        .await;
+}
+
 /// An app may register a session for exactly what its user's authorization
 /// server granted, through any client allowed those scopes, and for no more.
 #[tokio::test]
@@ -1002,6 +1024,10 @@ async fn a_space_scope_registers_only_when_the_server_granted_it() {
         origin: Some(origin),
     };
     let requested = format!("atproto {space}");
+
+    // The user's PDS serves spaces, so it could have granted the scope: the
+    // polyfill path (HAP-547), for a PDS that can't, doesn't apply.
+    mock_pds_with_spaces(&app, &did).await;
 
     // The user consented to `atproto` only: the app's claim of the space
     // scope is refused, and nothing is stored.

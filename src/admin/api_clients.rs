@@ -69,7 +69,7 @@ pub(super) async fn create_api_client(
         .map(|origins| serde_json::to_string(origins).unwrap_or_else(|_| "[]".to_string()));
 
     let insert_sql = adapt_sql(
-        "INSERT INTO happyview_api_clients (id, client_key, name, client_id_url, client_uri, redirect_uris, scopes, rate_limit_capacity, rate_limit_refill_rate, client_type, allowed_origins, is_active, created_by, created_at, updated_at) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 1, ?, ?, ?)",
+        "INSERT INTO happyview_api_clients (id, client_key, name, client_id_url, client_uri, redirect_uris, scopes, rate_limit_capacity, rate_limit_refill_rate, client_type, allowed_origins, require_space_consent, is_active, created_by, created_at, updated_at) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 1, ?, ?, ?)",
         state.db_backend,
     );
 
@@ -85,6 +85,7 @@ pub(super) async fn create_api_client(
         .bind(body.rate_limit_refill_rate)
         .bind(&body.client_type)
         .bind(&allowed_origins_json)
+        .bind(i32::from(body.require_space_consent))
         .bind(&auth.did)
         .bind(&now)
         .bind(&now)
@@ -154,6 +155,7 @@ pub(super) async fn create_api_client(
             detail: serde_json::json!({
                 "client_key": client_key,
                 "client_id_url": body.client_id_url,
+                "require_space_consent": body.require_space_consent,
             }),
         },
         state.db_backend,
@@ -184,7 +186,7 @@ pub(super) async fn list_api_clients(
     let (select_sql, parent_filter) = if let Some(ref parent_id) = query.parent_id {
         (
             adapt_sql(
-                "SELECT id, client_key, name, client_id_url, client_uri, redirect_uris, scopes, client_type, allowed_origins, rate_limit_capacity, rate_limit_refill_rate, is_active, created_by, created_at, updated_at, parent_client_id, owner_did FROM happyview_api_clients WHERE parent_client_id = ? ORDER BY created_at DESC",
+                "SELECT id, client_key, name, client_id_url, client_uri, redirect_uris, scopes, client_type, allowed_origins, rate_limit_capacity, rate_limit_refill_rate, is_active, created_by, created_at, updated_at, parent_client_id, owner_did, require_space_consent FROM happyview_api_clients WHERE parent_client_id = ? ORDER BY created_at DESC",
                 state.db_backend,
             ),
             Some(parent_id.clone()),
@@ -192,7 +194,7 @@ pub(super) async fn list_api_clients(
     } else {
         (
             adapt_sql(
-                "SELECT id, client_key, name, client_id_url, client_uri, redirect_uris, scopes, client_type, allowed_origins, rate_limit_capacity, rate_limit_refill_rate, is_active, created_by, created_at, updated_at, parent_client_id, owner_did FROM happyview_api_clients ORDER BY created_at DESC",
+                "SELECT id, client_key, name, client_id_url, client_uri, redirect_uris, scopes, client_type, allowed_origins, rate_limit_capacity, rate_limit_refill_rate, is_active, created_by, created_at, updated_at, parent_client_id, owner_did, require_space_consent FROM happyview_api_clients ORDER BY created_at DESC",
                 state.db_backend,
             ),
             None,
@@ -240,6 +242,7 @@ pub(super) async fn list_api_clients(
                 updated_at: row.get("updated_at"),
                 parent_client_id: row.get("parent_client_id"),
                 owner_did: row.get("owner_did"),
+                require_space_consent: row.get::<i32, _>("require_space_consent") != 0,
             }
         })
         .collect();
@@ -256,7 +259,7 @@ pub(super) async fn get_api_client(
     auth.require(Permission::ApiClientsView).await?;
 
     let select_sql = adapt_sql(
-        "SELECT id, client_key, name, client_id_url, client_uri, redirect_uris, scopes, client_type, allowed_origins, rate_limit_capacity, rate_limit_refill_rate, is_active, created_by, created_at, updated_at, parent_client_id, owner_did FROM happyview_api_clients WHERE id = ?",
+        "SELECT id, client_key, name, client_id_url, client_uri, redirect_uris, scopes, client_type, allowed_origins, rate_limit_capacity, rate_limit_refill_rate, is_active, created_by, created_at, updated_at, parent_client_id, owner_did, require_space_consent FROM happyview_api_clients WHERE id = ?",
         state.db_backend,
     );
 
@@ -296,6 +299,7 @@ pub(super) async fn get_api_client(
         updated_at: row.get("updated_at"),
         parent_client_id: row.get("parent_client_id"),
         owner_did: row.get("owner_did"),
+        require_space_consent: row.get::<i32, _>("require_space_consent") != 0,
     }))
 }
 
@@ -311,7 +315,7 @@ pub(super) async fn update_api_client(
 
     // Read current values
     let select_sql = adapt_sql(
-        "SELECT client_key, name, client_id_url, client_uri, redirect_uris, scopes, allowed_origins, rate_limit_capacity, rate_limit_refill_rate, is_active FROM happyview_api_clients WHERE id = ?",
+        "SELECT client_key, name, client_id_url, client_uri, redirect_uris, scopes, allowed_origins, rate_limit_capacity, rate_limit_refill_rate, is_active, require_space_consent FROM happyview_api_clients WHERE id = ?",
         state.db_backend,
     );
 
@@ -325,6 +329,7 @@ pub(super) async fn update_api_client(
         Option<String>,
         Option<i32>,
         Option<f64>,
+        i32,
         i32,
     );
     let row: Option<UpdateRow> = crate::db::query_as(&select_sql)
@@ -344,6 +349,7 @@ pub(super) async fn update_api_client(
         cur_capacity,
         cur_refill,
         cur_active,
+        cur_require_space_consent,
     )) = row
     else {
         return Err(AppError::NotFound(format!("api client '{id}' not found")));
@@ -388,10 +394,14 @@ pub(super) async fn update_api_client(
                 .check(happyview_provider::Limit::ApiClients, in_use)?;
         }
     }
+    let require_space_consent = body
+        .require_space_consent
+        .map(i32::from)
+        .unwrap_or(cur_require_space_consent);
     let now = now_rfc3339();
 
     let update_sql = adapt_sql(
-        "UPDATE happyview_api_clients SET name = ?, client_uri = ?, redirect_uris = ?, scopes = ?, allowed_origins = ?, rate_limit_capacity = ?, rate_limit_refill_rate = ?, is_active = ?, updated_at = ? WHERE id = ?",
+        "UPDATE happyview_api_clients SET name = ?, client_uri = ?, redirect_uris = ?, scopes = ?, allowed_origins = ?, rate_limit_capacity = ?, rate_limit_refill_rate = ?, is_active = ?, require_space_consent = ?, updated_at = ? WHERE id = ?",
         state.db_backend,
     );
 
@@ -404,6 +414,7 @@ pub(super) async fn update_api_client(
         .bind(capacity)
         .bind(refill_rate)
         .bind(is_active)
+        .bind(require_space_consent)
         .bind(&now)
         .bind(&id)
         .execute(&state.db)
@@ -494,7 +505,14 @@ pub(super) async fn update_api_client(
             severity: Severity::Info,
             actor_did: Some(auth.did.clone()),
             subject: Some(id),
-            detail: serde_json::json!({}),
+            // Requiring consent takes the polyfill path from every session
+            // the app holds until its users sign in again, so a change is
+            // worth seeing in the log.
+            detail: if require_space_consent != cur_require_space_consent {
+                serde_json::json!({ "require_space_consent": require_space_consent != 0 })
+            } else {
+                serde_json::json!({})
+            },
         },
         state.db_backend,
     )

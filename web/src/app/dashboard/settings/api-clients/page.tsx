@@ -130,7 +130,65 @@ function initialClientForm(
     rateLimitRefillRate: String(
       source?.rate_limit_refill_rate ?? config.default_rate_limit_refill_rate,
     ),
+    ownApp: source ? !source.require_space_consent : true,
   };
+}
+
+/**
+ * The question asked of every client: whether it is the operator's own app.
+ * Someone else's app needs its users' consent before it reaches the spaces
+ * HappyView holds for them while their PDS can't grant space access.
+ */
+function OwnAppField({
+  id,
+  ownApp,
+  onChange,
+  warnOnRequire,
+}: {
+  id: string;
+  ownApp: boolean;
+  onChange: (ownApp: boolean) => void;
+  warnOnRequire?: boolean;
+}) {
+  return (
+    <fieldset className="flex flex-col gap-3 rounded-lg border p-4">
+      <legend className="text-sm font-medium px-1">
+        Spaces HappyView holds
+      </legend>
+      <div className="flex items-center gap-3">
+        <Switch
+          id={id}
+          checked={!ownApp}
+          onCheckedChange={(require) => onChange(!require)}
+        />
+        <Label htmlFor={id} className="cursor-pointer">
+          Require user consent for HappyView-held spaces
+        </Label>
+      </div>
+      <p className="text-muted-foreground text-xs">
+        Leave this off for your own app. Turn it on for someone else&apos;s: its
+        users then approve access to the spaces this instance holds for them,
+        through the{" "}
+        <a
+          href={docsUrl("/docs/guides/spaces/polyfill-consent")}
+          target="_blank"
+          rel="noopener noreferrer"
+          className="underline"
+        >
+          polyfill permission set
+        </a>
+        , when their PDS doesn&apos;t support spaces yet.
+      </p>
+      {warnOnRequire && !ownApp && (
+        <p className="text-sm text-amber-600 dark:text-amber-400">
+          This app&apos;s existing sessions lose access to the spaces HappyView
+          holds for their users until those users sign in again with the
+          polyfill permission set. The app is told with a{" "}
+          <code>SpaceConsentRequired</code> error.
+        </p>
+      )}
+    </fieldset>
+  );
 }
 
 export default function ApiClientsPage() {
@@ -198,11 +256,27 @@ export default function ApiClientsPage() {
                 >
                   <TableCell className="font-medium">{client.name}</TableCell>
                   <TableCell>
-                    <Badge variant="outline">
-                      {client.client_type === "public"
-                        ? "Public"
-                        : "Confidential"}
-                    </Badge>
+                    <div className="flex flex-wrap gap-1">
+                      <Badge variant="outline">
+                        {client.client_type === "public"
+                          ? "Public"
+                          : "Confidential"}
+                      </Badge>
+                      <Badge
+                        variant={
+                          client.require_space_consent ? "secondary" : "outline"
+                        }
+                        title={
+                          client.require_space_consent
+                            ? "Users consent before it reaches the spaces HappyView holds for them"
+                            : "Your own app: reaches the spaces HappyView holds for its users without their separate consent"
+                        }
+                      >
+                        {client.require_space_consent
+                          ? "Needs consent"
+                          : "Own app"}
+                      </Badge>
+                    </div>
                   </TableCell>
                   <TableCell className="font-mono text-sm">
                     {client.client_key}
@@ -309,6 +383,7 @@ function CreateApiClientDialog({
   const [rateLimitRefillRate, setRateLimitRefillRate] = useState(
     initial.rateLimitRefillRate,
   );
+  const [ownApp, setOwnApp] = useState(initial.ownApp);
   const [error, setError] = useState<string | null>(null);
   const [open, setOpen] = useState(false);
   const [created, setCreated] = useState<CreateApiClientResponse | null>(null);
@@ -328,6 +403,7 @@ function CreateApiClientDialog({
     setRateLimitEnabled(next.rateLimitEnabled);
     setRateLimitCapacity(next.rateLimitCapacity);
     setRateLimitRefillRate(next.rateLimitRefillRate);
+    setOwnApp(next.ownApp);
     setError(null);
 
     if (!nextOpen && created) {
@@ -377,6 +453,7 @@ function CreateApiClientDialog({
         rate_limit_refill_rate: rateLimitEnabled
           ? Number(rateLimitRefillRate)
           : null,
+        require_space_consent: !ownApp,
       });
       setCreated(result);
     } catch (e: unknown) {
@@ -651,6 +728,11 @@ function CreateApiClientDialog({
                 </div>
               )}
             </fieldset>
+            <OwnAppField
+              id="create-own-app"
+              ownApp={ownApp}
+              onChange={setOwnApp}
+            />
             <fieldset className="flex flex-col gap-3 rounded-lg border p-4">
               <legend className="text-sm font-medium px-1">
                 Rate Limiting
@@ -740,6 +822,7 @@ function EditApiClientDialog({
   );
   const [scopes, setScopes] = useState<string[]>(parseScopes(client.scopes));
   const [isActive, setIsActive] = useState(client.is_active);
+  const [ownApp, setOwnApp] = useState(!client.require_space_consent);
   const [rateLimitEnabled, setRateLimitEnabled] = useState(
     client.rate_limit_capacity != null && client.rate_limit_refill_rate != null,
   );
@@ -763,6 +846,7 @@ function EditApiClientDialog({
       setAllowedOrigins(parseAllowedOrigins(client.allowed_origins));
       setScopes(parseScopes(client.scopes));
       setIsActive(client.is_active);
+      setOwnApp(!client.require_space_consent);
       setRateLimitEnabled(
         client.rate_limit_capacity != null &&
           client.rate_limit_refill_rate != null,
@@ -808,6 +892,7 @@ function EditApiClientDialog({
               : null
             : undefined,
         is_active: isActive,
+        require_space_consent: !ownApp,
         rate_limit_capacity: rateLimitEnabled
           ? Number(rateLimitCapacity)
           : null,
@@ -925,6 +1010,12 @@ function EditApiClientDialog({
               </div>
             )}
           </fieldset>
+          <OwnAppField
+            id="edit-own-app"
+            ownApp={ownApp}
+            onChange={setOwnApp}
+            warnOnRequire={!client.require_space_consent}
+          />
           <fieldset className="flex flex-col gap-3 rounded-lg border p-4">
             <legend className="text-sm font-medium px-1">Rate Limiting</legend>
             <div className="flex items-center gap-3">

@@ -1,0 +1,19 @@
+{
+  "lexicon": 1,
+  "id": "dev.happyview.polyfillSpaces",
+  "defs": {
+    "main": {
+      "type": "permission-set",
+      "title": "Use the spaces HappyView holds for you",
+      "detail": "Read and write your data in spaces a HappyView instance holds for you while your PDS doesn't support spaces, through the spaces this app asks for. Applies only to the HappyView instance named in the request.",
+      "permissions": [
+        {
+          "type": "permission",
+          "resource": "rpc",
+          "lxm": ["dev.happyview.space.polyfill"],
+          "inheritAud": true
+        }
+      ]
+    }
+  }
+}

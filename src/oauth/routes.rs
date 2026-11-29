@@ -466,6 +466,7 @@ async fn provision_dpop_key(
 /// token response is relayed by the app, so it cannot vouch for itself. The
 /// refresh rotates the tokens the app handed over; from here HappyView holds
 /// the session's only live ones.
+#[allow(clippy::too_many_arguments)]
 async fn check_registered_scopes_against_grant(
     state: &AppState,
     encryption_key: &crate::plugin::encryption::Keyring,
@@ -473,6 +474,8 @@ async fn check_registered_scopes_against_grant(
     did: &str,
     dpop_key_id: &str,
     registered: &str,
+    pds_url: &str,
+    require_space_consent: bool,
 ) -> Result<String, AppError> {
     let granted = super::pds_write::verified_granted_scope(
         &state.http,
@@ -486,7 +489,27 @@ async fn check_registered_scopes_against_grant(
         dpop_key_id,
     )
     .await?;
-    let missing = client_auth::scopes_beyond_grant(registered, &granted, &state.lexicons).await;
+    let mut missing = client_auth::scopes_beyond_grant(registered, &granted, &state.lexicons).await;
+    // A PDS that doesn't support spaces can't grant `space:`. For the spaces
+    // HappyView holds for such a user, a session may still register the
+    // `space:` scopes its client declares, used only on the polyfill path
+    // (`spaces::polyfill_consent`), when the user consented to it.
+    let is_space = |s: &String| happyview_scopes::SpacePermission::parse(s).is_some();
+    if missing.iter().any(is_space)
+        && crate::spaces::polyfill_consent::pds_lacks_spaces(state, pds_url).await
+    {
+        let consented = !require_space_consent
+            || match crate::spaces::polyfill_consent::instance_did(state).await {
+                Some(did) => crate::spaces::polyfill_consent::grants_polyfill(&granted, &did),
+                None => false,
+            };
+        if !consented {
+            return Err(crate::spaces::polyfill_consent::consent_required(
+                &crate::spaces::polyfill_consent::include_scope(state).await,
+            ));
+        }
+        missing.retain(|s| !is_space(s));
+    }
     if missing.is_empty() {
         return Ok(granted);
     }
@@ -742,6 +765,8 @@ async fn register_session(
             &body.did,
             &dpop_key_id,
             &body.scopes,
+            &pds_url,
+            client.require_space_consent,
         )
         .await;
         let widened = match &checked {
