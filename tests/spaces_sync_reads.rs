@@ -733,7 +733,7 @@ async fn clear_records_keeps_the_configuration_a_space_publishes_in_its_own_repo
     let policy_uri = format!("{space}/{authority}/com.atproto.space.policy/self");
     let policy = json!({ "$type": "com.atproto.space.policy", "policy": { "$type": "com.atproto.memberspace.policy" } });
     spaces_db::insert_space_record(
-        &app.state.db,
+        &mut app.state.db.acquire().await.unwrap(),
         app.state.db_backend,
         &SpaceRecord {
             uri: policy_uri.clone(),
@@ -937,7 +937,7 @@ async fn clear_records_removes_configuration_collections_from_a_members_repo() {
     for collection in ["com.atproto.space.policy", "com.atproto.memberspace.member"] {
         let value = json!({ "$type": collection });
         spaces_db::insert_space_record(
-            &app.state.db,
+            &mut app.state.db.acquire().await.unwrap(),
             app.state.db_backend,
             &SpaceRecord {
                 uri: format!("{space}/{author}/{collection}/self"),

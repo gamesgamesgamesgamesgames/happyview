@@ -348,7 +348,7 @@ async fn a_collection_written_while_the_clear_waits_is_a_conflict() {
     let mut other = hold_space(&app, &space.id).await;
     let value = json!({ "$type": "com.example.other" });
     spaces_db::insert_space_record(
-        &mut *other,
+        &mut other,
         app.state.db_backend,
         &SpaceRecord {
             uri: format!("{uri}/{author}/com.example.other/self"),

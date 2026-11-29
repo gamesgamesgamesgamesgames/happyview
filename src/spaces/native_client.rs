@@ -357,6 +357,251 @@ pub fn verify_remote_commit(
     Ok(VerifiedCommit::Mac(commit))
 }
 
+/// A blob that a record in the author's repo in the space references, as
+/// their own PDS serves it through `com.atproto.space.getBlob`.
+///
+/// Proposal 0016 stores a space blob on the authoring repo's host, which
+/// serves it only through `space.getBlob`, authenticated as the repo's account
+/// or with a space credential. Public `sync.getBlob` won't serve a blob that
+/// only space records reference. Answers the bytes and their media type, after
+/// checking that the bytes hash to `cid`.
+pub async fn get_blob(
+    state: &AppState,
+    session: &(impl atrium_xrpc::XrpcClient + Sync),
+    space_uri: &str,
+    author_did: &str,
+    cid: &str,
+) -> Result<(axum::body::Bytes, String), AppError> {
+    let pds = atrium_xrpc::XrpcClient::base_uri(session);
+    let (bytes, content_type) =
+        crate::spaces::pds_support::with_space_uri_form(state, Some(&pds), space_uri, |space| {
+            let params = [
+                ("space", space),
+                ("repo", author_did.to_string()),
+                ("cid", cid.to_string()),
+            ];
+            async move {
+                crate::repo::pds::pds_get_bytes(session, "com.atproto.space.getBlob", &params).await
+            }
+        })
+        .await?;
+    check_blob_cid(&bytes, cid)?;
+    Ok((bytes, content_type))
+}
+
+/// A blob from the author's PDS through `com.atproto.space.getBlob`, read with
+/// a space credential HappyView issues itself as the space's host.
+///
+/// For when HappyView holds no OAuth session for the author, which is most
+/// authors: a space credential grants whole-space read, and HappyView, as the
+/// space's authority, is its issuer. The credential is bound to a key made for
+/// this one request, and the request is signed with it, addressed to the
+/// author's DID, as Proposal 0016's repo reads require.
+///
+/// Only a space HappyView holds an authority key for can be read this way: a
+/// space on a DID of its own (signed with its `#atproto` key), or one on the
+/// instance's DID (its `#atproto_space` key). A space anchored on its creator's
+/// DID has no key a PDS would accept.
+pub async fn get_blob_as_host(
+    state: &AppState,
+    space: &crate::spaces::types::Space,
+    author_did: &str,
+    cid: &str,
+) -> Result<(axum::body::Bytes, String), AppError> {
+    get_blob_as_host_via(state, space, author_did, cid, None).await
+}
+
+/// [`get_blob_as_host`], asking `pds` rather than the PDS the author's DID
+/// document names, when one is given. For interop tests, where the document
+/// names an address only reachable inside the PDS's own network.
+#[doc(hidden)]
+pub async fn get_blob_as_host_via(
+    state: &AppState,
+    space: &crate::spaces::types::Space,
+    author_did: &str,
+    cid: &str,
+    pds: Option<&str>,
+) -> Result<(axum::body::Bytes, String), AppError> {
+    let keyring = state
+        .config
+        .keyring()
+        .ok_or_else(|| AppError::Internal("TOKEN_ENCRYPTION_KEY not configured".into()))?;
+    let (authority_key, kid) = match crate::spaces::authority::signing_key(
+        &state.db,
+        state.db_backend,
+        &keyring,
+        &space.authority_did,
+    )
+    .await?
+    {
+        Some(key) => (key, crate::spaces::authority::SIGNING_KID),
+        None if crate::spaces::auth::is_instance_authority(
+            &state.db,
+            state.db_backend,
+            &state.config.public_url,
+            space,
+        )
+        .await =>
+        {
+            (
+                crate::spaces::service::load_signing_key(&state.db, state.db_backend, &keyring)
+                    .await?,
+                crate::spaces::authority::LEGACY_SIGNING_KID,
+            )
+        }
+        None => {
+            return Err(AppError::Auth(format!(
+                "HappyView holds no authority key for {} to issue a credential with",
+                space.authority_did
+            )));
+        }
+    };
+
+    let pds = match pds {
+        Some(pds) => pds.to_string(),
+        None => {
+            crate::profile::resolve_pds_endpoint(&state.http, &state.config.plc_url, author_did)
+                .await?
+        }
+    };
+    crate::testing::identity::refuse_forged_pds(&pds, "fetching a space blob").map_err(
+        |message| AppError::XrpcError {
+            status: axum::http::StatusCode::NOT_IMPLEMENTED,
+            code: "MethodNotImplemented",
+            message,
+        },
+    )?;
+    let url = format!(
+        "{}/xrpc/com.atproto.space.getBlob",
+        pds.trim_end_matches('/')
+    );
+    let space_uri = crate::spaces::lifecycle::space_uri(space);
+
+    let (bytes, content_type) = crate::spaces::pds_support::with_space_uri_form(
+        state,
+        Some(&pds),
+        &space_uri,
+        |space_ref| {
+            let (authority_key, url) = (&authority_key, &url);
+            async move {
+                let bound = crate::spaces::authority::random_key()?;
+                let now = std::time::SystemTime::now()
+                    .duration_since(std::time::UNIX_EPOCH)
+                    .unwrap_or_default()
+                    .as_secs();
+                let claims = crate::spaces::credential::SpaceCredentialClaims {
+                    iss: space.authority_did.clone(),
+                    sub: space_ref.clone(),
+                    iat: now,
+                    exp: now + HOST_CREDENTIAL_TTL_SECS,
+                    jti: crate::spaces::credential::make_jti(),
+                    cnf: Some(crate::spaces::credential::Confirmation {
+                        kid: crate::spaces::http_signature::did_key(bound.verifying_key()),
+                    }),
+                };
+                let token = crate::spaces::credential::sign_credential_with_kid(
+                    &claims,
+                    authority_key,
+                    kid,
+                )?;
+                // The Nov 12 scheme first. A host from before it names the
+                // credential `Atproto-Space`, signed as simplespace syncers
+                // sign, and refuses the newer scheme by name.
+                let send = |legacy: bool| {
+                    let authorization = if legacy {
+                        format!("Atproto-Space {token}")
+                    } else {
+                        format!("Atproto-Space-Credential {token}")
+                    };
+                    let headers = if legacy {
+                        crate::spaces::http_signature::sign_legacy(
+                            &bound,
+                            &authorization,
+                            Some(author_did),
+                        )
+                    } else {
+                        crate::spaces::http_signature::sign(&bound, &authorization, author_did)
+                    };
+                    state
+                        .http
+                        .get(url)
+                        .query(&[
+                            ("space", space_ref.as_str()),
+                            ("repo", author_did),
+                            ("cid", cid),
+                        ])
+                        .headers(headers)
+                        .send()
+                };
+                let mut resp = send(false)
+                    .await
+                    .map_err(|e| AppError::BadGateway(format!("blob fetch failed: {e}")))?;
+                if resp.status().is_client_error() {
+                    let status = resp.status();
+                    let body = resp.text().await.unwrap_or_default();
+                    if !body.contains("Unsupported authorization type") {
+                        return Err(AppError::Internal(format!(
+                            "PDS query failed: {status} {body}"
+                        )));
+                    }
+                    resp = send(true)
+                        .await
+                        .map_err(|e| AppError::BadGateway(format!("blob fetch failed: {e}")))?;
+                }
+                let status = resp.status();
+                if !status.is_success() {
+                    let body = resp.text().await.unwrap_or_default();
+                    // Worded as `pds_get_json` words a refusal, so one of the
+                    // space URI's form is recognised.
+                    return Err(AppError::Internal(format!(
+                        "PDS query failed: {status} {body}"
+                    )));
+                }
+                let content_type = resp
+                    .headers()
+                    .get(axum::http::header::CONTENT_TYPE)
+                    .and_then(|v| v.to_str().ok())
+                    .unwrap_or("application/octet-stream")
+                    .to_string();
+                let bytes = crate::http_retry::read_limited(
+                    resp,
+                    crate::spaces::blob_store::REMOTE_BLOB_MAX_BYTES,
+                )
+                .await
+                .map_err(|e| AppError::BadGateway(format!("failed to read blob body: {e}")))?;
+                Ok((bytes, content_type))
+            }
+        },
+    )
+    .await?;
+    check_blob_cid(&bytes, cid)?;
+    Ok((bytes, content_type))
+}
+
+/// How long a credential HappyView issues itself lasts: one request's worth.
+const HOST_CREDENTIAL_TTL_SECS: u64 = 60;
+
+/// Refuse bytes that don't hash to the CID they were asked for.
+///
+/// A blob is content-addressed, so this is the whole of what can be checked
+/// about the answer. It also catches a JSON blob that came back re-serialized
+/// rather than byte for byte.
+pub fn check_blob_cid(bytes: &[u8], cid: &str) -> Result<(), AppError> {
+    let wanted: cid::Cid = cid
+        .parse()
+        .map_err(|_| AppError::BadRequest(format!("not a CID: {cid}")))?;
+    let got = crate::cid_verify::raw_cid(bytes)
+        .ok_or_else(|| AppError::Internal("failed to compute a blob CID".into()))?;
+    // A blob CID is raw sha2-256, so the multihash is the content's identity
+    // whichever codec the caller's CID named.
+    if got.hash() != wanted.hash() {
+        return Err(AppError::BadGateway(format!(
+            "the repo host's bytes for blob {cid} don't match its CID"
+        )));
+    }
+    Ok(())
+}
+
 /// A repo's full operation log since `since`, inlining record values.
 pub async fn list_repo_ops(
     state: &AppState,
@@ -494,6 +739,193 @@ mod tests {
         );
         assert_eq!(ops.len(), 4, "no entry may be dropped");
         assert!(cursor.is_none());
+    }
+
+    /// Checks a self-issued `space.getBlob` request the way the reference PDS
+    /// does: a credential issued by the space's authority for the space, bound
+    /// to the key that signed the request, addressed to the author.
+    struct VerifiesHostCredential {
+        authority_key: crate::spaces::commit::SpaceVerifyingKey,
+        space: String,
+        author: String,
+        body: Vec<u8>,
+    }
+
+    impl wiremock::Respond for VerifiesHostCredential {
+        fn respond(&self, req: &wiremock::Request) -> wiremock::ResponseTemplate {
+            let refuse = |why: &str| {
+                wiremock::ResponseTemplate::new(401)
+                    .set_body_json(serde_json::json!({ "error": "AuthRequired", "message": why }))
+            };
+            let mut headers = axum::http::HeaderMap::new();
+            for (name, value) in req.headers.iter() {
+                if let (Ok(name), Ok(value)) = (
+                    axum::http::HeaderName::from_bytes(name.as_str().as_bytes()),
+                    axum::http::HeaderValue::from_bytes(value.as_bytes()),
+                ) {
+                    headers.append(name, value);
+                }
+            }
+            let Some(token) = headers
+                .get("authorization")
+                .and_then(|v| v.to_str().ok())
+                .and_then(|v| v.strip_prefix("Atproto-Space-Credential "))
+            else {
+                return refuse("no space credential");
+            };
+            let Ok(claims) =
+                crate::spaces::credential::verify_credential_with_key(token, &self.authority_key)
+            else {
+                return refuse("credential not signed by the authority");
+            };
+            if claims.sub != self.space {
+                return refuse("credential names another space");
+            }
+            let Some(cnf) = claims.cnf else {
+                return refuse("credential is not bound");
+            };
+            if crate::spaces::http_signature::verify(&headers, &cnf.kid).is_err() {
+                return refuse("request not signed by the bound key");
+            }
+            if headers
+                .get("atproto-space-audience")
+                .and_then(|v| v.to_str().ok())
+                != Some(self.author.as_str())
+            {
+                return refuse("not addressed to the author");
+            }
+            wiremock::ResponseTemplate::new(200)
+                .insert_header("content-type", "image/png")
+                .set_body_bytes(self.body.clone())
+        }
+    }
+
+    /// With no OAuth session for the author, HappyView reads the blob from
+    /// the author's PDS with a credential it issues itself as the space's
+    /// authority.
+    #[tokio::test]
+    async fn a_host_reads_a_blob_with_a_credential_it_issues_itself() {
+        use wiremock::matchers::{method, path};
+        let mut state = crate::test_support::test_state_with_pool(
+            crate::test_support::migrated_memory_pool().await,
+        );
+        state.test = Some(std::sync::Arc::new(crate::testing::TestHarness::new(
+            "src/a.test.lua",
+        )));
+        let creator = "did:plc:hostcredcreator";
+        let authority =
+            crate::spaces::authority::create(&state, creator, "com.example.forum", "main", None)
+                .await
+                .expect("a space DID");
+        let keyring = state.config.keyring().unwrap();
+        let signing = crate::spaces::authority::signing_key(
+            &state.db,
+            state.db_backend,
+            &keyring,
+            &authority,
+        )
+        .await
+        .unwrap()
+        .expect("the authority's key");
+        let space = crate::spaces::types::Space {
+            id: "sp-hostcred".into(),
+            did: authority.clone(),
+            authority_did: authority.clone(),
+            creator_did: creator.into(),
+            type_nsid: "com.example.forum".into(),
+            skey: "main".into(),
+            display_name: None,
+            description: None,
+            read_policy: crate::spaces::types::Policy::MemberList,
+            write_policy: crate::spaces::types::Policy::MemberList,
+            app_access: crate::spaces::types::AppAccess::Open,
+            config: Default::default(),
+            revision: None,
+            created_at: crate::db::now_rfc3339(),
+            updated_at: crate::db::now_rfc3339(),
+        };
+
+        let bytes = b"a blob only a space record references".to_vec();
+        let cid = crate::cid_verify::raw_cid(&bytes).unwrap().to_string();
+        let server = wiremock::MockServer::start().await;
+        wiremock::Mock::given(method("GET"))
+            .and(path(format!("/{AUTHOR}")))
+            .respond_with(
+                wiremock::ResponseTemplate::new(200).set_body_json(serde_json::json!({
+                    "id": AUTHOR,
+                    "service": [{
+                        "id": "#atproto_pds",
+                        "type": "AtprotoPersonalDataServer",
+                        "serviceEndpoint": server.uri(),
+                    }],
+                })),
+            )
+            .mount(&server)
+            .await;
+        wiremock::Mock::given(method("GET"))
+            .and(path("/xrpc/com.atproto.space.getBlob"))
+            .respond_with(VerifiesHostCredential {
+                authority_key: crate::spaces::commit::SpaceVerifyingKey::P256(
+                    *signing.verifying_key(),
+                ),
+                space: crate::spaces::UriForm::AtSpace
+                    .write(&crate::spaces::lifecycle::space_uri(&space)),
+                author: AUTHOR.into(),
+                body: bytes.clone(),
+            })
+            .expect(1)
+            .mount(&server)
+            .await;
+        state.config.plc_url = server.uri();
+
+        let (got, content_type) = get_blob_as_host(&state, &space, AUTHOR, &cid)
+            .await
+            .expect("the PDS accepts the credential");
+        assert_eq!(got.to_vec(), bytes);
+        assert_eq!(content_type, "image/png");
+    }
+
+    /// A space anchored on its creator's DID has no authority key a PDS would
+    /// accept, so HappyView doesn't try.
+    #[tokio::test]
+    async fn a_space_without_an_authority_key_is_not_read_as_host() {
+        let state = crate::test_support::test_state_with_pool(
+            crate::test_support::migrated_memory_pool().await,
+        );
+        let space = crate::spaces::types::Space {
+            id: "sp-nokey".into(),
+            did: "did:plc:creatoronly".into(),
+            authority_did: "did:plc:creatoronly".into(),
+            creator_did: "did:plc:creatoronly".into(),
+            type_nsid: "com.example.forum".into(),
+            skey: "main".into(),
+            display_name: None,
+            description: None,
+            read_policy: crate::spaces::types::Policy::MemberList,
+            write_policy: crate::spaces::types::Policy::MemberList,
+            app_access: crate::spaces::types::AppAccess::Open,
+            config: Default::default(),
+            revision: None,
+            created_at: crate::db::now_rfc3339(),
+            updated_at: crate::db::now_rfc3339(),
+        };
+        let err = get_blob_as_host(&state, &space, AUTHOR, "bafkreiblob")
+            .await
+            .expect_err("no key to issue with");
+        assert!(matches!(err, AppError::Auth(_)), "{err:?}");
+    }
+
+    #[test]
+    fn a_blob_is_accepted_only_when_its_bytes_hash_to_the_cid() {
+        let bytes = b"hello permissioned blob";
+        let cid = crate::cid_verify::raw_cid(bytes).unwrap().to_string();
+        check_blob_cid(bytes, &cid).expect("the bytes are the CID's");
+
+        let err = check_blob_cid(b"something else", &cid).expect_err("different bytes");
+        assert!(matches!(err, AppError::BadGateway(_)), "{err:?}");
+
+        let err = check_blob_cid(bytes, "not-a-cid").expect_err("no CID to check");
+        assert!(matches!(err, AppError::BadRequest(_)), "{err:?}");
     }
 
     #[test]

@@ -116,7 +116,7 @@ pub async fn sync_repo(
                     cid: cid.to_string(),
                     indexed_at: crate::db::now_rfc3339(),
                 };
-                db::upsert_space_record(&mut *conn, state.db_backend, &record).await?;
+                db::upsert_space_record(&mut conn, state.db_backend, &record).await?;
             }
         }
     }

@@ -148,11 +148,69 @@ impl HttpClient for HappyViewHttpClient {
         for (k, v) in response.headers() {
             builder = builder.header(k, v);
         }
-        builder
-            .body(response.bytes().await?.to_vec())
-            .map_err(Into::into)
+        let limit = BODY_LIMIT.try_with(|limit| *limit).ok();
+        let body = match limit {
+            Some(limit) => read_limited(response, limit).await?.to_vec(),
+            None => response.bytes().await?.to_vec(),
+        };
+        builder.body(body).map_err(Into::into)
     }
 }
+
+tokio::task_local! {
+    static BODY_LIMIT: usize;
+}
+
+/// Run `fut` with every response body read through [`HappyViewHttpClient`]
+/// limited to `limit` bytes: a larger one fails the request rather than being
+/// read into memory. For reads of content a remote host chooses the size of,
+/// such as a blob.
+pub async fn with_body_limit<F: std::future::Future>(limit: usize, fut: F) -> F::Output {
+    BODY_LIMIT.scope(limit, fut).await
+}
+
+/// A response's body, refused once it passes `limit` bytes: by its declared
+/// length before reading any of it, or as it arrives.
+pub async fn read_limited(
+    mut response: reqwest::Response,
+    limit: usize,
+) -> Result<bytes::Bytes, BodyReadError> {
+    if response.content_length().is_some_and(|n| n > limit as u64) {
+        return Err(BodyReadError::TooLarge(limit));
+    }
+    let mut body = bytes::BytesMut::new();
+    while let Some(chunk) = response
+        .chunk()
+        .await
+        .map_err(|e| BodyReadError::Failed(e.to_string()))?
+    {
+        if body.len() + chunk.len() > limit {
+            return Err(BodyReadError::TooLarge(limit));
+        }
+        body.extend_from_slice(&chunk);
+    }
+    Ok(body.freeze())
+}
+
+/// Why [`read_limited`] read no body.
+#[derive(Debug)]
+pub enum BodyReadError {
+    /// The body is over this many bytes.
+    TooLarge(usize),
+    /// The body failed to arrive.
+    Failed(String),
+}
+
+impl std::fmt::Display for BodyReadError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::TooLarge(limit) => write!(f, "the response body is over {limit} bytes"),
+            Self::Failed(e) => write!(f, "the response body failed to arrive: {e}"),
+        }
+    }
+}
+
+impl std::error::Error for BodyReadError {}
 
 use atrium_xrpc::http::{HeaderName, HeaderValue};
 
@@ -207,6 +265,50 @@ pub use happyview_provider::http::parse_retry_after;
 
 #[cfg(test)]
 mod tests {
+    async fn serving(len: usize) -> wiremock::MockServer {
+        let server = wiremock::MockServer::start().await;
+        wiremock::Mock::given(wiremock::matchers::any())
+            .respond_with(wiremock::ResponseTemplate::new(200).set_body_bytes(vec![7u8; len]))
+            .mount(&server)
+            .await;
+        server
+    }
+
+    #[tokio::test]
+    async fn a_body_within_the_limit_is_read() {
+        let server = serving(10).await;
+        let resp = reqwest::get(server.uri()).await.unwrap();
+        assert_eq!(super::read_limited(resp, 10).await.unwrap().len(), 10);
+    }
+
+    #[tokio::test]
+    async fn a_body_over_the_limit_is_refused() {
+        let server = serving(11).await;
+        let resp = reqwest::get(server.uri()).await.unwrap();
+        assert!(matches!(
+            super::read_limited(resp, 10).await,
+            Err(super::BodyReadError::TooLarge(10))
+        ));
+    }
+
+    #[tokio::test]
+    async fn an_atrium_read_honours_the_body_limit() {
+        use atrium_xrpc::HttpClient;
+        let server = serving(11).await;
+        let client = HappyViewHttpClient::default();
+        let request = || {
+            atrium_xrpc::http::Request::get(server.uri())
+                .body(Vec::new())
+                .unwrap()
+        };
+        assert!(
+            super::with_body_limit(10, client.send_http(request()))
+                .await
+                .is_err()
+        );
+        assert_eq!(client.send_http(request()).await.unwrap().body().len(), 11);
+    }
+
     use super::*;
 
     #[test]

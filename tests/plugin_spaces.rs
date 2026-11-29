@@ -494,7 +494,7 @@ async fn delete_record_by_a_non_author_is_not_authorized() {
         .expect("test record must be DAG-CBOR encodable")
         .to_string();
     happyview::spaces::db::insert_space_record(
-        &app.state.db,
+        &mut app.state.db.acquire().await.unwrap(),
         app.state.db_backend,
         &happyview::spaces::types::SpaceRecord {
             uri: record_uri.clone(),

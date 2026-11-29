@@ -88,14 +88,14 @@ pub async fn upload_blob(
                 claims.did(),
                 dpop_key_id,
                 content_type,
-                body,
+                body.clone(),
             )
             .await?;
 
             crate::repo::forward_pds_response(resp).await?
         }
         crate::repo::PdsAuth::OAuth(session) => {
-            pds_post_blob(&state, session, content_type, body).await?
+            pds_post_blob(&state, session, content_type, body.clone()).await?
         }
         crate::repo::PdsAuth::Fake(pds) => {
             crate::repo::forward_pds_response(crate::testing::fake_pds::to_response(
@@ -104,6 +104,19 @@ pub async fn upload_blob(
             .await?
         }
     };
+
+    // A space record in a repo HappyView holds may reference this blob, and
+    // the PDS will never serve it for one, so HappyView keeps a copy.
+    if response.status().is_success()
+        && crate::feature_flags::is_enabled(
+            &state.db,
+            crate::feature_flags::FeatureFlag::SPACES_ENABLED,
+            state.db_backend,
+        )
+        .await
+    {
+        crate::spaces::blob_store::keep_upload(&state, claims.did(), content_type, &body).await;
+    }
 
     if let Some(CheckResult::Allowed {
         remaining,

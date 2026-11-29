@@ -1373,7 +1373,7 @@ fn parse_member_row(r: MemberRow) -> Result<SpaceMember, AppError> {
 // ---------------------------------------------------------------------------
 
 pub async fn upsert_space_record(
-    executor: impl sqlx::Executor<'_, Database = sqlx::Any>,
+    conn: &mut sqlx::AnyConnection,
     backend: DatabaseBackend,
     record: &SpaceRecord,
 ) -> Result<(), AppError> {
@@ -1400,11 +1400,18 @@ pub async fn upsert_space_record(
         .bind(&record_json)
         .bind(&record.cid)
         .bind(&now)
-        .execute(executor)
+        .execute(&mut *conn)
         .await
         .map_err(|e| AppError::Internal(format!("failed to upsert space record: {e}")))?;
 
-    Ok(())
+    crate::spaces::blob_store::index_refs(
+        conn,
+        backend,
+        &record.uri,
+        &record.author_did,
+        &record.record,
+    )
+    .await
 }
 
 pub async fn get_space_record(
@@ -1649,7 +1656,7 @@ pub async fn list_all_space_records(
 }
 
 pub async fn insert_space_record(
-    executor: impl sqlx::Executor<'_, Database = sqlx::Any>,
+    conn: &mut sqlx::AnyConnection,
     backend: DatabaseBackend,
     record: &SpaceRecord,
 ) -> Result<(), AppError> {
@@ -1671,7 +1678,7 @@ pub async fn insert_space_record(
         .bind(&record_json)
         .bind(&record.cid)
         .bind(&now)
-        .execute(executor)
+        .execute(&mut *conn)
         .await
         .map_err(|e| {
             let msg = e.to_string();
@@ -1682,7 +1689,14 @@ pub async fn insert_space_record(
             }
         })?;
 
-    Ok(())
+    crate::spaces::blob_store::index_refs(
+        conn,
+        backend,
+        &record.uri,
+        &record.author_did,
+        &record.record,
+    )
+    .await
 }
 
 pub async fn upsert_space_record_with_swap(
@@ -1718,7 +1732,14 @@ pub async fn upsert_space_record_with_swap(
         return Err(AppError::NotFound("Record not found".into()));
     }
 
-    Ok(())
+    crate::spaces::blob_store::index_refs(
+        conn,
+        backend,
+        &record.uri,
+        &record.author_did,
+        &record.record,
+    )
+    .await
 }
 
 /// One repo's records as `(uri, collection, rkey, cid)`, read on `conn` so a

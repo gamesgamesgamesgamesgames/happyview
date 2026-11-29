@@ -19,6 +19,7 @@ const COUNTED_TABLES: &[(&str, &str)] = &[
     ("linked_repos", "happyview_linked_repos"),
     ("users", "happyview_users"),
     ("dpop_sessions", "happyview_dpop_sessions"),
+    ("space_blobs", "happyview_space_blobs"),
 ];
 
 /// How many collections appear in `top_collection_shares`.
@@ -41,6 +42,11 @@ pub async fn totals(records: &RecordStore) -> payload::Counters {
         if let Some(n) = count_table(pool, backend, table).await {
             out.insert((*key).to_string(), n);
         }
+    }
+    // The bytes HappyView holds for space blobs, which are part of the
+    // database's size but worth seeing on their own.
+    if let Some((_, bytes)) = crate::spaces::blob_store::totals(pool, backend).await {
+        out.insert("space_blob_bytes".to_string(), bytes);
     }
     out
 }

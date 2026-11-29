@@ -1216,6 +1216,13 @@ async fn apply_writes(
         }
     }
 
+    // Before the transaction opens: the checks read on their own connection.
+    for op in &writes {
+        if let WriteOp::Create { value, .. } | WriteOp::Update { value, .. } = op {
+            crate::spaces::blob_store::check_blobs(&state, &did, value).await?;
+        }
+    }
+
     let mut results = Vec::with_capacity(writes.len());
     let rev = generate_tid();
     let mut ops: Vec<service::AppliedOp> = Vec::with_capacity(writes.len());
@@ -1260,7 +1267,7 @@ async fn apply_writes(
                     cid: cid.clone(),
                     indexed_at: now_rfc3339(),
                 };
-                db::insert_space_record(&mut *tx, state.db_backend, &record).await?;
+                db::insert_space_record(&mut tx, state.db_backend, &record).await?;
                 ops.push(service::AppliedOp {
                     action: OplogAction::Create,
                     collection,
@@ -1314,7 +1321,7 @@ async fn apply_writes(
                     )
                     .await?;
                 } else {
-                    db::upsert_space_record(&mut *tx, state.db_backend, &record).await?;
+                    db::upsert_space_record(&mut tx, state.db_backend, &record).await?;
                 }
                 ops.push(service::AppliedOp {
                     action: if old_cid.is_some() {
@@ -2360,7 +2367,7 @@ async fn get_space_blob(
         }
     };
 
-    service::fetch_space_blob(&state, &author_did, &params.cid).await
+    service::fetch_space_blob_in(&state, &space, &author_did, &params.cid).await
 }
 
 async fn register_notify(

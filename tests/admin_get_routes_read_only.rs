@@ -628,7 +628,7 @@ async fn seed(app: &TestApp) -> BTreeMap<&'static str, String> {
     .expect("could not seed a space");
     // A record carrying a blob ref, so the blob read gets past its lookup.
     spaces_db::upsert_space_record(
-        &app.state.db,
+        &mut app.state.db.acquire().await.unwrap(),
         app.state.db_backend,
         &happyview::spaces::types::SpaceRecord {
             uri: format!("at://did:plc:sweep-space/space/com.example.sweep/main/{SWEEP_ACCOUNT}/com.example.sweep.post/1"),

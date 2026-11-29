@@ -171,6 +171,25 @@ pub async fn run(command: crate::cli::Command, providers: Providers) -> std::pro
     }
 
     {
+        let (pool, backend) = (state.db.clone(), state.db_backend);
+        tokio::spawn(async move {
+            // Index existing records' blob refs before the first sweep, so a
+            // copy a pre-existing record references isn't swept.
+            match crate::spaces::blob_store::backfill_refs_once(&pool, backend).await {
+                Ok(Some(records)) => info!(records, "space blob refs indexed"),
+                Ok(None) => {}
+                Err(e) => {
+                    // Without the refs, the sweep would release copies that
+                    // existing records hold, so it waits for the next boot.
+                    warn!(error = %e, "space blob ref backfill failed; it resumes, and blob copies are swept, after the next startup");
+                    return;
+                }
+            }
+            crate::spaces::blob_store::sweep_forever(pool, backend).await;
+        });
+    }
+
+    {
         let telemetry_state = state.clone();
         tokio::spawn(async move {
             crate::telemetry::reporter::run_reporter(telemetry_state).await;
