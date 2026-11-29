@@ -295,11 +295,18 @@ fn blob_response(
 /// Fetch a blob referenced by `author_did`'s records in `space` from wherever
 /// that repo lives.
 ///
-/// When the repo is native, the author's PDS stores the blob and serves it
-/// through `com.atproto.space.getBlob`, and HappyView asks for it with the
-/// author's OAuth session, as native sync does. Otherwise, or when that fails,
-/// HappyView falls back to public `sync.getBlob`. That still serves a blob
-/// some public record also references, and it is all a host from before
+/// Proposal 0016 stores a space blob on the authoring repo's host:
+///
+/// - For a `polyfill` or `migrating` repo that is HappyView, which serves the
+///   copy it kept when the blob was uploaded through it (`blob_store`).
+/// - For a `native` repo it is the author's PDS, which serves the blob only
+///   through `com.atproto.space.getBlob`. HappyView asks with the author's
+///   OAuth session when it holds one, as native sync does, and otherwise, for
+///   a space it hosts, with a space credential it issues itself. A copy it
+///   still holds from before the repo moved comes next.
+///
+/// Last in either case is public `sync.getBlob`, which still serves a blob a
+/// public record also references, and is all a host from before
 /// `space.getBlob` offers.
 pub async fn fetch_space_blob_in(
     state: &AppState,
@@ -325,45 +332,50 @@ pub async fn fetch_space_blob_in(
             .map(|r| r.host_mode)
             .unwrap_or_default()
     };
+    let held = || crate::spaces::blob_store::get(&state.db, state.db_backend, author_did, cid);
+    let served = |(bytes, content_type): (axum::body::Bytes, String)| {
+        blob_response(axum::http::StatusCode::OK, &content_type, cid, bytes)
+    };
 
     if host_mode != HostMode::Native {
+        if let Some(blob) = held().await? {
+            return Ok(served(blob));
+        }
         return fetch_space_blob(state, author_did, cid).await;
     }
 
-    let native = async {
+    let space_uri = crate::spaces::lifecycle::space_uri(space);
+    let with_session = async {
         let session = crate::repo::get_oauth_session(state, author_did).await?;
-        crate::spaces::native_client::get_blob(
-            state,
-            &session,
-            &crate::spaces::lifecycle::space_uri(space),
-            author_did,
-            cid,
-        )
-        .await
+        crate::spaces::native_client::get_blob(state, &session, &space_uri, author_did, cid).await
     }
     .await;
-    match native {
-        Ok((bytes, content_type)) => Ok(blob_response(
-            axum::http::StatusCode::OK,
-            &content_type,
-            cid,
-            bytes,
-        )),
-        Err(native_err) => {
-            tracing::warn!(
-                space_id = %space.id,
-                author_did,
-                cid,
-                error = %native_err,
-                "space.getBlob on the author's PDS failed; trying public sync.getBlob"
-            );
-            // The native error is the one worth reporting: the fallback only
-            // succeeds for a blob that is also public.
-            fetch_space_blob(state, author_did, cid)
-                .await
-                .map_err(|_| native_err)
-        }
+    let session_err = match with_session {
+        Ok(blob) => return Ok(served(blob)),
+        Err(e) => e,
+    };
+    let host_err =
+        match crate::spaces::native_client::get_blob_as_host(state, space, author_did, cid).await {
+            Ok(blob) => return Ok(served(blob)),
+            Err(e) => e,
+        };
+    tracing::warn!(
+        space_id = %space.id,
+        author_did,
+        cid,
+        session_error = %session_err,
+        host_error = %host_err,
+        "space.getBlob on the author's PDS failed; trying a held copy, then public sync.getBlob"
+    );
+    if let Some(blob) = held().await? {
+        return Ok(served(blob));
     }
+    // The credential's error is the one worth reporting: the session is
+    // missing for most authors, and the fallback only serves a blob that is
+    // also public.
+    fetch_space_blob(state, author_did, cid)
+        .await
+        .map_err(|_| host_err)
 }
 
 pub(crate) struct AppliedOp {
@@ -766,6 +778,7 @@ pub(crate) async fn create_record_at(
     }
 
     let rkey = rkey.map_or_else(generate_tid, str::to_string);
+    crate::spaces::blob_store::check_sizes(state, &record)?;
     let cid = content_cid(&record)?;
     let record_uri = format!(
         "at://{}/space/{}/{}/{}/{}/{}",
@@ -804,7 +817,7 @@ pub(crate) async fn create_record_at(
             message: format!("Record already exists: {collection}/{}", rec.rkey),
         });
     }
-    db::insert_space_record(&mut *tx, state.db_backend, &rec).await?;
+    db::insert_space_record(&mut tx, state.db_backend, &rec).await?;
     let committed = commit_write(
         &mut tx,
         state.db_backend,
@@ -874,6 +887,7 @@ pub(crate) async fn put_record(
         return Ok((uri, cid));
     }
 
+    crate::spaces::blob_store::check_sizes(state, &record)?;
     let cid = content_cid(&record)?;
     let record_uri = format!(
         "at://{}/space/{}/{}/{}/{}/{}",
@@ -910,7 +924,7 @@ pub(crate) async fn put_record(
     if let Some(swap) = swap_cid {
         db::upsert_space_record_with_swap(&mut tx, state.db_backend, &rec, &swap).await?;
     } else {
-        db::upsert_space_record(&mut *tx, state.db_backend, &rec).await?;
+        db::upsert_space_record(&mut tx, state.db_backend, &rec).await?;
     }
 
     let ops = vec![AppliedOp {
@@ -2682,9 +2696,13 @@ mod tests {
             cid: super::content_cid(&content).expect("test record must be DAG-CBOR encodable"),
             indexed_at: now_rfc3339(),
         };
-        db::insert_space_record(&state.db, state.db_backend, &rec)
-            .await
-            .expect("failed to seed mismatched-author record");
+        db::insert_space_record(
+            &mut state.db.acquire().await.unwrap(),
+            state.db_backend,
+            &rec,
+        )
+        .await
+        .expect("failed to seed mismatched-author record");
 
         let err = super::delete_record(&state, &member_b, &space_uri, collection, rkey, None)
             .await
@@ -4104,7 +4122,7 @@ mod native_write_bridge_tests {
     /// can't reach it, the error says why, rather than reporting the public
     /// fallback's failure, which only ever serves a blob that is also public.
     #[tokio::test]
-    async fn a_native_blob_with_no_session_reports_the_session() {
+    async fn a_native_blob_nobody_can_fetch_reports_the_space_call() {
         let (state, space) = state_with_space(HostMode::Native).await;
         let err = fetch_space_blob_in(&state, &space, USER, "bafkreiblob")
             .await
@@ -4118,8 +4136,26 @@ mod native_write_bridge_tests {
         );
     }
 
-    /// A polyfill repo goes straight to the public fallback, as before: there
-    /// is no space-capable host to ask.
+    /// For a repo HappyView holds, HappyView is the blob's host: it serves the
+    /// copy it kept at upload, with the reference guards.
+    #[tokio::test]
+    async fn a_polyfill_blob_is_served_from_the_copy_happyview_keeps() {
+        let (state, space) = state_with_space(HostMode::Polyfill).await;
+        let cid =
+            crate::spaces::blob_store::put(&state.db, state.db_backend, USER, "image/png", b"png")
+                .await
+                .unwrap();
+        let (status, headers, bytes) = fetch_space_blob_in(&state, &space, USER, &cid)
+            .await
+            .expect("the copy is served");
+        assert_eq!(status, axum::http::StatusCode::OK);
+        assert_eq!(&bytes[..], b"png");
+        assert_eq!(headers["content-type"], "image/png");
+        assert_eq!(headers["x-content-type-options"], "nosniff");
+    }
+
+    /// Without a copy, a polyfill repo goes to the public fallback, as before:
+    /// there is no space-capable host to ask.
     #[tokio::test]
     async fn a_polyfill_blob_uses_the_public_fallback() {
         let (state, space) = state_with_space(HostMode::Polyfill).await;

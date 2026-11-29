@@ -818,7 +818,7 @@ pub(crate) async fn space_verifying_key(
     ))
 }
 
-async fn is_instance_authority(
+pub(crate) async fn is_instance_authority(
     pool: &sqlx::AnyPool,
     backend: DatabaseBackend,
     public_url: &str,

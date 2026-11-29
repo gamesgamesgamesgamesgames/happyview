@@ -85,7 +85,7 @@ async fn seed(
             cid: cid.clone(),
             indexed_at: now_rfc3339(),
         };
-        spaces_db::insert_space_record(pool, backend, &rec)
+        spaces_db::insert_space_record(&mut pool.acquire().await.unwrap(), backend, &rec)
             .await
             .expect("insert_space_record failed");
 

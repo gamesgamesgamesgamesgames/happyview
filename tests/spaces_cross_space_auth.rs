@@ -86,7 +86,7 @@ async fn add_member(app: &TestApp, space_id: &str, did: &str, access: MemberAcce
 
 async fn put_record(app: &TestApp, space_id: &str, space: &str, author: &str, rkey: &str) {
     spaces_db::insert_space_record(
-        &app.state.db,
+        &mut app.state.db.acquire().await.unwrap(),
         app.state.db_backend,
         &SpaceRecord {
             uri: format!("{space}/{author}/{COLLECTION}/{rkey}"),

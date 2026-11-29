@@ -1235,6 +1235,7 @@ async fn apply_writes(
                 value,
             } => {
                 let rkey = rkey.unwrap_or_else(generate_tid);
+                crate::spaces::blob_store::check_sizes(&state, &value)?;
                 let cid = service::content_cid(&value)?;
                 let record_uri = format!(
                     "at://{}/space/{}/{}/{}/{}/{}",
@@ -1260,7 +1261,7 @@ async fn apply_writes(
                     cid: cid.clone(),
                     indexed_at: now_rfc3339(),
                 };
-                db::insert_space_record(&mut *tx, state.db_backend, &record).await?;
+                db::insert_space_record(&mut tx, state.db_backend, &record).await?;
                 ops.push(service::AppliedOp {
                     action: OplogAction::Create,
                     collection,
@@ -1279,6 +1280,7 @@ async fn apply_writes(
                 value,
                 swap_record,
             } => {
+                crate::spaces::blob_store::check_sizes(&state, &value)?;
                 let cid = service::content_cid(&value)?;
                 let record_uri = format!(
                     "at://{}/space/{}/{}/{}/{}/{}",
@@ -1314,7 +1316,7 @@ async fn apply_writes(
                     )
                     .await?;
                 } else {
-                    db::upsert_space_record(&mut *tx, state.db_backend, &record).await?;
+                    db::upsert_space_record(&mut tx, state.db_backend, &record).await?;
                 }
                 ops.push(service::AppliedOp {
                     action: if old_cid.is_some() {

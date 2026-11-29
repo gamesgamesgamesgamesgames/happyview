@@ -247,6 +247,26 @@ async fn migrate(state: &AppState, job: &Job, input: &Input) -> Result<NativeOut
 
     set_mode(state, input, HostMode::Migrating).await?;
 
+    // The blobs the records reference, which only HappyView holds: the PDS
+    // needs them before it takes the writes that reference them, and it
+    // keeps an upload only until a record does.
+    let blobs = crate::spaces::blob_store::referenced_by(
+        &state.db,
+        state.db_backend,
+        &input.author_did,
+        &records,
+    )
+    .await?;
+    for (cid, bytes, mime) in blobs {
+        let resp = crate::repo::pds::pds_post_blob(state, &session, &mime, bytes).await?;
+        if !resp.status().is_success() {
+            return Err(AppError::Internal(format!(
+                "the PDS refused blob {cid} ({})",
+                resp.status()
+            )));
+        }
+    }
+
     let space_uri = format!(
         "at://{}/space/{}/{}",
         space.did, space.type_nsid, space.skey

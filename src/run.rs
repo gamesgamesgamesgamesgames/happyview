@@ -170,6 +170,11 @@ pub async fn run(command: crate::cli::Command, providers: Providers) -> std::pro
         });
     }
 
+    tokio::spawn(crate::spaces::blob_store::sweep_forever(
+        state.db.clone(),
+        state.db_backend,
+    ));
+
     {
         let telemetry_state = state.clone();
         tokio::spawn(async move {

@@ -388,7 +388,7 @@ pub(crate) async fn mint_service_auth_or_instance(
     crate::auth::service_auth::mint_service_auth(pool, backend, keyring, public_url, aud, lxm).await
 }
 
-fn random_key() -> Result<SigningKey, AppError> {
+pub(crate) fn random_key() -> Result<SigningKey, AppError> {
     let mut bytes = [0u8; 32];
     rand::rng().fill_bytes(&mut bytes);
     SigningKey::from_slice(&bytes)

@@ -535,7 +535,7 @@ pub(crate) async fn request_plc_operation_signature(
 }
 
 /// POST a binary blob to the PDS with OAuth session auth.
-pub(super) async fn pds_post_blob(
+pub(crate) async fn pds_post_blob(
     _state: &AppState,
     session: &HappyViewOAuthSession,
     content_type: &str,
