@@ -382,9 +382,31 @@ pub(crate) async fn forward_pds_response(resp: reqwest::Response) -> Result<Resp
     let axum_status = StatusCode::from_u16(status.as_u16()).unwrap();
 
     if status.is_success() {
+        let is_json = content_type
+            .to_str()
+            .ok()
+            .and_then(|v| v.split(';').next())
+            .is_some_and(|mime| {
+                let mime = mime.trim().to_ascii_lowercase();
+                mime == "application/json" || mime.ends_with("+json")
+            });
         let mut response =
             (axum_status, [(header::CONTENT_TYPE, content_type)], body).into_response();
         response.headers_mut().extend(guards);
+        // Anything else is content its uploader chose the type of, served
+        // from HappyView's origin: whatever the PDS sent, it is never sniffed
+        // or run.
+        if !is_json {
+            let h = response.headers_mut();
+            h.insert(
+                header::X_CONTENT_TYPE_OPTIONS,
+                HeaderValue::from_static("nosniff"),
+            );
+            h.insert(
+                header::CONTENT_SECURITY_POLICY,
+                HeaderValue::from_static("default-src 'none'; sandbox"),
+            );
+        }
         Ok(response)
     } else {
         let body_str = String::from_utf8_lossy(&body);

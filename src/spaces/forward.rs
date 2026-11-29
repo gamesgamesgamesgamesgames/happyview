@@ -34,10 +34,10 @@ use crate::auth::XrpcClaims;
 use crate::error::AppError;
 use crate::spaces::{SpaceUri, db};
 
-/// The largest body buffered to read its `space` before forwarding. A space
-/// write carries records, not blobs, and `applyWrites` takes at most 200 of
-/// them.
-const MAX_BODY: usize = 16 * 1024 * 1024;
+/// The largest body buffered to read its `space` before forwarding: axum's
+/// default body limit. A space write carries records, not blobs; the
+/// reference PDS takes a record body of at most 1,000,000 bytes.
+const MAX_BODY: usize = 2 * 1024 * 1024;
 
 /// The method a call is forwarded as, or `None` when it is never forwarded.
 ///
@@ -95,6 +95,11 @@ pub fn forwarded_method(nsid: &str) -> Option<String> {
         return MEMBERSPACE.contains(&name).then(|| nsid.to_string());
     }
     if let Some(name) = nsid.strip_prefix("com.atproto.simplespace.") {
+        // `addMember` is the earlier name of `putMember`, which a host on
+        // that generation serves.
+        if name == "addMember" {
+            return Some("com.atproto.simplespace.putMember".into());
+        }
         return SIMPLESPACE.contains(&name).then(|| nsid.to_string());
     }
     match nsid.strip_prefix("dev.happyview.space.")? {
@@ -113,12 +118,31 @@ fn space_from_query(query: &str) -> Option<String> {
 }
 
 /// The `space` a JSON body names.
-fn space_from_body(body: &[u8]) -> Option<String> {
-    serde_json::from_slice::<serde_json::Value>(body)
-        .ok()?
-        .get("space")?
-        .as_str()
-        .map(str::to_string)
+fn space_from_body(body: &serde_json::Value) -> Option<String> {
+    body.get("space")?.as_str().map(str::to_string)
+}
+
+/// `query` with `space` set to `space`, and `repo` to `caller` when it names
+/// none: a `getBlob` from before the lexicons named the repo means the
+/// caller's own, which is the only one their PDS serves them.
+fn with_space_in_query(query: &str, space: &str, caller: Option<&str>) -> String {
+    let mut pairs: Vec<(String, String)> = url::form_urlencoded::parse(query.as_bytes())
+        .map(|(k, v)| {
+            if k == "space" {
+                (k.into_owned(), space.to_string())
+            } else {
+                (k.into_owned(), v.into_owned())
+            }
+        })
+        .collect();
+    if let Some(caller) = caller
+        && !pairs.iter().any(|(k, _)| k == "repo")
+    {
+        pairs.push(("repo".into(), caller.to_string()));
+    }
+    url::form_urlencoded::Serializer::new(String::new())
+        .extend_pairs(pairs)
+        .finish()
 }
 
 /// Whether HappyView hosts the space `space` names. A value that isn't a
@@ -153,9 +177,8 @@ async fn hosts(state: &AppState, space: &str) -> Result<bool, AppError> {
 /// Whether the call is signed in through an app's DPoP session, the only kind
 /// HappyView holds a PDS session for whatever the account. A dashboard cookie
 /// or a space credential is answered by the handler as before.
-fn is_dpop(parts: &axum::http::request::Parts) -> bool {
-    parts
-        .headers
+fn is_dpop_header(headers: &axum::http::HeaderMap) -> bool {
+    headers
         .get(axum::http::header::AUTHORIZATION)
         .and_then(|v| v.to_str().ok())
         .is_some_and(|v| v.starts_with("DPoP "))
@@ -194,18 +217,23 @@ async fn forward_unhosted_inner(
     let Some(method) = forwarded_method(nsid) else {
         return Ok(next.run(request).await);
     };
+    // Only a DPoP caller is forwarded, so nothing else is read here.
+    if !is_dpop_header(request.headers()) {
+        return Ok(next.run(request).await);
+    }
 
     let (mut parts, body) = request.into_parts();
     let raw_query = parts.uri.query().unwrap_or("").to_string();
     let is_query = parts.method == Method::GET;
 
-    let (space, bytes) = if is_query {
-        (space_from_query(&raw_query), None)
+    let (space, json, bytes) = if is_query {
+        (space_from_query(&raw_query), None, None)
     } else {
         let bytes = axum::body::to_bytes(body, MAX_BODY)
             .await
-            .map_err(|e| AppError::BadRequest(format!("could not read the request body: {e}")))?;
-        (space_from_body(&bytes), Some(bytes))
+            .map_err(|_| too_large())?;
+        let json = serde_json::from_slice::<serde_json::Value>(&bytes).ok();
+        (json.as_ref().and_then(space_from_body), json, Some(bytes))
     };
     let pass_on = |parts, bytes: Option<axum::body::Bytes>| {
         Request::from_parts(parts, bytes.map(Body::from).unwrap_or_else(Body::empty))
@@ -214,7 +242,7 @@ async fn forward_unhosted_inner(
     let Some(space) = space else {
         return Ok(next.run(pass_on(parts, bytes)).await);
     };
-    if !is_dpop(&parts) || hosts(state, &space).await? {
+    if hosts(state, &space).await? {
         return Ok(next.run(pass_on(parts, bytes)).await);
     }
 
@@ -242,16 +270,58 @@ async fn forward_unhosted_inner(
         "forwarding a call for a space HappyView doesn't host to the caller's PDS"
     );
 
-    match bytes {
-        None => {
-            crate::xrpc::forward_query_to_caller_pds(state, &identity, &method, &raw_query, &parts)
-                .await
+    let caller = identity.did().to_string();
+    let fill_repo = method == "com.atproto.space.getBlob";
+    // The caller's PDS may take the space in either URI form, whichever the
+    // call used: `at:space/` is sent first, and the `at://` form once if the
+    // PDS refuses that as malformed, as HappyView's own calls to PDSes do.
+    // The PDS's answer to the last attempt is passed back as it is.
+    let send = |form: crate::spaces::UriForm| {
+        let space = form.write(&space);
+        let json = json.clone();
+        let (parts, identity, method, caller, raw_query) =
+            (&parts, &identity, &method, &caller, &raw_query);
+        async move {
+            match json {
+                None => {
+                    let query = with_space_in_query(
+                        raw_query,
+                        &space,
+                        fill_repo.then_some(caller.as_str()),
+                    );
+                    crate::xrpc::forward_query_to_caller_pds(state, identity, method, &query, parts)
+                        .await
+                }
+                Some(mut json) => {
+                    json["space"] = serde_json::Value::String(space);
+                    crate::xrpc::forward_to_caller_pds(state, identity, method, &json, parts).await
+                }
+            }
         }
-        Some(bytes) => {
-            let json: serde_json::Value = serde_json::from_slice(&bytes)
-                .map_err(|e| AppError::BadRequest(format!("invalid JSON body: {e}")))?;
-            crate::xrpc::forward_to_caller_pds(state, &identity, &method, &json, &parts).await
+    };
+    match send(crate::spaces::UriForm::AtSpace).await {
+        Err(AppError::PdsError(status, body))
+            if status == StatusCode::BAD_REQUEST && refuses_the_form(&body) =>
+        {
+            send(crate::spaces::UriForm::Legacy).await
         }
+        other => other,
+    }
+}
+
+/// Whether a PDS's 400 refuses the space URI's form, as
+/// `pds_support::refuses_space_uri_form` reads one.
+fn refuses_the_form(body: &[u8]) -> bool {
+    crate::spaces::pds_support::refuses_space_uri_form(&AppError::Internal(
+        String::from_utf8_lossy(body).into_owned(),
+    ))
+}
+
+fn too_large() -> AppError {
+    AppError::XrpcError {
+        status: StatusCode::PAYLOAD_TOO_LARGE,
+        code: "PayloadTooLarge",
+        message: format!("request entity too large: at most {MAX_BODY} bytes"),
     }
 }
 
@@ -282,7 +352,6 @@ mod tests {
             "com.atproto.memberspace.putMembers",
             "com.atproto.memberspace.putMember",
             "com.atproto.simplespace.getSpace",
-            "com.atproto.simplespace.addMember",
         ] {
             assert_eq!(forwarded_method(nsid).as_deref(), Some(nsid), "{nsid}");
         }
@@ -329,6 +398,40 @@ mod tests {
     }
 
     #[test]
+    fn simplespace_add_member_goes_as_put_member() {
+        assert_eq!(
+            forwarded_method("com.atproto.simplespace.addMember").as_deref(),
+            Some("com.atproto.simplespace.putMember")
+        );
+    }
+
+    #[test]
+    fn the_query_gets_the_space_form_and_a_missing_repo() {
+        let q = with_space_in_query(
+            "space=at%3A%2F%2Fx&cid=bafk&cid=bafk2",
+            "at:space/x",
+            Some("did:plc:me"),
+        );
+        let pairs: Vec<(String, String)> = url::form_urlencoded::parse(q.as_bytes())
+            .into_owned()
+            .collect();
+        assert_eq!(
+            pairs,
+            vec![
+                ("space".into(), "at:space/x".into()),
+                ("cid".into(), "bafk".into()),
+                ("cid".into(), "bafk2".into()),
+                ("repo".into(), "did:plc:me".into()),
+            ]
+        );
+        let q = with_space_in_query("space=a&repo=did%3Aplc%3Aother", "b", Some("did:plc:me"));
+        assert!(
+            q.contains("repo=did%3Aplc%3Aother") && !q.contains("did%3Aplc%3Ame"),
+            "{q}"
+        );
+    }
+
+    #[test]
     fn the_space_is_read_from_the_query_or_the_body() {
         assert_eq!(
             space_from_query(
@@ -339,10 +442,12 @@ mod tests {
         );
         assert_eq!(space_from_query("repo=did%3Aplc%3Aa"), None);
         assert_eq!(
-            space_from_body(br#"{"space":"at:space/did:plc:a/com.example.t/self","x":1}"#)
-                .as_deref(),
+            space_from_body(
+                &serde_json::json!({"space":"at:space/did:plc:a/com.example.t/self","x":1})
+            )
+            .as_deref(),
             Some("at:space/did:plc:a/com.example.t/self")
         );
-        assert_eq!(space_from_body(b"not json"), None);
+        assert_eq!(space_from_body(&serde_json::json!({"x": 1})), None);
     }
 }

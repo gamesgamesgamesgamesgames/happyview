@@ -539,3 +539,112 @@ async fn a_space_host_method_is_not_forwarded() {
         .unwrap();
     assert_ne!(resp.status(), StatusCode::OK);
 }
+
+/// A space named in the `at://` form is sent in the `at:space/` form first,
+/// and in its own form once if the PDS refuses that one as malformed.
+#[tokio::test]
+#[serial]
+async fn a_legacy_space_uri_is_sent_in_the_form_the_pds_takes() {
+    common::require_db!();
+    let (app, client_key, dpop_key, _issuer) = app_with_session().await;
+    let legacy = format!("at://{DID}/space/com.example.bookmarks/self");
+
+    Mock::given(http_method("GET"))
+        .and(path(format!("/pds/{DID}/xrpc/com.atproto.space.getRecord")))
+        .and(query_param("space", PERSONAL))
+        .respond_with(ResponseTemplate::new(400).set_body_json(json!({
+            "error": "InvalidRequest",
+            "message": "Invalid space uri: params/space must be a valid space-ref",
+        })))
+        .expect(1)
+        .mount(&app.mock_server)
+        .await;
+    Mock::given(http_method("GET"))
+        .and(path(format!("/pds/{DID}/xrpc/com.atproto.space.getRecord")))
+        .and(query_param("space", legacy.as_str()))
+        .respond_with(ResponseTemplate::new(200).set_body_json(json!({ "cid": "bafyreilegacy" })))
+        .expect(1)
+        .mount(&app.mock_server)
+        .await;
+
+    let uri = format!(
+        "/xrpc/com.atproto.space.getRecord?space={}&repo={}&collection=com.example.bookmark&rkey=a",
+        encode(&legacy),
+        encode(DID),
+    );
+    let resp = app
+        .router
+        .clone()
+        .oneshot(dpop_request("GET", &uri, &client_key, &dpop_key, None))
+        .await
+        .unwrap();
+    assert_eq!(resp.status(), StatusCode::OK);
+    assert_eq!(response_json(resp).await["cid"], "bafyreilegacy");
+}
+
+/// HappyView's `getBlob` took no `repo`; the caller's own is the one their
+/// PDS serves them, so it is filled in.
+#[tokio::test]
+#[serial]
+async fn a_legacy_get_blob_without_a_repo_names_the_callers() {
+    common::require_db!();
+    let (app, client_key, dpop_key, _issuer) = app_with_session().await;
+
+    Mock::given(http_method("GET"))
+        .and(path(format!("/pds/{DID}/xrpc/com.atproto.space.getBlob")))
+        .and(query_param("repo", DID))
+        .and(query_param("cid", "bafkreiblob"))
+        .respond_with(
+            ResponseTemplate::new(200)
+                .insert_header("content-type", "text/html")
+                .set_body_string("<script>alert(1)</script>"),
+        )
+        .expect(1)
+        .mount(&app.mock_server)
+        .await;
+
+    let uri = format!(
+        "/xrpc/dev.happyview.space.getBlob?space={}&cid=bafkreiblob",
+        encode(PERSONAL)
+    );
+    let resp = app
+        .router
+        .clone()
+        .oneshot(dpop_request("GET", &uri, &client_key, &dpop_key, None))
+        .await
+        .unwrap();
+    assert_eq!(resp.status(), StatusCode::OK);
+    // A non-JSON answer is never sniffed or run, whatever the PDS sent.
+    assert_eq!(resp.headers()["x-content-type-options"], "nosniff");
+    assert_eq!(
+        resp.headers()["content-security-policy"],
+        "default-src 'none'; sandbox"
+    );
+}
+
+/// A body too large to read its `space` from is refused as one.
+#[tokio::test]
+#[serial]
+async fn an_oversized_body_is_payload_too_large() {
+    common::require_db!();
+    let (app, client_key, dpop_key, _issuer) = app_with_session().await;
+    let body = json!({
+        "space": PERSONAL,
+        "repo": DID,
+        "collection": "com.example.bookmark",
+        "record": { "text": "x".repeat(3 * 1024 * 1024) },
+    });
+    let resp = app
+        .router
+        .clone()
+        .oneshot(dpop_request(
+            "POST",
+            "/xrpc/com.atproto.space.createRecord",
+            &client_key,
+            &dpop_key,
+            Some(&body),
+        ))
+        .await
+        .unwrap();
+    assert_eq!(resp.status(), StatusCode::PAYLOAD_TOO_LARGE);
+}
