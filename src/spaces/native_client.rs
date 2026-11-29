@@ -516,10 +516,12 @@ pub async fn get_blob_as_host(
                     .and_then(|v| v.to_str().ok())
                     .unwrap_or("application/octet-stream")
                     .to_string();
-                let bytes = resp
-                    .bytes()
-                    .await
-                    .map_err(|e| AppError::BadGateway(format!("failed to read blob body: {e}")))?;
+                let bytes = crate::http_retry::read_limited(
+                    resp,
+                    crate::spaces::blob_store::REMOTE_BLOB_MAX_BYTES,
+                )
+                .await
+                .map_err(|e| AppError::BadGateway(format!("failed to read blob body: {e}")))?;
                 Ok((bytes, content_type))
             }
         },

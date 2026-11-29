@@ -1216,6 +1216,13 @@ async fn apply_writes(
         }
     }
 
+    // Before the transaction opens: the checks read on their own connection.
+    for op in &writes {
+        if let WriteOp::Create { value, .. } | WriteOp::Update { value, .. } = op {
+            crate::spaces::blob_store::check_blobs(&state, &did, value).await?;
+        }
+    }
+
     let mut results = Vec::with_capacity(writes.len());
     let rev = generate_tid();
     let mut ops: Vec<service::AppliedOp> = Vec::with_capacity(writes.len());
@@ -1235,7 +1242,6 @@ async fn apply_writes(
                 value,
             } => {
                 let rkey = rkey.unwrap_or_else(generate_tid);
-                crate::spaces::blob_store::check_sizes(&state, &value)?;
                 let cid = service::content_cid(&value)?;
                 let record_uri = format!(
                     "at://{}/space/{}/{}/{}/{}/{}",
@@ -1280,7 +1286,6 @@ async fn apply_writes(
                 value,
                 swap_record,
             } => {
-                crate::spaces::blob_store::check_sizes(&state, &value)?;
                 let cid = service::content_cid(&value)?;
                 let record_uri = format!(
                     "at://{}/space/{}/{}/{}/{}/{}",

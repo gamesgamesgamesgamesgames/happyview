@@ -230,6 +230,9 @@ pub async fn fetch_space_blob(
         .map_err(|e| AppError::BadGateway(format!("blob fetch failed: {e}")))?;
 
     let status = resp.status();
+    if status.is_client_error() {
+        return Err(blob_not_found());
+    }
     if !status.is_success() {
         return Err(AppError::BadGateway(format!(
             "PDS returned {status} for blob cid={cid}"
@@ -243,10 +246,11 @@ pub async fn fetch_space_blob(
         .unwrap_or("application/octet-stream")
         .to_string();
 
-    let bytes = resp
-        .bytes()
-        .await
-        .map_err(|e| AppError::BadGateway(format!("failed to read blob body: {e}")))?;
+    let bytes =
+        crate::http_retry::read_limited(resp, crate::spaces::blob_store::REMOTE_BLOB_MAX_BYTES)
+            .await
+            .map_err(|e| AppError::BadGateway(format!("failed to read blob body: {e}")))?;
+    crate::spaces::native_client::check_blob_cid(&bytes, cid)?;
 
     Ok(blob_response(status, &content_type, cid, bytes))
 }
@@ -370,12 +374,40 @@ pub async fn fetch_space_blob_in(
     if let Some(blob) = held().await? {
         return Ok(served(blob));
     }
-    // The credential's error is the one worth reporting: the session is
-    // missing for most authors, and the fallback only serves a blob that is
-    // also public.
-    fetch_space_blob(state, author_did, cid)
-        .await
-        .map_err(|_| host_err)
+    // A host that failed is reported as one. Otherwise the blob isn't to be
+    // had, which is what the reference answers: a missing session or key, or a
+    // refusal, says nothing the caller can act on.
+    fetch_space_blob(state, author_did, cid).await.map_err(|_| {
+        if is_upstream_failure(&host_err) {
+            AppError::BadGateway(format!(
+                "the author's PDS failed to serve the blob: {host_err}"
+            ))
+        } else {
+            blob_not_found()
+        }
+    })
+}
+
+/// `BlobNotFound`, as the reference PDS answers `space.getBlob` for a blob it
+/// won't serve.
+fn blob_not_found() -> AppError {
+    AppError::XrpcError {
+        status: axum::http::StatusCode::BAD_REQUEST,
+        code: "BlobNotFound",
+        message: "Blob not found".into(),
+    }
+}
+
+/// Whether a failed fetch was the remote host failing, rather than it
+/// refusing or HappyView having no way to ask.
+fn is_upstream_failure(err: &AppError) -> bool {
+    match err {
+        AppError::BadGateway(_) => true,
+        AppError::Internal(msg) => {
+            msg.starts_with("PDS query failed: 5") || msg.contains("error sending request")
+        }
+        _ => false,
+    }
 }
 
 pub(crate) struct AppliedOp {
@@ -778,7 +810,7 @@ pub(crate) async fn create_record_at(
     }
 
     let rkey = rkey.map_or_else(generate_tid, str::to_string);
-    crate::spaces::blob_store::check_sizes(state, &record)?;
+    crate::spaces::blob_store::check_blobs(state, did, &record).await?;
     let cid = content_cid(&record)?;
     let record_uri = format!(
         "at://{}/space/{}/{}/{}/{}/{}",
@@ -887,7 +919,7 @@ pub(crate) async fn put_record(
         return Ok((uri, cid));
     }
 
-    crate::spaces::blob_store::check_sizes(state, &record)?;
+    crate::spaces::blob_store::check_blobs(state, did, &record).await?;
     let cid = content_cid(&record)?;
     let record_uri = format!(
         "at://{}/space/{}/{}/{}/{}/{}",
@@ -4122,7 +4154,7 @@ mod native_write_bridge_tests {
     /// can't reach it, the error says why, rather than reporting the public
     /// fallback's failure, which only ever serves a blob that is also public.
     #[tokio::test]
-    async fn a_native_blob_nobody_can_fetch_reports_the_space_call() {
+    async fn a_native_blob_nobody_can_fetch_is_blob_not_found() {
         let (state, space) = state_with_space(HostMode::Native).await;
         let err = fetch_space_blob_in(&state, &space, USER, "bafkreiblob")
             .await
@@ -4130,8 +4162,15 @@ mod native_write_bridge_tests {
         let text = err.to_string();
         assert!(!text.contains("blob fetch failed"), "{text}");
         assert!(!text.contains("PDS returned"), "{text}");
+        // Answered as the reference answers a blob it won't serve.
         assert!(
-            matches!(err, AppError::Auth(_) | AppError::Internal(_)),
+            matches!(
+                err,
+                AppError::XrpcError {
+                    code: "BlobNotFound",
+                    ..
+                }
+            ),
             "{err:?}"
         );
     }

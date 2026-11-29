@@ -256,7 +256,14 @@ pub async fn pds_get_bytes(
     let (result, received): (
         Result<OutputDataOrBytes<Value>, atrium_xrpc::Error<Value>>,
         _,
-    ) = crate::http_retry::with_headers(Vec::new(), session.send_xrpc(&request)).await;
+    ) = crate::http_retry::with_headers(
+        Vec::new(),
+        crate::http_retry::with_body_limit(
+            crate::spaces::blob_store::REMOTE_BLOB_MAX_BYTES,
+            session.send_xrpc(&request),
+        ),
+    )
+    .await;
 
     match result {
         Ok(OutputDataOrBytes::Bytes(bytes)) => {

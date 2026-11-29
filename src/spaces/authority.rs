@@ -60,7 +60,11 @@ const PLC_LOCAL: &str = "local";
 /// its members' records name. The keys and the signed genesis operation are
 /// stored before the operation is submitted, and a failed submission fails the
 /// call, so no space is created on a DID the directory does not know.
-pub(crate) async fn create(
+///
+/// Public so `tests/spaces_reference_interop.rs` can publish a space DID
+/// the reference PDS resolves; the space routes are its real callers.
+#[doc(hidden)]
+pub async fn create(
     state: &AppState,
     creator_did: &str,
     space_type: &str,
@@ -391,8 +395,12 @@ pub(crate) async fn mint_service_auth_or_instance(
 pub(crate) fn random_key() -> Result<SigningKey, AppError> {
     let mut bytes = [0u8; 32];
     rand::rng().fill_bytes(&mut bytes);
-    SigningKey::from_slice(&bytes)
-        .map_err(|e| AppError::Internal(format!("failed to generate a space key: {e}")))
+    let key = SigningKey::from_slice(&bytes)
+        .map_err(|e| AppError::Internal(format!("failed to generate a space key: {e}")));
+    // The key holds its own copy; the seed isn't left on the stack.
+    bytes.fill(0);
+    std::hint::black_box(&bytes);
+    key
 }
 
 fn did_key(key: &SigningKey) -> Result<String, AppError> {

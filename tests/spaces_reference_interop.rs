@@ -639,3 +639,88 @@ async fn a_space_only_blob_is_served_by_space_get_blob_and_not_by_sync() {
         .await
         .expect_err("an unreferenced blob is not served");
 }
+
+/// A blob the reference PDS serves to HappyView with a space credential
+/// HappyView issues itself, as the authority of a space on a DID of its own:
+/// what `getBlob` does for a native repo when HappyView holds no OAuth session
+/// for the author. The space's DID is published to the stack's PLC directory,
+/// where the PDS resolves the key that signed the credential.
+#[tokio::test]
+#[ignore]
+async fn the_reference_pds_accepts_a_space_credential_happyview_issues_itself() {
+    let account = Account::new().await;
+
+    let mut state = happyview::test_support::test_state_with_pool(
+        happyview::test_support::migrated_memory_pool().await,
+    );
+    state.config.plc_url = PLC.to_string();
+    state.config.public_url = "https://happyview.interop.test".to_string();
+    let skey = format!("k{}", &Uuid::new_v4().simple().to_string()[..10]);
+    let space_did = happyview::spaces::authority::create(
+        &state,
+        &account.did,
+        "com.example.forum",
+        &skey,
+        None,
+    )
+    .await
+    .expect("the space DID is published");
+    let now = happyview::db::now_rfc3339();
+    let space = happyview::spaces::types::Space {
+        id: Uuid::new_v4().to_string(),
+        did: space_did.clone(),
+        authority_did: space_did.clone(),
+        creator_did: account.did.clone(),
+        type_nsid: "com.example.forum".into(),
+        skey: skey.clone(),
+        display_name: None,
+        description: None,
+        read_policy: Policy::MemberList,
+        write_policy: Policy::MemberList,
+        app_access: AppAccess::Open,
+        config: Default::default(),
+        revision: None,
+        created_at: now.clone(),
+        updated_at: now,
+    };
+    let space_uri = format!("at:space/{space_did}/com.example.forum/{skey}");
+
+    let bytes: Vec<u8> = b"\x89PNG host-credential blob "
+        .iter()
+        .copied()
+        .chain(Uuid::new_v4().as_bytes().iter().copied())
+        .collect();
+    let resp = client()
+        .post(format!("{PDS}/xrpc/com.atproto.repo.uploadBlob"))
+        .bearer_auth(&account.token)
+        .header("content-type", "image/png")
+        .body(bytes.clone())
+        .send()
+        .await
+        .expect("uploadBlob");
+    assert!(
+        resp.status().is_success(),
+        "uploadBlob failed: {}",
+        resp.status()
+    );
+    let blob = resp.json::<Value>().await.expect("uploadBlob json")["blob"].clone();
+    let cid = blob["ref"]["$link"].as_str().expect("blob cid").to_string();
+    account
+        .write(
+            "com.atproto.space.putRecord",
+            &space_uri,
+            json!({
+                "collection": NOTE,
+                "rkey": "with-blob",
+                "record": { "$type": NOTE, "text": "has a blob", "image": blob },
+            }),
+        )
+        .await;
+
+    let (got, content_type) =
+        happyview::spaces::native_client::get_blob_as_host(&state, &space, &account.did, &cid)
+            .await
+            .expect("the reference PDS accepts HappyView's credential");
+    assert_eq!(got.to_vec(), bytes);
+    assert_eq!(content_type, "image/png");
+}
