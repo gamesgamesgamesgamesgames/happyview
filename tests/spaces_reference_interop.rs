@@ -720,9 +720,17 @@ async fn the_reference_pds_accepts_a_space_credential_happyview_issues_itself() 
         .await;
 
     let (got, content_type) =
-        happyview::spaces::native_client::get_blob_as_host(&state, &space, &account.did, &cid)
-            .await
-            .expect("the reference PDS accepts HappyView's credential");
+        // The account's DID document names the PDS's address inside its own
+        // network; the test reaches it on the published port.
+        happyview::spaces::native_client::get_blob_as_host_via(
+            &state,
+            &space,
+            &account.did,
+            &cid,
+            Some(PDS),
+        )
+        .await
+        .expect("the reference PDS accepts HappyView's credential");
     assert_eq!(got.to_vec(), bytes);
     assert_eq!(content_type, "image/png");
 }

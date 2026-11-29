@@ -408,6 +408,20 @@ pub async fn get_blob_as_host(
     author_did: &str,
     cid: &str,
 ) -> Result<(axum::body::Bytes, String), AppError> {
+    get_blob_as_host_via(state, space, author_did, cid, None).await
+}
+
+/// [`get_blob_as_host`], asking `pds` rather than the PDS the author's DID
+/// document names, when one is given. For interop tests, where the document
+/// names an address only reachable inside the PDS's own network.
+#[doc(hidden)]
+pub async fn get_blob_as_host_via(
+    state: &AppState,
+    space: &crate::spaces::types::Space,
+    author_did: &str,
+    cid: &str,
+    pds: Option<&str>,
+) -> Result<(axum::body::Bytes, String), AppError> {
     let keyring = state
         .config
         .keyring()
@@ -443,8 +457,13 @@ pub async fn get_blob_as_host(
         }
     };
 
-    let pds = crate::profile::resolve_pds_endpoint(&state.http, &state.config.plc_url, author_did)
-        .await?;
+    let pds = match pds {
+        Some(pds) => pds.to_string(),
+        None => {
+            crate::profile::resolve_pds_endpoint(&state.http, &state.config.plc_url, author_did)
+                .await?
+        }
+    };
     crate::testing::identity::refuse_forged_pds(&pds, "fetching a space blob").map_err(
         |message| AppError::XrpcError {
             status: axum::http::StatusCode::NOT_IMPLEMENTED,
