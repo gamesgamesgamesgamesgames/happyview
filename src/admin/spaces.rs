@@ -424,7 +424,7 @@ pub(super) async fn get_space_blob(
     )
     .await?;
 
-    service::fetch_space_blob(&state, &author_did, &params.cid).await
+    service::fetch_space_blob_in(&state, &space, &author_did, &params.cid).await
 }
 
 /// GET /admin/accounts/{did}/spaces — where an account has membership or

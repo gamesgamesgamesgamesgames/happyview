@@ -357,6 +357,59 @@ pub fn verify_remote_commit(
     Ok(VerifiedCommit::Mac(commit))
 }
 
+/// A blob that a record in the author's repo in the space references, as
+/// their own PDS serves it through `com.atproto.space.getBlob`.
+///
+/// Proposal 0016 stores a space blob on the authoring repo's host, which
+/// serves it only through `space.getBlob`, authenticated as the repo's account
+/// or with a space credential. Public `sync.getBlob` won't serve a blob that
+/// only space records reference. Answers the bytes and their media type, after
+/// checking that the bytes hash to `cid`.
+pub async fn get_blob(
+    state: &AppState,
+    session: &(impl atrium_xrpc::XrpcClient + Sync),
+    space_uri: &str,
+    author_did: &str,
+    cid: &str,
+) -> Result<(axum::body::Bytes, String), AppError> {
+    let pds = atrium_xrpc::XrpcClient::base_uri(session);
+    let (bytes, content_type) =
+        crate::spaces::pds_support::with_space_uri_form(state, Some(&pds), space_uri, |space| {
+            let params = [
+                ("space", space),
+                ("repo", author_did.to_string()),
+                ("cid", cid.to_string()),
+            ];
+            async move {
+                crate::repo::pds::pds_get_bytes(session, "com.atproto.space.getBlob", &params).await
+            }
+        })
+        .await?;
+    check_blob_cid(&bytes, cid)?;
+    Ok((bytes, content_type))
+}
+
+/// Refuse bytes that don't hash to the CID they were asked for.
+///
+/// A blob is content-addressed, so this is the whole of what can be checked
+/// about the answer. It also catches a JSON blob that came back re-serialized
+/// rather than byte for byte.
+pub fn check_blob_cid(bytes: &[u8], cid: &str) -> Result<(), AppError> {
+    let wanted: cid::Cid = cid
+        .parse()
+        .map_err(|_| AppError::BadRequest(format!("not a CID: {cid}")))?;
+    let got = crate::cid_verify::raw_cid(bytes)
+        .ok_or_else(|| AppError::Internal("failed to compute a blob CID".into()))?;
+    // A blob CID is raw sha2-256, so the multihash is the content's identity
+    // whichever codec the caller's CID named.
+    if got.hash() != wanted.hash() {
+        return Err(AppError::BadGateway(format!(
+            "the repo host's bytes for blob {cid} don't match its CID"
+        )));
+    }
+    Ok(())
+}
+
 /// A repo's full operation log since `since`, inlining record values.
 pub async fn list_repo_ops(
     state: &AppState,
@@ -494,6 +547,19 @@ mod tests {
         );
         assert_eq!(ops.len(), 4, "no entry may be dropped");
         assert!(cursor.is_none());
+    }
+
+    #[test]
+    fn a_blob_is_accepted_only_when_its_bytes_hash_to_the_cid() {
+        let bytes = b"hello permissioned blob";
+        let cid = crate::cid_verify::raw_cid(bytes).unwrap().to_string();
+        check_blob_cid(bytes, &cid).expect("the bytes are the CID's");
+
+        let err = check_blob_cid(b"something else", &cid).expect_err("different bytes");
+        assert!(matches!(err, AppError::BadGateway(_)), "{err:?}");
+
+        let err = check_blob_cid(bytes, "not-a-cid").expect_err("no CID to check");
+        assert!(matches!(err, AppError::BadRequest(_)), "{err:?}");
     }
 
     #[test]

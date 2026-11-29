@@ -522,3 +522,120 @@ async fn our_member_shape_round_trips_through_put_member_and_list_members() {
     assert_eq!(found.len(), 1, "putMember must upsert");
     assert!(found[0].access.read && found[0].access.write);
 }
+
+// ---------------------------------------------------------------------------
+// Space blobs
+// ---------------------------------------------------------------------------
+
+/// An XRPC client authenticated with the account's password session, so
+/// HappyView's own blob fetch can be driven against the reference PDS without
+/// an OAuth grant.
+struct BearerClient {
+    token: String,
+}
+
+impl atrium_xrpc::HttpClient for BearerClient {
+    async fn send_http(
+        &self,
+        request: atrium_xrpc::http::Request<Vec<u8>>,
+    ) -> Result<
+        atrium_xrpc::http::Response<Vec<u8>>,
+        Box<dyn std::error::Error + Send + Sync + 'static>,
+    > {
+        happyview::http_retry::HappyViewHttpClient::new(client())
+            .send_http(request)
+            .await
+    }
+}
+
+impl atrium_xrpc::XrpcClient for BearerClient {
+    fn base_uri(&self) -> String {
+        PDS.to_string()
+    }
+
+    async fn authorization_token(
+        &self,
+        _is_refresh: bool,
+    ) -> Option<atrium_xrpc::types::AuthorizationToken> {
+        Some(atrium_xrpc::types::AuthorizationToken::Bearer(
+            self.token.clone(),
+        ))
+    }
+}
+
+/// A blob that only a space record references: the reference PDS refuses it
+/// through public `sync.getBlob` and serves it through `space.getBlob`, which
+/// is the call HappyView now makes for a native repo.
+#[tokio::test]
+#[ignore]
+async fn a_space_only_blob_is_served_by_space_get_blob_and_not_by_sync() {
+    let account = Account::new().await;
+    let space = account.default_space().await;
+
+    let bytes: Vec<u8> = b"\x89PNG space-only blob "
+        .iter()
+        .copied()
+        .chain(Uuid::new_v4().as_bytes().iter().copied())
+        .collect();
+    let resp = client()
+        .post(format!("{PDS}/xrpc/com.atproto.repo.uploadBlob"))
+        .bearer_auth(&account.token)
+        .header("content-type", "image/png")
+        .body(bytes.clone())
+        .send()
+        .await
+        .expect("uploadBlob");
+    assert!(
+        resp.status().is_success(),
+        "uploadBlob failed: {}",
+        resp.status()
+    );
+    let uploaded: Value = resp.json().await.expect("uploadBlob json");
+    let blob = uploaded["blob"].clone();
+    let cid = blob["ref"]["$link"].as_str().expect("blob cid").to_string();
+
+    account
+        .write(
+            "com.atproto.space.putRecord",
+            &space,
+            json!({
+                "collection": NOTE,
+                "rkey": "with-blob",
+                "record": { "$type": NOTE, "text": "has a blob", "image": blob },
+            }),
+        )
+        .await;
+
+    let public = client()
+        .get(format!("{PDS}/xrpc/com.atproto.sync.getBlob"))
+        .query(&[("did", account.did.as_str()), ("cid", cid.as_str())])
+        .send()
+        .await
+        .expect("sync.getBlob");
+    assert!(
+        !public.status().is_success(),
+        "public sync.getBlob served a space-only blob"
+    );
+
+    let state = happyview::test_support::test_state_with_pool(
+        happyview::test_support::migrated_memory_pool().await,
+    );
+    let session = BearerClient {
+        token: account.token.clone(),
+    };
+    let (got, content_type) =
+        happyview::spaces::native_client::get_blob(&state, &session, &space, &account.did, &cid)
+            .await
+            .expect("space.getBlob serves the blob");
+    assert_eq!(got.to_vec(), bytes);
+    assert_eq!(content_type, "image/png");
+
+    // A CID no record in the space references is not served, so the endpoint
+    // reveals nothing about blobs outside the space.
+    let other = happyview::cid_verify::raw_cid(b"never uploaded")
+        .unwrap()
+        .to_string();
+    happyview::spaces::native_client::get_blob(&state, &session, &space, &account.did, &other)
+        .await
+        .expect_err("an unreferenced blob is not served");
+}

@@ -2360,7 +2360,7 @@ async fn get_space_blob(
         }
     };
 
-    service::fetch_space_blob(&state, &author_did, &params.cid).await
+    service::fetch_space_blob_in(&state, &space, &author_did, &params.cid).await
 }
 
 async fn register_notify(

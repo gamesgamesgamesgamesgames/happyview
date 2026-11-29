@@ -248,15 +248,122 @@ pub async fn fetch_space_blob(
         .await
         .map_err(|e| AppError::BadGateway(format!("failed to read blob body: {e}")))?;
 
+    Ok(blob_response(status, &content_type, cid, bytes))
+}
+
+/// A space blob answered the way the reference PDS answers `space.getBlob`.
+///
+/// The content type is the uploader's choice, so the response must not be
+/// sniffed, rendered as a page, or run as script. `nosniff`, an attachment
+/// disposition and a sandboxing CSP are what the reference sets.
+fn blob_response(
+    status: axum::http::StatusCode,
+    content_type: &str,
+    cid: &str,
+    bytes: axum::body::Bytes,
+) -> (
+    axum::http::StatusCode,
+    axum::http::HeaderMap,
+    axum::body::Bytes,
+) {
+    use axum::http::{HeaderValue, header};
     let mut headers = axum::http::HeaderMap::new();
     headers.insert(
-        axum::http::header::CONTENT_TYPE,
+        header::CONTENT_TYPE,
         content_type
             .parse()
-            .unwrap_or_else(|_| "application/octet-stream".parse().unwrap()),
+            .unwrap_or_else(|_| HeaderValue::from_static("application/octet-stream")),
     );
+    headers.insert(
+        header::X_CONTENT_TYPE_OPTIONS,
+        HeaderValue::from_static("nosniff"),
+    );
+    // A CID is base32 or base58, so it is always a valid header value; the
+    // fallback only covers a caller that passed something else.
+    headers.insert(
+        header::CONTENT_DISPOSITION,
+        HeaderValue::from_str(&format!("attachment; filename=\"{cid}\""))
+            .unwrap_or_else(|_| HeaderValue::from_static("attachment")),
+    );
+    headers.insert(
+        header::CONTENT_SECURITY_POLICY,
+        HeaderValue::from_static("default-src 'none'; sandbox"),
+    );
+    (status, headers, bytes)
+}
 
-    Ok((status, headers, bytes))
+/// Fetch a blob referenced by `author_did`'s records in `space` from wherever
+/// that repo lives.
+///
+/// When the repo is native, the author's PDS stores the blob and serves it
+/// through `com.atproto.space.getBlob`, and HappyView asks for it with the
+/// author's OAuth session, as native sync does. Otherwise, or when that fails,
+/// HappyView falls back to public `sync.getBlob`. That still serves a blob
+/// some public record also references, and it is all a host from before
+/// `space.getBlob` offers.
+pub async fn fetch_space_blob_in(
+    state: &AppState,
+    space: &Space,
+    author_did: &str,
+    cid: &str,
+) -> Result<
+    (
+        axum::http::StatusCode,
+        axum::http::HeaderMap,
+        axum::body::Bytes,
+    ),
+    AppError,
+> {
+    let host_mode = {
+        let mut conn = state
+            .db
+            .acquire()
+            .await
+            .map_err(|e| AppError::Internal(format!("failed to acquire connection: {e}")))?;
+        db::read_repo_state(&mut conn, state.db_backend, &space.id, author_did)
+            .await?
+            .map(|r| r.host_mode)
+            .unwrap_or_default()
+    };
+
+    if host_mode != HostMode::Native {
+        return fetch_space_blob(state, author_did, cid).await;
+    }
+
+    let native = async {
+        let session = crate::repo::get_oauth_session(state, author_did).await?;
+        crate::spaces::native_client::get_blob(
+            state,
+            &session,
+            &crate::spaces::lifecycle::space_uri(space),
+            author_did,
+            cid,
+        )
+        .await
+    }
+    .await;
+    match native {
+        Ok((bytes, content_type)) => Ok(blob_response(
+            axum::http::StatusCode::OK,
+            &content_type,
+            cid,
+            bytes,
+        )),
+        Err(native_err) => {
+            tracing::warn!(
+                space_id = %space.id,
+                author_did,
+                cid,
+                error = %native_err,
+                "space.getBlob on the author's PDS failed; trying public sync.getBlob"
+            );
+            // The native error is the one worth reporting: the fallback only
+            // succeeds for a blob that is also public.
+            fetch_space_blob(state, author_did, cid)
+                .await
+                .map_err(|_| native_err)
+        }
+    }
 }
 
 pub(crate) struct AppliedOp {
@@ -3956,6 +4063,73 @@ mod native_write_bridge_tests {
             .unwrap();
 
         (state, space)
+    }
+
+    /// A space blob is answered with the reference PDS's guards: its type is
+    /// the uploader's choice, so it must not be sniffed or rendered as a page.
+    #[test]
+    fn a_blob_response_carries_the_reference_guards() {
+        let (status, headers, bytes) = blob_response(
+            axum::http::StatusCode::OK,
+            "image/png",
+            "bafkreiblob",
+            axum::body::Bytes::from_static(b"png"),
+        );
+        assert_eq!(status, axum::http::StatusCode::OK);
+        assert_eq!(&bytes[..], b"png");
+        assert_eq!(headers["content-type"], "image/png");
+        assert_eq!(headers["x-content-type-options"], "nosniff");
+        assert_eq!(
+            headers["content-disposition"],
+            "attachment; filename=\"bafkreiblob\""
+        );
+        assert_eq!(
+            headers["content-security-policy"],
+            "default-src 'none'; sandbox"
+        );
+    }
+
+    #[test]
+    fn a_blob_with_an_unusable_type_is_answered_as_octet_stream() {
+        let (_, headers, _) = blob_response(
+            axum::http::StatusCode::OK,
+            "not\na type",
+            "bafkreiblob",
+            axum::body::Bytes::new(),
+        );
+        assert_eq!(headers["content-type"], "application/octet-stream");
+    }
+
+    /// For a native repo the author's PDS is where the blob is. When HappyView
+    /// can't reach it, the error says why, rather than reporting the public
+    /// fallback's failure, which only ever serves a blob that is also public.
+    #[tokio::test]
+    async fn a_native_blob_with_no_session_reports_the_session() {
+        let (state, space) = state_with_space(HostMode::Native).await;
+        let err = fetch_space_blob_in(&state, &space, USER, "bafkreiblob")
+            .await
+            .expect_err("no session and no PDS to fall back to");
+        let text = err.to_string();
+        assert!(!text.contains("blob fetch failed"), "{text}");
+        assert!(!text.contains("PDS returned"), "{text}");
+        assert!(
+            matches!(err, AppError::Auth(_) | AppError::Internal(_)),
+            "{err:?}"
+        );
+    }
+
+    /// A polyfill repo goes straight to the public fallback, as before: there
+    /// is no space-capable host to ask.
+    #[tokio::test]
+    async fn a_polyfill_blob_uses_the_public_fallback() {
+        let (state, space) = state_with_space(HostMode::Polyfill).await;
+        let native = fetch_space_blob_in(&state, &space, USER, "bafkreiblob")
+            .await
+            .expect_err("no PDS resolves in a unit test");
+        let legacy = fetch_space_blob(&state, USER, "bafkreiblob")
+            .await
+            .expect_err("no PDS resolves in a unit test");
+        assert_eq!(native.to_string(), legacy.to_string());
     }
 
     #[tokio::test]
