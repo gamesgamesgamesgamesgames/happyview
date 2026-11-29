@@ -683,7 +683,9 @@ async fn the_reference_pds_accepts_a_space_credential_happyview_issues_itself() 
         created_at: now.clone(),
         updated_at: now,
     };
-    let space_uri = format!("at:space/{space_did}/com.example.forum/{skey}");
+    // The `at://` form, which every image of the reference PDS takes; the
+    // fetch names the space in whichever form the PDS turns out to take.
+    let space_uri = format!("at://{space_did}/space/com.example.forum/{skey}");
 
     let bytes: Vec<u8> = b"\x89PNG host-credential blob "
         .iter()
