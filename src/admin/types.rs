@@ -37,6 +37,12 @@ pub(super) struct LexiconSummary {
     /// Whether a call to this query or procedure pays its token cost. True
     /// for every other type, where it means nothing.
     pub(super) rate_limited: bool,
+    /// For a project lexicon edited in the dashboard since the last deploy:
+    /// when, and by whom.
+    pub(super) edited_since_deploy: Option<crate::project::deploy::EditedMark>,
+    /// Defined by a file on this instance's disk (`HAPPYVIEW_PROJECT`), so the
+    /// dashboard can't change it. A deployed project's lexicons are editable.
+    pub(super) locked: bool,
 }
 
 impl From<crate::catalog::LexiconListing> for LexiconSummary {
@@ -69,6 +75,8 @@ impl From<crate::catalog::LexiconListing> for LexiconSummary {
             token_cost: l.token_cost,
             indexed: l.indexed,
             rate_limited: l.rate_limited,
+            edited_since_deploy: None,
+            locked: false,
         }
     }
 }
@@ -76,8 +84,9 @@ impl From<crate::catalog::LexiconListing> for LexiconSummary {
 #[derive(Deserialize)]
 pub(super) struct UploadLexiconBody {
     pub(super) lexicon_json: Value,
-    #[serde(default = "default_backfill")]
-    pub(super) backfill: bool,
+    /// Left out, a dashboard lexicon backfills and a project lexicon keeps
+    /// its setting.
+    pub(super) backfill: Option<bool>,
     pub(super) token_cost: Option<i32>,
     /// Left out, an update keeps the stored setting and a new lexicon is
     /// indexed, so a client that predates the field never flips it.
@@ -85,10 +94,6 @@ pub(super) struct UploadLexiconBody {
     /// Left out, an update keeps the stored setting and a new lexicon is
     /// rate limited, as with `indexed`.
     pub(super) rate_limited: Option<bool>,
-}
-
-fn default_backfill() -> bool {
-    true
 }
 
 // ---------------------------------------------------------------------------

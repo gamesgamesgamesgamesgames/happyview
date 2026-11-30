@@ -742,15 +742,17 @@ async fn seed(app: &TestApp) -> BTreeMap<&'static str, String> {
     })
     .to_string();
     let cookie = app.admin_cookie();
+    let deployed = bundle(&[("src/lexicons/com/example/sweep.json", lexicon.as_bytes())]);
+    ids.insert(
+        "bundle",
+        hex::encode(<sha2::Sha256 as sha2::Digest>::digest(&deployed)),
+    );
     let deploy = Request::builder()
         .method("PUT")
         .uri("/admin/project")
         .header(cookie.0, cookie.1)
         .header("content-type", "application/gzip")
-        .body(Body::from(bundle(&[(
-            "src/lexicons/com/example/sweep.json",
-            lexicon.as_bytes(),
-        )])))
+        .body(Body::from(deployed))
         .unwrap();
     let response = app.router.clone().oneshot(deploy).await.unwrap();
     let status = response.status().as_u16();
@@ -794,7 +796,9 @@ fn concrete_path(path: &str, ids: &BTreeMap<&'static str, String>) -> String {
         .and_then(|(_, key)| ids.get(*key))
         .unwrap_or(&fallback);
     let trigger = ids.get("trigger").unwrap_or(&fallback);
+    let bundle = ids.get("bundle").unwrap_or(&fallback);
     path.replace("{id}", value)
+        .replace("{sha256}", bundle)
         .replace("{nsid}", value)
         .replace("{did}", value)
         .replace("{trigger}", trigger)

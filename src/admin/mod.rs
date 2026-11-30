@@ -22,6 +22,7 @@ pub(crate) mod permissions;
 mod platform;
 mod plugins;
 mod project;
+mod project_edits;
 mod proxy_config;
 mod records;
 mod script_variables;
@@ -111,6 +112,7 @@ pub fn admin_routes(state: AppState) -> Router<AppState> {
                 ),
             ),
         )
+        .route("/project/bundles/{sha256}", get(project::get_bundle))
         .route("/stats", get(stats::stats))
         .route("/stats/counts", get(stats::counts))
         .route(

@@ -110,6 +110,7 @@ tokio-rustls = "0.26"
 tokio-tungstenite = "0.29"
 thiserror = "2"
 toml = { version = "1", default-features = false, features = ["std", "serde", "parse"] }
+toml_edit = { version = "0.25", default-features = false, features = ["parse", "display"] }
 tower = { version = "0.5", features = ["util"] }
 tower-http = { version = "0.7", features = ["catch-panic", "cors", "fs", "trace"] }
 http-body-util = "0.1"

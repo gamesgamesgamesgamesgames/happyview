@@ -22,6 +22,8 @@ const ROW = {
   layer: "project",
   path: "modules/registry",
   shadows_stored: false,
+  locked: true,
+  edited_since_deploy: null,
   module: {
     module: "registry",
     path: "modules/registry",

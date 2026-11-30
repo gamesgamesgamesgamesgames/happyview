@@ -1,3 +1,5 @@
+import type { EditedMark } from "./project";
+
 /**
  * Scripting language a script is written for. The set is whatever the
  * installed interpreter plugins declare, which is a runtime fact about one
@@ -33,11 +35,15 @@ export interface Script {
   /** `null` for a project script, which has no stored row. */
   created_at: string | null;
   updated_at: string | null;
-  /**
-   * `"project"` when a file in the instance's project defines this script.
-   * Such a script is read-only here: it changes by editing the file.
-   */
+  /** `"project"` when a file in the instance's project defines this script. */
   layer: "project" | "manual";
+  /**
+   * Defined by a project file on the instance's own disk, or a compiled
+   * module's handler, so it can't be changed here.
+   */
+  locked: boolean;
+  /** For a project script changed here since the last deploy. */
+  edited_since_deploy: EditedMark | null;
   /** Project-relative file path, for a project script only. */
   path: string | null;
   /**
