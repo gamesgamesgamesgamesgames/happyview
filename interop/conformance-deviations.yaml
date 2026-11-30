@@ -118,3 +118,13 @@
   expect:
     # A run without --slow waits 120 s and pends; a --slow run waits 900 s.
     message: "after the syncer answered 503, the deletion notice was not delivered again within 900 s"
+
+# --- no-remove-writer ------------------------------------------------------
+- assertion: writers.remove-writer
+  cause: no-remove-writer
+  reason: "removeWriter isn't served yet: this release keeps no removed state in the writer set, and answers the method MethodNotImplemented."
+  spec: "#the-sync-boundary-writer-set"
+  tracking: HAP-566
+  since: "2026-11-30"
+  expect:
+    message: 'removeWriter answered 501 \{"error":"MethodNotImplemented","message":"com\.atproto\.space\.removeWriter is not implemented by this host"\}'
