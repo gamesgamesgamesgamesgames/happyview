@@ -156,6 +156,32 @@ pub async fn create(
     Ok(did)
 }
 
+/// Whether `did` is a space DID this instance created for the space
+/// (`space_type`, `skey`). Deleting a space keeps its DID's row, so for an
+/// address with no space this tells a deleted space from one never created
+/// here. A row whose genesis was never submitted counts as never created.
+pub async fn created_here(
+    state: &AppState,
+    did: &str,
+    space_type: &str,
+    skey: &str,
+) -> Result<bool, AppError> {
+    let row: Option<(String,)> = crate::db::query_as(&adapt_sql(
+        "SELECT did FROM happyview_space_authorities \
+         WHERE did = ? AND space_type = ? AND skey = ? AND plc_state IN (?, ?)",
+        state.db_backend,
+    ))
+    .bind(did)
+    .bind(space_type)
+    .bind(skey)
+    .bind(PLC_PUBLISHED)
+    .bind(PLC_LOCAL)
+    .fetch_optional(&state.db)
+    .await
+    .map_err(|e| AppError::Internal(format!("failed to look up a space DID: {e}")))?;
+    Ok(row.is_some())
+}
+
 /// Whether the directory's log for `did` holds `signed`. A log that cannot be
 /// read counts as not holding it.
 async fn in_directory(state: &AppState, did: &str, signed: &serde_json::Value) -> bool {
