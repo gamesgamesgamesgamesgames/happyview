@@ -835,9 +835,10 @@ async fn refresh_access_token(
 
     let token_endpoint = discover_token_endpoint(http, issuer).await?;
 
-    // Get the resolved client_id from the OAuth registry. For loopback clients
-    // this returns `http://localhost?scope=...` which auth servers handle inline,
-    // rather than the `client_id_url` from the DB which they'd try to fetch.
+    // The client_id the session's tokens were issued to. A loopback client's
+    // is its registered `client_id_url`, byte for byte: the authorization
+    // server refuses, and deletes, a refresh token presented under any other
+    // spelling.
     let client_id_url = lookup_client_id_url(pool, backend, &creds.session.api_client_id).await?;
     let client_id = oauth_registry
         .get_resolved_client_id(&client_id_url)
