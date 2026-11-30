@@ -1898,6 +1898,44 @@ pub async fn get_or_create_repo_state(
 /// An author's repo state, or `None` when they have never written here.
 /// Unlike [`get_or_create_repo_state`] it writes nothing, so it is safe
 /// outside a space write transaction.
+/// Whether this instance holds a repo for `did` in any space.
+pub async fn holds_repo_for(
+    pool: &sqlx::AnyPool,
+    backend: DatabaseBackend,
+    did: &str,
+) -> Result<bool, AppError> {
+    let row: Option<(String,)> = crate::db::query_as(&adapt_sql(
+        "SELECT author_did FROM happyview_space_repo_state WHERE author_did = ? AND host_mode = ? LIMIT 1",
+        backend,
+    ))
+    .bind(did)
+    .bind(crate::spaces::host_mode::HostMode::Polyfill.as_str())
+    .fetch_optional(pool)
+    .await
+    .map_err(|e| AppError::Internal(format!("failed to look up held repos: {e}")))?;
+    Ok(row.is_some())
+}
+
+/// Whether this instance holds `did`'s repo in the space `space_id`.
+pub async fn holds_repo_in(
+    pool: &sqlx::AnyPool,
+    backend: DatabaseBackend,
+    space_id: &str,
+    did: &str,
+) -> Result<bool, AppError> {
+    let row: Option<(String,)> = crate::db::query_as(&adapt_sql(
+        "SELECT author_did FROM happyview_space_repo_state WHERE space_id = ? AND author_did = ? AND host_mode = ?",
+        backend,
+    ))
+    .bind(space_id)
+    .bind(did)
+    .bind(crate::spaces::host_mode::HostMode::Polyfill.as_str())
+    .fetch_optional(pool)
+    .await
+    .map_err(|e| AppError::Internal(format!("failed to look up a held repo: {e}")))?;
+    Ok(row.is_some())
+}
+
 pub async fn read_repo_state(
     conn: &mut sqlx::AnyConnection,
     backend: DatabaseBackend,

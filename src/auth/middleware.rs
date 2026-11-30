@@ -348,6 +348,17 @@ pub struct XrpcClaims {
 
 /// Whether a path serves space data, the only routes a space credential opens:
 /// an XRPC method in one of the space namespaces.
+/// The credential revocation methods, under both names.
+fn is_revocation_route(path: &str) -> bool {
+    matches!(
+        path.strip_prefix("/xrpc/"),
+        Some(
+            "com.atproto.space.notifyCredentialsRevoked"
+                | "com.atproto.space.notifyCredentialRevoked"
+        )
+    )
+}
+
 fn is_space_route(path: &str) -> bool {
     let Some(method) = path.strip_prefix("/xrpc/") else {
         return false;
@@ -367,6 +378,10 @@ pub struct ServiceAuthClaims {
     /// The space DID the token is addressed to, when it is addressed to one
     /// this instance holds rather than to the instance itself.
     pub space_audience: Option<String>,
+    /// The account DID the token is addressed to, on a credential revocation
+    /// addressed to an account whose repo this instance holds. The handler
+    /// checks the repo is held in the space named.
+    pub repo_audience: Option<String>,
     pub aud_fragment: String,
     /// The method the token is bound to, if it names one.
     pub lxm: Option<String>,
@@ -625,7 +640,13 @@ async fn verify_service_auth(
     };
     let space_did_audience = is_space_route(path)
         && crate::spaces::authority::holds(&state.db, state.db_backend, aud_did).await?;
-    let instance_did = if space_did_audience {
+    // Proposal 0016 addresses a credential revocation to the DID of an
+    // account whose repo the receiving host serves.
+    let repo_did_audience = !space_did_audience
+        && is_revocation_route(path)
+        && instance_did.as_deref().ok() != Some(aud_did)
+        && crate::spaces::db::holds_repo_for(&state.db, state.db_backend, aud_did).await?;
+    let instance_did = if space_did_audience || repo_did_audience {
         None
     } else {
         Some(instance_did?)
@@ -641,12 +662,22 @@ async fn verify_service_auth(
     let Some(instance_did) = instance_did else {
         if !aud_fragment.is_empty() && aud_fragment != "#atproto_pds" {
             return Err(AppError::Auth(format!(
-                "JWT aud '{aud}' names a space DID's service other than #atproto_pds"
+                "JWT aud '{aud}' names a service other than #atproto_pds"
             )));
+        }
+        if repo_did_audience {
+            return Ok(ServiceAuthClaims {
+                did: service_auth.did,
+                space_audience: None,
+                repo_audience: Some(aud_did.to_string()),
+                aud_fragment,
+                lxm: payload.lxm,
+            });
         }
         return Ok(ServiceAuthClaims {
             did: service_auth.did,
             space_audience: Some(aud_did.to_string()),
+            repo_audience: None,
             aud_fragment,
             lxm: payload.lxm,
         });
@@ -673,6 +704,7 @@ async fn verify_service_auth(
     Ok(ServiceAuthClaims {
         did: service_auth.did,
         space_audience: None,
+        repo_audience: None,
         aud_fragment: fragment,
         lxm: payload.lxm,
     })
