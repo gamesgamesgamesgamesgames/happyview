@@ -16,7 +16,21 @@
 # * on success, uploads the artifacts to a GitHub Release
 #
 # The GitHub Release for the tag already exists, created by semantic-release
-# (create-release = false); the host job only uploads into it.
+# (create-release = false) as a draft; the host job only uploads into it.
+# release-artifacts.yml calls this for each release and publishes the draft
+# once these binaries and the images exist (HAP-552). Dispatching this file by
+# hand with a tag rebuilds only the binaries and leaves a draft a draft; use
+# release-artifacts.yml to rebuild and publish a release.
+#
+# Hand-added, to keep when regenerating:
+#   - the `workflow_call` trigger;
+#   - the tag-keyed concurrency group;
+#   - `ref:` on each checkout, so a rebuild started from a branch builds the
+#     tag's code;
+#   - in the host job's "Create GitHub Release" step: `--clobber` on the
+#     upload, so a rebuild replaces what a failed build left; the release
+#     commit read from the checkout rather than `github.sha`; and no
+#     `--draft=false`, since release-artifacts.yml publishes the draft.
 
 name: Release
 permissions:
@@ -52,12 +66,20 @@ on:
         required: true
         default: dry-run
         type: string
+  workflow_call:
+    inputs:
+      tag:
+        description: Release Tag
+        required: true
+        type: string
 
 # Hand-added: `dist generate` does not write this, so keep it when
 # regenerating. A newer push to a pull request cancels its `plan` run; a
-# dispatched release is keyed by its tag and commit and never cancels.
+# release build is keyed by its tag and never cancels, so two builds of one
+# tag (a release and a rebuild) never upload into its release at once. Named
+# outright, not by `github.workflow`, which is the caller's name when called.
 concurrency:
-  group: ${{ github.workflow }}-${{ github.event_name == 'pull_request' && format('pr-{0}', github.event.pull_request.number) || format('{0}-{1}-{2}', github.event_name, github.ref, github.sha) }}
+  group: native-${{ github.event_name == 'pull_request' && format('pr-{0}', github.event.pull_request.number) || inputs.tag }}
   cancel-in-progress: ${{ github.event_name == 'pull_request' }}
 
 jobs:
@@ -76,6 +98,7 @@ jobs:
         with:
           persist-credentials: false
           submodules: recursive
+          ref: ${{ inputs.tag != 'dry-run' && inputs.tag || '' }}
       - name: Stamp the release version
         if: ${{ inputs.tag && inputs.tag != 'dry-run' }}
         shell: bash
@@ -142,6 +165,7 @@ jobs:
         with:
           persist-credentials: false
           submodules: recursive
+          ref: ${{ inputs.tag != 'dry-run' && inputs.tag || '' }}
       - name: Install Rust non-interactively if not already installed
         if: ${{ matrix.container }}
         run: |
@@ -218,6 +242,7 @@ jobs:
         with:
           persist-credentials: false
           submodules: recursive
+          ref: ${{ inputs.tag != 'dry-run' && inputs.tag || '' }}
       - name: Stamp the release version
         if: ${{ inputs.tag && inputs.tag != 'dry-run' }}
         shell: bash
@@ -274,6 +299,7 @@ jobs:
         with:
           persist-credentials: false
           submodules: recursive
+          ref: ${{ inputs.tag != 'dry-run' && inputs.tag || '' }}
       - name: Stamp the release version
         if: ${{ inputs.tag && inputs.tag != 'dry-run' }}
         shell: bash
@@ -320,12 +346,16 @@ jobs:
       - name: Create GitHub Release
         env:
           PRERELEASE_FLAG: "${{ fromJson(steps.host.outputs.manifest).announcement_is_prerelease && '--prerelease' || '' }}"
-          RELEASE_COMMIT: "${{ github.sha }}"
         run: |
-          # If we're editing a release in place, we need to upload things ahead of time
-          gh release upload "${{ needs.plan.outputs.tag }}" artifacts/*
+          # If we're editing a release in place, we need to upload things ahead of time.
+          # --clobber (hand-added): a rebuild replaces what a failed build left.
+          gh release upload --clobber "${{ needs.plan.outputs.tag }}" artifacts/*
 
-          gh release edit "${{ needs.plan.outputs.tag }}" --target "$RELEASE_COMMIT" $PRERELEASE_FLAG --draft=false
+          # The tag's commit, checked out above; `github.sha` is the branch
+          # head when a rebuild is started from a branch. The draft stays a
+          # draft: release-artifacts.yml publishes it once the images exist too.
+          RELEASE_COMMIT="$(git rev-parse HEAD)"
+          gh release edit "${{ needs.plan.outputs.tag }}" --target "$RELEASE_COMMIT" $PRERELEASE_FLAG
 
   announce:
     needs:
@@ -343,3 +373,4 @@ jobs:
         with:
           persist-credentials: false
           submodules: recursive
+          ref: ${{ inputs.tag != 'dry-run' && inputs.tag || '' }}

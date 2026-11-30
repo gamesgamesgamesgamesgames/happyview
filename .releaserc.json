@@ -10,7 +10,7 @@
     "@semantic-release/release-notes-generator",
     [
       "@semantic-release/github",
-      { "successCommentCondition": false, "failCommentCondition": false, "releasedLabels": false }
+      { "successCommentCondition": false, "failCommentCondition": false, "releasedLabels": false, "draftRelease": true }
     ],
     "semantic-release-gha-output"
   ]

@@ -1,0 +1,65 @@
+name: Nightly release
+
+# Every night, a release run of ci.yml for each release branch whose head
+# passed its push run of CI and is not released yet (HAP-552). A release run
+# tests nothing: it cuts a version with semantic-release if the commits call
+# for one, and builds and publishes all of it (release-artifacts.yml) before
+# it finishes. This run waits for them and fails if any failed, if a branch's
+# push run failed, or if a release is still a draft because its build failed.
+# A push run still going, cancelled or missing only puts the branch off to
+# tomorrow. scripts/release/nightly.sh has the rules.
+#
+# release/v2 is not here: it still releases on push, from its own ci.yml.
+#
+# To release a branch now rather than tonight:
+#
+#   gh workflow run ci.yml --ref beta -f release=true
+#
+# Scheduled workflows run only on the default branch, and GitHub can start
+# them hours late. Nothing here depends on when it starts: a late run, or a
+# dispatch on top of one, releases what is unreleased and nothing twice, and
+# a night GitHub skips is caught up by the next, since semantic-release
+# releases every commit since the last tag.
+#
+# The dispatches use this run's GITHUB_TOKEN (actions: write). Runs it
+# starts belong to github-actions[bot], so GitHub emails no one when one
+# fails; this run failing is the alarm.
+
+on:
+  schedule:
+    # 03:23 US Central (CST); off the hour, when GitHub's queue is longest.
+    - cron: "23 9 * * *"
+  workflow_dispatch:
+    inputs:
+      branches:
+        description: Branches to release, space-separated
+        type: string
+        default: main beta alpha
+
+permissions: {}
+
+concurrency:
+  group: nightly-release
+  cancel-in-progress: false
+
+jobs:
+  release:
+    runs-on: ubuntu-latest
+    # A release run that releases takes about half an hour, mostly the native
+    # build; nightly.sh gives up on them after two hours.
+    timeout-minutes: 150
+    permissions:
+      actions: write
+      contents: read
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v7
+        with:
+          # Every branch and tag, to read each branch's head and ci.yml.
+          fetch-depth: 0
+
+      - name: Release each branch
+        env:
+          GH_TOKEN: ${{ github.token }}
+          BRANCHES: ${{ inputs.branches || 'main beta alpha' }}
+        run: bash scripts/release/nightly.sh
