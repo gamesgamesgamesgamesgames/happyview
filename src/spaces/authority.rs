@@ -333,6 +333,37 @@ pub(crate) async fn signing_key(
         .map_err(|e| AppError::Internal(format!("invalid space signing key: {e}")))
 }
 
+/// The `#atproto_kem` private key of a space DID this instance holds, or
+/// `None` when `did` is not one. A repo host MACs the commits and records of
+/// that DID's repo with it.
+pub(crate) async fn kem_key(
+    pool: &sqlx::AnyPool,
+    backend: DatabaseBackend,
+    keyring: Option<&Keyring>,
+    did: &str,
+) -> Result<Option<p256::SecretKey>, AppError> {
+    let row: Option<(Vec<u8>,)> = crate::db::query_as(&adapt_sql(
+        "SELECT kem_key_enc FROM happyview_space_authorities WHERE did = ? AND plc_state IN ('published', 'local')",
+        backend,
+    ))
+    .bind(did)
+    .fetch_optional(pool)
+    .await
+    .map_err(|e| AppError::Internal(format!("failed to look up a space's KEM key: {e}")))?;
+    let Some((sealed,)) = row else {
+        return Ok(None);
+    };
+    let keyring = keyring.ok_or_else(|| {
+        AppError::Internal("TOKEN_ENCRYPTION_KEY is required to unseal a space's KEM key".into())
+    })?;
+    let bytes = keyring
+        .decrypt(&sealed)
+        .map_err(|e| AppError::Internal(format!("failed to unseal a space's KEM key: {e}")))?;
+    p256::SecretKey::from_slice(&bytes)
+        .map(Some)
+        .map_err(|e| AppError::Internal(format!("invalid space KEM key: {e}")))
+}
+
 /// Whether `did` is a space DID this instance holds. A DID still `prepared`
 /// names no space, so it does not count.
 pub(crate) async fn holds(

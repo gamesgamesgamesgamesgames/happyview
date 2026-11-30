@@ -12,7 +12,7 @@ use crate::error::AppError;
 use crate::spaces::scope::{check_delegation_token_access, check_read_access};
 use crate::spaces::service;
 use crate::spaces::types::*;
-use crate::spaces::{db, notifications, oplog};
+use crate::spaces::{db, host_mac, notifications, oplog};
 use crate::tid::generate_tid;
 
 // ---------------------------------------------------------------------------
@@ -1580,8 +1580,9 @@ fn held_collections(records: Vec<(String, String, String, String)>, keep: &[&str
 async fn get_record(
     State(state): State<AppState>,
     xrpc_claims: XrpcClaims,
+    headers: axum::http::HeaderMap,
     Query(query): Query<GetRecordQuery>,
-) -> Result<Json<serde_json::Value>, AppError> {
+) -> Result<Response, AppError> {
     let did = require_auth_or_credential(&state, &xrpc_claims).await?;
     let space = service::resolve_space(&state, &query.space).await?;
     let has_credential = xrpc_claims.space_credential.is_some();
@@ -1593,6 +1594,7 @@ async fn get_record(
         xrpc_claims.space_credential.as_deref(),
     )
     .await?;
+    let mac_requests = host_mac::parse_requests(&headers, host_mac::Profile::Record)?;
 
     // A credential is addressed to the repo it reads, and a read_self member
     // can read only their own, so either names the repo when the query does not.
@@ -1623,12 +1625,22 @@ async fn get_record(
         has_credential,
     )
     .await?;
+    let mac = host_mac::answer(&state, mac_requests, &record.author_did, has_credential).await?;
 
-    Ok(Json(serde_json::json!({
-        "uri": crate::spaces::UriForm::of(&query.space).write(&record.uri),
-        "cid": record.cid,
-        "value": record.record,
-    })))
+    let uri = crate::spaces::UriForm::of(&query.space).write(&record.uri);
+    let mac_headers = match &mac {
+        Some(mac) => mac.record_headers(&uri, &record.cid)?,
+        None => Vec::new(),
+    };
+    Ok(host_mac::finish(
+        Json(serde_json::json!({
+            "uri": uri,
+            "cid": record.cid,
+            "value": record.record,
+        }))
+        .into_response(),
+        mac_headers,
+    ))
 }
 
 async fn list_records(
@@ -1944,11 +1956,36 @@ fn repo_state_commit_json(
     }
 }
 
+/// The 0016 commit `repo_state_commit_json` serves for a repo that holds only
+/// its hash, which a MAC covers. `None` for a signed commit, which carries its
+/// own authentication, or for a repo never written.
+fn hash_only_commit(
+    repo_state: &RepoState,
+    space: &str,
+) -> Result<Option<crate::spaces::space_mac::Commit>, AppError> {
+    if repo_state.ikm.is_some() || repo_state.sig.is_some() || repo_state.mac.is_some() {
+        return Ok(None);
+    }
+    lexicon_commit(Some(repo_state), &repo_state.author_did, space)
+}
+
+/// The MAC headers for a commit a read returns, when a MAC was asked for.
+fn commit_mac_headers(
+    mac: Option<&host_mac::Answer>,
+    commit: Option<&crate::spaces::space_mac::Commit>,
+) -> Result<Vec<(axum::http::HeaderName, axum::http::HeaderValue)>, AppError> {
+    match (mac, commit) {
+        (Some(mac), Some(commit)) => mac.commit_headers(commit),
+        _ => Ok(Vec::new()),
+    }
+}
+
 async fn get_latest_commit(
     State(state): State<AppState>,
     claims: XrpcClaims,
+    headers: axum::http::HeaderMap,
     Query(params): Query<LatestCommitQuery>,
-) -> Result<impl IntoResponse, AppError> {
+) -> Result<Response, AppError> {
     let (repo, named) = named_repo(params.repo.as_deref(), params.did.as_deref())?;
     let did = require_auth_or_credential(&state, &claims).await?;
     let space = service::resolve_space(&state, &params.space).await?;
@@ -1972,6 +2009,8 @@ async fn get_latest_commit(
         has_credential,
     )
     .await?;
+    let mac_requests = host_mac::parse_requests(&headers, host_mac::Profile::Commit)?;
+    let mac = host_mac::answer(&state, mac_requests, &repo, has_credential).await?;
 
     let mut conn = state
         .db
@@ -1989,26 +2028,40 @@ async fn get_latest_commit(
             &crate::spaces::UriForm::of(&params.space).write(&space_ref(&space)),
         )?
         .ok_or_else(|| repo_not_found(&repo))?;
-        return Ok(Json(serde_json::json!({
-            "commit": lexicon_commit_json(&commit),
-            // HappyView's earlier field, the same as commit.rev.
-            "rev": commit.rev,
-        })));
+        let mac_headers = commit_mac_headers(mac.as_ref(), Some(&commit))?;
+        return Ok(host_mac::finish(
+            Json(serde_json::json!({
+                "commit": lexicon_commit_json(&commit),
+                // HappyView's earlier field, the same as commit.rev.
+                "rev": commit.rev,
+            }))
+            .into_response(),
+            mac_headers,
+        ));
     }
-    let commit = match &repo_state {
-        Some(repo_state) => repo_state_commit_json(repo_state, &params.space)?,
-        None => None,
+    let (commit, mac_commit) = match &repo_state {
+        Some(repo_state) => (
+            repo_state_commit_json(repo_state, &params.space)?,
+            hash_only_commit(repo_state, &params.space)?,
+        ),
+        None => (None, None),
     };
+    let mac_headers = commit_mac_headers(mac.as_ref(), mac_commit.as_ref())?;
 
-    Ok(Json(serde_json::json!({
-        "rev": repo_state.and_then(|s| s.rev),
-        "commit": commit,
-    })))
+    Ok(host_mac::finish(
+        Json(serde_json::json!({
+            "rev": repo_state.and_then(|s| s.rev),
+            "commit": commit,
+        }))
+        .into_response(),
+        mac_headers,
+    ))
 }
 
 async fn get_repo(
     State(state): State<AppState>,
     claims: XrpcClaims,
+    headers: axum::http::HeaderMap,
     Query(params): Query<GetRepoQuery>,
 ) -> Result<Response, AppError> {
     let (repo, named) = named_repo(params.repo.as_deref(), params.did.as_deref())?;
@@ -2034,6 +2087,8 @@ async fn get_repo(
         has_credential,
     )
     .await?;
+    let mac_requests = host_mac::parse_requests(&headers, host_mac::Profile::Commit)?;
+    let mac = host_mac::answer(&state, mac_requests, &repo, has_credential).await?;
 
     let mut conn = state
         .db
@@ -2053,15 +2108,19 @@ async fn get_repo(
         let records =
             db::list_all_space_records(&state.db, state.db_backend, &space.id, &repo).await?;
         let star = crate::spaces::star_repo::serialize_repo(&commit, &records)?;
-        return Ok((
-            StatusCode::OK,
-            [(
-                axum::http::header::CONTENT_TYPE,
-                crate::spaces::star_repo::MEDIA_TYPE,
-            )],
-            star,
-        )
-            .into_response());
+        let mac_headers = commit_mac_headers(mac.as_ref(), Some(&commit))?;
+        return Ok(host_mac::finish(
+            (
+                StatusCode::OK,
+                [(
+                    axum::http::header::CONTENT_TYPE,
+                    crate::spaces::star_repo::MEDIA_TYPE,
+                )],
+                star,
+            )
+                .into_response(),
+            mac_headers,
+        ));
     }
 
     let no_commit = || AppError::NotFound("no commit exists for this repo".into());
@@ -2087,6 +2146,7 @@ async fn get_repo(
             .map_err(|_| AppError::Internal(format!("corrupt repo state: {field} is not 32 bytes")))
     };
     // See `repo_state_commit_json` for why a repo may hold only its hash.
+    let mut mac_headers = Vec::new();
     let car_bytes =
         if repo_state.ikm.is_none() && repo_state.sig.is_none() && repo_state.mac.is_none() {
             let commit = crate::spaces::space_mac::Commit {
@@ -2096,6 +2156,7 @@ async fn get_repo(
                 rev,
                 data: hash,
             };
+            mac_headers = commit_mac_headers(mac.as_ref(), Some(&commit))?;
             serialize_repo(CarCommit::Mac(&commit), &records)?
         } else {
             let commit = crate::spaces::commit::SignedCommit {
@@ -2111,19 +2172,23 @@ async fn get_repo(
             serialize_repo(CarCommit::Signed(&commit), &records)?
         };
 
-    Ok((
-        StatusCode::OK,
-        [(axum::http::header::CONTENT_TYPE, "application/vnd.ipld.car")],
-        car_bytes,
-    )
-        .into_response())
+    Ok(host_mac::finish(
+        (
+            StatusCode::OK,
+            [(axum::http::header::CONTENT_TYPE, "application/vnd.ipld.car")],
+            car_bytes,
+        )
+            .into_response(),
+        mac_headers,
+    ))
 }
 
 async fn list_repo_ops(
     State(state): State<AppState>,
     claims: XrpcClaims,
+    headers: axum::http::HeaderMap,
     Query(params): Query<ListRepoOpsQuery>,
-) -> Result<impl IntoResponse, AppError> {
+) -> Result<Response, AppError> {
     let (repo, named) = named_repo(params.repo.as_deref(), params.did.as_deref())?;
     if let Some(since) = params.since.as_deref()
         && !oplog::is_tid(since)
@@ -2166,6 +2231,8 @@ async fn list_repo_ops(
         has_credential,
     )
     .await?;
+    let mac_requests = host_mac::parse_requests(&headers, host_mac::Profile::Commit)?;
+    let mac = host_mac::answer(&state, mac_requests, &repo, has_credential).await?;
 
     let limit = params.limit.unwrap_or(100).clamp(1, 1000);
     let exclude_values = params.exclude_values.unwrap_or(false);
@@ -2215,17 +2282,23 @@ async fn list_repo_ops(
         .map_err(|e| AppError::Internal(format!("failed to acquire connection: {e}")))?;
     let repo_state = db::read_repo_state(&mut conn, state.db_backend, &space.id, &repo).await?;
     drop(conn);
-    let commit = match named {
+    let (commit, mac_commit) = match named {
         // The lexicons require the commit, so a repo never written is not found.
-        RepoParam::Repo => Some(lexicon_commit_json(
-            &lexicon_commit(repo_state.as_ref(), &repo, &canonical)?
-                .ok_or_else(|| repo_not_found(&repo))?,
-        )),
+        RepoParam::Repo => {
+            let commit = lexicon_commit(repo_state.as_ref(), &repo, &canonical)?
+                .ok_or_else(|| repo_not_found(&repo))?;
+            (Some(lexicon_commit_json(&commit)), Some(commit))
+        }
         RepoParam::Did => match &repo_state {
-            Some(repo_state) => repo_state_commit_json(repo_state, &params.space)?,
-            None => None,
+            Some(repo_state) => (
+                repo_state_commit_json(repo_state, &params.space)?,
+                hash_only_commit(repo_state, &params.space)?,
+            ),
+            None => (None, None),
         },
     };
+    // Every page carries the commit, and so its MAC.
+    let mac_headers = commit_mac_headers(mac.as_ref(), mac_commit.as_ref())?;
 
     let mut ops = serde_json::to_value(&ops)
         .map_err(|e| AppError::Internal(format!("failed to encode ops: {e}")))?;
@@ -2233,11 +2306,15 @@ async fn list_repo_ops(
         lexicon_op_entries(&mut ops);
     }
 
-    Ok(Json(serde_json::json!({
-        "ops": ops,
-        "cursor": cursor,
-        "commit": commit,
-    })))
+    Ok(host_mac::finish(
+        Json(serde_json::json!({
+            "ops": ops,
+            "cursor": cursor,
+            "commit": commit,
+        }))
+        .into_response(),
+        mac_headers,
+    ))
 }
 
 /// One page of a space's writer set, for a caller allowed to read the whole
