@@ -1218,11 +1218,13 @@ jobs:
           retention-days: 7
 
   # ---------------------------------------------------------------------------
-  # Release gate: a release run releases a commit only if its push run passed.
-  # A failed push run fails this job, and so the release run. One still
-  # running, cancelled or missing releases nothing and leaves the run green,
-  # with the reason in the summary: there is nothing wrong yet, only nothing
-  # to release tonight.
+  # Release gate: a release run releases a commit only if its push run passed
+  # and its server code was tested (scripts/release/ci-gate.sh has the rules,
+  # including a server change whose push run a newer push cancelled). A failed
+  # push run fails this job, and so the release run. One still running,
+  # cancelled, missing or untested releases nothing and leaves the run green,
+  # with the reason in the summary: nothing is wrong yet, there is only
+  # nothing to release tonight.
   # ---------------------------------------------------------------------------
   ci-gate:
     if: github.event_name == 'workflow_dispatch' && inputs.release
@@ -1237,7 +1239,10 @@ jobs:
         uses: actions/checkout@v7
         with:
           persist-credentials: false
-          sparse-checkout: scripts/release
+          # History and tags, without file contents: the gate diffs the head
+          # against the last release and the last tested commit.
+          fetch-depth: 0
+          filter: blob:none
 
       - name: Check this commit's push run
         id: gate

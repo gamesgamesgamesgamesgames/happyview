@@ -13,9 +13,10 @@
 #   - its head carries a v* tag: already released, skipped. If that release
 #     is still a draft, its build failed: reported as failed, with the
 #     command that rebuilds it.
-#   - the push run of ci.yml for its head (ci-gate.sh): only `passed` is
-#     released. `failed` is reported as failed; `running`, `cancelled` and
-#     `missing` are reported and wait for tomorrow, without failing this run.
+#   - the push run of ci.yml for its head, and whether its server code was
+#     tested (ci-gate.sh): only `passed` is released. `failed` is reported as
+#     failed; `running`, `cancelled`, `missing` and `untested` are reported
+#     and wait for tomorrow, without failing this run.
 #   - a release run for its head still running: left to finish.
 #   - otherwise a release run is started.
 # A release run tests nothing, so starting one for a head with nothing to
