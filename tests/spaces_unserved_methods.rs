@@ -130,3 +130,27 @@ async fn forwarded_but_unserved_space_methods_are_not_implemented() {
         );
     }
 }
+
+/// With proxying disabled, an unserved spaces method still answers
+/// MethodNotImplemented, not the proxy policy's refusal.
+#[tokio::test]
+#[serial]
+async fn an_unserved_space_method_is_not_implemented_with_proxying_disabled() {
+    use happyview::proxy_config::{ProxyConfig, ProxyMode, ProxyRouting};
+    common::require_db!();
+    let app = TestApp::new().await;
+    app.state
+        .proxy_config
+        .store(std::sync::Arc::new(ProxyConfig {
+            mode: ProxyMode::Disabled,
+            nsids: vec![],
+            routing: ProxyRouting::Authority,
+        }));
+    let req = Request::builder()
+        .uri("/xrpc/com.atproto.space.zzzNotAMethod")
+        .body(Body::empty())
+        .unwrap();
+    let resp = app.router.clone().oneshot(req).await.unwrap();
+    assert_eq!(resp.status(), StatusCode::NOT_IMPLEMENTED);
+    assert_eq!(json_of(resp).await["error"], json!("MethodNotImplemented"));
+}

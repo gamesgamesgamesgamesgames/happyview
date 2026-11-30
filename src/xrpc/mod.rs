@@ -555,6 +555,16 @@ pub async fn xrpc_get(
     refuse_anonymous(&state, identified, &rate_key)?;
 
     let lexicon = state.lexicons.get(&method).await;
+    // Refused before the rate limiter charges and the proxy allow-list is
+    // consulted: there is nothing to proxy to.
+    if lexicon.is_none()
+        && matches!(
+            state.proxy_config.load().routing,
+            crate::proxy_config::ProxyRouting::Authority
+        )
+    {
+        refuse_unserved_space_method(&method)?;
+    }
 
     // Determine token cost: per-NSID override → type default → 1
     let cost = if let Some(ref lex) = lexicon {
@@ -594,12 +604,6 @@ pub async fn xrpc_get(
         Some(l) => l,
         None => {
             let proxy_config = state.proxy_config.load();
-            if matches!(
-                proxy_config.routing,
-                crate::proxy_config::ProxyRouting::Authority
-            ) {
-                refuse_unserved_space_method(&method)?;
-            }
             if !proxy_config.allows(&method) {
                 return Err(AppError::Forbidden(
                     "NSID not allowed by proxy policy".into(),
@@ -758,6 +762,16 @@ pub async fn xrpc_post(
     }
 
     let lexicon = state.lexicons.get(&method).await;
+    // Refused before the rate limiter charges and the proxy allow-list is
+    // consulted: there is nothing to proxy to.
+    if lexicon.is_none()
+        && matches!(
+            state.proxy_config.load().routing,
+            crate::proxy_config::ProxyRouting::Authority
+        )
+    {
+        refuse_unserved_space_method(&method)?;
+    }
 
     // Determine token cost: per-NSID override → type default → 1
     let cost = if let Some(ref lex) = lexicon {
@@ -797,12 +811,6 @@ pub async fn xrpc_post(
         Some(l) => l,
         None => {
             let proxy_config = state.proxy_config.load();
-            if matches!(
-                proxy_config.routing,
-                crate::proxy_config::ProxyRouting::Authority
-            ) {
-                refuse_unserved_space_method(&method)?;
-            }
             if !proxy_config.allows(&method) {
                 return Err(AppError::Forbidden(
                     "NSID not allowed by proxy policy".into(),
