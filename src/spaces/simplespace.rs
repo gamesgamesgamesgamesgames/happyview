@@ -499,8 +499,8 @@ async fn list_members(
     xrpc_claims: XrpcClaims,
     Query(query): Query<SpaceUriQuery>,
 ) -> Result<Json<serde_json::Value>, AppError> {
-    let space = resolve_space(&state, &query.space).await?;
     let claims = require_auth(&xrpc_claims)?;
+    let space = resolve_space(&state, &query.space).await?;
     service::require_space_admin(&state, &space, claims.did()).await?;
 
     let resolved = members::resolve_members(&state.db, state.db_backend, &space.id).await?;

@@ -200,6 +200,11 @@ async fn get_space(
     claims: XrpcClaims,
     Query(query): Query<SpaceInput>,
 ) -> Result<Json<serde_json::Value>, AppError> {
+    // A caller with neither a session nor a credential is refused before the
+    // space is looked up.
+    if claims.space_credential.is_none() {
+        require_identity(&claims)?;
+    }
     let space = resolve(&state, &query.space).await?;
     authorize_reader(&state, &claims, &space).await?;
     let policy = SpacePolicy::of(&space)?;
