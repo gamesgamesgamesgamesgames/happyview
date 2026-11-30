@@ -3,7 +3,7 @@
 use axum::Json;
 use axum::body::Bytes;
 use axum::extract::rejection::BytesRejection;
-use axum::extract::{Query, State};
+use axum::extract::{Path, Query, State};
 use axum::http::{HeaderMap, StatusCode, header};
 use axum::response::{IntoResponse, Response};
 use serde::Deserialize;
@@ -21,6 +21,9 @@ use super::permissions::Permission;
 pub(super) struct DeployQuery {
     #[serde(default)]
     dry_run: bool,
+    /// Deploy over dashboard edits the bundle does not carry.
+    #[serde(default)]
+    force: bool,
 }
 
 pub(super) async fn put_project(
@@ -48,12 +51,21 @@ pub(super) async fn put_project(
             dry_run,
             if_match,
             deployed_by: &auth.did,
+            force: query.force,
         },
     )
     .await
     {
         Ok(report) => report,
         Err(DeployError::Internal(message)) => return Err(AppError::Internal(message)),
+        Err(DeployError::Raced) => {
+            let current = store::current(&state.db, state.db_backend)
+                .await
+                .ok()
+                .flatten()
+                .map(|d| d.sha256);
+            return Ok(refusal(DeployError::PreconditionFailed(current)));
+        }
         Err(refused) => return Ok(refusal(refused)),
     };
 
@@ -68,6 +80,7 @@ pub(super) async fn put_project(
                 detail: json!({
                     "changes": report.changes,
                     "backfills": report.backfills,
+                    "overwrote": report.drift,
                 }),
             },
             state.db_backend,
@@ -98,10 +111,24 @@ pub(super) async fn get_project(
         )
             .into_response());
     };
+    let base = store::base(&state.db, state.db_backend)
+        .await
+        .map_err(|e| AppError::Internal(format!("could not read the last deploy: {e}")))?;
+    let plugin_drift = deploy::plugin_drift(&state)
+        .await
+        .map_err(|e| AppError::Internal(format!("could not read the last deploy: {e}")))?;
     let mut body = json!({
         "sha256": current.sha256,
         "deployed_at": current.deployed_at,
         "deployed_by": current.deployed_by,
+        "origin": current.origin.as_str(),
+        "base": base.map(|b| json!({
+            "sha256": b.sha256,
+            "deployed_at": b.deployed_at,
+            "deployed_by": b.deployed_by,
+        })),
+        "drift": current.edited,
+        "plugin_drift": plugin_drift,
     });
     let found = deploy::boot_problems();
     if !found.is_empty() {
@@ -111,6 +138,32 @@ pub(super) async fn get_project(
         });
     }
     Ok(Json(body).into_response())
+}
+
+/// `GET /admin/project/bundles/{sha256}` — a kept bundle, as deployed or as
+/// the dashboard left it. `hpy happyview sync` merges from the base and the
+/// current one.
+pub(super) async fn get_bundle(
+    State(state): State<AppState>,
+    auth: UserAuth,
+    Path(sha256): Path<String>,
+) -> Result<Response, AppError> {
+    auth.require(Permission::ProjectDeploy).await?;
+    if let Some(root) = &state.config.project_root {
+        return Ok(refusal(DeployError::FromFile(root.clone())));
+    }
+    let archive = store::archive_by_sha(&state.db, state.db_backend, &sha256)
+        .await
+        .map_err(|e| AppError::Internal(format!("could not read the deployed project: {e}")))?
+        .ok_or_else(|| AppError::NotFound(format!("no kept bundle has the hash {sha256}")))?;
+    Ok((
+        [
+            (header::CONTENT_TYPE, "application/gzip".to_string()),
+            (header::ETAG, format!("\"{sha256}\"")),
+        ],
+        archive,
+    )
+        .into_response())
 }
 
 /// A deploy refused for a reason the client can act on. `Internal` is never
@@ -134,12 +187,32 @@ fn refusal(error: DeployError) -> Response {
                 ),
             }),
         ),
+        DeployError::Raced => (
+            StatusCode::PRECONDITION_FAILED,
+            json!({
+                "error": "PreconditionFailed",
+                "message": "another deploy or edit landed while this one was being stored; check what is deployed and deploy again",
+                "current": null,
+            }),
+        ),
         DeployError::PreconditionFailed(current) => (
             StatusCode::PRECONDITION_FAILED,
             json!({
                 "error": "PreconditionFailed",
                 "message": "the deployed project is not the one If-Match names; check what is deployed and deploy again",
                 "current": current,
+            }),
+        ),
+        DeployError::Drift(drift) => (
+            StatusCode::CONFLICT,
+            json!({
+                "error": "ProjectDrift",
+                "message": format!(
+                    "the project was edited in the dashboard since it was last deployed, and this deploy would undo {}: {}. Run `hpy happyview sync` to bring those edits into the project, or deploy with --force to overwrite them (this needs a newer hpy if yours has neither)",
+                    if drift.len() == 1 { "that edit" } else { "those edits" },
+                    drift_list(&drift),
+                ),
+                "drift": drift,
             }),
         ),
         DeployError::Invalid(found) => (
@@ -156,4 +229,31 @@ fn refusal(error: DeployError) -> Response {
         ),
     };
     (status, Json(body)).into_response()
+}
+
+/// `lexicon com.example.thing (src/lexicons/com/example/thing.json)`, each
+/// resource once.
+fn drift_list(drift: &[deploy::drift::Drifted]) -> String {
+    let mut seen = Vec::new();
+    for d in drift {
+        let kind = match d.edit.kind {
+            deploy::drift::Kind::Lexicon => "lexicon",
+            deploy::drift::Kind::Script => "script",
+            deploy::drift::Kind::NetworkLexicon => "network lexicon",
+            deploy::drift::Kind::Labeler => "labeler",
+        };
+        let conflict = if d.state == deploy::drift::State::Conflict {
+            ", changed in both"
+        } else {
+            ""
+        };
+        let line = format!(
+            "{kind} {} (by {} at {}{conflict})",
+            d.edit.id, d.edit.by, d.edit.at
+        );
+        if !seen.contains(&line) {
+            seen.push(line);
+        }
+    }
+    seen.join("; ")
 }

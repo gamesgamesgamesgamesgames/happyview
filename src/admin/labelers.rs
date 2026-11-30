@@ -147,10 +147,13 @@ pub(super) async fn delete(
 ) -> Result<StatusCode, AppError> {
     auth.require(Permission::LabelersDelete).await?;
 
-    if state.config.declares_labeler(&did) {
-        return Err(AppError::Conflict(format!(
-            "labeler {did} is declared in happyview.toml; remove it from the file instead"
-        )));
+    if super::project_edits::labeler_declared(&state, &did)? {
+        super::project_edits::edit(
+            &state,
+            crate::project::deploy::edit::ProjectEdit::RemoveLabeler { did: did.clone() },
+            &auth,
+        )
+        .await?;
     }
 
     let backend = state.db_backend;

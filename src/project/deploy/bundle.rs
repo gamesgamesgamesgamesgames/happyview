@@ -97,6 +97,71 @@ pub fn unpack(archive: &[u8], dest: &Path) -> Result<(), Vec<Diagnostic>> {
     }
 }
 
+/// Every file of `archive` by project path, checked as `unpack` checks them.
+pub fn files(archive: &[u8]) -> Result<super::drift::Files, Vec<Diagnostic>> {
+    let dir = tempfile::tempdir().map_err(|e| {
+        vec![Diagnostic::error(
+            "",
+            format!("could not unpack the bundle: {e}"),
+        )]
+    })?;
+    unpack(archive, dir.path())?;
+    files_under(dir.path()).map_err(|e| {
+        vec![Diagnostic::error(
+            "",
+            format!("could not read the bundle: {e}"),
+        )]
+    })
+}
+
+/// The files of an unpacked bundle by project path.
+pub fn files_under(root: &Path) -> std::io::Result<super::drift::Files> {
+    fn walk(dir: &Path, rel: &str, out: &mut super::drift::Files) -> std::io::Result<()> {
+        for entry in std::fs::read_dir(dir)? {
+            let entry = entry?;
+            let name = entry.file_name().to_string_lossy().into_owned();
+            let rel = if rel.is_empty() {
+                name
+            } else {
+                format!("{rel}/{name}")
+            };
+            if entry.file_type()?.is_dir() {
+                walk(&entry.path(), &rel, out)?;
+            } else {
+                out.insert(rel, std::fs::read(entry.path())?);
+            }
+        }
+        Ok(())
+    }
+    let mut out = super::drift::Files::new();
+    walk(root, "", &mut out)?;
+    Ok(out)
+}
+
+/// A bundle of `files`, the same bytes for the same files: sorted, with no
+/// times or owners. Not byte-for-byte what `hpy` writes, and need not be: a
+/// bundle is only ever named by the hash of the bytes stored.
+pub fn pack(files: &super::drift::Files) -> Vec<u8> {
+    use flate2::Compression;
+    use flate2::write::GzEncoder;
+    let mut builder = tar::Builder::new(GzEncoder::new(Vec::new(), Compression::default()));
+    builder.mode(tar::HeaderMode::Deterministic);
+    for (path, contents) in files {
+        let mut header = tar::Header::new_gnu();
+        header.set_size(contents.len() as u64);
+        header.set_entry_type(tar::EntryType::Regular);
+        header.set_mode(0o644);
+        header.set_mtime(0);
+        builder
+            .append_data(&mut header, path, contents.as_slice())
+            .expect("writing to memory does not fail");
+    }
+    builder
+        .into_inner()
+        .and_then(|gz| gz.finish())
+        .expect("writing to memory does not fail")
+}
+
 fn unreadable(e: std::io::Error) -> Diagnostic {
     Diagnostic::error("", format!("the bundle is not a readable tar.gz: {e}"))
 }
@@ -303,6 +368,18 @@ mod tests {
         let entries: Vec<Entry<'_>> = names.iter().map(|n| Entry::File(n, b"")).collect();
         let found = problems(&entries);
         assert!(found.iter().any(|p| p.contains("entries")), "{found:?}");
+    }
+
+    #[test]
+    fn a_packed_bundle_reads_back_as_the_same_files() {
+        let mut files = super::super::drift::Files::new();
+        files.insert("happyview.toml".into(), b"[lexicons]\n".to_vec());
+        let long = format!("src/{}thing.lua", "deep/".repeat(30));
+        files.insert(long, b"return 1".to_vec());
+        files.insert(".happyview/build/format.wasm".into(), b"\0asm".to_vec());
+        let packed = pack(&files);
+        assert_eq!(super::files(&packed).unwrap(), files);
+        assert_eq!(pack(&files), packed, "packing is not deterministic");
     }
 
     #[test]

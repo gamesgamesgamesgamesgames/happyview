@@ -245,6 +245,23 @@ async function apiFetch<T = unknown>(
     try {
       const parsed = JSON.parse(text);
       if (typeof parsed.error === "string") message = parsed.error;
+      // A refused project change names each file it would break.
+      if (
+        parsed.error === "InvalidProject" &&
+        typeof parsed.message === "string"
+      ) {
+        const problems: { path?: string; line?: number; message?: string }[] =
+          Array.isArray(parsed.problems) ? parsed.problems : [];
+        message = [
+          parsed.message,
+          ...problems.map(
+            (p) =>
+              [p.path, p.line]
+                .filter((x) => x !== undefined && x !== "")
+                .join(":") + `: ${p.message ?? ""}`,
+          ),
+        ].join("\n");
+      }
       if (Array.isArray(parsed.removed_globals)) {
         removedGlobals = parsed.removed_globals;
       }

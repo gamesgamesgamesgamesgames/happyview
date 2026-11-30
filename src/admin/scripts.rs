@@ -82,6 +82,13 @@ pub(super) struct ScriptResponse {
     /// edit.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub module: Option<crate::catalog::scripts::ModuleRow>,
+    /// For a project script edited in the dashboard since the last deploy:
+    /// when, and by whom.
+    pub edited_since_deploy: Option<crate::project::deploy::EditedMark>,
+    /// Defined by a file on this instance's disk (`HAPPYVIEW_PROJECT`), so the
+    /// dashboard can't change it. A deployed project's scripts are editable,
+    /// except a compiled module's handlers, which have no source here.
+    pub locked: bool,
 }
 
 impl ScriptResponse {
@@ -120,6 +127,8 @@ impl ScriptResponse {
             recreatable,
             needs_migration,
             module: l.module,
+            edited_since_deploy: None,
+            locked: false,
         }
     }
 }
@@ -215,12 +224,13 @@ pub(super) async fn list(
     auth.require(Permission::ScriptsRead).await?;
 
     let installed = installed_languages(&state).await;
+    let marks = crate::project::deploy::edited_marks(&state).await;
     let scripts = state
         .scripts
         .list(query.suffix.as_deref())
         .await?
         .into_iter()
-        .map(|l| ScriptResponse::from_listing(l, &installed))
+        .map(|l| marked(&state, ScriptResponse::from_listing(l, &installed), &marks))
         .collect();
     Ok(Json(scripts))
 }
@@ -296,7 +306,7 @@ pub(super) async fn upsert(
     Json(body): Json<UpsertBody>,
 ) -> Result<(StatusCode, Json<ScriptResponse>), AppError> {
     auth.require(Permission::ScriptsManage).await?;
-    state.scripts.check_writable(&body.id)?;
+    let owner = super::project_edits::script(&state, &body.id)?;
 
     // Validate the trigger id grammar up-front (400 with a clear message).
     let _trigger = ParsedTrigger::parse(&body.id).map_err(AppError::BadRequest)?;
@@ -314,6 +324,21 @@ pub(super) async fn upsert(
         .unwrap_or_else(|| NATIVE_LANGUAGE.to_string());
     refuse_unmigrated(&body.id, &script_type, &body.body)?;
     validate_body_for_type(&state, &body.body, &script_type).await?;
+
+    if owner == super::project_edits::Owner::Project {
+        super::project_edits::edit(
+            &state,
+            crate::project::deploy::edit::ProjectEdit::Script {
+                id: body.id.clone(),
+                language: Some(script_type),
+                body: Some(body.body),
+                description: Some(body.description),
+            },
+            &auth,
+        )
+        .await?;
+        return Ok((StatusCode::OK, Json(fetch_one(&state, &body.id).await?)));
+    }
 
     let backend = state.db_backend;
     let description = body.description.as_deref().filter(|s| !s.is_empty());
@@ -368,7 +393,7 @@ pub(super) async fn patch(
     Json(body): Json<PatchBody>,
 ) -> Result<Json<ScriptResponse>, AppError> {
     auth.require(Permission::ScriptsManage).await?;
-    state.scripts.check_writable(&id)?;
+    let owner = super::project_edits::script(&state, &id)?;
 
     if body.script_type.is_none() && body.body.is_none() && body.description.is_none() {
         return Err(AppError::BadRequest(
@@ -403,6 +428,21 @@ pub(super) async fn patch(
         let lang = body.script_type.as_deref().unwrap_or(&existing.script_type);
         refuse_unmigrated(&id, lang, new_body)?;
         validate_body_for_type(&state, new_body, lang).await?;
+    }
+
+    if owner == super::project_edits::Owner::Project {
+        super::project_edits::edit(
+            &state,
+            crate::project::deploy::edit::ProjectEdit::Script {
+                id: id.clone(),
+                language: body.script_type,
+                body: body.body,
+                description: body.description,
+            },
+            &auth,
+        )
+        .await?;
+        return Ok(Json(fetch_one(&state, &id).await?));
     }
 
     let backend = state.db_backend;
@@ -460,6 +500,16 @@ pub(super) async fn delete(
     Path(id): Path<String>,
 ) -> Result<StatusCode, AppError> {
     auth.require(Permission::ScriptsManage).await?;
+
+    if super::project_edits::script(&state, &id)? == super::project_edits::Owner::Project {
+        super::project_edits::edit(
+            &state,
+            crate::project::deploy::edit::ProjectEdit::RemoveScript { id: id.clone() },
+            &auth,
+        )
+        .await?;
+        return Ok(StatusCode::NO_CONTENT);
+    }
 
     let backend = state.db_backend;
     // Read ahead of the delete, which leaves nothing to say which body the
@@ -542,9 +592,10 @@ pub(super) async fn codemod_apply(
 
     // Ahead of the fetch and the language check: a project-owned script is
     // refused as such whatever its language, not as "not Lua".
+    let mut owner = super::project_edits::Owner::Dashboard;
     if apply {
         auth.require(Permission::ScriptsManage).await?;
-        state.scripts.check_writable(&id)?;
+        owner = super::project_edits::script(&state, &id)?;
     }
 
     let existing = fetch_one(&state, &id).await?;
@@ -567,7 +618,19 @@ pub(super) async fn codemod_apply(
         )));
     }
 
-    if apply && changed {
+    if apply && changed && owner == super::project_edits::Owner::Project {
+        super::project_edits::edit(
+            &state,
+            crate::project::deploy::edit::ProjectEdit::Script {
+                id: id.clone(),
+                language: None,
+                body: Some(rewrite.source.clone()),
+                description: None,
+            },
+            &auth,
+        )
+        .await?;
+    } else if apply && changed {
         let backend = state.db_backend;
         state
             .scripts
@@ -618,10 +681,32 @@ async fn fetch_one(state: &AppState, id: &str) -> Result<ScriptResponse, AppErro
         .get(id)
         .await?
         .ok_or_else(|| AppError::NotFound(format!("script '{id}' not found")))?;
-    Ok(ScriptResponse::from_listing(
-        listing,
-        &installed_languages(state).await,
+    Ok(marked(
+        state,
+        ScriptResponse::from_listing(listing, &installed_languages(state).await),
+        &crate::project::deploy::edited_marks(state).await,
     ))
+}
+
+fn marked(
+    state: &AppState,
+    mut script: ScriptResponse,
+    marks: &std::collections::BTreeMap<
+        (crate::project::deploy::drift::Kind, String),
+        crate::project::deploy::EditedMark,
+    >,
+) -> ScriptResponse {
+    if script.layer == crate::catalog::Layer::Project {
+        script.locked =
+            !crate::project::deploy::serves_deployed_project(state) || script.module.is_some();
+        script.edited_since_deploy = marks
+            .get(&(
+                crate::project::deploy::drift::Kind::Script,
+                script.id.clone(),
+            ))
+            .cloned();
+    }
+    script
 }
 
 fn rewrite_lua(

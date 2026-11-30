@@ -37,8 +37,8 @@ pub(super) async fn upload_lexicon(
         .ok_or_else(|| AppError::BadRequest("lexicon JSON must have a string 'id' field".into()))?
         .to_string();
 
-    // Before any other validation, so a project-owned id is always a 409.
-    state.lexicons.check_writable(&id)?;
+    // Before any other validation, so a project on disk is always a 409.
+    let owner = super::project_edits::lexicon(&state, &id)?;
 
     // Per field rather than one sentence: an editor can point at each place
     // the document is wrong, and warnings ride along with the errors so one
@@ -56,6 +56,10 @@ pub(super) async fn upload_lexicon(
     // Carried on the success response, since there is no error to attach it
     // to.
     let warnings = issues;
+
+    if owner == super::project_edits::Owner::Project {
+        return upload_to_project(&state, &auth, id, body, warnings).await;
+    }
 
     // An omitted setting keeps the stored row's, or is on for a new lexicon.
     let existing = match (body.indexed, body.rate_limited) {
@@ -76,8 +80,8 @@ pub(super) async fn upload_lexicon(
             backend,
             crate::catalog::LexiconWrite {
                 lexicon_json: body.lexicon_json,
-                backfill: body.backfill,
-                token_cost: body.token_cost,
+                backfill: body.backfill.unwrap_or(true),
+                token_cost: body.token_cost.flatten(),
                 authority_did: None,
                 indexed,
                 rate_limited,
@@ -97,7 +101,7 @@ pub(super) async fn upload_lexicon(
     }
 
     let backfill_job_id: Option<String> = if is_record
-        && body.backfill
+        && body.backfill.unwrap_or(true)
         && indexed
         && revision == 1
         && auth.has(Permission::BackfillCreate)
@@ -154,12 +158,92 @@ pub(super) async fn upload_lexicon(
     ))
 }
 
+/// An upload of a lexicon the deployed project defines: the document goes to
+/// its file and the settings to `happyview.toml`.
+async fn upload_to_project(
+    state: &AppState,
+    auth: &UserAuth,
+    id: String,
+    body: UploadLexiconBody,
+    warnings: Vec<crate::lexicon::validate::Issue>,
+) -> Result<(StatusCode, Json<Value>), AppError> {
+    use crate::project::deploy::edit::{LexiconSettings, ProjectEdit};
+    let report = super::project_edits::edit(
+        state,
+        ProjectEdit::Lexicon {
+            id: id.clone(),
+            document: Some(body.lexicon_json),
+            settings: LexiconSettings {
+                backfill: body.backfill,
+                token_cost: match body.token_cost {
+                    None => None,
+                    Some(None) => Some(None),
+                    Some(Some(c)) => Some(Some(u32::try_from(c).map_err(|_| {
+                        AppError::BadRequest("token_cost must be zero or more".into())
+                    })?)),
+                },
+                indexed: body.indexed,
+                rate_limited: body.rate_limited,
+            },
+        },
+        auth,
+    )
+    .await?;
+    let lexicon = state.lexicons.get(&id).await;
+    if lexicon
+        .as_ref()
+        .is_some_and(|l| l.lexicon_type == LexiconType::Record)
+    {
+        notify_collections(state).await;
+    }
+    Ok((
+        StatusCode::OK,
+        Json(serde_json::json!({
+            "id": id,
+            "revision": lexicon.map(|l| l.revision).unwrap_or(1),
+            "backfill_job_id": null,
+            "issues": warnings,
+            "project": report,
+        })),
+    ))
+}
+
 /// The refusal `delete_lexicon` answers is the one `declared` reports, so the
 /// dashboard can leave out a Delete that could only fail.
-fn summarize(declared: &[String], listing: crate::catalog::LexiconListing) -> LexiconSummary {
+fn summarize(
+    state: &AppState,
+    declared: &[String],
+    marks: &Marks,
+    listing: crate::catalog::LexiconListing,
+) -> LexiconSummary {
     let mut summary = LexiconSummary::from(listing);
     summary.declared = declared.contains(&summary.id);
+    if summary.layer == crate::catalog::Layer::Project {
+        summary.locked = !crate::project::deploy::serves_deployed_project(state);
+        summary.edited_since_deploy = marks
+            .get(&(
+                crate::project::deploy::drift::Kind::Lexicon,
+                summary.id.clone(),
+            ))
+            .cloned();
+    }
     summary
+}
+
+type Marks = std::collections::BTreeMap<
+    (crate::project::deploy::drift::Kind, String),
+    crate::project::deploy::EditedMark,
+>;
+
+/// The NSIDs a delete is refused for: the ones the boot file declares. The
+/// deployed project's are deleted by taking them out of its file.
+fn refused_declarations(state: &AppState) -> Vec<String> {
+    state
+        .config
+        .project
+        .as_deref()
+        .map(|p| p.network_lexicons.include.clone())
+        .unwrap_or_default()
 }
 
 /// GET /admin/lexicons — list all lexicons.
@@ -169,11 +253,12 @@ pub(super) async fn list_lexicons(
 ) -> Result<Json<Vec<LexiconSummary>>, AppError> {
     auth.require(Permission::LexiconsRead).await?;
     let listings = state.lexicons.list(&state.db, state.db_backend).await?;
-    let declared = crate::project::deploy::declared_network_lexicons(&state);
+    let declared = refused_declarations(&state);
+    let marks = crate::project::deploy::edited_marks(&state).await;
     Ok(Json(
         listings
             .into_iter()
-            .map(|l| summarize(&declared, l))
+            .map(|l| summarize(&state, &declared, &marks, l))
             .collect(),
     ))
 }
@@ -192,7 +277,9 @@ pub(super) async fn get_lexicon(
         .ok_or_else(|| AppError::NotFound(format!("lexicon '{id}' not found")))?;
     let lexicon_json = listing.lexicon_json.clone();
     let summary = summarize(
-        &crate::project::deploy::declared_network_lexicons(&state),
+        &state,
+        &refused_declarations(&state),
+        &crate::project::deploy::edited_marks(&state).await,
         listing,
     );
     let mut out = serde_json::to_value(&summary)
@@ -310,13 +397,11 @@ pub(super) async fn delete_lexicon(
 ) -> Result<Response, AppError> {
     auth.require(Permission::LexiconsDelete).await?;
     let backend = state.db_backend;
-    // The same message as the network-lexicon route: the file is the source of
-    // truth, so a delete here would be undone at the next boot.
-    if crate::project::deploy::declares_network_lexicon(&state, &id) {
-        return Err(AppError::Conflict(format!(
-            "'{id}' is declared in happyview.toml; remove it from the file instead"
-        )));
-    }
+    // The same rules as the network-lexicon route: one the boot file declares
+    // is refused, since that file would restore it at the next boot; one the
+    // deployed project declares is taken out of its happyview.toml.
+    let declared = super::project_edits::network_lexicon_declared(&state, &id)?;
+    let owner = super::project_edits::lexicon(&state, &id)?;
 
     // Everything the records half needs has to be decided while the lexicon
     // still exists: its type, and whether this caller may delete records at
@@ -345,7 +430,32 @@ pub(super) async fn delete_lexicon(
         counted = state.records.count_collection(&id).await.ok();
     }
 
-    if !state.lexicons.remove(&state.db, backend, &id).await? {
+    use crate::project::deploy::edit::ProjectEdit;
+    let mut warnings: Vec<String> = Vec::new();
+    let mut edits = Vec::new();
+    if declared {
+        edits.push(ProjectEdit::RemoveNetworkLexicon { nsid: id.clone() });
+    }
+    if owner == super::project_edits::Owner::Project {
+        let shadows = state
+            .lexicons
+            .get_listing(&state.db, backend, &id)
+            .await?
+            .is_some_and(|l| l.shadows_stored);
+        if shadows {
+            warnings.push(format!(
+                "a stored lexicon '{id}' was under the project's file and now answers in its place"
+            ));
+        }
+        edits.push(ProjectEdit::RemoveLexicon { id: id.clone() });
+    }
+    if !edits.is_empty() {
+        super::project_edits::edit(&state, ProjectEdit::All(edits), &auth).await?;
+    }
+    if owner != super::project_edits::Owner::Project
+        && !state.lexicons.remove(&state.db, backend, &id).await?
+        && !declared
+    {
         return Err(AppError::NotFound(format!("lexicon '{id}' not found")));
     }
     // Before the job: this stops live indexing, so the delete is not racing
@@ -393,7 +503,12 @@ pub(super) async fn delete_lexicon(
     Ok(match job_id {
         Some(job_id) => (
             StatusCode::ACCEPTED,
-            Json(serde_json::json!({ "job_id": job_id, "collection": id })),
+            Json(serde_json::json!({ "job_id": job_id, "collection": id, "warnings": warnings })),
+        )
+            .into_response(),
+        None if !warnings.is_empty() => (
+            StatusCode::OK,
+            Json(serde_json::json!({ "warnings": warnings })),
         )
             .into_response(),
         None => StatusCode::NO_CONTENT.into_response(),

@@ -393,12 +393,23 @@ async fn a_project_deploys_redeploys_and_survives_a_boot() {
 
         // A stored project that no longer builds leaves the instance up,
         // serving none, and says why; a fixed deploy clears it.
+        let parent =
+            happyview::project::deploy::store::current(&app.state.db, app.state.db_backend)
+                .await
+                .unwrap()
+                .map(|d| d.id);
         happyview::project::deploy::store::save(
             &app.state.db,
             app.state.db_backend,
-            "corrupt",
-            b"not an archive",
-            ADMIN.1,
+            happyview::project::deploy::store::NewDeployment {
+                sha256: "corrupt",
+                bundle: b"not an archive",
+                deployed_by: ADMIN.1,
+                origin: happyview::project::deploy::store::Origin::Hpy,
+                edited: &[],
+                plugins: None,
+                parent,
+            },
         )
         .await
         .unwrap();
@@ -422,8 +433,9 @@ async fn a_project_deploys_redeploys_and_survives_a_boot() {
         assert_eq!(status, 200, "{label}: {body}");
         assert!(app.status().await.1.get("error").is_none(), "{label}");
 
-        // A network lexicon the deployed file declares can't be deleted from
-        // the dashboard, which the next deploy would undo.
+        // A network lexicon the deployed file declares is deleted from the
+        // dashboard by taking it out of the file, which the next deploy then
+        // reports as drift rather than silently undoing.
         let declaring = bundle(&[
             (
                 "happyview.toml",
@@ -431,22 +443,35 @@ async fn a_project_deploys_redeploys_and_survives_a_boot() {
             ),
             (OTHER_PATH, other.as_bytes()),
         ]);
-        let (status, body) = app.deploy("", None, declaring).await;
+        let (status, body) = app.deploy("", None, declaring.clone()).await;
         assert_eq!(status, 200, "{label}: {body}");
         assert_eq!(
             body["changes"]["network_lexicons"]["added"],
             json!(["app.example.declared"]),
             "{label}"
         );
-        for path in [
-            "/admin/network-lexicons/app.example.declared",
-            "/admin/lexicons/app.example.declared",
-        ] {
-            let (status, body) = app
-                .send(Method::DELETE, path, Caller::Cookie(ADMIN.1), None, None)
-                .await;
-            assert_eq!(status, 409, "{label}: {path}: {body}");
-        }
+        let (status, body) = app
+            .send(
+                Method::DELETE,
+                "/admin/network-lexicons/app.example.declared",
+                Caller::Cookie(ADMIN.1),
+                None,
+                None,
+            )
+            .await;
+        assert!(status < 300, "{label}: {body}");
+        let (_, body) = app.status().await;
+        assert_eq!(body["origin"], "dashboard", "{label}: {body}");
+        assert_eq!(
+            body["drift"][0]["kind"], "network_lexicon",
+            "{label}: {body}"
+        );
+        let (status, body) = app.deploy("", None, declaring.clone()).await;
+        assert_eq!(status, 409, "{label}: {body}");
+        assert_eq!(body["error"], "ProjectDrift", "{label}");
+        let (status, body) = app.deploy("?force=true", None, declaring).await;
+        assert_eq!(status, 200, "{label}: {body}");
+        assert_eq!(body["drift"][0]["state"], "remote", "{label}: {body}");
 
         // An instance serving HAPPYVIEW_PROJECT takes no deploys.
         let root = tempfile::tempdir().unwrap();

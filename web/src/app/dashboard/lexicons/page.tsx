@@ -49,6 +49,7 @@ import { DataTable } from "@/components/data-table/data-table";
 import { DataTableColumnHeader } from "@/components/data-table/data-table-column-header";
 import { DataTableToolbar } from "@/components/data-table/data-table-toolbar";
 import { SiteHeader } from "@/components/site-header";
+import { EditedSinceDeploy } from "@/components/project/edited-since-deploy";
 import { Badge } from "@/components/ui/badge";
 import { Button } from "@/components/ui/button";
 import { Eye, Rows3 } from "lucide-react";
@@ -156,13 +157,16 @@ export default function LexiconsPage() {
           <DataTableColumnHeader column={column} label="Source" />
         ),
         cell: ({ row }) => (
-          <Badge
-            variant={
-              row.original.source === "network" ? "secondary" : "outline"
-            }
-          >
-            {row.original.source}
-          </Badge>
+          <div className="flex gap-1">
+            <Badge
+              variant={
+                row.original.source === "network" ? "secondary" : "outline"
+              }
+            >
+              {row.original.source}
+            </Badge>
+            <EditedSinceDeploy mark={row.original.edited_since_deploy} />
+          </div>
         ),
         filterFn: (row, columnId, filterValue) => {
           if (!Array.isArray(filterValue) || filterValue.length === 0)
@@ -253,7 +257,7 @@ export default function LexiconsPage() {
             </Button>
 
             {hasPermission("lexicons:delete") &&
-              row.original.layer !== "project" &&
+              !row.original.locked &&
               !row.original.declared && (
                 <DeleteLexiconDialog
                   lexicon={row.original}
