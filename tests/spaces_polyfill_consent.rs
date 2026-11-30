@@ -603,3 +603,208 @@ async fn a_signed_in_answer_opens_the_path_for_that_user_only() {
     // Nothing PDS-wide was taken from one account's answer.
     assert_eq!(stored_verdict(&app, "").await.as_deref(), Some("unknown"));
 }
+
+// ---------------------------------------------------------------------------
+// listSpaces: the grant must cover the filter
+// ---------------------------------------------------------------------------
+
+/// A PDS that serves spaces, so the session's grant is its authorization
+/// server's alone.
+async fn pds_with_spaces(app: &TestApp) {
+    Mock::given(http_method("GET"))
+        .and(path(format!(
+            "/pds/{DID}/xrpc/com.atproto.space.listSpaces"
+        )))
+        .respond_with(ResponseTemplate::new(401))
+        .mount(&app.mock_server)
+        .await;
+    Mock::given(http_method("GET"))
+        .and(path(format!(
+            "/pds/{DID}/xrpc/com.atproto.space.zzzProbeControlDoesNotExist"
+        )))
+        .respond_with(ResponseTemplate::new(400))
+        .mount(&app.mock_server)
+        .await;
+}
+
+async fn list_spaces(
+    app: &TestApp,
+    client_key: &str,
+    dpop_key: &Value,
+    query: &str,
+) -> (StatusCode, Value) {
+    let uri = if query.is_empty() {
+        "/xrpc/com.atproto.space.listSpaces".to_string()
+    } else {
+        format!("/xrpc/com.atproto.space.listSpaces?{query}")
+    };
+    let resp = app
+        .router
+        .clone()
+        .oneshot(dpop_request("GET", &uri, client_key, dpop_key, None))
+        .await
+        .unwrap();
+    let status = resp.status();
+    (status, response_json(resp).await)
+}
+
+/// The seeded space, with the user on its member list, so it is listed.
+async fn seed_listed_space(app: &TestApp) {
+    let space = seed_space(app).await;
+    spaces_db::add_member(
+        &app.state.db,
+        app.state.db_backend,
+        &SpaceMember {
+            id: uuid::Uuid::new_v4().to_string(),
+            space_id: space.id,
+            did: DID.into(),
+            access: MemberAccess::READ,
+            is_delegation: false,
+            granted_by: Some(DID.into()),
+            created_at: now_rfc3339(),
+        },
+    )
+    .await
+    .expect("add member");
+}
+
+fn listed(body: &Value) -> Vec<String> {
+    body["spaces"]
+        .as_array()
+        .map(|spaces| {
+            spaces
+                .iter()
+                .filter_map(|s| s["space"].as_str().map(str::to_string))
+                .collect()
+        })
+        .unwrap_or_default()
+}
+
+/// A grant for one space type lists that type, and no wider filter.
+#[tokio::test]
+#[serial]
+async fn list_spaces_checks_the_grant_against_the_type_filter() {
+    common::require_db!();
+    let app = new_app().await;
+    pds_with_spaces(&app).await;
+    seed_listed_space(&app).await;
+    let (client_key, dpop_key, _issuer) =
+        register_session(&app, REGISTERED, REGISTERED, false).await;
+
+    let (status, body) = list_spaces(
+        &app,
+        &client_key,
+        &dpop_key,
+        &format!("spaceType={SPACE_TYPE}"),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    assert_eq!(listed(&body), [space_uri()], "{body}");
+
+    // The earlier name of the type filter is checked the same way.
+    let (status, body) =
+        list_spaces(&app, &client_key, &dpop_key, &format!("type={SPACE_TYPE}")).await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+
+    let q = format!(
+        "spaceType={SPACE_TYPE}&spaceDid={}",
+        urlencoding::encode(DID)
+    );
+    let (status, body) = list_spaces(&app, &client_key, &dpop_key, &q).await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+
+    for query in [
+        "",
+        "spaceType=com.example.other",
+        &format!("spaceDid={}", urlencoding::encode(DID)),
+    ] {
+        let (status, body) = list_spaces(&app, &client_key, &dpop_key, query).await;
+        assert_eq!(status, StatusCode::FORBIDDEN, "{query}: {body}");
+        assert!(listed(&body).is_empty(), "{query}: {body}");
+    }
+}
+
+/// An unfiltered listing needs `space:*?authority=*`.
+#[tokio::test]
+#[serial]
+async fn list_spaces_without_a_filter_takes_a_grant_for_every_space() {
+    common::require_db!();
+    let app = new_app().await;
+    pds_with_spaces(&app).await;
+    seed_listed_space(&app).await;
+    let scopes = "atproto transition:generic space:*?authority=*&action=read_self";
+    let (client_key, dpop_key, _issuer) = register_session(&app, scopes, scopes, false).await;
+
+    let (status, body) = list_spaces(&app, &client_key, &dpop_key, "").await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    assert_eq!(listed(&body), [space_uri()], "{body}");
+}
+
+/// A grant whose authority defaults to `self` covers a listing filtered to
+/// the user's own DID.
+#[tokio::test]
+#[serial]
+async fn list_spaces_with_a_self_grant_takes_the_users_own_did_as_the_filter() {
+    common::require_db!();
+    let app = new_app().await;
+    pds_with_spaces(&app).await;
+    seed_listed_space(&app).await;
+    let scopes = "atproto transition:generic space:com.example.gallery?action=read_self";
+    let (client_key, dpop_key, _issuer) = register_session(&app, scopes, scopes, false).await;
+
+    let own = format!(
+        "spaceType={SPACE_TYPE}&spaceDid={}",
+        urlencoding::encode(DID)
+    );
+    let (status, body) = list_spaces(&app, &client_key, &dpop_key, &own).await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+
+    let any = format!("spaceType={SPACE_TYPE}");
+    let (status, body) = list_spaces(&app, &client_key, &dpop_key, &any).await;
+    assert_eq!(status, StatusCode::FORBIDDEN, "{body}");
+}
+
+/// For spaces HappyView holds, the session's registered scopes are checked
+/// against the filter in the same way.
+#[tokio::test]
+#[serial]
+async fn list_spaces_on_the_polyfill_path_checks_the_registered_scopes() {
+    common::require_db!();
+    let app = app_without_spaces().await;
+    seed_listed_space(&app).await;
+    let (client_key, dpop_key, _issuer) = register_session(&app, REGISTERED, GRANTED, false).await;
+
+    let (status, body) = list_spaces(
+        &app,
+        &client_key,
+        &dpop_key,
+        &format!("spaceType={SPACE_TYPE}"),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    assert_eq!(listed(&body), [space_uri()], "{body}");
+
+    let (status, body) = list_spaces(&app, &client_key, &dpop_key, "").await;
+    assert_eq!(status, StatusCode::FORBIDDEN, "{body}");
+}
+
+/// A third-party app on the polyfill path needs the permission set to list.
+#[tokio::test]
+#[serial]
+async fn list_spaces_on_the_polyfill_path_asks_a_third_party_app_for_consent() {
+    common::require_db!();
+    let app = app_without_spaces().await;
+    seed_listed_space(&app).await;
+    let (client_key, dpop_key, _issuer) = register_session(&app, REGISTERED, GRANTED, false).await;
+    set_consent(&app, &client_key, true).await;
+
+    let (status, body) = list_spaces(
+        &app,
+        &client_key,
+        &dpop_key,
+        &format!("spaceType={SPACE_TYPE}"),
+    )
+    .await;
+    assert_eq!(status, StatusCode::FORBIDDEN, "{body}");
+    assert_eq!(body["error"], "SpaceConsentRequired", "{body}");
+}
