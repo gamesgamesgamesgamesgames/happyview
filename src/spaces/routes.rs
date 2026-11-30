@@ -1992,6 +1992,7 @@ fn hash_only_commit(
 fn did_commit(
     repo_state: &RepoState,
     space: &str,
+    mac: Option<&host_mac::Answer>,
 ) -> Result<
     (
         Option<serde_json::Value>,
@@ -2001,6 +2002,18 @@ fn did_commit(
 > {
     match hash_only_commit(repo_state, space)? {
         Some(commit) => Ok((Some(lexicon_commit_json(&commit)), Some(commit))),
+        // A hash-only state without its rev has no whole commit to MAC; a
+        // reader that asked for one is told so rather than sent none.
+        None if mac.is_some()
+            && repo_state.hash.is_some()
+            && repo_state.ikm.is_none()
+            && repo_state.sig.is_none()
+            && repo_state.mac.is_none() =>
+        {
+            Err(host_mac::invalid_mac(
+                "this repo has no complete commit to MAC",
+            ))
+        }
         None => Ok((repo_state_commit_json(repo_state, space)?, None)),
     }
 }
@@ -2056,7 +2069,6 @@ async fn get_latest_commit_inner(
     )
     .await?;
     let mac_requests = host_mac::parse_requests(&headers, host_mac::Profile::Commit)?;
-    let mac = host_mac::answer(&state, mac_requests, &repo, has_credential).await?;
 
     let mut conn = state
         .db
@@ -2067,6 +2079,7 @@ async fn get_latest_commit_inner(
     // commit: what an unwritten state would hold. The lexicons call that
     // RepoNotFound, since their commit is required.
     let repo_state = db::read_repo_state(&mut conn, state.db_backend, &space.id, &repo).await?;
+    drop(conn);
     if named == RepoParam::Repo {
         let commit = lexicon_commit(
             repo_state.as_ref(),
@@ -2074,6 +2087,7 @@ async fn get_latest_commit_inner(
             &crate::spaces::UriForm::of(&params.space).write(&space_ref(&space)),
         )?
         .ok_or_else(|| repo_not_found(&repo))?;
+        let mac = host_mac::answer(&state, mac_requests, &repo, has_credential).await?;
         let mac_headers = commit_mac_headers(mac.as_ref(), Some(&commit))?;
         return Ok(host_mac::finish(
             Json(serde_json::json!({
@@ -2085,8 +2099,9 @@ async fn get_latest_commit_inner(
             mac_headers,
         ));
     }
+    let mac = host_mac::answer(&state, mac_requests, &repo, has_credential).await?;
     let (commit, mac_commit) = match &repo_state {
-        Some(repo_state) => did_commit(repo_state, &params.space)?,
+        Some(repo_state) => did_commit(repo_state, &params.space, mac.as_ref())?,
         None => (None, None),
     };
     let mac_headers = commit_mac_headers(mac.as_ref(), mac_commit.as_ref())?;
@@ -2141,7 +2156,6 @@ async fn get_repo_inner(
     )
     .await?;
     let mac_requests = host_mac::parse_requests(&headers, host_mac::Profile::Commit)?;
-    let mac = host_mac::answer(&state, mac_requests, &repo, has_credential).await?;
 
     let mut conn = state
         .db
@@ -2158,6 +2172,7 @@ async fn get_repo_inner(
             &crate::spaces::UriForm::of(&params.space).write(&space_ref(&space)),
         )?
         .ok_or_else(|| repo_not_found(&repo))?;
+        let mac = host_mac::answer(&state, mac_requests, &repo, has_credential).await?;
         let records =
             db::list_all_space_records(&state.db, state.db_backend, &space.id, &repo).await?;
         let star = crate::spaces::star_repo::serialize_repo(&commit, &records)?;
@@ -2181,6 +2196,7 @@ async fn get_repo_inner(
         .await?
         .ok_or_else(no_commit)?;
     drop(conn);
+    let mac = host_mac::answer(&state, mac_requests, &repo, has_credential).await?;
     let records = db::list_all_space_records(&state.db, state.db_backend, &space.id, &repo).await?;
 
     let hash = repo_state.hash.as_deref().ok_or_else(no_commit)?;
@@ -2295,7 +2311,6 @@ async fn list_repo_ops_inner(
     )
     .await?;
     let mac_requests = host_mac::parse_requests(&headers, host_mac::Profile::Commit)?;
-    let mac = host_mac::answer(&state, mac_requests, &repo, has_credential).await?;
 
     let limit = params.limit.unwrap_or(100).clamp(1, 1000);
     let exclude_values = params.exclude_values.unwrap_or(false);
@@ -2313,6 +2328,7 @@ async fn list_repo_ops_inner(
             return Err(repo_not_found(&repo));
         }
     }
+    let mac = host_mac::answer(&state, mac_requests, &repo, has_credential).await?;
     let start = oplog::start_after(cursor, params.since.as_deref());
 
     let (ops, cursor) = if exclude_values {
@@ -2353,7 +2369,7 @@ async fn list_repo_ops_inner(
             (Some(lexicon_commit_json(&commit)), Some(commit))
         }
         RepoParam::Did => match &repo_state {
-            Some(repo_state) => did_commit(repo_state, &params.space)?,
+            Some(repo_state) => did_commit(repo_state, &params.space, mac.as_ref())?,
             None => (None, None),
         },
     };

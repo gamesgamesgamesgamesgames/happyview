@@ -826,3 +826,137 @@ async fn a_session_read_of_a_held_repo_gets_the_mac_it_asks_for() {
     let body = json_of(resp).await;
     verify_commit(&f, &headers, &body["commit"], &exchange);
 }
+
+/// The KEM key is looked up only for a repo that exists: a MAC request for a
+/// repo never written here is answered RepoNotFound, as without one.
+#[tokio::test]
+#[serial]
+async fn a_mac_request_for_a_missing_repo_is_answered_not_found() {
+    common::require_db!();
+    let mut app = TestApp::new_with_encryption().await;
+    let f = setup(&mut app).await;
+    let nobody = "did:plc:hostmac-nobody";
+    let exchange = space_mac::encapsulate(&f.authority_kem);
+    for method in ["getLatestCommit", "getRepo", "listRepoOps"] {
+        let resp = call(
+            &app,
+            read(
+                &f,
+                &path(method, &f.space, &[("repo", nobody)]),
+                nobody,
+                &[accept_signature(&exchange)],
+            ),
+        )
+        .await;
+        assert_eq!(resp.status(), StatusCode::BAD_REQUEST, "{method}");
+        assert_eq!(
+            json_of(resp).await["error"],
+            json!("RepoNotFound"),
+            "{method}"
+        );
+    }
+}
+
+/// Rewrite the authority's repo state as a repo holding only its hash, as a
+/// repo whose commits HappyView doesn't sign does (and, with `rev` cleared, an
+/// incomplete one).
+async fn make_hash_only(app: &TestApp, f: &Fixture, clear_rev: bool) {
+    let uri = happyview::spaces::SpaceUri::parse(&f.space).unwrap();
+    let space = happyview::spaces::db::get_space_by_address(
+        &app.state.db,
+        app.state.db_backend,
+        &uri.did,
+        &uri.type_nsid,
+        &uri.skey,
+    )
+    .await
+    .unwrap()
+    .unwrap();
+    let sql = happyview::db::adapt_sql(
+        &format!(
+            "UPDATE happyview_space_repo_state SET ikm = NULL, sig = NULL, mac = NULL{} \
+             WHERE space_id = ? AND author_did = ?",
+            if clear_rev { ", rev = NULL" } else { "" }
+        ),
+        app.state.db_backend,
+    );
+    let done = happyview::db::query(&sql)
+        .bind(&space.id)
+        .bind(&f.authority)
+        .execute(&app.state.db)
+        .await
+        .unwrap();
+    assert_eq!(done.rows_affected(), 1);
+}
+
+/// A `did` request for a repo holding only its hash gets a 0016 commit, and
+/// its MAC.
+#[tokio::test]
+#[serial]
+async fn a_did_request_for_a_hash_only_repo_is_maced() {
+    common::require_db!();
+    let mut app = TestApp::new_with_encryption().await;
+    let f = setup(&mut app).await;
+    make_hash_only(&app, &f, false).await;
+
+    for method in ["getLatestCommit", "listRepoOps"] {
+        let exchange = space_mac::encapsulate(&f.authority_kem);
+        let resp = call(
+            &app,
+            read(
+                &f,
+                &path(method, &f.space, &[("did", &f.authority)]),
+                &f.authority,
+                &[accept_signature(&exchange)],
+            ),
+        )
+        .await;
+        assert_eq!(resp.status(), StatusCode::OK, "{method}");
+        let headers = resp.headers().clone();
+        let body = json_of(resp).await;
+        verify_commit(&f, &headers, &body["commit"], &exchange);
+    }
+
+    // The CAR carries the same commit as getLatestCommit.
+    let latest = call(
+        &app,
+        read(
+            &f,
+            &path("getLatestCommit", &f.space, &[("did", &f.authority)]),
+            &f.authority,
+            &[],
+        ),
+    )
+    .await;
+    let commit = json_of(latest).await["commit"].clone();
+    let exchange = space_mac::encapsulate(&f.authority_kem);
+    let resp = call(
+        &app,
+        read(
+            &f,
+            &path("getRepo", &f.space, &[("did", &f.authority)]),
+            &f.authority,
+            &[accept_signature(&exchange)],
+        ),
+    )
+    .await;
+    assert_eq!(resp.status(), StatusCode::OK);
+    assert_eq!(resp.headers()["content-type"], "application/vnd.ipld.car");
+    let headers = resp.headers().clone();
+    verify_commit(&f, &headers, &commit, &exchange);
+
+    // Without its rev, there's no whole commit to MAC.
+    make_hash_only(&app, &f, true).await;
+    let resp = call(
+        &app,
+        read(
+            &f,
+            &path("getLatestCommit", &f.space, &[("did", &f.authority)]),
+            &f.authority,
+            &[accept_signature(&exchange)],
+        ),
+    )
+    .await;
+    assert_eq!(resp.status(), StatusCode::BAD_REQUEST);
+    assert_eq!(json_of(resp).await["error"], json!("InvalidSpaceMac"));
+}

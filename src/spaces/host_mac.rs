@@ -87,7 +87,7 @@ impl Profile {
     }
 }
 
-fn invalid_mac(message: impl Into<String>) -> AppError {
+pub(crate) fn invalid_mac(message: impl Into<String>) -> AppError {
     AppError::XrpcError {
         status: StatusCode::BAD_REQUEST,
         code: "InvalidSpaceMac",
@@ -109,9 +109,10 @@ pub struct SignatureRequest {
 /// The MACs a request asked for, in either revision.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct Requests {
-    pub signature: Option<SignatureRequest>,
-    /// The key share of an Oct 29 `Atproto-Space-Want-Mac` request.
-    pub legacy: Option<String>,
+    /// The Nov 12 request, with its key share decoded.
+    pub signature: Option<(SignatureRequest, PublicKey)>,
+    /// The key share of an Oct 29 `Atproto-Space-Want-Mac` request, decoded.
+    pub legacy: Option<PublicKey>,
 }
 
 impl Requests {
@@ -137,24 +138,22 @@ fn header_text(headers: &HeaderMap, name: &str) -> Result<Option<String>, AppErr
 /// allow. A malformed request is `InvalidSpaceMac`; requests for other
 /// profiles are ignored.
 pub fn parse_requests(headers: &HeaderMap, profile: Profile) -> Result<Requests, AppError> {
+    // A key share that isn't a P-256 key is refused whether or not this host
+    // can answer the request.
     let signature = match header_text(headers, ACCEPT_SIGNATURE_HEADER)? {
-        Some(value) => parse_accept_signature(&value, profile)?,
+        Some(value) => match parse_accept_signature(&value, profile)? {
+            Some(request) => {
+                let key = key_share_key(&request.key_share)?;
+                Some((request, key))
+            }
+            None => None,
+        },
         None => None,
     };
     let legacy = match header_text(headers, WANT_MAC_HEADER)? {
-        Some(value) => Some(parse_want_mac(&value, profile)?),
+        Some(value) => Some(key_share_key(&parse_want_mac(&value, profile)?)?),
         None => None,
     };
-    // A key share that isn't a P-256 key is refused whether or not this host
-    // can answer the request.
-    for key_share in signature
-        .as_ref()
-        .map(|r| r.key_share.as_str())
-        .into_iter()
-        .chain(legacy.as_deref())
-    {
-        key_share_key(key_share)?;
-    }
     Ok(Requests { signature, legacy })
 }
 
@@ -293,14 +292,13 @@ fn key_share_key(key_share: &str) -> Result<PublicKey, AppError> {
 
 /// The DHKEM shared secret for a syncer's key share, derived with the author's
 /// KEM private key: the repo host's side of `encapsulate`.
-pub fn decapsulate(author_kem: &SecretKey, key_share: &str) -> Result<[u8; 32], AppError> {
-    let syncer = key_share_key(key_share)?;
+pub fn decapsulate(author_kem: &SecretKey, syncer: &PublicKey) -> [u8; 32] {
     let dh = p256::ecdh::diffie_hellman(author_kem.to_nonzero_scalar(), syncer.as_affine());
-    Ok(space_mac::derive_shared_secret(
+    space_mac::derive_shared_secret(
         dh.raw_secret_bytes().as_slice(),
-        &syncer,
+        syncer,
         &author_kem.public_key(),
-    ))
+    )
 }
 
 /// The secrets to answer a request's MACs with.
@@ -313,19 +311,13 @@ pub struct Answer {
 
 impl Answer {
     /// Derive the secrets for `requests` with the author's KEM key.
-    pub fn new(author_kem: &SecretKey, requests: Requests) -> Result<Self, AppError> {
-        let signature = match requests.signature {
-            Some(request) => {
-                let secret = decapsulate(author_kem, &request.key_share)?;
-                Some((request, space_mac::export_secret(&secret)))
-            }
-            None => None,
-        };
-        let legacy = match requests.legacy {
-            Some(key_share) => Some(decapsulate(author_kem, &key_share)?),
-            None => None,
-        };
-        Ok(Self { signature, legacy })
+    pub fn new(author_kem: &SecretKey, requests: Requests) -> Self {
+        let signature = requests.signature.map(|(request, key)| {
+            let secret = decapsulate(author_kem, &key);
+            (request, space_mac::export_secret(&secret))
+        });
+        let legacy = requests.legacy.map(|key| decapsulate(author_kem, &key));
+        Self { signature, legacy }
     }
 }
 
@@ -350,7 +342,7 @@ pub async fn answer(
         crate::spaces::authority::kem_key(&state.db, state.db_backend, keyring.as_ref(), repo)
             .await?;
     match kem {
-        Some(kem) => Answer::new(&kem, requests).map(Some),
+        Some(kem) => Ok(Some(Answer::new(&kem, requests))),
         None if has_credential => Err(invalid_mac(format!(
             "this host can't MAC {repo}'s repo: it doesn't hold the repo's #atproto_kem key"
         ))),
@@ -531,9 +523,9 @@ pub fn finish(mut response: axum::response::Response, mac: Headers) -> axum::res
             .map(|(name, _)| name.as_str())
             .collect::<Vec<_>>()
             .join(", ");
-        if let Ok(exposed) = HeaderValue::from_str(&exposed) {
-            headers.append(axum::http::header::ACCESS_CONTROL_EXPOSE_HEADERS, exposed);
-        }
+        let exposed =
+            HeaderValue::from_str(&exposed).expect("header names are a valid header value");
+        headers.append(axum::http::header::ACCESS_CONTROL_EXPOSE_HEADERS, exposed);
     }
     for (name, value) in mac {
         headers.append(name, value);
@@ -593,7 +585,7 @@ mod tests {
     }
 
     fn answer_for(requests: &HeaderMap, profile: Profile) -> Answer {
-        Answer::new(&author(), parse_requests(requests, profile).unwrap()).unwrap()
+        Answer::new(&author(), parse_requests(requests, profile).unwrap())
     }
 
     #[test]
@@ -614,7 +606,7 @@ mod tests {
         for v in file.vectors {
             let author = SecretKey::from_slice(&from_hex(&v.author_kem_private_hex)).unwrap();
             assert_eq!(
-                decapsulate(&author, &v.ephemeral_did).unwrap().to_vec(),
+                decapsulate(&author, &key_share_key(&v.ephemeral_did).unwrap()).to_vec(),
                 from_hex(&v.shared_secret_hex)
             );
         }
@@ -623,7 +615,7 @@ mod tests {
     #[test]
     fn a_syncers_encapsulation_decapsulates_to_the_same_secrets() {
         let exchange = space_mac::encapsulate(&author().public_key());
-        let shared = decapsulate(&author(), &exchange.key_share).unwrap();
+        let shared = decapsulate(&author(), &key_share_key(&exchange.key_share).unwrap());
         assert_eq!(shared, exchange.shared_secret);
         assert_eq!(space_mac::export_secret(&shared), exchange.export_secret);
     }
@@ -976,7 +968,7 @@ mod tests {
             ))
             .unwrap()
             .legacy,
-            Some(key.clone())
+            Some(key_share_key(&key).unwrap())
         );
         let record = parse_requests(
             &headers(&[(
@@ -986,7 +978,7 @@ mod tests {
             Profile::Record,
         )
         .unwrap();
-        assert_eq!(record.legacy, Some(key.clone()));
+        assert_eq!(record.legacy, Some(key_share_key(&key).unwrap()));
         for (value, message) in [
             (
                 format!(r#"type="atproto-space-record", ver=1, key_share="{key}""#),
@@ -1038,7 +1030,7 @@ mod tests {
         ]);
         assert_eq!(
             parse_requests(&split, Profile::Commit).unwrap().legacy,
-            Some(key)
+            Some(key_share_key(&key).unwrap())
         );
     }
 
@@ -1074,7 +1066,7 @@ mod tests {
             ),
         ]);
         let parsed = parse_requests(&split, Profile::Commit).unwrap();
-        assert_eq!(parsed.signature.unwrap().key_share, key);
+        assert_eq!(parsed.signature.unwrap().0.key_share, key);
     }
 
     #[test]
