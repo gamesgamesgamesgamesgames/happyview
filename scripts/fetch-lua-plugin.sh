@@ -21,6 +21,10 @@ LUA_PLUGIN_SHA256="0000afc10ca5510950867378ab3d88de53dce9bc55fa728d1fcf2c191d54d
 REPO="happyproto/plugins"
 BASE="https://github.com/$REPO/releases/download/happyview-lua-v$LUA_PLUGIN_VERSION"
 
+# GitHub's release downloads fail now and then with a 5xx or a stray status
+# (618 on Nov 30), which would otherwise fail the whole job.
+retry=(--retry 5 --retry-all-errors --retry-delay 5)
+
 dest=${1:-tests/fixtures/lua-plugin}
 
 # Linux ships one, macOS the other.
@@ -48,7 +52,7 @@ if [ -f "$dest/manifest.json" ]; then
 fi
 
 mkdir -p "$dest"
-curl -fsSL -o "$dest/manifest.json" "$BASE/manifest.json"
+curl -fsSL "${retry[@]}" -o "$dest/manifest.json" "$BASE/manifest.json"
 
 wasm=$(read_wasm_file "$dest/manifest.json")
 if [ -z "$wasm" ]; then
@@ -56,7 +60,7 @@ if [ -z "$wasm" ]; then
   exit 1
 fi
 
-curl -fsSL -o "$dest/$wasm" "$BASE/$wasm"
+curl -fsSL "${retry[@]}" -o "$dest/$wasm" "$BASE/$wasm"
 
 got=$(hash_of "$dest/$wasm")
 if [ "$got" != "$LUA_PLUGIN_SHA256" ]; then

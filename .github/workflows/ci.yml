@@ -293,7 +293,9 @@ jobs:
     needs: changes
     if: always() && (needs.changes.outputs.server == 'true' || (github.event_name == 'workflow_dispatch' && !inputs.release && inputs.server)) && needs.changes.outputs.draft != 'true'
     runs-on: depot-ubuntu-24.04
-    timeout-minutes: 25
+    # A passing run takes about 25 minutes, so a 25-minute limit cancelled
+    # passing runs.
+    timeout-minutes: 40
     env:
       # A test whose database, fixture or interpreter is missing fails unless
       # this is set. This job builds none of them on purpose, and e2e-tests
