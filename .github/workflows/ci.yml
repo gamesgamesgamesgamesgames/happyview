@@ -1345,7 +1345,7 @@ jobs:
       - name: Release
         id: semantic
         env:
-          GITHUB_TOKEN: ${{ secrets.DISPATCH_GH_TOKEN }}
+          GITHUB_TOKEN: ${{ github.token }}
         run: npx -p semantic-release@25.0.9 -p semantic-release-gha-output@1.1.6 semantic-release
 
   # Everything a release publishes, for the version `release` just cut:
@@ -1369,9 +1369,10 @@ jobs:
     uses: ./.github/workflows/release-artifacts.yml
     with:
       tag: v${{ needs.release.outputs.version }}
-    # ATCR_NAMESPACE names the image; the release-records environment's own
-    # secrets reach its job there without being passed.
-    secrets: inherit
+    # Only what it reads. The release-records environment's own secrets
+    # reach its job there without being passed.
+    secrets:
+      ATCR_NAMESPACE: ${{ secrets.ATCR_NAMESPACE }}
 
   # ---------------------------------------------------------------------------
   # SDK — per-package tests + releases
@@ -1529,6 +1530,9 @@ jobs:
     permissions:
       contents: write
       id-token: write
+      # @semantic-release/github comments on the released issues and PRs.
+      issues: write
+      pull-requests: write
     steps:
       - name: Checkout repository
         uses: actions/checkout@v7
@@ -1554,7 +1558,7 @@ jobs:
 
       - name: Release oauth-client
         env:
-          GITHUB_TOKEN: ${{ secrets.DISPATCH_GH_TOKEN }}
+          GITHUB_TOKEN: ${{ github.token }}
         working-directory: packages/oauth-client
         run: npx semantic-release
 
@@ -1576,6 +1580,9 @@ jobs:
     permissions:
       contents: write
       id-token: write
+      # @semantic-release/github comments on the released issues and PRs.
+      issues: write
+      pull-requests: write
     steps:
       - name: Checkout repository
         uses: actions/checkout@v7
@@ -1604,7 +1611,7 @@ jobs:
 
       - name: Release oauth-client-browser
         env:
-          GITHUB_TOKEN: ${{ secrets.DISPATCH_GH_TOKEN }}
+          GITHUB_TOKEN: ${{ github.token }}
         working-directory: packages/oauth-client-browser
         run: npx semantic-release
 
@@ -1626,6 +1633,9 @@ jobs:
     permissions:
       contents: write
       id-token: write
+      # @semantic-release/github comments on the released issues and PRs.
+      issues: write
+      pull-requests: write
     steps:
       - name: Checkout repository
         uses: actions/checkout@v7
@@ -1654,7 +1664,7 @@ jobs:
 
       - name: Release oauth-client-node
         env:
-          GITHUB_TOKEN: ${{ secrets.DISPATCH_GH_TOKEN }}
+          GITHUB_TOKEN: ${{ github.token }}
         working-directory: packages/oauth-client-node
         run: npx semantic-release
 
@@ -1676,6 +1686,9 @@ jobs:
     permissions:
       contents: write
       id-token: write
+      # @semantic-release/github comments on the released issues and PRs.
+      issues: write
+      pull-requests: write
     steps:
       - name: Checkout repository
         uses: actions/checkout@v7
@@ -1704,7 +1717,7 @@ jobs:
 
       - name: Release lex-agent
         env:
-          GITHUB_TOKEN: ${{ secrets.DISPATCH_GH_TOKEN }}
+          GITHUB_TOKEN: ${{ github.token }}
         working-directory: packages/lex-agent
         run: npx semantic-release
 
@@ -1722,6 +1735,9 @@ jobs:
     permissions:
       contents: write
       id-token: write
+      # @semantic-release/github comments on the released issues and PRs.
+      issues: write
+      pull-requests: write
     steps:
       - name: Checkout repository
         uses: actions/checkout@v7
@@ -1747,7 +1763,7 @@ jobs:
 
       - name: Release nsid
         env:
-          GITHUB_TOKEN: ${{ secrets.DISPATCH_GH_TOKEN }}
+          GITHUB_TOKEN: ${{ github.token }}
         working-directory: packages/nsid
         run: npx semantic-release
 

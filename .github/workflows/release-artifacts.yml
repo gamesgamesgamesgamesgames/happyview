@@ -47,6 +47,17 @@ on:
       records:
         type: boolean
         default: true
+    # Only what the jobs read. ci.yml passes ATCR_NAMESPACE alone; the two
+    # RELEASE_RECORDS_* are never passed, and are declared only so the
+    # workflow checks: publish-release-records reads them from its
+    # release-records environment, whose secrets a called job gets directly.
+    secrets:
+      ATCR_NAMESPACE:
+        required: false
+      RELEASE_RECORDS_IDENTIFIER:
+        required: false
+      RELEASE_RECORDS_APP_PASSWORD:
+        required: false
   workflow_dispatch:
     inputs:
       tag:
