@@ -931,6 +931,13 @@ async fn list_spaces(
     Query(query): Query<ListSpacesQuery>,
 ) -> Result<Json<serde_json::Value>, AppError> {
     let claims = require_auth(&xrpc_claims)?;
+    crate::spaces::scope::require_space_listing_scope(
+        &state,
+        claims,
+        query.space_type.as_deref(),
+        query.space_did.as_deref(),
+    )
+    .await?;
     let caller = claims.did();
     let did = query.did.unwrap_or_else(|| caller.to_string());
     // Another account's memberships are its own business; only a super admin

@@ -501,16 +501,19 @@ pub async fn session_pds(
 /// mode. A `migrating` repo isn't: a migration only starts once the user's PDS
 /// serves spaces, and from then on only a real grant counts.
 ///
-/// `space` is the space the request resolved. `None` is only for creating a
-/// space, which has no repo yet; anything else fails closed.
+/// `space` is the space the request resolved. `None` is only for a request
+/// that names no one space (`unanchored`): creating a space, which has no repo
+/// yet, or listing spaces. Anything else fails closed. An unanchored request
+/// isn't checked repo by repo, so a listing also lists `migrating` repos; that
+/// only matters for a user whose PDS verdict goes back to lacking spaces.
 pub async fn repo_is_held_here(
     state: &AppState,
     did: &str,
     space: Option<&crate::spaces::types::Space>,
-    creating: bool,
+    unanchored: bool,
 ) -> Result<bool, AppError> {
     let Some(space) = space else {
-        return Ok(creating);
+        return Ok(unanchored);
     };
     let mut conn = state
         .db
