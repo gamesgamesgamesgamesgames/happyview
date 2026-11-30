@@ -538,8 +538,8 @@ jobs:
           CARGO_PROFILE_DEV_DEBUG: "0"
         run: cargo test --features testkit --test conformance
 
-  # The required check and what `release` waits on: passes only when every
-  # shard did.
+  # The required check, and one of the jobs a release's gate (ci-gate.sh)
+  # reads from the push run: passes only when every shard did.
   e2e-tests:
     concurrency:
       group: ci-${{ github.event_name }}-${{ github.event.pull_request.number || github.ref }}-e2e-tests
@@ -685,8 +685,8 @@ jobs:
           CARGO_PROFILE_DEV_DEBUG: "0"
         run: cargo test --features testkit --test conformance
 
-  # The required check and what `release` waits on: passes only when every
-  # shard did on SQLite.
+  # The required check, and one of the jobs a release's gate (ci-gate.sh)
+  # reads from the push run: passes only when every shard did on SQLite.
   e2e-tests-sqlite:
     concurrency:
       group: ci-${{ github.event_name }}-${{ github.event.pull_request.number || github.ref }}-e2e-tests-sqlite
@@ -1232,19 +1232,27 @@ jobs:
     permissions:
       actions: read
       contents: read
+    # One output per releasable part, `passed` or the reason it is held back;
+    # `failed` lists the parts (or `head`) whose tests failed.
     outputs:
-      passed: ${{ steps.gate.outputs.passed }}
+      server: ${{ steps.gate.outputs.server }}
+      oauth-client: ${{ steps.gate.outputs.oauth-client }}
+      oauth-client-browser: ${{ steps.gate.outputs.oauth-client-browser }}
+      oauth-client-node: ${{ steps.gate.outputs.oauth-client-node }}
+      lex-agent: ${{ steps.gate.outputs.lex-agent }}
+      nsid: ${{ steps.gate.outputs.nsid }}
+      failed: ${{ steps.gate.outputs.failed }}
     steps:
       - name: Checkout repository
         uses: actions/checkout@v7
         with:
           persist-credentials: false
           # History and tags, without file contents: the gate diffs the head
-          # against the last release and the last tested commit.
+          # against the last releases and the last tested commits.
           fetch-depth: 0
           filter: blob:none
 
-      - name: Check this commit's push run
+      - name: Check this commit's push runs
         id: gate
         env:
           GH_TOKEN: ${{ github.token }}
@@ -1253,25 +1261,42 @@ jobs:
           SHA: ${{ github.sha }}
         run: |
           set -euo pipefail
+          parts="server oauth-client oauth-client-browser oauth-client-node lex-agent nsid"
           if [ "$SKIP" = true ]; then
-            echo "::warning::skip_ci_gate is set: releasing ${SHA:0:12} without checking its push run."
-            echo "passed=true" >> "$GITHUB_OUTPUT"
+            echo "::warning::skip_ci_gate is set: releasing ${SHA:0:12} without checking its push runs."
+            for p in $parts; do echo "$p=passed" >> "$GITHUB_OUTPUT"; done
             exit 0
           fi
           gate="$(bash scripts/release/ci-gate.sh "$BRANCH" "$SHA")"
-          IFS=$'\t' read -r state url <<<"$gate"
-          echo "Push run for ${SHA:0:12} on $BRANCH: $state ${url:-}"
-          case "$state" in
-            passed)
-              echo "passed=true" >> "$GITHUB_OUTPUT" ;;
-            failed)
-              echo "::error::The push run for ${SHA:0:12} failed, so it is not released: $url"
-              exit 1 ;;
-            *)
-              echo "passed=false" >> "$GITHUB_OUTPUT"
-              echo "::notice::Nothing released: the push run for ${SHA:0:12} is $state. ${url:-}"
-              echo "Nothing released: the push run for \`${SHA:0:12}\` is **$state**. ${url:-}" >> "$GITHUB_STEP_SUMMARY" ;;
-          esac
+          failed=""
+          {
+            echo "## Release gate for \`${SHA:0:12}\`"
+            echo
+            echo "| Part | Gate | Run |"
+            echo "| --- | --- | --- |"
+          } >> "$GITHUB_STEP_SUMMARY"
+          while IFS=$'\t' read -r what state url; do
+            echo "$what: $state ${url:-}"
+            echo "| \`$what\` | $state | ${url:-} |" >> "$GITHUB_STEP_SUMMARY"
+            [ "$what" = head ] || echo "$what=$state" >> "$GITHUB_OUTPUT"
+            if [ "$state" = failed ]; then failed="$failed $what"; fi
+          done <<<"$gate"
+          echo "failed=${failed# }" >> "$GITHUB_OUTPUT"
+
+  # A part whose tests failed is not released, and turns the run red; the
+  # parts that passed still release, since they need only `ci-gate`.
+  ci-gate-failures:
+    needs: ci-gate
+    if: needs.ci-gate.outputs.failed != ''
+    runs-on: ubuntu-latest
+    permissions: {}
+    steps:
+      - name: Report the failed tests
+        env:
+          FAILED: ${{ needs.ci-gate.outputs.failed }}
+        run: |
+          echo "::error::Not released, because their tests failed: $FAILED. The gate's summary links the runs."
+          exit 1
 
   # ---------------------------------------------------------------------------
   # Server release
@@ -1283,7 +1308,7 @@ jobs:
     if: >-
       contains(fromJSON('["refs/heads/main", "refs/heads/beta", "refs/heads/alpha"]'), github.ref)
       && github.event_name == 'workflow_dispatch' && inputs.release
-      && needs.ci-gate.outputs.passed == 'true'
+      && needs.ci-gate.outputs.server == 'passed'
       && needs.changes.outputs.release-server == 'true'
     needs: [changes, ci-gate]
     runs-on: depot-ubuntu-24.04
@@ -1324,18 +1349,16 @@ jobs:
         run: npx -p semantic-release@25.0.9 -p semantic-release-gha-output@1.1.6 semantic-release
 
   # Everything a release publishes, for the version `release` just cut:
-  # native binaries, container images, `latest`, the GitHub release itself
-  # (semantic-release leaves it a draft until the binaries and images exist),
-  # and the release records. In this run, so a version cut here is either
-  # fully published or leaves this run red with its release still a draft;
-  # the failed job's summary says how to rebuild it.
+  # native binaries and container images, then the GitHub release itself
+  # (semantic-release leaves it a draft until both exist), then the moving
+  # image tags and the release records. In this run, so a version cut here
+  # is either fully published or leaves this run red: with its release still
+  # a draft if the binaries or images failed, public if only a later job did.
+  # The failed run's summary says how to finish it.
   #
-  # `always()` and an explicit `needs.release.result`: a bare condition is
-  # wrapped in an implicit `success()`, which also requires every job
-  # upstream of `release` to have succeeded. `release` needs every
-  # cancellable job, so an informational one failing (coverage, audit)
-  # would skip this after a version was already cut, leaving a release
-  # with no binaries or images (v3.0.0-alpha.45).
+  # `always()` and an explicit `needs.release.result`: once a version is cut
+  # nothing but `release` itself may stop this, or the version is left with
+  # no binaries or images (v3.0.0-alpha.45).
   artifacts:
     needs: release
     if: always() && needs.release.result == 'success' && needs.release.outputs.version != ''
@@ -1499,7 +1522,7 @@ jobs:
     if: >-
       contains(fromJSON('["refs/heads/main", "refs/heads/beta", "refs/heads/alpha"]'), github.ref)
       && github.event_name == 'workflow_dispatch' && inputs.release
-      && needs.ci-gate.outputs.passed == 'true'
+      && needs.ci-gate.outputs.oauth-client == 'passed'
       && needs.changes.outputs.release-oauth-client == 'true'
     needs: [changes, ci-gate]
     runs-on: ubuntu-latest
@@ -1545,7 +1568,7 @@ jobs:
       && needs.changes.result == 'success'
       && contains(fromJSON('["refs/heads/main", "refs/heads/beta", "refs/heads/alpha"]'), github.ref)
       && github.event_name == 'workflow_dispatch' && inputs.release
-      && needs.ci-gate.outputs.passed == 'true'
+      && needs.ci-gate.outputs.oauth-client-browser == 'passed'
       && needs.changes.outputs.release-oauth-client-browser == 'true'
       && (needs.release-oauth-client.result == 'success' || needs.changes.outputs.release-oauth-client != 'true')
     needs: [changes, ci-gate, release-oauth-client]
@@ -1595,7 +1618,7 @@ jobs:
       && needs.changes.result == 'success'
       && contains(fromJSON('["refs/heads/main", "refs/heads/beta", "refs/heads/alpha"]'), github.ref)
       && github.event_name == 'workflow_dispatch' && inputs.release
-      && needs.ci-gate.outputs.passed == 'true'
+      && needs.ci-gate.outputs.oauth-client-node == 'passed'
       && needs.changes.outputs.release-oauth-client-node == 'true'
       && (needs.release-oauth-client.result == 'success' || needs.changes.outputs.release-oauth-client != 'true')
     needs: [changes, ci-gate, release-oauth-client]
@@ -1645,7 +1668,7 @@ jobs:
       && needs.changes.result == 'success'
       && contains(fromJSON('["refs/heads/main", "refs/heads/beta", "refs/heads/alpha"]'), github.ref)
       && github.event_name == 'workflow_dispatch' && inputs.release
-      && needs.ci-gate.outputs.passed == 'true'
+      && needs.ci-gate.outputs.lex-agent == 'passed'
       && needs.changes.outputs.release-lex-agent == 'true'
       && (needs.release-oauth-client.result == 'success' || needs.changes.outputs.release-oauth-client != 'true')
     needs: [changes, ci-gate, release-oauth-client]
@@ -1692,7 +1715,7 @@ jobs:
     if: >-
       contains(fromJSON('["refs/heads/main", "refs/heads/beta", "refs/heads/alpha"]'), github.ref)
       && github.event_name == 'workflow_dispatch' && inputs.release
-      && needs.ci-gate.outputs.passed == 'true'
+      && needs.ci-gate.outputs.nsid == 'passed'
       && needs.changes.outputs.release-nsid == 'true'
     needs: [changes, ci-gate]
     runs-on: ubuntu-latest
@@ -1740,9 +1763,6 @@ jobs:
     # here. To re-enable, restore the condition below. PRs have nothing to
     # mirror, and fork PRs can't read the SSH key.
     #   if: github.event_name != 'pull_request'
-    # The release jobs still list `mirror` in `needs:`; a skipped need does not
-    # stop them, since their `if`s start with `always()` and check only the
-    # test jobs' results and that no need was cancelled.
     if: false
     runs-on: depot-ubuntu-24.04
     steps:
