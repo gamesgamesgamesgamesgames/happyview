@@ -190,13 +190,18 @@ fn panic_response(panic: Box<dyn std::any::Any + Send + 'static>) -> axum::respo
 const CORS_ALLOW_METHODS: &str = "GET, POST, PUT, PATCH, DELETE, OPTIONS";
 
 /// Headers a credentialed (first-party, cookie-bearing) request may send.
+/// The last four are what a spaces reader sends: a space credential's signed
+/// audience (`atproto-space-audience`, `signature-input`, `signature`) and a
+/// MAC request (`accept-signature`).
 const CORS_ALLOW_HEADERS_CREDENTIALED: &str = "content-type, authorization, cookie, x-client-key, x-client-secret, dpop, \
-     atproto-accept-labelers, atproto-proxy, hv-ticket-proof";
+     atproto-accept-labelers, atproto-proxy, hv-ticket-proof, \
+     atproto-space-audience, signature-input, signature, accept-signature";
 
 /// Headers a credential-less (third-party, cookieless DPoP) request may send.
 /// Identical to the credentialed set minus `cookie`.
 const CORS_ALLOW_HEADERS_ANON: &str = "content-type, authorization, x-client-key, x-client-secret, dpop, \
-     atproto-accept-labelers, atproto-proxy, hv-ticket-proof";
+     atproto-accept-labelers, atproto-proxy, hv-ticket-proof, \
+     atproto-space-audience, signature-input, signature, accept-signature";
 
 /// Cross-Origin Resource Sharing policy.
 ///
@@ -281,8 +286,22 @@ async fn cors(
     }
 
     let mut resp = next.run(req).await;
-    resp.headers_mut().extend(cors_headers);
+    add_cors_headers(resp.headers_mut(), cors_headers);
     resp
+}
+
+/// Add the CORS headers to a response. `Vary` is appended rather than
+/// replaced, so a handler's own `Vary` (a response that varies with a request
+/// header) survives alongside `Vary: origin`.
+fn add_cors_headers(headers: &mut header::HeaderMap, cors_headers: header::HeaderMap) {
+    for (name, value) in cors_headers {
+        let Some(name) = name else { continue };
+        if name == header::VARY {
+            headers.append(name, value);
+        } else {
+            headers.insert(name, value);
+        }
+    }
 }
 
 /// Build a `204 No Content` preflight response carrying the given CORS headers.
@@ -592,6 +611,37 @@ async fn get_profile(
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn a_handlers_vary_survives_the_cors_headers() {
+        use axum::http::{HeaderMap, HeaderValue, header};
+        let mut response = HeaderMap::new();
+        response.insert(header::VARY, HeaderValue::from_static("Accept-Signature"));
+        response.insert(
+            header::ACCESS_CONTROL_ALLOW_ORIGIN,
+            HeaderValue::from_static("https://stale.example"),
+        );
+        let mut cors = HeaderMap::new();
+        cors.insert(
+            header::ACCESS_CONTROL_ALLOW_ORIGIN,
+            HeaderValue::from_static("https://app.example"),
+        );
+        cors.insert(header::VARY, HeaderValue::from_static("origin"));
+
+        super::add_cors_headers(&mut response, cors);
+
+        let vary: Vec<_> = response.get_all(header::VARY).iter().collect();
+        assert_eq!(vary, ["Accept-Signature", "origin"]);
+        let origins: Vec<_> = response
+            .get_all(header::ACCESS_CONTROL_ALLOW_ORIGIN)
+            .iter()
+            .collect();
+        assert_eq!(
+            origins,
+            ["https://app.example"],
+            "other headers are replaced"
+        );
+    }
+
     #[test]
     fn cors_allows_every_method_the_admin_routes_use() {
         let allowed: Vec<&str> = super::CORS_ALLOW_METHODS.split(", ").collect();
