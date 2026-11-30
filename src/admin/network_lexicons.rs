@@ -265,7 +265,7 @@ pub(super) async fn remove(
         super::project_edits::edit(
             &state,
             crate::project::deploy::edit::ProjectEdit::RemoveNetworkLexicon { nsid: nsid.clone() },
-            &auth.did,
+            &auth,
         )
         .await?;
     }

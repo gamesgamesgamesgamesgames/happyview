@@ -151,7 +151,7 @@ pub(super) async fn delete(
         super::project_edits::edit(
             &state,
             crate::project::deploy::edit::ProjectEdit::RemoveLabeler { did: did.clone() },
-            &auth.did,
+            &auth,
         )
         .await?;
     }

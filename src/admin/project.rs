@@ -58,6 +58,14 @@ pub(super) async fn put_project(
     {
         Ok(report) => report,
         Err(DeployError::Internal(message)) => return Err(AppError::Internal(message)),
+        Err(DeployError::Raced) => {
+            let current = store::current(&state.db, state.db_backend)
+                .await
+                .ok()
+                .flatten()
+                .map(|d| d.sha256);
+            return Ok(refusal(DeployError::PreconditionFailed(current)));
+        }
         Err(refused) => return Ok(refusal(refused)),
     };
 
@@ -177,6 +185,14 @@ fn refusal(error: DeployError) -> Response {
                     "the bundle is larger than {} MiB",
                     bundle::MAX_COMPRESSED_BYTES / (1024 * 1024)
                 ),
+            }),
+        ),
+        DeployError::Raced => (
+            StatusCode::PRECONDITION_FAILED,
+            json!({
+                "error": "PreconditionFailed",
+                "message": "another deploy or edit landed while this one was being stored; check what is deployed and deploy again",
+                "current": null,
             }),
         ),
         DeployError::PreconditionFailed(current) => (

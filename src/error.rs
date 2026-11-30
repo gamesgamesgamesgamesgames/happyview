@@ -138,6 +138,12 @@ pub enum AppError {
     /// at each of them. Warnings travel with the errors so the caller sees
     /// everything in one answer.
     InvalidLexicon(Vec<crate::lexicon::validate::Issue>),
+    /// A change to the deployed project that it would not build with. The
+    /// problems travel as they do on a refused deploy, each with its file.
+    InvalidProject {
+        message: String,
+        problems: serde_json::Value,
+    },
     /// An XRPC error carrying a lexicon-defined code, e.g. `UnsupportedPolicy`.
     ///
     /// Clients switch on `error`, so a generic BadRequest is not
@@ -244,6 +250,7 @@ impl std::fmt::Display for AppError {
             AppError::InvalidLexicon(issues) => {
                 write!(f, "bad request: {}", invalid_lexicon_message(issues))
             }
+            AppError::InvalidProject { message, .. } => write!(f, "invalid project: {message}"),
             AppError::RateLimited { retry_after, .. } => {
                 write!(f, "rate limited: retry after {retry_after}s")
             }
@@ -363,6 +370,14 @@ impl IntoResponse for AppError {
                 });
                 (StatusCode::BAD_REQUEST, axum::Json(body)).into_response()
             }
+            AppError::InvalidProject { message, problems } => {
+                let body = serde_json::json!({
+                    "error": "InvalidProject",
+                    "message": message,
+                    "problems": problems,
+                });
+                (StatusCode::UNPROCESSABLE_ENTITY, axum::Json(body)).into_response()
+            }
             AppError::XrpcError {
                 status,
                 code,
@@ -422,6 +437,7 @@ impl IntoResponse for AppError {
                     | AppError::ServerMisconfigured(..)
                     | AppError::UnmigratedScript(..)
                     | AppError::InvalidLexicon(..)
+                    | AppError::InvalidProject { .. }
                     | AppError::RateLimited { .. }
                     | AppError::XrpcError { .. }
                     | AppError::ScriptError { .. } => unreachable!(),

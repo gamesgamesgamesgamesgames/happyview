@@ -81,7 +81,7 @@ pub(super) async fn upload_lexicon(
             crate::catalog::LexiconWrite {
                 lexicon_json: body.lexicon_json,
                 backfill: body.backfill.unwrap_or(true),
-                token_cost: body.token_cost,
+                token_cost: body.token_cost.flatten(),
                 authority_did: None,
                 indexed,
                 rate_limited,
@@ -175,12 +175,18 @@ async fn upload_to_project(
             document: Some(body.lexicon_json),
             settings: LexiconSettings {
                 backfill: body.backfill,
-                token_cost: body.token_cost.map(|c| u32::try_from(c).ok()),
+                token_cost: match body.token_cost {
+                    None => None,
+                    Some(None) => Some(None),
+                    Some(Some(c)) => Some(Some(u32::try_from(c).map_err(|_| {
+                        AppError::BadRequest("token_cost must be zero or more".into())
+                    })?)),
+                },
                 indexed: body.indexed,
                 rate_limited: body.rate_limited,
             },
         },
-        &auth.did,
+        auth,
     )
     .await?;
     let lexicon = state.lexicons.get(&id).await;
@@ -425,22 +431,31 @@ pub(super) async fn delete_lexicon(
     }
 
     use crate::project::deploy::edit::ProjectEdit;
+    let mut warnings: Vec<String> = Vec::new();
+    let mut edits = Vec::new();
     if declared {
-        super::project_edits::edit(
-            &state,
-            ProjectEdit::RemoveNetworkLexicon { nsid: id.clone() },
-            &auth.did,
-        )
-        .await?;
+        edits.push(ProjectEdit::RemoveNetworkLexicon { nsid: id.clone() });
     }
     if owner == super::project_edits::Owner::Project {
-        super::project_edits::edit(
-            &state,
-            ProjectEdit::RemoveLexicon { id: id.clone() },
-            &auth.did,
-        )
-        .await?;
-    } else if !state.lexicons.remove(&state.db, backend, &id).await? && !declared {
+        let shadows = state
+            .lexicons
+            .get_listing(&state.db, backend, &id)
+            .await?
+            .is_some_and(|l| l.shadows_stored);
+        if shadows {
+            warnings.push(format!(
+                "a stored lexicon '{id}' was under the project's file and now answers in its place"
+            ));
+        }
+        edits.push(ProjectEdit::RemoveLexicon { id: id.clone() });
+    }
+    if !edits.is_empty() {
+        super::project_edits::edit(&state, ProjectEdit::All(edits), &auth).await?;
+    }
+    if owner != super::project_edits::Owner::Project
+        && !state.lexicons.remove(&state.db, backend, &id).await?
+        && !declared
+    {
         return Err(AppError::NotFound(format!("lexicon '{id}' not found")));
     }
     // Before the job: this stops live indexing, so the delete is not racing
@@ -488,7 +503,12 @@ pub(super) async fn delete_lexicon(
     Ok(match job_id {
         Some(job_id) => (
             StatusCode::ACCEPTED,
-            Json(serde_json::json!({ "job_id": job_id, "collection": id })),
+            Json(serde_json::json!({ "job_id": job_id, "collection": id, "warnings": warnings })),
+        )
+            .into_response(),
+        None if !warnings.is_empty() => (
+            StatusCode::OK,
+            Json(serde_json::json!({ "warnings": warnings })),
         )
             .into_response(),
         None => StatusCode::NO_CONTENT.into_response(),

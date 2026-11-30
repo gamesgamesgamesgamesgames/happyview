@@ -41,7 +41,17 @@ struct Reply {
 
 impl App {
     async fn send(&self, method: Method, uri: &str, body: Option<(&str, Vec<u8>)>) -> Reply {
-        let (name, value) = common::auth::admin_cookie_header(ADMIN.1, &self.state.cookie_key);
+        self.send_as(ADMIN.1, method, uri, body).await
+    }
+
+    async fn send_as(
+        &self,
+        did: &str,
+        method: Method,
+        uri: &str,
+        body: Option<(&str, Vec<u8>)>,
+    ) -> Reply {
+        let (name, value) = common::auth::admin_cookie_header(did, &self.state.cookie_key);
         let request = Request::builder()
             .method(method)
             .uri(uri)
@@ -161,9 +171,30 @@ async fn app(
     App { state, router }
 }
 
+const LIMITED: (&str, &str) = ("user-edit-limited", "did:plc:editlimited");
+
 async fn seed(app: &App) {
     app.exec("DELETE FROM happyview_project_deployments", &[])
         .await;
+    app.exec(
+        "DELETE FROM happyview_user_permissions WHERE user_id = ?",
+        &[LIMITED.0],
+    )
+    .await;
+    app.exec("DELETE FROM happyview_users WHERE id = ?", &[LIMITED.0])
+        .await;
+    app.exec(
+        "INSERT INTO happyview_users (id, did, is_super, created_at) VALUES (?, ?, 0, ?)",
+        &[LIMITED.0, LIMITED.1, "2026-01-01T00:00:00+00:00"],
+    )
+    .await;
+    for permission in ["lexicons:create", "lexicons:read"] {
+        app.exec(
+            "INSERT INTO happyview_user_permissions (user_id, permission, granted_at) VALUES (?, ?, ?)",
+            &[LIMITED.0, permission, "2026-01-01T00:00:00+00:00"],
+        )
+        .await;
+    }
     app.exec(
         "DELETE FROM happyview_user_permissions WHERE user_id = ?",
         &[ADMIN.0],
@@ -427,4 +458,211 @@ async fn a_project_on_disk_stays_locked() {
     let message = reply.body["error"].as_str().unwrap_or_default();
     assert!(message.contains("HAPPYVIEW_PROJECT"), "{message}");
     assert!(message.contains(THING_PATH), "{message}");
+}
+
+async fn deploy_base(app: &App, toml: &str) -> Vec<u8> {
+    let thing = lexicon(THING, "one").to_string();
+    let other = lexicon(OTHER, "one").to_string();
+    let v1 = bundle(&[
+        ("happyview.toml", toml.as_bytes()),
+        (THING_PATH, thing.as_bytes()),
+        (OTHER_PATH, other.as_bytes()),
+    ]);
+    let reply = app.deploy("", v1.clone()).await;
+    assert_eq!(reply.status, 200, "{}", reply.body);
+    v1
+}
+
+/// `token_cost`: left out keeps the project's, `null` removes it, and a
+/// negative one is refused.
+#[tokio::test]
+async fn a_token_cost_is_kept_removed_or_refused() {
+    let _lock = common::db::acquire_test_lock().await;
+    for (pool, backend) in happyview::test_support::test_pools().await {
+        let label = format!("{backend:?}");
+        happyview::db::migrate(&pool, backend).await;
+        let app = app(pool, backend, None).await;
+        seed(&app).await;
+        deploy_base(&app, "[lexicons.\"com.example.thing\"]\ntoken_cost = 3\n").await;
+        let cost = |app: &App| app.state.project.load().lexicons[THING].parsed.token_cost;
+        assert_eq!(cost(&app), Some(3), "{label}");
+
+        let reply = app
+            .upload(json!({"lexicon_json": lexicon(THING, "two")}))
+            .await;
+        assert_eq!(reply.status, 200, "{label}: {}", reply.body);
+        assert_eq!(
+            cost(&app),
+            Some(3),
+            "{label}: a missing token_cost changed it"
+        );
+
+        let reply = app
+            .upload(json!({"lexicon_json": lexicon(THING, "two"), "token_cost": -1}))
+            .await;
+        assert_eq!(reply.status, 400, "{label}: {}", reply.body);
+
+        let reply = app
+            .upload(json!({"lexicon_json": lexicon(THING, "two"), "token_cost": null}))
+            .await;
+        assert_eq!(reply.status, 200, "{label}: {}", reply.body);
+        assert_eq!(cost(&app), None, "{label}: null did not remove it");
+        let (_, files) = app.current_files().await;
+        let toml = String::from_utf8(files["happyview.toml"].clone()).unwrap();
+        assert!(!toml.contains("token_cost"), "{label}: {toml}");
+    }
+}
+
+/// An edit that would start a backfill the project declares needs
+/// `backfills:create`, whether it turns `backfill` on or indexes a lexicon
+/// that already asks for one.
+#[tokio::test]
+async fn an_edit_that_starts_a_backfill_needs_the_permission() {
+    let _lock = common::db::acquire_test_lock().await;
+    for (pool, backend) in happyview::test_support::test_pools().await {
+        let label = format!("{backend:?}");
+        happyview::db::migrate(&pool, backend).await;
+        let app = app(pool, backend, None).await;
+        seed(&app).await;
+        // Collections never backfilled before on this database, so a rerun
+        // against the same Postgres still has backfills to start.
+        let run = format!("x{}", uuid::Uuid::new_v4().simple());
+        let fresh = format!("com.example.{run}");
+        let waiting = format!("com.example.{run}w");
+        let path = |id: &str| format!("src/lexicons/{}.json", id.replace('.', "/"));
+        let toml = format!("[lexicons.\"{waiting}\"]\nbackfill = true\nindexed = false\n");
+        let fresh_doc = lexicon(&fresh, "one").to_string();
+        let waiting_doc = lexicon(&waiting, "one").to_string();
+        let reply = app
+            .deploy(
+                "",
+                bundle(&[
+                    ("happyview.toml", toml.as_bytes()),
+                    (&path(&fresh), fresh_doc.as_bytes()),
+                    (&path(&waiting), waiting_doc.as_bytes()),
+                ]),
+            )
+            .await;
+        assert_eq!(reply.status, 200, "{label}: {}", reply.body);
+
+        let upload_as = |did: &'static str, body: Value| {
+            let app = &app;
+            async move {
+                app.send_as(
+                    did,
+                    Method::POST,
+                    "/admin/lexicons",
+                    Some(("application/json", body.to_string().into_bytes())),
+                )
+                .await
+            }
+        };
+
+        let reply = upload_as(
+            LIMITED.1,
+            json!({"lexicon_json": lexicon(&fresh, "one"), "backfill": true}),
+        )
+        .await;
+        assert_eq!(reply.status, 403, "{label}: {}", reply.body);
+        let reply = upload_as(
+            LIMITED.1,
+            json!({"lexicon_json": lexicon(&waiting, "one"), "indexed": true}),
+        )
+        .await;
+        assert_eq!(reply.status, 403, "{label}: {}", reply.body);
+        assert_eq!(
+            app.project().await["origin"],
+            "hpy",
+            "{label}: a refused edit landed"
+        );
+
+        // A change that starts nothing is the limited operator's to make.
+        let reply = upload_as(LIMITED.1, json!({"lexicon_json": lexicon(&fresh, "two")})).await;
+        assert_eq!(reply.status, 200, "{label}: {}", reply.body);
+
+        let reply = upload_as(
+            ADMIN.1,
+            json!({"lexicon_json": lexicon(&waiting, "one"), "indexed": true}),
+        )
+        .await;
+        assert_eq!(reply.status, 200, "{label}: {}", reply.body);
+        assert_eq!(
+            reply.body["project"]["backfills"],
+            json!([waiting]),
+            "{label}: {}",
+            reply.body
+        );
+    }
+}
+
+/// Another process stored a newer revision than the one this one serves: an
+/// edit here starts from that revision and keeps it.
+#[tokio::test]
+async fn an_edit_builds_on_a_revision_another_process_stored() {
+    use happyview::project::deploy::store;
+    let _lock = common::db::acquire_test_lock().await;
+    for (pool, backend) in happyview::test_support::test_pools().await {
+        let label = format!("{backend:?}");
+        happyview::db::migrate(&pool, backend).await;
+        let app = app(pool, backend, None).await;
+        seed(&app).await;
+        deploy_base(&app, TOML).await;
+
+        // The other process's edit, straight to the table.
+        let (_, mut files) = app.current_files().await;
+        files.insert(
+            OTHER_PATH.to_string(),
+            lexicon(OTHER, "theirs").to_string().into_bytes(),
+        );
+        // And turned indexing off, which this process's snapshot still shows
+        // as on: an edit judged against it would think turning it on again
+        // changes nothing.
+        files.insert(
+            "happyview.toml".to_string(),
+            TOML.replace("indexed = true", "indexed = false")
+                .into_bytes(),
+        );
+        let packed = happyview::project::deploy::bundle::pack(&files);
+        let current = store::current(&app.state.db, backend)
+            .await
+            .unwrap()
+            .unwrap();
+        store::save(
+            &app.state.db,
+            backend,
+            store::NewDeployment {
+                sha256: &sha256(&packed),
+                bundle: &packed,
+                deployed_by: "did:plc:elsewhere",
+                origin: store::Origin::Dashboard,
+                edited: &[],
+                plugins: None,
+                parent: Some(current.id),
+            },
+        )
+        .await
+        .unwrap();
+
+        let reply = app
+            .upload(json!({"lexicon_json": lexicon(THING, "mine"), "indexed": true}))
+            .await;
+        assert_eq!(reply.status, 200, "{label}: {}", reply.body);
+        let (_, files) = app.current_files().await;
+        let read = |p: &str| serde_json::from_slice::<Value>(&files[p]).unwrap();
+        assert_eq!(
+            read(OTHER_PATH)["defs"]["main"]["description"],
+            "theirs",
+            "{label}"
+        );
+        assert_eq!(
+            read(THING_PATH)["defs"]["main"]["description"],
+            "mine",
+            "{label}"
+        );
+        let served = app.state.lexicons.get(OTHER).await.unwrap();
+        assert_eq!(
+            served.raw["defs"]["main"]["description"], "theirs",
+            "{label}"
+        );
+    }
 }

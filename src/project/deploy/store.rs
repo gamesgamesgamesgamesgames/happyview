@@ -107,8 +107,13 @@ fn from_row((id, sha256, deployed_at, deployed_by, origin, edited, plugins): Row
 }
 
 /// Record a bundle as the deployed project and answer when it was deployed.
-/// Refused with `Raced` when `parent` already has a successor, which is how
-/// two writers that read the same current row are kept from both landing.
+///
+/// Refused with `Raced` unless `parent` is still the newest row, which is
+/// how a writer that read an older current row is kept from landing over a
+/// newer one, in this process or another. Two writers naming the same parent
+/// are also kept apart by `parent_id` being unique: the second one's insert
+/// waits for the first and then fails. A first deploy names parent `0`, so
+/// two of those are kept apart the same way.
 pub async fn save(
     db: &AnyPool,
     backend: DatabaseBackend,
@@ -120,10 +125,18 @@ pub async fn save(
     let plugins = new
         .plugins
         .map(|p| serde_json::to_string(p).expect("plugin versions serialize"));
-    let inserted = crate::db::query(&adapt_sql(
+    let parent = new.parent.unwrap_or(0);
+    let unique = |e: &sqlx::Error| {
+        e.as_database_error()
+            .is_some_and(|d| d.is_unique_violation())
+    };
+
+    let mut tx = db.begin().await?;
+    let inserted: Result<(i64,), sqlx::Error> = crate::db::query_as(&adapt_sql(
         "INSERT INTO happyview_project_deployments
          (sha256, bundle, deployed_at, deployed_by, origin, edited, plugins, parent_id)
-         VALUES (?, ?, ?, ?, ?, ?, ?, ?)",
+         VALUES (?, ?, ?, ?, ?, ?, ?, ?)
+         RETURNING id",
         backend,
     ))
     .bind(new.sha256)
@@ -133,18 +146,25 @@ pub async fn save(
     .bind(new.origin.as_str())
     .bind(edited)
     .bind(plugins)
-    .bind(new.parent)
-    .execute(db)
+    .bind(parent)
+    .fetch_one(&mut *tx)
     .await;
-    match inserted {
-        Ok(_) => {}
-        Err(e)
-            if e.as_database_error()
-                .is_some_and(|d| d.is_unique_violation()) =>
-        {
-            return Err(SaveError::Raced);
-        }
+    let id = match inserted {
+        Ok((id,)) => id,
+        Err(e) if unique(&e) => return Err(SaveError::Raced),
         Err(e) => return Err(e.into()),
+    };
+    // The newest row below this one is the parent, or nothing came between.
+    let (before,): (i64,) = crate::db::query_as(&adapt_sql(
+        "SELECT COALESCE(MAX(id), 0) FROM happyview_project_deployments WHERE id < ?",
+        backend,
+    ))
+    .bind(id)
+    .fetch_one(&mut *tx)
+    .await?;
+    if before != parent {
+        tx.rollback().await?;
+        return Err(SaveError::Raced);
     }
     // The base is kept whatever its age: without it a drift check has
     // nothing to compare with, and sync nothing to merge from.
@@ -157,9 +177,13 @@ pub async fn save(
         backend,
     ))
     .bind(KEEP)
-    .execute(db)
+    .execute(&mut *tx)
     .await?;
-    Ok(deployed_at)
+    match tx.commit().await {
+        Ok(()) => Ok(deployed_at),
+        Err(e) if unique(&e) => Err(SaveError::Raced),
+        Err(e) => Err(e.into()),
+    }
 }
 
 /// Record the plugins installed at a redeploy of the bytes already stored.
@@ -372,6 +396,34 @@ mod tests {
         let second = save(&db, SQLITE, dashboard("two", &[], 1)).await;
         assert!(matches!(second, Err(SaveError::Raced)), "{second:?}");
         assert_eq!(current(&db, SQLITE).await.unwrap().unwrap().sha256, "one");
+    }
+
+    #[tokio::test]
+    async fn a_writer_that_read_a_pruned_row_is_refused() {
+        // Another process stored a run of edits after this writer read row 2;
+        // rows 2 and 3 are pruned by then, so the unique parent alone would
+        // let it land over every one of them.
+        let db = migrated_memory_pool().await;
+        save(&db, SQLITE, hpy("base", b"base", None)).await.unwrap();
+        let mut parent = 1;
+        for i in 0..(KEEP + 2) {
+            save(&db, SQLITE, dashboard(&format!("edit{i}"), &[], parent))
+                .await
+                .unwrap();
+            parent = current(&db, SQLITE).await.unwrap().unwrap().id;
+        }
+        assert!(!ids(&db).await.contains(&3), "{:?}", ids(&db).await);
+        let stale = save(&db, SQLITE, dashboard("stale", &[], 2)).await;
+        assert!(matches!(stale, Err(SaveError::Raced)), "{stale:?}");
+        assert_ne!(current(&db, SQLITE).await.unwrap().unwrap().sha256, "stale");
+    }
+
+    #[tokio::test]
+    async fn two_first_deploys_cannot_both_land() {
+        let db = migrated_memory_pool().await;
+        save(&db, SQLITE, hpy("one", b"one", None)).await.unwrap();
+        let second = save(&db, SQLITE, hpy("two", b"two", None)).await;
+        assert!(matches!(second, Err(SaveError::Raced)), "{second:?}");
     }
 
     #[tokio::test]

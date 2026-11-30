@@ -71,6 +71,8 @@ pub enum ProjectEdit {
     RemoveLabeler {
         did: String,
     },
+    /// Several edits, stored as one revision.
+    All(Vec<ProjectEdit>),
 }
 
 #[derive(Debug, Serialize)]
@@ -94,6 +96,8 @@ pub enum EditError {
     Invalid(Vec<Diagnostic>),
     /// Other writers kept landing first.
     Busy,
+    /// The caller may not do what the edit would set off.
+    Forbidden(String),
     Internal(String),
 }
 
@@ -106,19 +110,12 @@ impl From<EditError> for AppError {
             )),
             EditError::NotFound(m) => AppError::NotFound(m),
             EditError::Refused(m) => AppError::BadRequest(m),
-            EditError::Invalid(found) => {
-                let listed: Vec<String> = problems(&found)
-                    .iter()
-                    .map(|p| match p.line {
-                        Some(line) => format!("{}:{line}: {}", p.path, p.message),
-                        None => format!("{}: {}", p.path, p.message),
-                    })
-                    .collect();
-                AppError::BadRequest(format!(
-                    "the project would not build with this change, so nothing was changed: {}",
-                    listed.join("; ")
-                ))
-            }
+            EditError::Invalid(found) => AppError::InvalidProject {
+                message: "the project would not build with this change, so nothing was changed"
+                    .into(),
+                problems: serde_json::to_value(problems(&found)).unwrap_or_default(),
+            },
+            EditError::Forbidden(m) => AppError::Forbidden(m),
             EditError::Busy => AppError::Conflict(
                 "the project kept changing while this edit was being saved; try again".into(),
             ),
@@ -138,8 +135,16 @@ impl From<DeployError> for EditError {
     }
 }
 
-/// Make `edit` to the deployed project, as `by`.
-pub async fn edit(state: &AppState, edit: &ProjectEdit, by: &str) -> Result<EditReport, EditError> {
+/// Make `edit` to the deployed project, as `by`. `may_backfill` is whether
+/// `by` holds `backfills:create`: an edit that would start a backfill the
+/// project declares is refused without it, since the backfill would start
+/// from this edit or, failing that, at the next boot.
+pub async fn edit(
+    state: &AppState,
+    edit: &ProjectEdit,
+    by: &str,
+    may_backfill: bool,
+) -> Result<EditReport, EditError> {
     if let Some(root) = &state.config.project_root {
         return Err(EditError::FromFile(root.clone()));
     }
@@ -154,7 +159,20 @@ pub async fn edit(state: &AppState, edit: &ProjectEdit, by: &str) -> Result<Edit
             .map_err(|e| EditError::Internal(format!("could not read the deployed project: {e}")))?
             .ok_or_else(|| EditError::Internal("the deployed project went missing".into()))?;
         let mut files = bundle::files(&archive).map_err(EditError::Invalid)?;
-        let snapshot = state.project.load_full();
+        // Paths and current values come from the snapshot of the row being
+        // edited. This process serves it unless another one stored a newer
+        // row, which is then built here to read them from.
+        let snapshot = if super::served_sha().as_deref() == Some(current.sha256.as_str()) {
+            state.project.load_full()
+        } else {
+            let dir = super::unpack(bytes::Bytes::from(archive.clone())).await?;
+            std::sync::Arc::new(
+                crate::project::build_snapshot(state, dir.path(), Default::default())
+                    .await
+                    .map_err(EditError::Invalid)?
+                    .snapshot,
+            )
+        };
         let now = crate::db::now_rfc3339();
         let edited = apply(&mut files, &snapshot, edit, &now, by)?;
         // Nothing to write: answer without storing a revision that changes
@@ -172,6 +190,15 @@ pub async fn edit(state: &AppState, edit: &ProjectEdit, by: &str) -> Result<Edit
         let packed = bundle::pack(&files);
         let sha256 = hex::encode(Sha256::digest(&packed));
         let staged = stage(state, bytes::Bytes::from(packed.clone())).await?;
+        if !may_backfill {
+            let would = boot::declared_backfills(state, &staged.report.snapshot).await;
+            if !would.is_empty() {
+                return Err(EditError::Forbidden(format!(
+                    "this change would start a backfill of {}, which needs the backfills:create permission",
+                    would.join(", ")
+                )));
+            }
+        }
         let all_edits = drift::accumulate(&current.edited, edited.clone());
         match store::save(
             &state.db,
@@ -200,7 +227,7 @@ pub async fn edit(state: &AppState, edit: &ProjectEdit, by: &str) -> Result<Edit
             }
         }
         let changes = staged.changes.clone();
-        let served = serve(state, staged, turn).await;
+        let served = serve(state, staged, &sha256, turn).await;
         return Ok(EditReport {
             sha256,
             changes,
@@ -221,6 +248,13 @@ pub fn apply(
     at: &str,
     by: &str,
 ) -> Result<Vec<Edit>, EditError> {
+    if let ProjectEdit::All(edits) = edit {
+        let mut out = Vec::new();
+        for e in edits {
+            out.extend(apply(files, snapshot, e, at, by)?);
+        }
+        return Ok(out);
+    }
     let mut toml = ProjectToml::read(files)?;
     let mut out = Vec::new();
     let mut wrote = |kind: Kind, id: &str, path: &str, key: Vec<String>| {
@@ -254,9 +288,7 @@ pub fn apply(
                     .and_then(|b| serde_json::from_slice::<serde_json::Value>(b).ok())
                     .is_some_and(|stored| &stored == document);
                 if !same {
-                    let mut text = serde_json::to_string_pretty(document)
-                        .map_err(|e| EditError::Internal(e.to_string()))?;
-                    text.push('\n');
+                    let text = ordered_json(document, files.get(&path).map(Vec::as_slice));
                     files.insert(path.clone(), text.into_bytes());
                     wrote(Kind::Lexicon, id, &path, Vec::new());
                 }
@@ -382,6 +414,7 @@ pub fn apply(
                 vec!["network_lexicons".into(), "include".into()],
             );
         }
+        ProjectEdit::All(_) => unreachable!("handled above"),
         ProjectEdit::RemoveLabeler { did } => {
             if !toml.remove_member("labels", "subscribe", did) {
                 return Err(EditError::NotFound(format!(
@@ -400,6 +433,134 @@ pub fn apply(
         files.insert(PROJECT_FILE.to_string(), toml.doc.to_string().into_bytes());
     }
     Ok(out)
+}
+
+/// The key order of a JSON document's objects, as written.
+#[derive(Debug, Default)]
+enum KeyOrder {
+    Object(Vec<(String, KeyOrder)>),
+    Array(Vec<KeyOrder>),
+    #[default]
+    Leaf,
+}
+
+impl<'de> serde::Deserialize<'de> for KeyOrder {
+    fn deserialize<D: serde::Deserializer<'de>>(d: D) -> Result<Self, D::Error> {
+        struct Visit;
+        impl<'de> serde::de::Visitor<'de> for Visit {
+            type Value = KeyOrder;
+            fn expecting(&self, f: &mut std::fmt::Formatter) -> std::fmt::Result {
+                f.write_str("JSON")
+            }
+            fn visit_map<A: serde::de::MapAccess<'de>>(
+                self,
+                mut m: A,
+            ) -> Result<KeyOrder, A::Error> {
+                let mut keys = Vec::new();
+                while let Some((k, v)) = m.next_entry::<String, KeyOrder>()? {
+                    keys.push((k, v));
+                }
+                Ok(KeyOrder::Object(keys))
+            }
+            fn visit_seq<A: serde::de::SeqAccess<'de>>(
+                self,
+                mut s: A,
+            ) -> Result<KeyOrder, A::Error> {
+                let mut items = Vec::new();
+                while let Some(v) = s.next_element::<KeyOrder>()? {
+                    items.push(v);
+                }
+                Ok(KeyOrder::Array(items))
+            }
+            fn visit_bool<E>(self, _: bool) -> Result<KeyOrder, E> {
+                Ok(KeyOrder::Leaf)
+            }
+            fn visit_i64<E>(self, _: i64) -> Result<KeyOrder, E> {
+                Ok(KeyOrder::Leaf)
+            }
+            fn visit_u64<E>(self, _: u64) -> Result<KeyOrder, E> {
+                Ok(KeyOrder::Leaf)
+            }
+            fn visit_f64<E>(self, _: f64) -> Result<KeyOrder, E> {
+                Ok(KeyOrder::Leaf)
+            }
+            fn visit_str<E>(self, _: &str) -> Result<KeyOrder, E> {
+                Ok(KeyOrder::Leaf)
+            }
+            fn visit_unit<E>(self) -> Result<KeyOrder, E> {
+                Ok(KeyOrder::Leaf)
+            }
+        }
+        d.deserialize_any(Visit)
+    }
+}
+
+/// `document` as pretty JSON with a trailing newline, each object's keys in
+/// the order the file it replaces had them. Keys the file lacked follow, in
+/// the order the document holds them.
+fn ordered_json(document: &serde_json::Value, original: Option<&[u8]>) -> String {
+    let order: KeyOrder = original
+        .and_then(|b| serde_json::from_slice(b).ok())
+        .unwrap_or_default();
+    let mut out = String::new();
+    write_ordered(document, &order, 0, &mut out);
+    out.push('\n');
+    out
+}
+
+fn write_ordered(v: &serde_json::Value, order: &KeyOrder, depth: usize, out: &mut String) {
+    use serde_json::Value;
+    let pad = |n: usize| "  ".repeat(n);
+    match v {
+        Value::Object(map) if !map.is_empty() => {
+            let known: Vec<(&String, &KeyOrder)> = match order {
+                KeyOrder::Object(keys) => keys
+                    .iter()
+                    .filter(|(k, _)| map.contains_key(k))
+                    .map(|(k, o)| (k, o))
+                    .collect(),
+                _ => Vec::new(),
+            };
+            let none = KeyOrder::Leaf;
+            let rest = map
+                .keys()
+                .filter(|k| !known.iter().any(|(kk, _)| kk == k))
+                .map(|k| (k, &none));
+            let keys: Vec<(&String, &KeyOrder)> = known.iter().copied().chain(rest).collect();
+            out.push_str("{\n");
+            for (n, (k, o)) in keys.iter().enumerate() {
+                out.push_str(&pad(depth + 1));
+                out.push_str(&serde_json::to_string(k).expect("a key serializes"));
+                out.push_str(": ");
+                write_ordered(&map[k.as_str()], o, depth + 1, out);
+                if n + 1 < keys.len() {
+                    out.push(',');
+                }
+                out.push('\n');
+            }
+            out.push_str(&pad(depth));
+            out.push('}');
+        }
+        Value::Array(items) if !items.is_empty() => {
+            let none = KeyOrder::Leaf;
+            out.push_str("[\n");
+            for (n, item) in items.iter().enumerate() {
+                let o = match order {
+                    KeyOrder::Array(os) => os.get(n).unwrap_or(&none),
+                    _ => &none,
+                };
+                out.push_str(&pad(depth + 1));
+                write_ordered(item, o, depth + 1, out);
+                if n + 1 < items.len() {
+                    out.push(',');
+                }
+                out.push('\n');
+            }
+            out.push_str(&pad(depth));
+            out.push(']');
+        }
+        other => out.push_str(&serde_json::to_string(other).expect("JSON serializes")),
+    }
 }
 
 /// `happyview.toml`, edited in place.
@@ -439,9 +600,12 @@ impl ProjectToml {
         let Some(outer) = outer.as_table_like_mut() else {
             return;
         };
-        let inner = outer
-            .entry(id)
-            .or_insert_with(|| toml_edit::Item::Table(toml_edit::Table::new()));
+        let inner = outer.entry(id).or_insert_with(|| {
+            // A new table is set off from what comes before it.
+            let mut t = toml_edit::Table::new();
+            t.decor_mut().set_prefix("\n");
+            toml_edit::Item::Table(t)
+        });
         let Some(inner) = inner.as_table_like_mut() else {
             return;
         };
@@ -584,6 +748,48 @@ mod tests {
     }
 
     #[test]
+    fn a_rewritten_document_keeps_the_files_key_order() {
+        let mut f = files();
+        f.insert(
+            DOC.into(),
+            br#"{"lexicon": 1, "id": "com.example.thing", "defs": {"main": {"type": "query", "description": "one"}}}"#.to_vec(),
+        );
+        let mut doc = document("two");
+        doc["defs"]["main"]["parameters"] = serde_json::json!({"type": "params"});
+        run(
+            &mut f,
+            ProjectEdit::Lexicon {
+                id: "com.example.thing".into(),
+                document: Some(doc.clone()),
+                settings: LexiconSettings::default(),
+            },
+        )
+        .unwrap();
+        let text = String::from_utf8(f[DOC].clone()).unwrap();
+        assert_eq!(
+            text,
+            "{\n  \"lexicon\": 1,\n  \"id\": \"com.example.thing\",\n  \"defs\": {\n    \"main\": {\n      \"type\": \"query\",\n      \"description\": \"two\",\n      \"parameters\": {\n        \"type\": \"params\"\n      }\n    }\n  }\n}\n"
+        );
+        let back: serde_json::Value = serde_json::from_str(&text).unwrap();
+        assert_eq!(back, doc);
+    }
+
+    #[tokio::test]
+    async fn a_change_the_project_would_not_build_with_is_a_422_listing_its_problems() {
+        use axum::response::IntoResponse;
+        use http_body_util::BodyExt;
+        let err: AppError =
+            EditError::Invalid(vec![Diagnostic::error(DOC, "is not a lexicon")]).into();
+        let resp = err.into_response();
+        assert_eq!(resp.status(), axum::http::StatusCode::UNPROCESSABLE_ENTITY);
+        let bytes = resp.into_body().collect().await.unwrap().to_bytes();
+        let body: serde_json::Value = serde_json::from_slice(&bytes).unwrap();
+        assert_eq!(body["error"], "InvalidProject");
+        assert_eq!(body["problems"][0]["path"], DOC);
+        assert_eq!(body["problems"][0]["message"], "is not a lexicon");
+    }
+
+    #[test]
     fn an_unchanged_document_is_not_rewritten() {
         let mut f = files();
         f.insert(DOC.into(), serde_json::to_vec(&document("one")).unwrap());
@@ -676,7 +882,7 @@ mod tests {
         .unwrap();
         let text = toml_of(&f);
         assert!(
-            text.contains("[lexicons.\"com.example.thing\"]\nbackfill = true"),
+            text.contains("\n\n[lexicons.\"com.example.thing\"]\nbackfill = true"),
             "{text}"
         );
         assert!(!text.contains("[lexicons]\n"), "{text}");

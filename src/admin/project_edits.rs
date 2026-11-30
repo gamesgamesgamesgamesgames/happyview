@@ -70,9 +70,11 @@ pub(super) fn labeler_declared(state: &AppState, did: &str) -> Result<bool, AppE
 pub(super) async fn edit(
     state: &AppState,
     edit: crate::project::deploy::edit::ProjectEdit,
-    did: &str,
+    auth: &super::auth::UserAuth,
 ) -> Result<crate::project::deploy::edit::EditReport, AppError> {
-    let report = crate::project::deploy::edit::edit(state, &edit, did).await?;
+    let did = auth.did.as_str();
+    let may_backfill = auth.has(super::permissions::Permission::BackfillCreate);
+    let report = crate::project::deploy::edit::edit(state, &edit, did, may_backfill).await?;
     crate::event_log::log_event(
         &state.db,
         crate::event_log::EventLog {

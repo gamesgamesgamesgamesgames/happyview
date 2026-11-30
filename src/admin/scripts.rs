@@ -334,7 +334,7 @@ pub(super) async fn upsert(
                 body: Some(body.body),
                 description: Some(body.description),
             },
-            &auth.did,
+            &auth,
         )
         .await?;
         return Ok((StatusCode::OK, Json(fetch_one(&state, &body.id).await?)));
@@ -439,7 +439,7 @@ pub(super) async fn patch(
                 body: body.body,
                 description: body.description,
             },
-            &auth.did,
+            &auth,
         )
         .await?;
         return Ok(Json(fetch_one(&state, &id).await?));
@@ -505,7 +505,7 @@ pub(super) async fn delete(
         super::project_edits::edit(
             &state,
             crate::project::deploy::edit::ProjectEdit::RemoveScript { id: id.clone() },
-            &auth.did,
+            &auth,
         )
         .await?;
         return Ok(StatusCode::NO_CONTENT);
@@ -627,7 +627,7 @@ pub(super) async fn codemod_apply(
                 body: Some(rewrite.source.clone()),
                 description: None,
             },
-            &auth.did,
+            &auth,
         )
         .await?;
     } else if apply && changed {

@@ -38,6 +38,14 @@ const DIR_PREFIX: &str = "happyview-deploy-";
 /// deploy succeeds. Process-wide because a boot is.
 static BOOT_PROBLEMS: Mutex<Vec<Diagnostic>> = Mutex::new(Vec::new());
 
+/// The hash of the stored bundle this process serves. Another process on
+/// the same database may have stored a newer one since.
+static SERVED: Mutex<Option<String>> = Mutex::new(None);
+
+fn served_sha() -> Option<String> {
+    SERVED.lock().unwrap().clone()
+}
+
 #[derive(Debug, Clone, PartialEq, Eq, Serialize)]
 pub struct Problem {
     pub path: String,
@@ -91,6 +99,8 @@ pub enum DeployError {
     /// The dashboard edited the project since the last deploy, and this
     /// bundle would undo those edits.
     Drift(Vec<Drifted>),
+    /// Another deploy or edit landed while this one was being stored.
+    Raced,
     /// Nothing was applied.
     Invalid(Vec<Diagnostic>),
     Internal(String),
@@ -162,6 +172,7 @@ struct Served {
 async fn serve(
     state: &AppState,
     staged: Staged,
+    sha256: &str,
     turn: tokio::sync::MutexGuard<'static, ()>,
 ) -> Served {
     let previous = state.project.load_full();
@@ -174,6 +185,7 @@ async fn serve(
     } = staged;
     let root = dir.keep();
     install(state, report.snapshot).await;
+    *SERVED.lock().unwrap() = Some(sha256.to_string());
     // Under the lock: an interpreter rebuild that read the old root before
     // this deploy took it would otherwise build that directory and install
     // the old project over this one. Gone, it fails and changes nothing.
@@ -327,12 +339,12 @@ pub async fn deploy(
         )
         .await
         .map_err(|e| match e {
-            SaveError::Raced => DeployError::PreconditionFailed(None),
+            SaveError::Raced => DeployError::Raced,
             SaveError::Db(e) => DeployError::Internal(format!("could not store the project: {e}")),
         })?,
     };
     let changes = staged.changes.clone();
-    let served = serve(state, staged, turn).await;
+    let served = serve(state, staged, &sha256, turn).await;
     Ok(DeployReport {
         sha256,
         dry_run: false,
@@ -372,6 +384,7 @@ pub async fn serve_stored(state: &AppState) -> Option<Installed> {
     match boot::build_and_install(state, staged.path()).await {
         Ok(installed) => {
             let root = staged.keep();
+            *SERVED.lock().unwrap() = Some(deployment.sha256.clone());
             tracing::info!(
                 sha256 = %deployment.sha256,
                 root = %root.display(),

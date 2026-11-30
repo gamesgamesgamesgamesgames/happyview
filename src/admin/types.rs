@@ -87,13 +87,25 @@ pub(super) struct UploadLexiconBody {
     /// Left out, a dashboard lexicon backfills and a project lexicon keeps
     /// its setting.
     pub(super) backfill: Option<bool>,
-    pub(super) token_cost: Option<i32>,
+    /// Left out: a dashboard lexicon has none and a project lexicon keeps
+    /// its own. `null` removes a project lexicon's.
+    #[serde(default, deserialize_with = "present")]
+    pub(super) token_cost: Option<Option<i32>>,
     /// Left out, an update keeps the stored setting and a new lexicon is
     /// indexed, so a client that predates the field never flips it.
     pub(super) indexed: Option<bool>,
     /// Left out, an update keeps the stored setting and a new lexicon is
     /// rate limited, as with `indexed`.
     pub(super) rate_limited: Option<bool>,
+}
+
+/// A field that may be left out (`None`) or sent as `null` (`Some(None)`).
+fn present<'de, D, T>(d: D) -> Result<Option<Option<T>>, D::Error>
+where
+    D: serde::Deserializer<'de>,
+    T: Deserialize<'de>,
+{
+    Option::<T>::deserialize(d).map(Some)
 }
 
 // ---------------------------------------------------------------------------
