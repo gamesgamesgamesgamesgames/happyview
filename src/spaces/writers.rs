@@ -4,7 +4,8 @@
 //! Each accepted update is stamped with a space revision, a TID strictly greater
 //! than the one before it. A syncer that sees a gap between the previous and
 //! current revision of two notifications knows it missed one and can ask
-//! `listRepos` for everything since the last revision it saw.
+//! `listWriters` (G1: `listRepos`) for everything since the last revision it
+//! saw.
 
 use crate::db::{DatabaseBackend, adapt_sql, now_rfc3339};
 use crate::error::AppError;

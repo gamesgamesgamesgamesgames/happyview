@@ -2242,15 +2242,29 @@ async fn list_repo_ops(
 
 /// One page of a space's writer set, for a caller allowed to read the whole
 /// space. Shared by `listWriters` and the G1 `listRepos`.
+///
+/// The caller is authenticated before the space is looked up. `space_not_found`
+/// names an unknown space `SpaceNotFound`, as the `listWriters` lexicon does;
+/// `listRepos` keeps its earlier answer.
 async fn authorized_writer_page(
     state: &AppState,
     claims: &XrpcClaims,
     params: &ListReposQuery,
+    space_not_found: bool,
 ) -> Result<Vec<crate::spaces::writers::Writer>, AppError> {
-    let space = service::resolve_space(state, &params.space).await?;
+    let did = require_auth_or_credential(state, claims).await?;
+    let space = service::resolve_space(state, &params.space)
+        .await
+        .map_err(|e| match e {
+            AppError::NotFound(_) if space_not_found => AppError::XrpcError {
+                status: StatusCode::BAD_REQUEST,
+                code: "SpaceNotFound",
+                message: "space not found".into(),
+            },
+            e => e,
+        })?;
     require_audience(claims, &space.authority_did)?;
 
-    let did = require_auth_or_credential(state, claims).await?;
     let has_credential = claims.space_credential.is_some();
     let membership = service::require_membership(
         state,
@@ -2310,17 +2324,9 @@ async fn list_writers(
     claims: XrpcClaims,
     Query(params): Query<ListReposQuery>,
 ) -> Result<impl IntoResponse, AppError> {
-    // The lexicon names an unknown space `SpaceNotFound`.
-    let writers = authorized_writer_page(&state, &claims, &params)
-        .await
-        .map_err(|e| match e {
-            AppError::NotFound(_) => AppError::XrpcError {
-                status: StatusCode::BAD_REQUEST,
-                code: "SpaceNotFound",
-                message: "space not found".into(),
-            },
-            e => e,
-        })?;
+    // `RepoTakendown` and `RepoDeactivated` are never answered: HappyView keeps
+    // no takedown or deactivation state for a space authority.
+    let writers = authorized_writer_page(&state, &claims, &params, true).await?;
     Ok(Json(writer_page_body(&writers, |w| {
         serde_json::json!({
             "$type": "com.atproto.space.defs#repoWrite",
@@ -2338,7 +2344,7 @@ async fn list_repos(
     claims: XrpcClaims,
     Query(params): Query<ListReposQuery>,
 ) -> Result<impl IntoResponse, AppError> {
-    let writers = authorized_writer_page(&state, &claims, &params).await?;
+    let writers = authorized_writer_page(&state, &claims, &params, false).await?;
     Ok(Json(writer_page_body(&writers, |w| {
         serde_json::json!({
             "did": w.repo_did,

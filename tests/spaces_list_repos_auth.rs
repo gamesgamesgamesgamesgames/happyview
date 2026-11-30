@@ -5,6 +5,7 @@ use axum::http::{HeaderName, HeaderValue, Request, StatusCode};
 use happyview::db::now_rfc3339;
 use happyview::spaces::db as spaces_db;
 use happyview::spaces::types::*;
+use http_body_util::BodyExt;
 use serde_json::json;
 use serial_test::serial;
 use tower::ServiceExt;
@@ -226,5 +227,33 @@ async fn list_writers_is_gated_like_list_repos() {
             .await
             .unwrap();
         assert_eq!(resp.status(), want, "{skey}");
+    }
+}
+
+/// An anonymous caller is refused before the space is looked up, so it gets
+/// the same answer whether the space exists or not.
+#[tokio::test]
+#[serial]
+async fn anonymous_writer_listings_get_one_answer_whether_the_space_exists() {
+    common::require_db!();
+    let app = TestApp::new().await;
+    enable_spaces(&app).await;
+    create_space(&app, "anon-exists", false).await;
+
+    for method in ["listWriters", "listRepos"] {
+        let mut answers = Vec::new();
+        for skey in ["anon-exists", "anon-missing"] {
+            let resp = app
+                .router
+                .clone()
+                .oneshot(list_req(method, skey, None))
+                .await
+                .unwrap();
+            let status = resp.status();
+            let body = resp.into_body().collect().await.unwrap().to_bytes();
+            answers.push((status, body));
+        }
+        assert_eq!(answers[0].0, StatusCode::UNAUTHORIZED, "{method}");
+        assert_eq!(answers[0], answers[1], "{method}");
     }
 }
