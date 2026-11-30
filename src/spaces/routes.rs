@@ -2951,10 +2951,11 @@ async fn get_space_credential(
         Err(AppError::NotFound(_)) => {
             // A deleted space is named as such only to a request whose
             // assertions verified; any other request is answered as for a
-            // space that never existed.
+            // space that never existed. Simplespace's error set has no
+            // `SpaceDeleted`, but a G0 request is told the same.
             let verified = subject.is_some() || client_id.is_some();
             if verified
-                && crate::spaces::authority::created_here(
+                && crate::spaces::authority::deleted_here(
                     &state,
                     &address.did,
                     &address.type_nsid,

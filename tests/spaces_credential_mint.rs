@@ -2141,32 +2141,79 @@ async fn a_deleted_space_answers_space_deleted_to_a_verified_request() {
     }
 }
 
-/// A space this instance never created is not found, whatever the request
-/// carries.
+/// A space created again after its deletion issues credentials, and a space
+/// DID whose space was never created answers SpaceNotFound to a verified
+/// request.
 #[tokio::test]
 #[serial]
-async fn a_space_never_created_here_is_not_found_to_a_verified_request() {
+async fn only_a_deleted_space_answers_space_deleted() {
     common::require_db!();
     let app = TestApp::new_with_encryption().await;
     enable_spaces(&app).await;
     let creator = format!("did:plc:creator{}", Uuid::new_v4().simple());
-    let (space, space_did) = create_on_its_own_did(&app, &creator, "kept").await;
-
+    let (space, space_did) = create_on_its_own_did(&app, &creator, "again").await;
     let (name, value) = cookie_for(&app, &creator);
-    let req = Request::builder()
-        .uri(format!(
-            "/xrpc/com.atproto.space.getDelegationToken?space={}",
-            urlencoding::encode(&space)
-        ))
-        .header(name, value)
-        .body(Body::empty())
-        .unwrap();
-    let resp = app.router.clone().oneshot(req).await.unwrap();
-    let token = json_of(resp).await["token"].as_str().unwrap().to_string();
+    let token = |app: &TestApp| {
+        let req = Request::builder()
+            .uri(format!(
+                "/xrpc/com.atproto.space.getDelegationToken?space={}",
+                urlencoding::encode(&space)
+            ))
+            .header(name.clone(), value.clone())
+            .body(Body::empty())
+            .unwrap();
+        let router = app.router.clone();
+        async move {
+            let resp = router.oneshot(req).await.unwrap();
+            assert_eq!(resp.status(), StatusCode::OK);
+            json_of(resp).await["token"].as_str().unwrap().to_string()
+        }
+    };
+    let verified = token(&app).await;
 
-    // The token names `kept`, so for another key on the same DID the token
-    // fails first; with no token, that key is simply not found.
-    let other = format!("at:space/{space_did}/com.example.mint/other");
+    let req = Request::builder()
+        .method("POST")
+        .uri("/xrpc/com.atproto.space.deleteSpace")
+        .header(name.clone(), value.clone())
+        .header("content-type", "application/json")
+        .body(Body::from(json!({ "space": space }).to_string()))
+        .unwrap();
+    assert!(
+        app.router
+            .clone()
+            .oneshot(req)
+            .await
+            .unwrap()
+            .status()
+            .is_success()
+    );
+
+    // Created again: the same DID, out of deletion.
+    let (again, again_did) = create_on_its_own_did(&app, &creator, "again").await;
+    assert_eq!(again_did, space_did);
+    let resp = app
+        .router
+        .clone()
+        .oneshot(exchange_req(
+            "authorizeSpaceSync",
+            &again,
+            Some(&token(&app).await),
+        ))
+        .await
+        .unwrap();
+    assert_eq!(resp.status(), StatusCode::OK);
+
+    // A space DID whose genesis was never submitted names no space, deleted
+    // or not; a token verified for another space doesn't make it one.
+    happyview::db::query(&happyview::db::adapt_sql(
+        "UPDATE happyview_space_authorities SET plc_state = 'prepared', deleted_at = NULL WHERE did = ?",
+        app.state.db_backend,
+    ))
+    .bind(&space_did)
+    .execute(&app.state.db)
+    .await
+    .unwrap();
+    let other = format!("at:space/{space_did}/com.example.mint/never");
     let resp = app
         .router
         .clone()
@@ -2177,8 +2224,11 @@ async fn a_space_never_created_here_is_not_found_to_a_verified_request() {
     let resp = app
         .router
         .clone()
-        .oneshot(exchange_req("authorizeSpaceSync", &other, Some(&token)))
+        .oneshot(exchange_req("authorizeSpaceSync", &other, Some(&verified)))
         .await
         .unwrap();
-    assert_ne!(json_of(resp).await["error"], json!("SpaceDeleted"));
+    assert_eq!(
+        json_of(resp).await["error"],
+        json!("InvalidDelegationToken")
+    );
 }
