@@ -258,6 +258,30 @@ pub(crate) async fn forward_query_to_caller_pds(
 }
 
 /// Proxy an unrecognized XRPC method to its home AppView resolved via DNS.
+/// The protocol namespaces of atproto spaces, whose methods this instance
+/// serves on its space routes.
+const SPACE_NAMESPACES: &[&str] = &[
+    "com.atproto.space.",
+    "com.atproto.memberspace.",
+    "com.atproto.managedspace.",
+    "com.atproto.simplespace.",
+];
+
+/// A spaces method that reaches the catch-all is one this build doesn't
+/// implement. It is answered `MethodNotImplemented` rather than sent to the
+/// namespace's lexicon authority, which publishes the schema but serves none
+/// of these methods.
+fn refuse_unserved_space_method(method: &str) -> Result<(), AppError> {
+    if SPACE_NAMESPACES.iter().any(|ns| method.starts_with(ns)) {
+        return Err(AppError::XrpcError {
+            status: StatusCode::NOT_IMPLEMENTED,
+            code: "MethodNotImplemented",
+            message: format!("{method} is not implemented by this host"),
+        });
+    }
+    Ok(())
+}
+
 pub(crate) async fn proxy_to_authority(
     state: &AppState,
     method: &str,
@@ -592,6 +616,7 @@ pub async fn xrpc_get(
                     forward_query_to_caller_pds(&state, claims, &method, &raw_query, &parts).await?
                 }
                 crate::proxy_config::ProxyRouting::Authority => {
+                    refuse_unserved_space_method(&method)?;
                     proxy_to_authority(&state, &method, &raw_query, None).await?
                 }
             };
@@ -791,6 +816,7 @@ pub async fn xrpc_post(
                     .await?
                 }
                 crate::proxy_config::ProxyRouting::Authority => {
+                    refuse_unserved_space_method(&method)?;
                     proxy_to_authority(
                         &state,
                         &method,
