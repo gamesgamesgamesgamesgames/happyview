@@ -573,9 +573,10 @@ async fn pds_answering_only_signed_in(app: &TestApp) {
 
 async fn stored_verdict(app: &TestApp, did: &str) -> Option<String> {
     happyview::db::query_as::<(String,)>(&happyview::db::adapt_sql(
-        "SELECT verdict FROM happyview_space_pds_verdicts WHERE did = ?",
+        "SELECT verdict FROM happyview_space_pds_verdicts WHERE pds_endpoint = ? AND did = ?",
         app.state.db_backend,
     ))
+    .bind(format!("{}/pds/{DID}", app.mock_server.uri()))
     .bind(did)
     .fetch_optional(&app.state.db)
     .await
