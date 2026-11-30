@@ -2040,3 +2040,195 @@ async fn a_registration_in_the_exchange_is_refused_by_name() {
         .unwrap();
     assert_eq!(resp.status(), StatusCode::OK);
 }
+
+fn exchange_req(method: &str, space: &str, delegation_token: Option<&str>) -> Request<Body> {
+    let key = happyview::spaces::http_signature::did_key(syncer_key().verifying_key());
+    let mut body = match method {
+        "authorizeSpaceSync" => json!({ "space": space, "credentialKey": key }),
+        _ => json!({ "space": space, "credentialKid": key }),
+    };
+    if let Some(token) = delegation_token {
+        body["delegationToken"] = json!(token);
+    }
+    Request::builder()
+        .method("POST")
+        .uri(format!("/xrpc/com.atproto.space.{method}"))
+        .header("content-type", "application/json")
+        .body(Body::from(body.to_string()))
+        .unwrap()
+}
+
+/// After deleteSpace, a request whose delegation token verifies is told the
+/// space was deleted; one with no verified assertion is told it isn't found.
+#[tokio::test]
+#[serial]
+async fn a_deleted_space_answers_space_deleted_to_a_verified_request() {
+    common::require_db!();
+    let app = TestApp::new_with_encryption().await;
+    enable_spaces(&app).await;
+    let creator = format!("did:plc:creator{}", Uuid::new_v4().simple());
+    let (space, space_did) = create_on_its_own_did(&app, &creator, "deleted").await;
+
+    let (name, value) = cookie_for(&app, &creator);
+    // A token is spent once verified, so each request takes its own.
+    let mut tokens = Vec::new();
+    for _ in 0..5 {
+        let req = Request::builder()
+            .uri(format!(
+                "/xrpc/com.atproto.space.getDelegationToken?space={}",
+                urlencoding::encode(&space)
+            ))
+            .header(name.clone(), value.clone())
+            .body(Body::empty())
+            .unwrap();
+        let resp = app.router.clone().oneshot(req).await.unwrap();
+        assert_eq!(resp.status(), StatusCode::OK);
+        tokens.push(json_of(resp).await["token"].as_str().unwrap().to_string());
+    }
+
+    // Before the deletion, the same request is answered with a credential.
+    let resp = app
+        .router
+        .clone()
+        .oneshot(exchange_req(
+            "authorizeSpaceSync",
+            &space,
+            Some(&tokens.pop().unwrap()),
+        ))
+        .await
+        .unwrap();
+    assert_eq!(resp.status(), StatusCode::OK);
+
+    let req = Request::builder()
+        .method("POST")
+        .uri("/xrpc/com.atproto.space.deleteSpace")
+        .header(name, value)
+        .header("content-type", "application/json")
+        .body(Body::from(json!({ "space": space }).to_string()))
+        .unwrap();
+    let resp = app.router.clone().oneshot(req).await.unwrap();
+    assert!(resp.status().is_success(), "deleteSpace: {}", resp.status());
+
+    let at_space = format!("at:space/{space_did}/com.example.mint/deleted");
+    for method in ["authorizeSpaceSync", "getSpaceCredential"] {
+        for form in [&space, &at_space] {
+            let resp = app
+                .router
+                .clone()
+                .oneshot(exchange_req(method, form, Some(&tokens.pop().unwrap())))
+                .await
+                .unwrap();
+            assert_eq!(resp.status(), StatusCode::BAD_REQUEST, "{method} {form}");
+            assert_eq!(
+                json_of(resp).await["error"],
+                json!("SpaceDeleted"),
+                "{method} {form}"
+            );
+        }
+
+        let resp = app
+            .router
+            .clone()
+            .oneshot(exchange_req(method, &space, None))
+            .await
+            .unwrap();
+        assert_eq!(resp.status(), StatusCode::BAD_REQUEST, "{method}");
+        assert_eq!(
+            json_of(resp).await["error"],
+            json!("SpaceNotFound"),
+            "{method}"
+        );
+    }
+}
+
+/// A space created again after its deletion issues credentials, and a space
+/// DID whose space was never created answers SpaceNotFound to a verified
+/// request.
+#[tokio::test]
+#[serial]
+async fn only_a_deleted_space_answers_space_deleted() {
+    common::require_db!();
+    let app = TestApp::new_with_encryption().await;
+    enable_spaces(&app).await;
+    let creator = format!("did:plc:creator{}", Uuid::new_v4().simple());
+    let (space, space_did) = create_on_its_own_did(&app, &creator, "again").await;
+    let (name, value) = cookie_for(&app, &creator);
+    let token = |app: &TestApp| {
+        let req = Request::builder()
+            .uri(format!(
+                "/xrpc/com.atproto.space.getDelegationToken?space={}",
+                urlencoding::encode(&space)
+            ))
+            .header(name.clone(), value.clone())
+            .body(Body::empty())
+            .unwrap();
+        let router = app.router.clone();
+        async move {
+            let resp = router.oneshot(req).await.unwrap();
+            assert_eq!(resp.status(), StatusCode::OK);
+            json_of(resp).await["token"].as_str().unwrap().to_string()
+        }
+    };
+    let verified = token(&app).await;
+
+    let req = Request::builder()
+        .method("POST")
+        .uri("/xrpc/com.atproto.space.deleteSpace")
+        .header(name.clone(), value.clone())
+        .header("content-type", "application/json")
+        .body(Body::from(json!({ "space": space }).to_string()))
+        .unwrap();
+    assert!(
+        app.router
+            .clone()
+            .oneshot(req)
+            .await
+            .unwrap()
+            .status()
+            .is_success()
+    );
+
+    // Created again: the same DID, out of deletion.
+    let (again, again_did) = create_on_its_own_did(&app, &creator, "again").await;
+    assert_eq!(again_did, space_did);
+    let resp = app
+        .router
+        .clone()
+        .oneshot(exchange_req(
+            "authorizeSpaceSync",
+            &again,
+            Some(&token(&app).await),
+        ))
+        .await
+        .unwrap();
+    assert_eq!(resp.status(), StatusCode::OK);
+
+    // A space DID whose genesis was never submitted names no space, deleted
+    // or not; a token verified for another space doesn't make it one.
+    happyview::db::query(&happyview::db::adapt_sql(
+        "UPDATE happyview_space_authorities SET plc_state = 'prepared', deleted_at = NULL WHERE did = ?",
+        app.state.db_backend,
+    ))
+    .bind(&space_did)
+    .execute(&app.state.db)
+    .await
+    .unwrap();
+    let other = format!("at:space/{space_did}/com.example.mint/never");
+    let resp = app
+        .router
+        .clone()
+        .oneshot(exchange_req("authorizeSpaceSync", &other, None))
+        .await
+        .unwrap();
+    assert_eq!(json_of(resp).await["error"], json!("SpaceNotFound"));
+    let resp = app
+        .router
+        .clone()
+        .oneshot(exchange_req("authorizeSpaceSync", &other, Some(&verified)))
+        .await
+        .unwrap();
+    assert_eq!(
+        json_of(resp).await["error"],
+        json!("InvalidDelegationToken")
+    );
+}

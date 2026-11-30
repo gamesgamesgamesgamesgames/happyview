@@ -3007,12 +3007,29 @@ async fn get_space_credential(
         None => None,
     };
 
-    let space = service::resolve_space(&state, &space_uri)
-        .await
-        .map_err(|e| match e {
-            AppError::NotFound(_) => refused("SpaceNotFound", "space not found".into()),
-            e => e,
-        })?;
+    let space = match service::resolve_space(&state, &space_uri).await {
+        Ok(space) => space,
+        Err(AppError::NotFound(_)) => {
+            // A deleted space is named as such only to a request whose
+            // assertions verified; any other request is answered as for a
+            // space that never existed. Simplespace's error set has no
+            // `SpaceDeleted`, but a G0 request is told the same.
+            let verified = subject.is_some() || client_id.is_some();
+            if verified
+                && crate::spaces::authority::deleted_here(
+                    &state,
+                    &address.did,
+                    &address.type_nsid,
+                    &address.skey,
+                )
+                .await?
+            {
+                return Err(refused("SpaceDeleted", "space has been deleted".into()));
+            }
+            return Err(refused("SpaceNotFound", "space not found".into()));
+        }
+        Err(e) => return Err(e),
+    };
 
     // The account is settled before the app: an account the space does not
     // admit is answered `SpaceNotFound` (`refused_user`), whichever app it

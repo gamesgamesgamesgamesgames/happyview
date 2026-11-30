@@ -69,26 +69,6 @@
   expect:
     message: "a read with a space credential and a MAC request came back with no MAC"
 
-# --- space-deleted-error ---------------------------------------------------
-- assertion: deletion.credential-error
-  cause: space-deleted-error
-  reason: "After deleteSpace, getSpaceCredential answers SpaceNotFound rather than the SpaceDeleted error 0016 asks for."
-  spec: "#space-deletion"
-  tracking: HAP-388 (PR 7)
-  since: "2026-11-13"
-  revisions: ["2026-10-29"]
-  expect:
-    message: "getSpaceCredential for a deleted space answered SpaceNotFound, not SpaceDeleted"
-- assertion: deletion.credential-error
-  cause: space-deleted-error
-  reason: "After deleteSpace, authorizeSpaceSync answers SpaceNotFound rather than the SpaceDeleted error 0016 asks for."
-  spec: "#space-deletion"
-  tracking: HAP-388 (PR 7)
-  since: "2026-11-22"
-  revisions: ["2026-11-12", "2026-11-25"]
-  expect:
-    message: "authorizeSpaceSync for a deleted space answered SpaceNotFound, not SpaceDeleted"
-
 # --- unregister-notify-auth ------------------------------------------------
 - assertion: writers.register-expiry
   cause: unregister-notify-auth
