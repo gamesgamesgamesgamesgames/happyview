@@ -2818,29 +2818,30 @@ async fn notify_credential_revoked(
             e => e,
         })?;
     // Addressed to this instance, to the space's DID, or to an account whose
-    // repo in the space this instance holds.
-    match claims
+    // repo in the space this instance holds. The caller is checked first, so
+    // only the space's authority learns which accounts those are.
+    let repo_audience = claims
         .service_auth
         .as_ref()
-        .and_then(|sa| sa.repo_audience.as_deref())
-    {
-        Some(account) => {
-            if !db::holds_repo_in(&state.db, state.db_backend, &space.id, account).await? {
-                return Err(AppError::XrpcError {
-                    status: StatusCode::UNAUTHORIZED,
-                    code: "BadServiceAudience",
-                    message: format!(
-                        "service auth is addressed to {account}, whose repo in this space is not held here"
-                    ),
-                });
-            }
-        }
-        None => require_service_audience(&claims, &space)?,
+        .and_then(|sa| sa.repo_audience.as_deref());
+    if repo_audience.is_none() {
+        require_service_audience(&claims, &space)?;
     }
     if caller != space.authority_did {
         return Err(AppError::Forbidden(
             "only the space's authority may revoke its credentials".into(),
         ));
+    }
+    if let Some(account) = repo_audience
+        && !db::holds_repo_in(&state.db, state.db_backend, &space.id, account).await?
+    {
+        return Err(AppError::XrpcError {
+            status: StatusCode::UNAUTHORIZED,
+            code: "BadServiceAudience",
+            message: format!(
+                "service auth is addressed to {account}, whose repo in this space is not held here"
+            ),
+        });
     }
     db::revoke_space_credentials_by_jti(&state.db, state.db_backend, &space.id, &input.credentials)
         .await?;

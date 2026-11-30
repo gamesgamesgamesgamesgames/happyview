@@ -894,13 +894,41 @@ async fn a_revocation_addressed_to_an_account_whose_repo_is_held_here_is_taken()
             assert!(!revoked().await, "{method} {aud}");
         }
 
-        let stranger = app
-            .service_auth_jwt_for(&plc_store, "did:plc:stranger", MEMBER, "", lxm)
-            .await;
-        let resp = app.router.clone().oneshot(revoke(stranger)).await.unwrap();
-        assert_eq!(resp.status(), StatusCode::FORBIDDEN, "{method}");
+        // Anyone else gets one answer, whoever the token is addressed to.
+        let mut answers = Vec::new();
+        for aud in [MEMBER, ELSEWHERE, "did:plc:mint-nobody"] {
+            let stranger = app
+                .service_auth_jwt_for(&plc_store, "did:plc:stranger", aud, "", lxm)
+                .await;
+            let resp = app.router.clone().oneshot(revoke(stranger)).await.unwrap();
+            assert_eq!(resp.status(), StatusCode::FORBIDDEN, "{method} {aud}");
+            answers.push(json_of(resp).await);
+        }
+        assert!(answers.windows(2).all(|w| w[0] == w[1]), "{answers:?}");
         assert!(!revoked().await, "{method}");
     }
+
+    // Only the revocation methods take a token addressed to an account.
+    let lxm = "com.atproto.space.notifyRepoUpdate";
+    let auth = app
+        .service_auth_jwt_for(&plc_store, AUTHORITY, MEMBER, "", Some(lxm))
+        .await;
+    let resp = app
+        .router
+        .clone()
+        .oneshot(
+            Request::builder()
+                .method("POST")
+                .uri(format!("/xrpc/{lxm}"))
+                .header("content-type", "application/json")
+                .header("authorization", auth)
+                .header("host", "127.0.0.1:0")
+                .body(Body::from(json!({ "space": space_uri() }).to_string()))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(resp.status(), StatusCode::UNAUTHORIZED);
 
     let method = "com.atproto.space.notifyCredentialsRevoked";
     for _ in 0..2 {
@@ -927,6 +955,39 @@ async fn a_revocation_addressed_to_an_account_whose_repo_is_held_here_is_taken()
         assert_eq!(resp.status(), StatusCode::OK);
     }
     assert!(revoked().await);
+
+    // A repo migrating to its author's PDS is still held here.
+    let mut conn = app.state.db.acquire().await.unwrap();
+    let mut st =
+        spaces_db::get_or_create_repo_state(&mut conn, app.state.db_backend, &space.id, ELSEWHERE)
+            .await
+            .unwrap();
+    st.host_mode = happyview::spaces::host_mode::HostMode::Migrating;
+    spaces_db::update_repo_state(&mut *conn, app.state.db_backend, &st)
+        .await
+        .unwrap();
+    drop(conn);
+    let auth = app
+        .service_auth_jwt_for(&plc_store, AUTHORITY, ELSEWHERE, "", Some(method))
+        .await;
+    let resp = app
+        .router
+        .clone()
+        .oneshot(
+            Request::builder()
+                .method("POST")
+                .uri(format!("/xrpc/{method}"))
+                .header("content-type", "application/json")
+                .header("authorization", auth)
+                .header("host", "127.0.0.1:0")
+                .body(Body::from(
+                    json!({ "space": space_uri(), "credentials": ["another-jti"] }).to_string(),
+                ))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(resp.status(), StatusCode::OK);
 }
 
 /// A client attestation is addressed to the space host as the authority's

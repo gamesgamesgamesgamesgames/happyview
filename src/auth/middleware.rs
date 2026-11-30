@@ -346,8 +346,6 @@ pub struct XrpcClaims {
     pub service_auth: Option<ServiceAuthClaims>,
 }
 
-/// Whether a path serves space data, the only routes a space credential opens:
-/// an XRPC method in one of the space namespaces.
 /// The credential revocation methods, under both names.
 fn is_revocation_route(path: &str) -> bool {
     matches!(
@@ -359,6 +357,8 @@ fn is_revocation_route(path: &str) -> bool {
     )
 }
 
+/// Whether a path serves space data, the only routes a space credential opens:
+/// an XRPC method in one of the space namespaces.
 fn is_space_route(path: &str) -> bool {
     let Some(method) = path.strip_prefix("/xrpc/") else {
         return false;
@@ -378,9 +378,10 @@ pub struct ServiceAuthClaims {
     /// The space DID the token is addressed to, when it is addressed to one
     /// this instance holds rather than to the instance itself.
     pub space_audience: Option<String>,
-    /// The account DID the token is addressed to, on a credential revocation
-    /// addressed to an account whose repo this instance holds. The handler
-    /// checks the repo is held in the space named.
+    /// The account DID a credential revocation is addressed to, when it is
+    /// addressed neither to the instance nor to a space DID this instance
+    /// holds. The handler accepts it only from the space's authority, and
+    /// only for an account whose repo in that space this instance holds.
     pub repo_audience: Option<String>,
     pub aud_fragment: String,
     /// The method the token is bound to, if it names one.
@@ -641,11 +642,12 @@ async fn verify_service_auth(
     let space_did_audience = is_space_route(path)
         && crate::spaces::authority::holds(&state.db, state.db_backend, aud_did).await?;
     // Proposal 0016 addresses a credential revocation to the DID of an
-    // account whose repo the receiving host serves.
+    // account whose repo the receiving host serves. Which accounts those are
+    // is the handler's to check, once it knows the space and the caller.
     let repo_did_audience = !space_did_audience
         && is_revocation_route(path)
-        && instance_did.as_deref().ok() != Some(aud_did)
-        && crate::spaces::db::holds_repo_for(&state.db, state.db_backend, aud_did).await?;
+        && aud_did.starts_with("did:")
+        && instance_did.as_deref().ok() != Some(aud_did);
     let instance_did = if space_did_audience || repo_did_audience {
         None
     } else {
