@@ -438,3 +438,91 @@ async fn a_pds_with_spaces_must_grant_the_scope_itself() {
         "{body}"
     );
 }
+
+/// Make the mock PDS answer every spaces call alike, with `401`, as a PDS that
+/// demands sign-in for any unknown path does: that says nothing about spaces.
+async fn pds_answers_everything_with_401(app: &TestApp) {
+    for nsid in [
+        "com.atproto.space.listSpaces",
+        "com.atproto.space.zzzProbeControlDoesNotExist",
+    ] {
+        Mock::given(http_method("GET"))
+            .and(path(format!("/pds/{DID}/xrpc/{nsid}")))
+            .respond_with(
+                ResponseTemplate::new(401).set_body_json(json!({ "error": "AuthMissing" })),
+            )
+            .mount(&app.mock_server)
+            .await;
+    }
+}
+
+/// A PDS whose answers are inconclusive, even to a signed-in call, isn't
+/// treated as lacking spaces: registering a space scope it didn't grant is
+/// refused as before.
+#[tokio::test]
+#[serial]
+async fn an_inconclusive_pds_gets_no_relaxed_path_at_registration() {
+    common::require_db!();
+    let app = new_app().await;
+    seed_space(&app).await;
+    pds_answers_everything_with_401(&app).await;
+
+    let (_, _, _issuer, status, body) =
+        try_register_session(&app, REGISTERED, GRANTED, false).await;
+    assert_eq!(status, StatusCode::BAD_REQUEST, "{body}");
+}
+
+/// Once HappyView no longer knows the PDS lacks spaces, a session registered
+/// on the polyfill path loses it, for an own app too.
+#[tokio::test]
+#[serial]
+async fn an_unknown_pds_shuts_the_path_at_request_time() {
+    common::require_db!();
+    let app = new_app().await;
+    seed_space(&app).await;
+    let (client_key, dpop_key, _issuer) = register_session(&app, REGISTERED, GRANTED, false).await;
+    let (status, _) = create(&app, &client_key, &dpop_key).await;
+    assert!(status.is_success());
+
+    happyview::db::query(&happyview::db::adapt_sql(
+        "UPDATE happyview_space_pds_verdicts SET verdict = 'unknown', checked_at = ?",
+        app.state.db_backend,
+    ))
+    .bind(now_rfc3339())
+    .execute(&app.state.db)
+    .await
+    .unwrap();
+
+    let (status, body) = create(&app, &client_key, &dpop_key).await;
+    assert_eq!(status, StatusCode::FORBIDDEN, "{body}");
+    assert_ne!(body["error"], "SpaceConsentRequired", "{body}");
+}
+
+/// A third-party app whose grant, when next confirmed, no longer holds the
+/// permission set loses the path, and is told so.
+#[tokio::test]
+#[serial]
+async fn a_third_party_app_whose_grant_drops_the_set_is_told_to_ask_again() {
+    common::require_db!();
+    let app = new_app().await;
+    seed_space(&app).await;
+    let registered = format!("{REGISTERED} {POLYFILL_INCLUDE}");
+    let granted = format!("{GRANTED} {POLYFILL_GRANT}");
+    let (client_key, dpop_key, _issuer) = register_session(&app, &registered, &granted, true).await;
+    let (status, _) = create(&app, &client_key, &dpop_key).await;
+    assert!(status.is_success());
+
+    // The grant as the authorization server next reports it.
+    happyview::db::query(&happyview::db::adapt_sql(
+        "UPDATE happyview_dpop_sessions SET granted_scope = ?",
+        app.state.db_backend,
+    ))
+    .bind(GRANTED)
+    .execute(&app.state.db)
+    .await
+    .unwrap();
+
+    let (status, body) = create(&app, &client_key, &dpop_key).await;
+    assert_eq!(status, StatusCode::FORBIDDEN, "{body}");
+    assert_eq!(body["error"], "SpaceConsentRequired", "{body}");
+}

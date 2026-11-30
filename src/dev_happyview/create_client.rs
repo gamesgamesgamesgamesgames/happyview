@@ -235,6 +235,7 @@ pub async fn create_api_client(
         allowed_origins: input.allowed_origins.unwrap_or_default(),
         is_active: true,
         created_at: now,
+        require_space_consent: true,
     };
 
     let mut body = serde_json::json!({ "client": view });

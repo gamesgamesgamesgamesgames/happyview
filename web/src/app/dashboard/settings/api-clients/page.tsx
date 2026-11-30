@@ -130,8 +130,74 @@ function initialClientForm(
     rateLimitRefillRate: String(
       source?.rate_limit_refill_rate ?? config.default_rate_limit_refill_rate,
     ),
-    ownApp: source ? !source.require_space_consent : true,
+    // No default: whoever registers the client says whose app it is.
+    ownApp: (source ? !source.require_space_consent : null) as boolean | null,
   };
+}
+
+/**
+ * Whose app a new client is, chosen explicitly when it is registered: there
+ * is no default, because the answer decides whether its users consent before
+ * it reaches the spaces HappyView holds for them.
+ */
+function OwnAppChoice({
+  ownApp,
+  onChange,
+}: {
+  ownApp: boolean | null;
+  onChange: (ownApp: boolean) => void;
+}) {
+  return (
+    <fieldset className="flex flex-col gap-3 rounded-lg border p-4">
+      <legend className="text-sm font-medium px-1">Whose app is this?</legend>
+      <RadioGroup
+        value={ownApp === null ? "" : ownApp ? "own" : "third-party"}
+        onValueChange={(v) => onChange(v === "own")}
+        className="flex flex-col gap-3"
+      >
+        <div className="flex items-start gap-3">
+          <RadioGroupItem value="own" id="owner-own" className="mt-0.5" />
+          <div className="flex flex-col gap-0.5">
+            <Label htmlFor="owner-own" className="cursor-pointer font-medium">
+              My own app
+            </Label>
+            <p className="text-muted-foreground text-xs">
+              It reaches the spaces this instance holds for its users without
+              their separate consent.
+            </p>
+          </div>
+        </div>
+        <div className="flex items-start gap-3">
+          <RadioGroupItem
+            value="third-party"
+            id="owner-third-party"
+            className="mt-0.5"
+          />
+          <div className="flex flex-col gap-0.5">
+            <Label
+              htmlFor="owner-third-party"
+              className="cursor-pointer font-medium"
+            >
+              Someone else&apos;s app
+            </Label>
+            <p className="text-muted-foreground text-xs">
+              Its users approve access to the spaces this instance holds for
+              them, through the{" "}
+              <a
+                href={docsUrl("/docs/guides/spaces/polyfill-consent")}
+                target="_blank"
+                rel="noopener noreferrer"
+                className="underline"
+              >
+                polyfill permission set
+              </a>
+              , when their PDS doesn&apos;t support spaces yet.
+            </p>
+          </div>
+        </div>
+      </RadioGroup>
+    </fieldset>
+  );
 }
 
 /**
@@ -432,6 +498,10 @@ function CreateApiClientDialog({
       setError("Rate limit capacity and refill rate are required.");
       return;
     }
+    if (ownApp === null) {
+      setError("Choose whether this is your own app or someone else's.");
+      return;
+    }
     try {
       const filteredOrigins = allowedOrigins
         .map((o) => o.trim())
@@ -728,11 +798,7 @@ function CreateApiClientDialog({
                 </div>
               )}
             </fieldset>
-            <OwnAppField
-              id="create-own-app"
-              ownApp={ownApp}
-              onChange={setOwnApp}
-            />
+            <OwnAppChoice ownApp={ownApp} onChange={setOwnApp} />
             <fieldset className="flex flex-col gap-3 rounded-lg border p-4">
               <legend className="text-sm font-medium px-1">
                 Rate Limiting

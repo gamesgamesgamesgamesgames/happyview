@@ -495,20 +495,28 @@ async fn check_registered_scopes_against_grant(
     // `space:` scopes its client declares, used only on the polyfill path
     // (`spaces::polyfill_consent`), when the user consented to it.
     let is_space = |s: &String| happyview_scopes::SpacePermission::parse(s).is_some();
-    if missing.iter().any(is_space)
-        && crate::spaces::polyfill_consent::pds_lacks_spaces(state, pds_url).await
-    {
-        let consented = !require_space_consent
-            || match crate::spaces::polyfill_consent::instance_did(state).await {
-                Some(did) => crate::spaces::polyfill_consent::grants_polyfill(&granted, &did),
-                None => false,
-            };
-        if !consented {
-            return Err(crate::spaces::polyfill_consent::consent_required(
-                &crate::spaces::polyfill_consent::include_scope(state).await,
-            ));
+    if missing.iter().any(is_space) {
+        use crate::spaces::polyfill_consent as consent;
+        // Registration asks the PDS now, as the user if it has to, and the
+        // answer serves the session's requests from then on. Only a
+        // conclusive "no spaces" opens the path.
+        let auth = crate::repo::PdsAuth::Dpop {
+            api_client_id: api_client_id.to_string(),
+            dpop_key_id: dpop_key_id.to_string(),
+            encryption_key: *encryption_key,
+        };
+        let verdict = consent::refresh_verdict(state, pds_url, Some((did, &auth))).await;
+        if verdict == consent::Verdict::Absent {
+            let consented = !require_space_consent
+                || match consent::instance_did(state).await {
+                    Some(did) => consent::grants_polyfill(&granted, &did),
+                    None => false,
+                };
+            if !consented {
+                return Err(consent::consent_needed(state).await);
+            }
+            missing.retain(|s| !is_space(s));
         }
-        missing.retain(|s| !is_space(s));
     }
     if missing.is_empty() {
         return Ok(granted);
