@@ -280,6 +280,18 @@ pub const OUTBOUND_SERVICE_JWT_TTL_SECS: u64 = 60;
 ///
 /// `did:web` derives from the public URL rather than a request Host header,
 /// because outbound calls have no inbound request to read one from.
+/// The `did:web` an instance at `public_url` is named by: its host, with a
+/// port's colon percent-encoded. `None` for an empty URL.
+pub fn did_web_for(public_url: &str) -> Option<String> {
+    let host = public_url
+        .trim()
+        .trim_end_matches('/')
+        .rsplit("://")
+        .next()
+        .filter(|h| !h.is_empty())?;
+    Some(format!("did:web:{}", host.replace(':', "%3A")))
+}
+
 pub async fn instance_did(
     pool: &sqlx::AnyPool,
     backend: crate::db::DatabaseBackend,
@@ -296,17 +308,8 @@ pub async fn instance_did(
     }
 
     match identity.mode {
-        crate::service_identity::IdentityMode::DidWeb => {
-            let trimmed = public_url.trim().trim_end_matches('/');
-            let host = trimmed
-                .rsplit("://")
-                .next()
-                .filter(|h| !h.is_empty())
-                .ok_or_else(|| {
-                    AppError::Internal("PUBLIC_URL is required to derive a did:web".into())
-                })?;
-            Ok(format!("did:web:{}", host.replace(':', "%3A")))
-        }
+        crate::service_identity::IdentityMode::DidWeb => did_web_for(public_url)
+            .ok_or_else(|| AppError::Internal("PUBLIC_URL is required to derive a did:web".into())),
         _ => identity
             .did
             .ok_or_else(|| AppError::Internal("service identity has no DID".into())),

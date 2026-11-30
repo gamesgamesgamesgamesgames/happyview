@@ -1184,3 +1184,94 @@ async fn test_list_api_clients_includes_parent_and_owner_fields() {
         "child should have owner_did set"
     );
 }
+
+// ---------------------------------------------------------------------------
+// Consent for spaces HappyView holds (HAP-547)
+// ---------------------------------------------------------------------------
+
+/// A client is the operator's own app unless created otherwise, and the
+/// setting can be changed either way.
+#[tokio::test]
+#[serial]
+async fn require_space_consent_defaults_off_and_can_be_set() {
+    common::require_db!();
+    let app = TestApp::new().await;
+
+    let get = |id: String| {
+        let app = &app;
+        async move {
+            let resp = app
+                .router
+                .clone()
+                .oneshot(admin_get(
+                    &format!("/admin/api-clients/{id}"),
+                    app.admin_cookie(),
+                ))
+                .await
+                .unwrap();
+            json_body(resp).await
+        }
+    };
+
+    let created = json_body(
+        app.router
+            .clone()
+            .oneshot(admin_post(
+                "/admin/api-clients",
+                app.admin_cookie(),
+                &sample_api_client_body(),
+            ))
+            .await
+            .unwrap(),
+    )
+    .await;
+    let own = created["id"].as_str().unwrap().to_string();
+    assert_eq!(get(own.clone()).await["require_space_consent"], false);
+
+    let mut third = sample_api_client_body();
+    third["client_id_url"] = json!("https://third.example.com/oauth-client-metadata.json");
+    third["require_space_consent"] = json!(true);
+    let created = json_body(
+        app.router
+            .clone()
+            .oneshot(admin_post("/admin/api-clients", app.admin_cookie(), &third))
+            .await
+            .unwrap(),
+    )
+    .await;
+    let third = created["id"].as_str().unwrap().to_string();
+    assert_eq!(get(third.clone()).await["require_space_consent"], true);
+
+    let resp = app
+        .router
+        .clone()
+        .oneshot(admin_put(
+            &format!("/admin/api-clients/{own}"),
+            app.admin_cookie(),
+            &json!({ "require_space_consent": true }),
+        ))
+        .await
+        .unwrap();
+    assert_eq!(resp.status(), StatusCode::NO_CONTENT);
+    let json = get(own.clone()).await;
+    assert_eq!(json["require_space_consent"], true);
+    // Other fields are left as they were.
+    assert_eq!(json["name"], "Test App");
+
+    let listed = json_body(
+        app.router
+            .clone()
+            .oneshot(admin_get("/admin/api-clients", app.admin_cookie()))
+            .await
+            .unwrap(),
+    )
+    .await;
+    assert!(
+        listed
+            .as_array()
+            .unwrap()
+            .iter()
+            .all(|c| c["require_space_consent"] == true),
+        "{listed}"
+    );
+}

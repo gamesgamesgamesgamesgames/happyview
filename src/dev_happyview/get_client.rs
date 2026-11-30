@@ -51,7 +51,7 @@ pub async fn get_api_client(
 
     let sql = adapt_sql(
         &format!(
-            "SELECT id, client_key, name, client_id_url, client_uri, redirect_uris, scopes, client_type, allowed_origins, is_active, created_at \
+            "SELECT id, client_key, name, client_id_url, client_uri, redirect_uris, scopes, client_type, allowed_origins, is_active, created_at, require_space_consent \
              FROM happyview_api_clients \
              WHERE id = ? AND owner_did = ?{filter}"
         ),

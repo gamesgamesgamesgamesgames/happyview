@@ -122,7 +122,7 @@ pub async fn create_api_client(
         .map(|origins| serde_json::to_string(origins).unwrap_or_else(|_| "[]".to_string()));
 
     let insert_sql = adapt_sql(
-        "INSERT INTO happyview_api_clients (id, client_key, name, client_id_url, client_uri, redirect_uris, scopes, rate_limit_capacity, rate_limit_refill_rate, client_type, allowed_origins, is_active, created_by, created_at, updated_at, parent_client_id, owner_did) VALUES (?, ?, ?, ?, ?, ?, ?, NULL, NULL, ?, ?, 1, ?, ?, ?, ?, ?)",
+        "INSERT INTO happyview_api_clients (id, client_key, name, client_id_url, client_uri, redirect_uris, scopes, rate_limit_capacity, rate_limit_refill_rate, client_type, allowed_origins, require_space_consent, is_active, created_by, created_at, updated_at, parent_client_id, owner_did) VALUES (?, ?, ?, ?, ?, ?, ?, NULL, NULL, ?, ?, 1, 1, ?, ?, ?, ?, ?)",
         state.db_backend,
     );
     crate::db::query(&insert_sql)
@@ -235,6 +235,7 @@ pub async fn create_api_client(
         allowed_origins: input.allowed_origins.unwrap_or_default(),
         is_active: true,
         created_at: now,
+        require_space_consent: true,
     };
 
     let mut body = serde_json::json!({ "client": view });

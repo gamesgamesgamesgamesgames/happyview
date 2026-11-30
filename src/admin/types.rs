@@ -564,6 +564,10 @@ pub(super) struct CreateApiClientBody {
     #[serde(default = "default_client_type")]
     pub(super) client_type: String,
     pub(super) allowed_origins: Option<Vec<String>>,
+    /// Whether users must consent before this app reaches the spaces
+    /// HappyView holds for them. Omitted, the app is the operator's own.
+    #[serde(default)]
+    pub(super) require_space_consent: bool,
 }
 
 fn default_scopes() -> String {
@@ -587,6 +591,7 @@ pub(super) struct UpdateApiClientBody {
     #[serde(default, deserialize_with = "double_option")]
     pub(super) rate_limit_refill_rate: Option<Option<f64>>,
     pub(super) is_active: Option<bool>,
+    pub(super) require_space_consent: Option<bool>,
 }
 
 /// A field that may be cleared: absent is `None` (leave it), `null` is
@@ -619,6 +624,9 @@ pub(super) struct ApiClientSummary {
     pub(super) updated_at: String,
     pub(super) parent_client_id: Option<String>,
     pub(super) owner_did: Option<String>,
+    /// Whether users must consent before this app reaches the spaces
+    /// HappyView holds for them (`false`: the operator's own app).
+    pub(super) require_space_consent: bool,
 }
 
 #[derive(Serialize)]

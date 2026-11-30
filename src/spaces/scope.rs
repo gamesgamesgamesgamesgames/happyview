@@ -192,9 +192,10 @@ pub async fn require_space_scope(
     space: &Space,
     target: SpaceTarget<'_>,
 ) -> Result<(), AppError> {
-    require_space_scope_at(
+    check_space_scope(
         state,
         claims,
+        Some(space),
         &space.type_nsid,
         &space.authority_did,
         &space.skey,
@@ -214,6 +215,20 @@ pub async fn require_space_scope(
 pub async fn require_space_scope_at(
     state: &AppState,
     claims: &Claims,
+    space_type: &str,
+    authority: &str,
+    skey: &str,
+    target: SpaceTarget<'_>,
+) -> Result<(), AppError> {
+    check_space_scope(state, claims, None, space_type, authority, skey, target).await
+}
+
+/// The check behind both: `space` is the space the request resolved, or
+/// `None` for one not created yet.
+async fn check_space_scope(
+    state: &AppState,
+    claims: &Claims,
+    space: Option<&Space>,
     space_type: &str,
     authority: &str,
     skey: &str,
@@ -255,48 +270,110 @@ pub async fn require_space_scope_at(
             target,
         )
     };
-    if covered_by(&scopes) {
-        // The registered scopes are the app's word; the session also needs
-        // what its authorization server granted to cover the target. A grant
-        // that cannot be read refuses rather than falling back.
-        let encryption_key = state
-            .config
-            .keyring()
-            .ok_or_else(|| AppError::Internal("TOKEN_ENCRYPTION_KEY not configured".into()))?;
-        let granted = crate::oauth::pds_write::verified_granted_scope(
-            &state.http,
-            &state.db,
-            state.db_backend,
-            &encryption_key,
-            &state.oauth,
-            &state.config.plc_url,
-            &api_client_id,
-            claims.did(),
-            dpop_key_id,
+    if !covered_by(&scopes) {
+        return Err(not_authorized(space_type, authority, skey, target));
+    }
+    // The registered scopes are the app's word; the session also needs
+    // what its authorization server granted to cover the target. A grant
+    // that cannot be read refuses rather than falling back.
+    let encryption_key = state
+        .config
+        .keyring()
+        .ok_or_else(|| AppError::Internal("TOKEN_ENCRYPTION_KEY not configured".into()))?;
+    let granted = crate::oauth::pds_write::verified_granted_scope(
+        &state.http,
+        &state.db,
+        state.db_backend,
+        &encryption_key,
+        &state.oauth,
+        &state.config.plc_url,
+        &api_client_id,
+        claims.did(),
+        dpop_key_id,
+    )
+    .await
+    .map_err(|e| {
+        tracing::warn!(error = %e, "could not confirm a session's grant for a space request");
+        AppError::Forbidden(
+            "HappyView could not confirm this session's grant with its authorization \
+             server, so it is not authorized for this space. Sign in again."
+                .into(),
         )
-        .await
-        .map_err(|e| {
-            tracing::warn!(error = %e, "could not confirm a session's grant for a space request");
-            AppError::Forbidden(
-                "HappyView could not confirm this session's grant with its authorization \
-                 server, so it is not authorized for this space. Sign in again."
-                    .into(),
-            )
-        })?;
-        if covered_by(&granted) {
-            return Ok(());
-        }
+    })?;
+    if covered_by(&granted) {
+        return Ok(());
     }
 
+    // The polyfill path: a repo HappyView holds, for a user whose PDS can't
+    // grant `space:`, within the scopes the session registered.
+    // Only creating a space has none resolved: anything else without one
+    // fails closed.
+    let creating = space.is_none()
+        && authority == "*"
+        && matches!(
+            target,
+            SpaceTarget::Manage(happyview_scopes::ManageOp::Create)
+        );
+    if polyfill_path_applies(state, claims, &api_client_id, dpop_key_id, space, creating).await? {
+        use crate::spaces::polyfill_consent as consent;
+        if !consent::client_requires_consent(state, &api_client_id).await? {
+            return Ok(());
+        }
+        if let Some(did) = consent::instance_did(state).await
+            && consent::grants_polyfill(&granted, &did)
+        {
+            return Ok(());
+        }
+        return Err(consent::consent_needed(state).await);
+    }
+
+    Err(not_authorized(space_type, authority, skey, target))
+}
+
+/// Whether the caller's repo in the space is held by HappyView and their PDS
+/// is known not to serve spaces: the case the polyfill path is for. The
+/// verdict is served from cache and refreshed in the background; one that
+/// isn't conclusive keeps the path shut.
+async fn polyfill_path_applies(
+    state: &AppState,
+    claims: &Claims,
+    api_client_id: &str,
+    dpop_key_id: &str,
+    space: Option<&Space>,
+    creating: bool,
+) -> Result<bool, AppError> {
+    use crate::spaces::polyfill_consent as consent;
+    if !consent::repo_is_held_here(state, claims.did(), space, creating).await? {
+        return Ok(false);
+    }
+    // The PDS registration verified for the session; without one, the path
+    // isn't known to apply.
+    let Some(pds) = consent::session_pds(state, api_client_id, dpop_key_id).await? else {
+        return Ok(false);
+    };
+    let session = consent::ProbeSession {
+        did: claims.did().to_string(),
+        api_client_id: api_client_id.to_string(),
+        dpop_key_id: dpop_key_id.to_string(),
+    };
+    Ok(consent::cached_verdict(state, &pds, Some(session)).await == consent::Verdict::Absent)
+}
+
+fn not_authorized(
+    space_type: &str,
+    authority: &str,
+    skey: &str,
+    target: SpaceTarget<'_>,
+) -> AppError {
     let needed = match target {
         SpaceTarget::Manage(op) => format!("&manage={}", op.as_str()),
         _ => String::new(),
     };
-    Err(AppError::Forbidden(format!(
+    AppError::Forbidden(format!(
         "this session is not authorized for this space: it needs a space: grant covering \
          {space_type}?authority={authority}&skey={skey}{needed}. Scopes are fixed when a \
          session is created, so this needs a new authorization."
-    )))
+    ))
 }
 
 /// Whether the session's `scopes` cover `target` in the space at

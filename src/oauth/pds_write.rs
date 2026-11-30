@@ -671,6 +671,57 @@ pub async fn dpop_pds_get(
     .await
 }
 
+/// A GET to a PDS XRPC endpoint with a DPoP session's current access token,
+/// never refreshing it: for reads that must not rotate the session's tokens,
+/// such as a probe. Negotiates a DPoP nonce as any request does. Answers the
+/// status and body, or `None` when the PDS refused the token as invalid or
+/// expired. `timeout` bounds each request.
+#[allow(clippy::too_many_arguments)]
+pub(crate) async fn dpop_pds_get_once(
+    http: &reqwest::Client,
+    pool: &sqlx::AnyPool,
+    backend: DatabaseBackend,
+    encryption_key: &crate::plugin::encryption::Keyring,
+    plc_url: &str,
+    api_client_id: &str,
+    user_did: &str,
+    dpop_key_id: &str,
+    xrpc_method: &str,
+    timeout: std::time::Duration,
+) -> Result<Option<(u16, bytes::Bytes)>, AppError> {
+    let creds = resolve_credentials(
+        http,
+        pool,
+        backend,
+        encryption_key,
+        plc_url,
+        api_client_id,
+        user_did,
+        dpop_key_id,
+    )
+    .await?;
+    let url = format!(
+        "{}/xrpc/{}",
+        creds.pds_url.trim_end_matches('/'),
+        xrpc_method
+    );
+    let access_token = creds.session.access_token.clone();
+    let (buffered, _) =
+        send_with_nonce_retry(NoncePolicy::Resource, None, "PDS request", |nonce| {
+            let proof = generate_dpop_proof(&creds.private_jwk, "GET", &url, &access_token, nonce)?;
+            Ok(http
+                .get(&url)
+                .timeout(timeout)
+                .header("Authorization", format!("DPoP {access_token}"))
+                .header("DPoP", proof))
+        })
+        .await?;
+    if buffered.indicates_invalid_token() {
+        return Ok(None);
+    }
+    Ok(Some((buffered.status.as_u16(), buffered.body)))
+}
+
 /// Make an authenticated blob upload to a PDS using a DPoP session.
 #[allow(clippy::too_many_arguments)]
 pub async fn dpop_pds_post_blob(
