@@ -635,10 +635,32 @@ pub(crate) fn protocol_method_table() -> Vec<(String, MethodRouter<AppState>)> {
     table
 }
 
+/// A method this build routes only so unhosted spaces' calls are forwarded.
+async fn not_implemented(uri: axum::http::Uri) -> AppError {
+    let method = uri.path().strip_prefix("/xrpc/").unwrap_or_default();
+    AppError::XrpcError {
+        status: StatusCode::NOT_IMPLEMENTED,
+        code: "MethodNotImplemented",
+        message: format!("{method} is not implemented by this host"),
+    }
+}
+
 pub fn space_routes() -> Router<AppState> {
     let mut router = Router::new();
     for (nsid, handler) in protocol_method_table() {
         router = router.route(&format!("/xrpc/{nsid}"), handler);
+    }
+    // Methods HappyView doesn't implement but forwards, for a space it doesn't
+    // host, to the caller's PDS (`forward::forwarded_method`). Routed here so
+    // that forwarding runs; anything else is answered `MethodNotImplemented`.
+    // Not advertised.
+    for (name, handler) in [
+        ("removeWriter", post(not_implemented)),
+        ("exportSpaceMeta", get(not_implemented)),
+        ("importSpaceMeta", post(not_implemented)),
+        ("importRepo", post(not_implemented)),
+    ] {
+        router = router.route(&format!("/xrpc/{PROTO_NS}.space.{name}"), handler);
     }
     // Nested spaces: a HappyView extension, served but not advertised.
     for (nsid, handler) in crate::spaces::nested::nested_method_table() {
