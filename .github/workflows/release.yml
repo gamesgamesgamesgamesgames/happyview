@@ -22,11 +22,15 @@
 # hand with a tag rebuilds only the binaries and leaves a draft a draft; use
 # release-artifacts.yml to rebuild and publish a release.
 #
-# Hand-added (keep when regenerating): the `workflow_call` trigger, the
-# tag-keyed concurrency group, `ref:` on each checkout so a rebuild started
-# from a branch builds the tag's code, and the host job's release commit read
-# from that checkout rather than `github.sha`, uploading with `--clobber`, and
-# leaving the draft for release-artifacts.yml to publish.
+# Hand-added, to keep when regenerating:
+#   - the `workflow_call` trigger;
+#   - the tag-keyed concurrency group;
+#   - `ref:` on each checkout, so a rebuild started from a branch builds the
+#     tag's code;
+#   - in the host job's "Create GitHub Release" step: `--clobber` on the
+#     upload, so a rebuild replaces what a failed build left; the release
+#     commit read from the checkout rather than `github.sha`; and no
+#     `--draft=false`, since release-artifacts.yml publishes the draft.
 
 name: Release
 permissions:

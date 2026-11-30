@@ -3,16 +3,19 @@ name: Release artifacts
 # Everything a HappyView release publishes, for one tag (HAP-552):
 #
 #   native      release.yml: the dist binaries, uploaded into the release
-#   images      the multi-arch ghcr.io image, tagged with the version
+#   images      the multi-arch ghcr.io image, tagged with the version and
+#               the commit only
 #   publish     the GitHub release, which semantic-release creates as a draft,
 #               made public once native and images have succeeded
-#   latest      ghcr.io `latest`, for the highest stable version only
+#   moving tags ghcr.io `<major>.<minor>`, `<major>` and `latest`, each moved
+#               only to the highest stable version of its line, after publish
 #   records     the software.release records (after publish: they read the
 #               public release)
 #
-# ci.yml calls this right after `release` cuts a version, in the same run. A
-# failure there leaves the run red and the release a draft, so `hpy` and
-# users never see a release without its binaries.
+# ci.yml calls this right after `release` cuts a version, in the same run. If
+# native or images fail, the run is red and the release stays a draft, so
+# `hpy` and users never see a release without its binaries. If a job after
+# publish fails, the release is public and the run is red.
 #
 # To rebuild an existing release, dispatch this from a release branch (beta
 # unless the tag needs another branch's workflows) and name the tag. The jobs
@@ -23,6 +26,8 @@ name: Release artifacts
 #   gh workflow run release-artifacts.yml --ref beta -f tag=v3.0.0-beta.36
 #
 # Untick native or images to skip them; publish then goes ahead without them.
+# Only v3 and later: a 2.x release is rebuilt by re-running its own CI run
+# on release/v2, whose workflows built it.
 
 run-name: Release artifacts for ${{ inputs.tag }}
 
@@ -80,7 +85,9 @@ jobs:
       prerelease: ${{ steps.tag.outputs.prerelease }}
       major: ${{ steps.tag.outputs.major }}
       major-minor: ${{ steps.tag.outputs.major-minor }}
-      highest-stable: ${{ steps.tag.outputs.highest-stable }}
+      move-minor: ${{ steps.tag.outputs.move-minor }}
+      move-major: ${{ steps.tag.outputs.move-major }}
+      move-latest: ${{ steps.tag.outputs.move-latest }}
       native: ${{ steps.tag.outputs.native }}
     steps:
       - name: Checkout repository
@@ -88,7 +95,7 @@ jobs:
         with:
           persist-credentials: false
           ref: ${{ inputs.tag }}
-          # Every tag, to tell whether this one is the highest stable version.
+          # Every tag, to tell whether this one is the highest of its lines.
           fetch-depth: 0
 
       - name: Describe the tag
@@ -101,23 +108,36 @@ jobs:
           [[ "$TAG" =~ $semver ]] || { echo "::error::not a release tag: $TAG"; exit 1; }
           git rev-parse -q --verify "refs/tags/$TAG" >/dev/null \
             || { echo "::error::no tag $TAG"; exit 1; }
+          major="${BASH_REMATCH[1]}"
+          minor="${BASH_REMATCH[2]}"
+          if [ "$major" -lt 3 ]; then
+            echo "::error::$TAG is a 2.x release: rebuild it by re-running its CI run on release/v2."
+            exit 1
+          fi
           version="${TAG#v}"
           case "$version" in
             *-*) prerelease=true ;;
             *)   prerelease=false ;;
           esac
-          # `latest` (and GitHub's own "Latest release") follow the highest
-          # stable version, so rebuilding an older one never moves them back.
-          highest="$(git tag -l 'v[0-9]*' | { grep -v -e '-' || true; } | sort -V | tail -n 1)"
-          # Only tags whose code has a dist config ship native binaries:
-          # release/v2's 2.x tags have none.
+          # Each moving tag follows the highest stable version of its line:
+          # `latest` of all, `<major>` of the major, `<major>.<minor>` of the
+          # minor. So a rebuild of an older version never moves one back.
+          highest() { # <tag glob>
+            git tag -l "$1" | { grep -v -e '-' || true; } | sort -V | tail -n 1
+          }
+          top() { # <tag glob>: true if this tag is the highest stable one it matches
+            if [ "$prerelease" = false ] && [ "$(highest "$1")" = "$TAG" ]; then echo true; else echo false; fi
+          }
+          # Only tags whose code has a dist config ship native binaries.
           if [ -f dist-workspace.toml ]; then native=true; else native=false; fi
           {
             echo "version=$version"
             echo "prerelease=$prerelease"
-            echo "major=${BASH_REMATCH[1]}"
-            echo "major-minor=${BASH_REMATCH[1]}.${BASH_REMATCH[2]}"
-            echo "highest-stable=$([ "$prerelease" = false ] && [ "$highest" = "$TAG" ] && echo true || echo false)"
+            echo "major=$major"
+            echo "major-minor=$major.$minor"
+            echo "move-minor=$(top "v$major.$minor.*")"
+            echo "move-major=$(top "v$major.*")"
+            echo "move-latest=$(top 'v[0-9]*')"
             echo "native=$native"
           } | tee -a "$GITHUB_OUTPUT"
 
@@ -132,7 +152,7 @@ jobs:
 
   # ---------------------------------------------------------------------------
   # Images: compile per platform, push by digest, and join the digests under
-  # the version's tags.
+  # the version's own tags. The moving tags wait for publish (tag-moving).
   # ---------------------------------------------------------------------------
   images:
     needs: resolve
@@ -196,8 +216,8 @@ jobs:
       #     username: ${{ secrets.ATCR_USERNAME }}
       #     password: ${{ secrets.ATCR_PASSWORD }}
 
-      # A prerelease (e.g. 3.0.0-alpha.1) never moves the stable moving tags.
-      # `context: git` takes the commit (the `sha-` tag and the revision label)
+      # Only tags that name this build. `context: git` takes the commit (the
+      # `sha-` tag and the revision label)
       # from the checked-out tag, not from the run, whose commit is the
       # branch head when a rebuild is started from a branch.
       - name: Extract GHCR metadata
@@ -208,8 +228,6 @@ jobs:
           images: ${{ env.GHCR_IMAGE }}
           tags: |
             type=raw,value=${{ needs.resolve.outputs.version }}
-            type=raw,value=${{ needs.resolve.outputs.major-minor }},enable=${{ needs.resolve.outputs.prerelease == 'false' }}
-            type=raw,value=${{ needs.resolve.outputs.major }},enable=${{ needs.resolve.outputs.prerelease == 'false' }}
             type=sha
 
       # TODO: Re-enable once ATCR rate limit issue is resolved
@@ -299,7 +317,7 @@ jobs:
     env:
       GH_TOKEN: ${{ github.token }}
       TAG: ${{ inputs.tag }}
-      LATEST: ${{ needs.resolve.outputs.highest-stable }}
+      LATEST: ${{ needs.resolve.outputs.move-latest }}
     steps:
       - name: Publish the release
         run: |
@@ -313,30 +331,37 @@ jobs:
           echo "Published $TAG." >> "$GITHUB_STEP_SUMMARY"
 
   # ---------------------------------------------------------------------------
-  # `latest` — retag the finished multi-arch manifest.
+  # Moving tags — retag the finished multi-arch manifest, once it is public.
   #
   # Deliberately not part of `images`' tag set: those tags are applied per-arch
   # with `imagetools create --append`, which would append this release's digests
-  # onto whatever index `latest` already points at. `latest` needs no build at
-  # all — once `images` completes, the versioned manifest exists and this is a
-  # single atomic retag of it.
+  # onto whatever index a moving tag already points at. Once `images` completes,
+  # the versioned manifest exists and each of these is a single atomic retag.
   #
-  # Only for the highest stable version: never a prerelease, and never an
-  # older stable being rebuilt.
+  # Each follows the highest stable version of its line only, never a
+  # prerelease and never an older version being rebuilt, and moves only after
+  # `publish`, so nothing points at a release that is still a draft.
   # ---------------------------------------------------------------------------
-  tag-latest:
+  tag-moving:
     needs: [resolve, images, publish]
     if: >-
       always()
       && needs.images.result == 'success'
       && needs.publish.result == 'success'
-      && needs.resolve.outputs.highest-stable == 'true'
+      && (needs.resolve.outputs.move-minor == 'true'
+          || needs.resolve.outputs.move-major == 'true'
+          || needs.resolve.outputs.move-latest == 'true')
     runs-on: depot-ubuntu-24.04
     permissions:
       packages: write
     env:
       GHCR_IMAGE: ghcr.io/${{ github.repository }}
       VERSION: ${{ needs.resolve.outputs.version }}
+      MOVE_MINOR: ${{ needs.resolve.outputs.move-minor }}
+      MOVE_MAJOR: ${{ needs.resolve.outputs.move-major }}
+      MOVE_LATEST: ${{ needs.resolve.outputs.move-latest }}
+      MINOR: ${{ needs.resolve.outputs.major-minor }}
+      MAJOR: ${{ needs.resolve.outputs.major }}
     steps:
       - name: Set up Docker Buildx
         uses: docker/setup-buildx-action@v4
@@ -348,11 +373,15 @@ jobs:
           username: ${{ github.actor }}
           password: ${{ secrets.GITHUB_TOKEN }}
 
-      - name: Point latest at the released version
+      - name: Point the moving tags at the released version
         run: |
-          docker buildx imagetools create \
-            -t "${GHCR_IMAGE}:latest" \
-            "${GHCR_IMAGE}:${VERSION}"
+          set -euo pipefail
+          tags=()
+          if [ "$MOVE_MINOR" = true ]; then tags+=(-t "${GHCR_IMAGE}:${MINOR}"); fi
+          if [ "$MOVE_MAJOR" = true ]; then tags+=(-t "${GHCR_IMAGE}:${MAJOR}"); fi
+          if [ "$MOVE_LATEST" = true ]; then tags+=(-t "${GHCR_IMAGE}:latest"); fi
+          docker buildx imagetools create "${tags[@]}" "${GHCR_IMAGE}:${VERSION}"
+          printf 'Moved %s to %s.\n' "${tags[*]}" "$VERSION" >> "$GITHUB_STEP_SUMMARY"
 
   # ---------------------------------------------------------------------------
   # Release records — the release as software.release records in
@@ -485,7 +514,7 @@ jobs:
   # On any failure, the summary says what state the release is in and how to
   # finish it. The run is already red from the failed job.
   rebuild-hint:
-    needs: [resolve, native, images, publish, tag-latest, plan-release-records, publish-release-records]
+    needs: [resolve, native, images, publish, tag-moving, plan-release-records, publish-release-records]
     if: always() && (contains(needs.*.result, 'failure') || contains(needs.*.result, 'cancelled'))
     runs-on: depot-ubuntu-24.04
     permissions: {}
@@ -500,7 +529,7 @@ jobs:
             echo "## $TAG did not finish publishing"
             echo
             if [ "$PUBLISHED" = true ]; then
-              echo "The GitHub release is public; a step after it (latest or release records) failed."
+              echo "The GitHub release is public; a job after it (the moving image tags or the release records) failed."
             else
               echo "The GitHub release is still a **draft**: users and \`hpy\` do not see it yet."
             fi
