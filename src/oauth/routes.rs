@@ -500,12 +500,12 @@ async fn check_registered_scopes_against_grant(
         // Registration asks the PDS now, as the user if it has to, and the
         // answer serves the session's requests from then on. Only a
         // conclusive "no spaces" opens the path.
-        let auth = crate::repo::PdsAuth::Dpop {
+        let session = consent::ProbeSession {
+            did: did.to_string(),
             api_client_id: api_client_id.to_string(),
             dpop_key_id: dpop_key_id.to_string(),
-            encryption_key: *encryption_key,
         };
-        let verdict = consent::refresh_verdict(state, pds_url, Some((did, &auth))).await;
+        let verdict = consent::refresh_verdict(state, pds_url, Some(&session)).await;
         if verdict == consent::Verdict::Absent {
             let consented = !require_space_consent
                 || match consent::instance_did(state).await {

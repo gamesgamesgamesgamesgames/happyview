@@ -185,16 +185,32 @@ impl Verdict {
     }
 }
 
-/// What an answer to a spaces method says about the PDS. A PDS that has no
-/// such method says so: `501 MethodNotImplemented` from the reference, `404`,
-/// or the reference's `No service configured for <nsid>` when it tried to
-/// route the call elsewhere.
-fn says_absent(status: u16, body: &str) -> bool {
-    status == 501
-        || status == 404
-        || body.contains("MethodNotImplemented")
-        || body.contains("Method not implemented")
-        || body.contains("No service configured")
+/// How many TTLs old a verdict may be and still be served while it is being
+/// refreshed. Past that it reads as [`Verdict::Unknown`], so a refresh that
+/// keeps failing can't keep an old answer alive.
+const MAX_STALENESS_TTLS: u32 = 2;
+
+/// The `did` a verdict from an anonymous probe is stored under: it is about
+/// the PDS, for everyone on it.
+const ANONYMOUS: &str = "";
+
+/// What an XRPC error answer says about the PDS: whether it is a PDS saying
+/// it has no such method. Only an exact answer counts, on `400`, `404` or
+/// `501`: the error `MethodNotImplemented`, as the reference PDS answers, or a
+/// message `No service configured for com.atproto.space.…`, which the
+/// reference gives when it tried to route the call elsewhere.
+fn says_absent(status: u16, body: &[u8]) -> bool {
+    if !matches!(status, 400 | 404 | 501) {
+        return false;
+    }
+    let Ok(json) = serde_json::from_slice::<serde_json::Value>(body) else {
+        return false;
+    };
+    json.get("error").and_then(|e| e.as_str()) == Some("MethodNotImplemented")
+        || json
+            .get("message")
+            .and_then(|m| m.as_str())
+            .is_some_and(|m| m.starts_with("No service configured for com.atproto.space."))
 }
 
 /// Ask the PDS, without signing in: its method list if it publishes one, or
@@ -226,10 +242,7 @@ async fn probe_anonymously(state: &AppState, pds: &str) -> Verdict {
             .await
             .ok()?;
         let status = resp.status().as_u16();
-        let body = crate::http_retry::read_limited(resp, 4096)
-            .await
-            .map(|b| String::from_utf8_lossy(&b).into_owned())
-            .unwrap_or_default();
+        let body = crate::http_retry::read_limited(resp, 4096).await.ok()?;
         Some((status, body))
     };
     let (real, control) = tokio::join!(
@@ -244,131 +257,221 @@ async fn probe_anonymously(state: &AppState, pds: &str) -> Verdict {
     }
 }
 
-/// Ask the PDS as the user, through the session: a PDS that answers every
-/// anonymous call with `401` answers a signed-in one with what it has.
-async fn probe_signed_in(state: &AppState, did: &str, auth: &crate::repo::PdsAuth) -> Verdict {
-    let resp = match tokio::time::timeout(
-        PROBE_TIMEOUT,
-        auth.get_with_headers(state, did, "com.atproto.space.listSpaces", "", &[]),
-    )
-    .await
-    {
-        Ok(Ok(resp)) => resp,
-        _ => return Verdict::Unknown,
+/// The DPoP session a signed-in probe is made with.
+#[derive(Debug, Clone)]
+pub struct ProbeSession {
+    pub did: String,
+    pub api_client_id: String,
+    pub dpop_key_id: String,
+}
+
+/// Ask the PDS as the user, through their session: a PDS that answers every
+/// anonymous call with `401` answers a signed-in one with what it has. Only
+/// the session's current access token is used, never refreshed: an expired
+/// or refused token is [`Verdict::Unknown`].
+async fn probe_signed_in(state: &AppState, session: &ProbeSession) -> Verdict {
+    let Some(keyring) = state.config.keyring() else {
+        return Verdict::Unknown;
     };
-    let status = resp.status().as_u16();
-    let body = crate::http_retry::read_limited(resp, 4096)
-        .await
-        .map(|b| String::from_utf8_lossy(&b).into_owned())
-        .unwrap_or_default();
-    if (200..300).contains(&status) {
-        Verdict::Present
-    } else if says_absent(status, &body) {
-        Verdict::Absent
-    } else {
-        Verdict::Unknown
+    let answer = crate::oauth::pds_write::dpop_pds_get_once(
+        &state.http,
+        &state.db,
+        state.db_backend,
+        &keyring,
+        &state.config.plc_url,
+        &session.api_client_id,
+        &session.did,
+        &session.dpop_key_id,
+        "com.atproto.space.listSpaces",
+        PROBE_TIMEOUT,
+    )
+    .await;
+    match answer {
+        Ok(Some((status, _))) if (200..300).contains(&status) => Verdict::Present,
+        Ok(Some((status, body))) if says_absent(status, &body) => Verdict::Absent,
+        _ => Verdict::Unknown,
     }
 }
 
 /// How long one probe request may take.
 const PROBE_TIMEOUT: Duration = Duration::from_secs(5);
 
-/// Probe a PDS now and remember the verdict: anonymously, then, when that
-/// says nothing and a session is at hand, as the user.
+/// Probe a PDS now and remember the verdict.
+///
+/// The anonymous probe's answer is about the PDS and stored for everyone on
+/// it. When it says nothing and a session is at hand, the PDS is asked as the
+/// user, and that answer is stored for that user only: a PDS-wide verdict is
+/// never taken from one account's answer. Answers the verdict that applies to
+/// the user.
 pub(crate) async fn refresh_verdict(
     state: &AppState,
     pds: &str,
-    session: Option<(&str, &crate::repo::PdsAuth)>,
+    session: Option<&ProbeSession>,
 ) -> Verdict {
-    let mut verdict = probe_anonymously(state, pds).await;
-    if verdict == Verdict::Unknown
-        && let Some((did, auth)) = session
-    {
-        verdict = probe_signed_in(state, did, auth).await;
+    let started = crate::db::now_rfc3339();
+    let anonymous = probe_anonymously(state, pds).await;
+    record(state, pds, ANONYMOUS, anonymous, &started).await;
+    if anonymous != Verdict::Unknown {
+        return anonymous;
     }
-    if let Err(e) = write_verdict(state, pds, verdict).await {
-        tracing::warn!(pds, error = %e, "could not record a PDS's spaces verdict");
-    }
-    verdict
+    let Some(session) = session else {
+        return anonymous;
+    };
+    let started = crate::db::now_rfc3339();
+    let signed_in = probe_signed_in(state, session).await;
+    record(state, pds, &session.did, signed_in, &started).await;
+    signed_in
 }
 
-/// PDSes being probed in the background, so concurrent requests start one
-/// probe rather than one each.
+async fn record(state: &AppState, pds: &str, did: &str, verdict: Verdict, started: &str) {
+    if let Err(e) = write_verdict(state, pds, did, verdict, started).await {
+        tracing::warn!(pds, error = %e, "could not record a PDS's spaces verdict");
+    }
+}
+
+/// PDSes being probed in the background, keyed by PDS and user, so concurrent
+/// requests start one probe rather than one each.
 static REFRESHING: std::sync::LazyLock<std::sync::Mutex<std::collections::HashSet<String>>> =
     std::sync::LazyLock::new(Default::default);
 
-/// The last verdict for a PDS, never probing inline. A stale or missing one
-/// starts a background refresh, at most one per PDS at a time; a missing one
-/// answers [`Verdict::Unknown`] until it lands.
+/// Holds a [`REFRESHING`] slot, and frees it however the refresh ends, a
+/// panic included.
+struct RefreshSlot(String);
+
+impl RefreshSlot {
+    fn claim(key: String) -> Option<Self> {
+        let claimed = REFRESHING
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .insert(key.clone());
+        // Built only once the lock is released, and only when claimed: a slot
+        // frees its key when dropped.
+        claimed.then(|| Self(key))
+    }
+}
+
+impl Drop for RefreshSlot {
+    fn drop(&mut self) {
+        REFRESHING
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .remove(&self.0);
+    }
+}
+
+/// The verdict that applies to `session`'s user on `pds`, never probing
+/// inline. A stale or missing one starts a background refresh, at most one
+/// per PDS and user at a time; a missing one, or one past its maximum
+/// staleness, answers [`Verdict::Unknown`] until a refresh lands.
+///
+/// The PDS-wide verdict and the user's own are both read. `Present` from
+/// either shuts the path; otherwise `Absent` from either opens it.
 pub(crate) async fn cached_verdict(
     state: &AppState,
     pds: &str,
-    session: Option<(String, crate::repo::PdsAuth)>,
+    session: Option<ProbeSession>,
 ) -> Verdict {
-    let cached = match read_verdict(state, pds).await {
-        Ok(cached) => cached,
+    let did = session.as_ref().map_or(ANONYMOUS, |s| s.did.as_str());
+    let (anonymous, own) = match read_verdicts(state, pds, did).await {
+        Ok(found) => found,
         Err(e) => {
             tracing::warn!(pds, error = %e, "could not read a PDS's spaces verdict");
             return Verdict::Unknown;
         }
     };
-    let stale = cached
-        .as_ref()
-        .is_none_or(|(verdict, checked_at)| !is_fresh(*verdict, checked_at));
-    if stale {
-        let first = REFRESHING
-            .lock()
-            .map(|mut set| set.insert(pds.to_string()))
-            .unwrap_or(false);
-        if first {
-            let (state, pds) = (state.clone(), pds.to_string());
-            tokio::spawn(async move {
-                let session = session.as_ref().map(|(did, auth)| (did.as_str(), auth));
-                refresh_verdict(&state, &pds, session).await;
-                if let Ok(mut set) = REFRESHING.lock() {
-                    set.remove(&pds);
-                }
-            });
-        }
+    let assess = |found: &Option<(Verdict, String)>| match found {
+        None => (Verdict::Unknown, true),
+        Some((verdict, at)) => match age(at) {
+            Some(age) if age < verdict.ttl() => (*verdict, false),
+            Some(age) if age < verdict.ttl() * MAX_STALENESS_TTLS => (*verdict, true),
+            _ => (Verdict::Unknown, true),
+        },
+    };
+    let (anonymous, anonymous_stale) = assess(&anonymous);
+    let (own, own_stale) = if did == ANONYMOUS {
+        (Verdict::Unknown, false)
+    } else {
+        assess(&own)
+    };
+
+    let needs_refresh = anonymous_stale || (anonymous == Verdict::Unknown && own_stale);
+    if needs_refresh
+        && let Some(slot) = RefreshSlot::claim(format!("{}\u{1f}{did}", pds.trim_end_matches('/')))
+    {
+        let (state, pds) = (state.clone(), pds.to_string());
+        tokio::spawn(async move {
+            let _slot = slot;
+            refresh_verdict(&state, &pds, session.as_ref()).await;
+        });
     }
-    cached.map_or(Verdict::Unknown, |(verdict, _)| verdict)
+
+    if anonymous == Verdict::Present || own == Verdict::Present {
+        Verdict::Present
+    } else if anonymous == Verdict::Absent || own == Verdict::Absent {
+        Verdict::Absent
+    } else {
+        Verdict::Unknown
+    }
 }
 
-fn is_fresh(verdict: Verdict, checked_at: &str) -> bool {
-    chrono::DateTime::parse_from_rfc3339(checked_at)
+fn age(checked_at: &str) -> Option<Duration> {
+    let checked = chrono::DateTime::parse_from_rfc3339(checked_at).ok()?;
+    chrono::Utc::now()
+        .signed_duration_since(checked.with_timezone(&chrono::Utc))
+        .to_std()
         .ok()
-        .and_then(|t| {
-            chrono::Utc::now()
-                .signed_duration_since(t.with_timezone(&chrono::Utc))
-                .to_std()
-                .ok()
-        })
-        .is_some_and(|age| age < verdict.ttl())
 }
 
-async fn read_verdict(state: &AppState, pds: &str) -> Result<Option<(Verdict, String)>, AppError> {
+type Found = Option<(Verdict, String)>;
+
+/// The PDS-wide verdict and `did`'s own.
+async fn read_verdicts(state: &AppState, pds: &str, did: &str) -> Result<(Found, Found), AppError> {
     let sql = adapt_sql(
-        "SELECT verdict, checked_at FROM happyview_space_pds_verdicts WHERE pds_endpoint = ?",
+        "SELECT did, verdict, checked_at FROM happyview_space_pds_verdicts \
+         WHERE pds_endpoint = ? AND (did = ? OR did = ?)",
         state.db_backend,
     );
-    let row: Option<(String, String)> = crate::db::query_as(&sql)
+    let rows: Vec<(String, String, String)> = crate::db::query_as(&sql)
         .bind(pds.trim_end_matches('/'))
-        .fetch_optional(&state.db)
+        .bind(ANONYMOUS)
+        .bind(did)
+        .fetch_all(&state.db)
         .await
         .map_err(|e| AppError::Internal(format!("failed to read a PDS verdict: {e}")))?;
-    Ok(row.map(|(v, at)| (Verdict::parse(&v), at)))
+    let mut anonymous = None;
+    let mut own = None;
+    for (row_did, verdict, at) in rows {
+        let found = Some((Verdict::parse(&verdict), at));
+        if row_did == ANONYMOUS {
+            anonymous = found;
+        } else {
+            own = found;
+        }
+    }
+    Ok((anonymous, own))
 }
 
-async fn write_verdict(state: &AppState, pds: &str, verdict: Verdict) -> Result<(), AppError> {
+/// Store a verdict, stamped with when its probe started, unless one from a
+/// later probe is already there: probes that finish out of order don't
+/// replace a newer answer with an older one.
+async fn write_verdict(
+    state: &AppState,
+    pds: &str,
+    did: &str,
+    verdict: Verdict,
+    started: &str,
+) -> Result<(), AppError> {
     let sql = adapt_sql(
-        "INSERT INTO happyview_space_pds_verdicts (pds_endpoint, verdict, checked_at) VALUES (?, ?, ?) \
-         ON CONFLICT (pds_endpoint) DO UPDATE SET verdict = EXCLUDED.verdict, checked_at = EXCLUDED.checked_at",
+        "INSERT INTO happyview_space_pds_verdicts (pds_endpoint, did, verdict, checked_at) VALUES (?, ?, ?, ?) \
+         ON CONFLICT (pds_endpoint, did) DO UPDATE SET verdict = EXCLUDED.verdict, checked_at = EXCLUDED.checked_at \
+         WHERE happyview_space_pds_verdicts.checked_at < EXCLUDED.checked_at",
         state.db_backend,
     );
     crate::db::query(&sql)
         .bind(pds.trim_end_matches('/'))
+        .bind(did)
         .bind(verdict.as_str())
-        .bind(crate::db::now_rfc3339())
+        .bind(started)
         .execute(&state.db)
         .await
         .map_err(|e| AppError::Internal(format!("failed to record a PDS verdict: {e}")))?;
@@ -534,29 +637,46 @@ mod tests {
     }
 
     #[test]
-    fn only_a_missing_method_says_absent() {
-        assert!(says_absent(501, ""));
-        assert!(says_absent(404, ""));
+    fn only_an_exact_missing_method_answer_says_absent() {
+        let not_implemented =
+            br#"{"error":"MethodNotImplemented","message":"Method not implemented"}"#;
+        assert!(says_absent(501, not_implemented));
+        assert!(says_absent(400, not_implemented));
         assert!(says_absent(
             400,
-            r#"{"error":"InvalidRequest","message":"No service configured for com.atproto.space.listSpaces"}"#
+            br#"{"error":"InvalidRequest","message":"No service configured for com.atproto.space.listSpaces"}"#
         ));
-        assert!(!says_absent(401, r#"{"error":"AuthMissing"}"#));
+        // The status has to be one a missing method answers with.
+        assert!(!says_absent(401, not_implemented));
+        assert!(!says_absent(503, not_implemented));
+        // A bare status, or the words anywhere but where they belong, isn't one.
+        assert!(!says_absent(501, b""));
+        assert!(!says_absent(404, b"not found"));
         assert!(!says_absent(
             400,
-            r#"{"error":"InvalidRequest","message":"missing space"}"#
+            br#"{"error":"InvalidRequest","message":"MethodNotImplemented"}"#
         ));
-        assert!(!says_absent(503, ""));
+        assert!(!says_absent(
+            400,
+            br#"{"error":"InvalidRequest","message":"No service configured for app.bsky.feed.getTimeline"}"#
+        ));
     }
 
     async fn state() -> AppState {
         crate::test_support::test_state_with_pool(crate::test_support::migrated_memory_pool().await)
     }
 
-    async fn pds_answering(status: u16) -> wiremock::MockServer {
+    fn not_implemented() -> wiremock::ResponseTemplate {
+        wiremock::ResponseTemplate::new(501).set_body_json(serde_json::json!({
+            "error": "MethodNotImplemented",
+            "message": "Method not implemented",
+        }))
+    }
+
+    async fn pds_answering(answer: wiremock::ResponseTemplate) -> wiremock::MockServer {
         let server = wiremock::MockServer::start().await;
         wiremock::Mock::given(wiremock::matchers::any())
-            .respond_with(wiremock::ResponseTemplate::new(status))
+            .respond_with(answer)
             .mount(&server)
             .await;
         server
@@ -565,7 +685,7 @@ mod tests {
     #[tokio::test]
     async fn a_pds_answering_that_the_methods_are_missing_is_absent() {
         let state = state().await;
-        let pds = pds_answering(501).await;
+        let pds = pds_answering(not_implemented()).await;
         assert_eq!(
             refresh_verdict(&state, &pds.uri(), None).await,
             Verdict::Absent
@@ -576,7 +696,7 @@ mod tests {
     #[tokio::test]
     async fn a_pds_answering_everything_alike_is_unknown() {
         let state = state().await;
-        let pds = pds_answering(401).await;
+        let pds = pds_answering(wiremock::ResponseTemplate::new(401)).await;
         assert_eq!(
             refresh_verdict(&state, &pds.uri(), None).await,
             Verdict::Unknown
@@ -593,21 +713,174 @@ mod tests {
         );
     }
 
+    async fn stamp(state: &AppState, pds: &str, did: &str, verdict: Verdict, age: Duration) {
+        let at = (chrono::Utc::now() - chrono::Duration::from_std(age).unwrap()).to_rfc3339();
+        crate::db::query(&adapt_sql(
+            "DELETE FROM happyview_space_pds_verdicts WHERE pds_endpoint = ? AND did = ?",
+            state.db_backend,
+        ))
+        .bind(pds)
+        .bind(did)
+        .execute(&state.db)
+        .await
+        .unwrap();
+        write_verdict(state, pds, did, verdict, &at).await.unwrap();
+    }
+
+    async fn stored(state: &AppState, pds: &str, did: &str) -> Option<Verdict> {
+        let row: Option<(String,)> = crate::db::query_as(&adapt_sql(
+            "SELECT verdict FROM happyview_space_pds_verdicts WHERE pds_endpoint = ? AND did = ?",
+            state.db_backend,
+        ))
+        .bind(pds.trim_end_matches('/'))
+        .bind(did)
+        .fetch_optional(&state.db)
+        .await
+        .unwrap();
+        row.map(|(v,)| Verdict::parse(&v))
+    }
+
+    /// Wait for a background refresh to land, or give up.
+    async fn until_stored(state: &AppState, pds: &str, did: &str, want: Verdict) -> bool {
+        for _ in 0..100 {
+            if stored(state, pds, did).await == Some(want) {
+                return true;
+            }
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+        false
+    }
+
     /// The cache never probes inline: with nothing recorded the answer is
-    /// unknown, and a recorded verdict is what's served.
+    /// unknown, and the background refresh it starts lands the real verdict.
     #[tokio::test]
-    async fn a_verdict_is_served_from_the_cache() {
+    async fn a_missing_verdict_is_unknown_until_the_refresh_lands() {
         let state = state().await;
-        let pds = pds_answering(501).await;
+        let pds = pds_answering(not_implemented()).await;
         assert_eq!(
-            cached_verdict(&state, "http://127.0.0.1:1", None).await,
+            cached_verdict(&state, &pds.uri(), None).await,
             Verdict::Unknown
         );
-        refresh_verdict(&state, &pds.uri(), None).await;
+        assert!(until_stored(&state, &pds.uri(), ANONYMOUS, Verdict::Absent).await);
         assert_eq!(
             cached_verdict(&state, &pds.uri(), None).await,
             Verdict::Absent
         );
+    }
+
+    /// A stale verdict is still served while it is refreshed, up to twice its
+    /// TTL; past that it reads as unknown.
+    #[tokio::test]
+    async fn a_stale_verdict_is_served_until_its_maximum_staleness() {
+        let state = state().await;
+        // Nothing answers here, so the refresh it starts can't change the row
+        // before the read.
+        let pds = "http://127.0.0.1:1";
+        let hour = Duration::from_secs(60 * 60);
+        stamp(
+            &state,
+            pds,
+            ANONYMOUS,
+            Verdict::Absent,
+            hour + Duration::from_secs(60),
+        )
+        .await;
+        assert_eq!(cached_verdict(&state, pds, None).await, Verdict::Absent);
+        stamp(
+            &state,
+            pds,
+            ANONYMOUS,
+            Verdict::Absent,
+            hour * 2 + Duration::from_secs(60),
+        )
+        .await;
+        assert_eq!(cached_verdict(&state, pds, None).await, Verdict::Unknown);
+    }
+
+    /// Requests that arrive while a refresh is in flight don't start another.
+    #[tokio::test]
+    async fn concurrent_requests_start_one_refresh() {
+        let state = state().await;
+        let server = pds_answering(not_implemented().set_delay(Duration::from_millis(100))).await;
+        let pds = server.uri();
+        // Requests arriving while a refresh is in flight. The in-memory test
+        // database has one connection, so they're made one after another,
+        // well inside the refresh's delayed answers.
+        for _ in 0..8 {
+            assert_eq!(cached_verdict(&state, &pds, None).await, Verdict::Unknown);
+        }
+        assert!(until_stored(&state, &pds, ANONYMOUS, Verdict::Absent).await);
+        // One refresh asks for the method list once.
+        let described = server
+            .received_requests()
+            .await
+            .unwrap_or_default()
+            .iter()
+            .filter(|r| r.url.path().ends_with("community.lexicon.service.describe"))
+            .count();
+        assert_eq!(described, 1);
+    }
+
+    /// A refresh that ends early (here, by panicking) frees its slot, so the
+    /// next stale read can start another.
+    #[tokio::test]
+    async fn a_failed_refresh_frees_its_slot() {
+        let key = "http://example.invalid\u{1f}".to_string();
+        let handle = tokio::spawn({
+            let key = key.clone();
+            async move {
+                let _slot = RefreshSlot::claim(key).expect("free");
+                panic!("refresh failed");
+            }
+        });
+        assert!(handle.await.is_err());
+        assert!(RefreshSlot::claim(key).is_some(), "the slot was freed");
+    }
+
+    /// An older probe that finishes last doesn't replace a newer verdict.
+    #[tokio::test]
+    async fn an_older_probe_never_replaces_a_newer_verdict() {
+        let state = state().await;
+        let pds = "https://pds.example";
+        let now = crate::db::now_rfc3339();
+        let earlier = (chrono::Utc::now() - chrono::Duration::seconds(30)).to_rfc3339();
+        write_verdict(&state, pds, ANONYMOUS, Verdict::Present, &now)
+            .await
+            .unwrap();
+        write_verdict(&state, pds, ANONYMOUS, Verdict::Absent, &earlier)
+            .await
+            .unwrap();
+        assert_eq!(stored(&state, pds, ANONYMOUS).await, Some(Verdict::Present));
+    }
+
+    /// One user's signed-in answer applies to that user only.
+    #[tokio::test]
+    async fn a_signed_in_absent_is_that_users_alone() {
+        let state = state().await;
+        let pds = "https://pds.example";
+        stamp(&state, pds, ANONYMOUS, Verdict::Unknown, Duration::ZERO).await;
+        stamp(
+            &state,
+            pds,
+            "did:plc:alice",
+            Verdict::Absent,
+            Duration::ZERO,
+        )
+        .await;
+        let session = |did: &str| ProbeSession {
+            did: did.into(),
+            api_client_id: "c".into(),
+            dpop_key_id: "k".into(),
+        };
+        assert_eq!(
+            cached_verdict(&state, pds, Some(session("did:plc:alice"))).await,
+            Verdict::Absent
+        );
+        assert_eq!(
+            cached_verdict(&state, pds, Some(session("did:plc:bob"))).await,
+            Verdict::Unknown
+        );
+        assert_eq!(cached_verdict(&state, pds, None).await, Verdict::Unknown);
     }
 
     /// A `PUBLIC_URL` with a port gives a `did:web` no scope can name, so the

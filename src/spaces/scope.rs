@@ -308,7 +308,12 @@ async fn check_space_scope(
     // grant `space:`, within the scopes the session registered.
     // Only creating a space has none resolved: anything else without one
     // fails closed.
-    let creating = space.is_none() && authority == "*";
+    let creating = space.is_none()
+        && authority == "*"
+        && matches!(
+            target,
+            SpaceTarget::Manage(happyview_scopes::ManageOp::Create)
+        );
     if polyfill_path_applies(state, claims, &api_client_id, dpop_key_id, space, creating).await? {
         use crate::spaces::polyfill_consent as consent;
         if !consent::client_requires_consent(state, &api_client_id).await? {
@@ -346,11 +351,12 @@ async fn polyfill_path_applies(
     let Some(pds) = consent::session_pds(state, api_client_id, dpop_key_id).await? else {
         return Ok(false);
     };
-    let session = crate::repo::pds_auth_for_claims(state, claims)
-        .await
-        .ok()
-        .map(|auth| (claims.did().to_string(), auth));
-    Ok(consent::cached_verdict(state, &pds, session).await == consent::Verdict::Absent)
+    let session = consent::ProbeSession {
+        did: claims.did().to_string(),
+        api_client_id: api_client_id.to_string(),
+        dpop_key_id: dpop_key_id.to_string(),
+    };
+    Ok(consent::cached_verdict(state, &pds, Some(session)).await == consent::Verdict::Absent)
 }
 
 fn not_authorized(

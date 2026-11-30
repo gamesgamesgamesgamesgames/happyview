@@ -222,6 +222,35 @@ async fn new_app() -> TestApp {
     app
 }
 
+/// The answer a PDS with no such method gives, as the reference does.
+fn not_implemented() -> ResponseTemplate {
+    ResponseTemplate::new(501).set_body_json(json!({
+        "error": "MethodNotImplemented",
+        "message": "Method not implemented",
+    }))
+}
+
+/// Make the mock PDS say, to anyone, that it has no spaces methods.
+async fn pds_without_spaces(app: &TestApp) {
+    for nsid in [
+        "com.atproto.space.listSpaces",
+        "com.atproto.space.zzzProbeControlDoesNotExist",
+    ] {
+        Mock::given(http_method("GET"))
+            .and(path(format!("/pds/{DID}/xrpc/{nsid}")))
+            .respond_with(not_implemented())
+            .mount(&app.mock_server)
+            .await;
+    }
+}
+
+/// An app on a PDS that says it has no spaces.
+async fn app_without_spaces() -> TestApp {
+    let app = new_app().await;
+    pds_without_spaces(&app).await;
+    app
+}
+
 /// A space HappyView hosts, with the user as its authority and creator.
 async fn seed_space(app: &TestApp) -> Space {
     let now = now_rfc3339();
@@ -293,7 +322,7 @@ async fn set_consent(app: &TestApp, client_key: &str, required: bool) {
 #[serial]
 async fn an_own_app_writes_to_a_polyfill_repo_without_a_granted_space_scope() {
     common::require_db!();
-    let app = new_app().await;
+    let app = app_without_spaces().await;
     seed_space(&app).await;
     let (client_key, dpop_key, _issuer) = register_session(&app, REGISTERED, GRANTED, false).await;
 
@@ -307,7 +336,7 @@ async fn an_own_app_writes_to_a_polyfill_repo_without_a_granted_space_scope() {
 #[serial]
 async fn an_own_app_is_bounded_by_its_registered_scopes() {
     common::require_db!();
-    let app = new_app().await;
+    let app = app_without_spaces().await;
     seed_space(&app).await;
     let (client_key, dpop_key, _issuer) = register_session(
         &app,
@@ -328,7 +357,7 @@ async fn an_own_app_is_bounded_by_its_registered_scopes() {
 #[serial]
 async fn a_third_party_app_without_the_permission_set_is_told_to_ask_for_it() {
     common::require_db!();
-    let app = new_app().await;
+    let app = app_without_spaces().await;
     seed_space(&app).await;
     let (_, _, _issuer, status, body) = try_register_session(&app, REGISTERED, GRANTED, true).await;
     assert_eq!(status, StatusCode::FORBIDDEN, "{body}");
@@ -348,7 +377,7 @@ async fn a_third_party_app_without_the_permission_set_is_told_to_ask_for_it() {
 #[serial]
 async fn a_third_party_app_with_the_permission_set_writes() {
     common::require_db!();
-    let app = new_app().await;
+    let app = app_without_spaces().await;
     seed_space(&app).await;
     let registered = format!("{REGISTERED} {POLYFILL_INCLUDE}");
     let granted = format!("{GRANTED} {POLYFILL_GRANT}");
@@ -365,7 +394,7 @@ async fn a_third_party_app_with_the_permission_set_writes() {
 #[serial]
 async fn requiring_consent_stops_existing_sessions_with_a_distinct_error() {
     common::require_db!();
-    let app = new_app().await;
+    let app = app_without_spaces().await;
     seed_space(&app).await;
     let (client_key, dpop_key, _issuer) = register_session(&app, REGISTERED, GRANTED, false).await;
     let (status, _) = create(&app, &client_key, &dpop_key).await;
@@ -382,7 +411,7 @@ async fn requiring_consent_stops_existing_sessions_with_a_distinct_error() {
 #[serial]
 async fn a_native_repo_gets_no_polyfill_access() {
     common::require_db!();
-    let app = new_app().await;
+    let app = app_without_spaces().await;
     let space = seed_space(&app).await;
     let (client_key, dpop_key, _issuer) = register_session(&app, REGISTERED, GRANTED, false).await;
 
@@ -478,7 +507,7 @@ async fn an_inconclusive_pds_gets_no_relaxed_path_at_registration() {
 #[serial]
 async fn an_unknown_pds_shuts_the_path_at_request_time() {
     common::require_db!();
-    let app = new_app().await;
+    let app = app_without_spaces().await;
     seed_space(&app).await;
     let (client_key, dpop_key, _issuer) = register_session(&app, REGISTERED, GRANTED, false).await;
     let (status, _) = create(&app, &client_key, &dpop_key).await;
@@ -504,7 +533,7 @@ async fn an_unknown_pds_shuts_the_path_at_request_time() {
 #[serial]
 async fn a_third_party_app_whose_grant_drops_the_set_is_told_to_ask_again() {
     common::require_db!();
-    let app = new_app().await;
+    let app = app_without_spaces().await;
     seed_space(&app).await;
     let registered = format!("{REGISTERED} {POLYFILL_INCLUDE}");
     let granted = format!("{GRANTED} {POLYFILL_GRANT}");
@@ -525,4 +554,51 @@ async fn a_third_party_app_whose_grant_drops_the_set_is_told_to_ask_again() {
     let (status, body) = create(&app, &client_key, &dpop_key).await;
     assert_eq!(status, StatusCode::FORBIDDEN, "{body}");
     assert_eq!(body["error"], "SpaceConsentRequired", "{body}");
+}
+
+/// A PDS that answers every anonymous call with `401` (as bsky.social does),
+/// and a signed-in one with what it has.
+async fn pds_answering_only_signed_in(app: &TestApp) {
+    Mock::given(http_method("GET"))
+        .and(path(format!(
+            "/pds/{DID}/xrpc/com.atproto.space.listSpaces"
+        )))
+        .and(wiremock::matchers::header_regex("authorization", "^DPoP "))
+        .respond_with(not_implemented())
+        .with_priority(1)
+        .mount(&app.mock_server)
+        .await;
+    pds_answers_everything_with_401(app).await;
+}
+
+async fn stored_verdict(app: &TestApp, did: &str) -> Option<String> {
+    happyview::db::query_as::<(String,)>(&happyview::db::adapt_sql(
+        "SELECT verdict FROM happyview_space_pds_verdicts WHERE did = ?",
+        app.state.db_backend,
+    ))
+    .bind(did)
+    .fetch_optional(&app.state.db)
+    .await
+    .unwrap()
+    .map(|(v,)| v)
+}
+
+/// Where only a signed-in call says the methods are missing, that answer
+/// opens the path for the user who was told, at registration and at use, and
+/// is recorded for that user alone.
+#[tokio::test]
+#[serial]
+async fn a_signed_in_answer_opens_the_path_for_that_user_only() {
+    common::require_db!();
+    let app = new_app().await;
+    seed_space(&app).await;
+    pds_answering_only_signed_in(&app).await;
+
+    let (client_key, dpop_key, _issuer) = register_session(&app, REGISTERED, GRANTED, false).await;
+    let (status, body) = create(&app, &client_key, &dpop_key).await;
+    assert!(status.is_success(), "{status}: {body}");
+
+    assert_eq!(stored_verdict(&app, DID).await.as_deref(), Some("absent"));
+    // Nothing PDS-wide was taken from one account's answer.
+    assert_eq!(stored_verdict(&app, "").await.as_deref(), Some("unknown"));
 }
