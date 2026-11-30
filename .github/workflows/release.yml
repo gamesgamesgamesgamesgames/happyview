@@ -108,13 +108,21 @@ jobs:
       - name: Install dist
         # Downloaded to a file first so curl can retry a failed GitHub release
         # download; a retry can't take back what a pipe has already passed on.
+        # The installer then downloads dist's own archive from GitHub without
+        # retrying, so the install as a whole is retried too.
         shell: bash
         run: |
           set -euo pipefail
           installer="$RUNNER_TEMP/cargo-dist-installer.sh"
           curl --proto '=https' --tlsv1.2 -LsSf --retry 5 --retry-all-errors --retry-delay 5 \
+            --connect-timeout 20 --max-time 300 \
             -o "$installer" https://github.com/axodotdev/cargo-dist/releases/download/v0.32.0/cargo-dist-installer.sh
-          sh "$installer"
+          for attempt in 1 2 3 4 5; do
+            if sh "$installer"; then exit 0; fi
+            echo "dist install attempt $attempt failed" >&2
+            sleep 5
+          done
+          exit 1
       - name: Cache dist
         uses: actions/upload-artifact@v7
         with:

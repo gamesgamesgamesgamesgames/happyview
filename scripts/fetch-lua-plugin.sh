@@ -22,8 +22,8 @@ REPO="happyproto/plugins"
 BASE="https://github.com/$REPO/releases/download/happyview-lua-v$LUA_PLUGIN_VERSION"
 
 # GitHub's release downloads fail now and then with a 5xx or a stray status
-# (618 on Nov 30), which would otherwise fail the whole job.
-retry=(--retry 5 --retry-all-errors --retry-delay 5)
+# (618 on Nov 30), or stall, which would otherwise fail or hang the whole job.
+retry=(--retry 5 --retry-all-errors --retry-delay 5 --connect-timeout 20 --max-time 300)
 
 dest=${1:-tests/fixtures/lua-plugin}
 
