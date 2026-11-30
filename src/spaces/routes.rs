@@ -931,6 +931,13 @@ async fn list_spaces(
     Query(query): Query<ListSpacesQuery>,
 ) -> Result<Json<serde_json::Value>, AppError> {
     let claims = require_auth(&xrpc_claims)?;
+    crate::spaces::scope::require_space_listing_scope(
+        &state,
+        claims,
+        query.space_type.as_deref(),
+        query.space_did.as_deref(),
+    )
+    .await?;
     let caller = claims.did();
     let did = query.did.unwrap_or_else(|| caller.to_string());
     // Another account's memberships are its own business; only a super admin
@@ -2948,11 +2955,31 @@ async fn notify_credential_revoked(
             },
             e => e,
         })?;
-    require_service_audience(&claims, &space)?;
+    // Addressed to this instance, to the space's DID, or to an account whose
+    // repo in the space this instance holds. The caller is checked first, so
+    // only the space's authority learns which accounts those are.
+    let repo_audience = claims
+        .service_auth
+        .as_ref()
+        .and_then(|sa| sa.repo_audience.as_deref());
+    if repo_audience.is_none() {
+        require_service_audience(&claims, &space)?;
+    }
     if caller != space.authority_did {
         return Err(AppError::Forbidden(
             "only the space's authority may revoke its credentials".into(),
         ));
+    }
+    if let Some(account) = repo_audience
+        && !db::holds_repo_in(&state.db, state.db_backend, &space.id, account).await?
+    {
+        return Err(AppError::XrpcError {
+            status: StatusCode::UNAUTHORIZED,
+            code: "BadServiceAudience",
+            message: format!(
+                "service auth is addressed to {account}, whose repo in this space is not held here"
+            ),
+        });
     }
     db::revoke_space_credentials_by_jti(&state.db, state.db_backend, &space.id, &input.credentials)
         .await?;
@@ -3077,12 +3104,29 @@ async fn get_space_credential(
         None => None,
     };
 
-    let space = service::resolve_space(&state, &space_uri)
-        .await
-        .map_err(|e| match e {
-            AppError::NotFound(_) => refused("SpaceNotFound", "space not found".into()),
-            e => e,
-        })?;
+    let space = match service::resolve_space(&state, &space_uri).await {
+        Ok(space) => space,
+        Err(AppError::NotFound(_)) => {
+            // A deleted space is named as such only to a request whose
+            // assertions verified; any other request is answered as for a
+            // space that never existed. Simplespace's error set has no
+            // `SpaceDeleted`, but a G0 request is told the same.
+            let verified = subject.is_some() || client_id.is_some();
+            if verified
+                && crate::spaces::authority::deleted_here(
+                    &state,
+                    &address.did,
+                    &address.type_nsid,
+                    &address.skey,
+                )
+                .await?
+            {
+                return Err(refused("SpaceDeleted", "space has been deleted".into()));
+            }
+            return Err(refused("SpaceNotFound", "space not found".into()));
+        }
+        Err(e) => return Err(e),
+    };
 
     // The account is settled before the app: an account the space does not
     // admit is answered `SpaceNotFound` (`refused_user`), whichever app it

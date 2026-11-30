@@ -124,6 +124,17 @@ pub async fn create(
         }
     };
 
+    // Creating a deleted space again takes its DID back out of deletion.
+    if reused {
+        crate::db::query(&adapt_sql(
+            "UPDATE happyview_space_authorities SET deleted_at = NULL WHERE did = ?",
+            state.db_backend,
+        ))
+        .bind(&did)
+        .execute(&state.db)
+        .await
+        .map_err(|e| AppError::Internal(format!("failed to reuse a space DID: {e}")))?;
+    }
     if plc_state == PLC_PUBLISHED || (!publish && plc_state == PLC_LOCAL) {
         return Ok(did);
     }
@@ -154,6 +165,53 @@ pub async fn create(
     .map_err(|e| AppError::Internal(format!("failed to record a space DID as published: {e}")))?;
 
     Ok(did)
+}
+
+/// Mark the space DID `did`'s space (`space_type`, `skey`) deleted. A space
+/// anchored on its creator's DID has no such row, and nothing is marked.
+pub async fn mark_deleted(
+    executor: impl sqlx::Executor<'_, Database = sqlx::Any>,
+    backend: DatabaseBackend,
+    did: &str,
+    space_type: &str,
+    skey: &str,
+) -> Result<(), AppError> {
+    crate::db::query(&adapt_sql(
+        "UPDATE happyview_space_authorities SET deleted_at = ? \
+         WHERE did = ? AND space_type = ? AND skey = ?",
+        backend,
+    ))
+    .bind(now_rfc3339())
+    .bind(did)
+    .bind(space_type)
+    .bind(skey)
+    .execute(executor)
+    .await
+    .map_err(|e| AppError::Internal(format!("failed to mark a space DID deleted: {e}")))?;
+    Ok(())
+}
+
+/// Whether `did` is the DID of the space (`space_type`, `skey`), created here
+/// and since deleted. A space that was never created here, or whose creation
+/// didn't complete, isn't.
+pub async fn deleted_here(
+    state: &AppState,
+    did: &str,
+    space_type: &str,
+    skey: &str,
+) -> Result<bool, AppError> {
+    let row: Option<(String,)> = crate::db::query_as(&adapt_sql(
+        "SELECT did FROM happyview_space_authorities \
+         WHERE did = ? AND space_type = ? AND skey = ? AND deleted_at IS NOT NULL",
+        state.db_backend,
+    ))
+    .bind(did)
+    .bind(space_type)
+    .bind(skey)
+    .fetch_optional(&state.db)
+    .await
+    .map_err(|e| AppError::Internal(format!("failed to look up a space DID: {e}")))?;
+    Ok(row.is_some())
 }
 
 /// Whether the directory's log for `did` holds `signed`. A log that cannot be
