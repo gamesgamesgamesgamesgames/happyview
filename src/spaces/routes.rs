@@ -573,6 +573,8 @@ pub(crate) fn protocol_method_table() -> Vec<(String, MethodRouter<AppState>)> {
         ),
         (format!("{PROTO_NS}.space.getRepo"), get(get_repo)),
         (format!("{PROTO_NS}.space.listRepoOps"), get(list_repo_ops)),
+        (format!("{PROTO_NS}.space.listWriters"), get(list_writers)),
+        // The Oct 29 name of the writer listing, in its own shape.
         (format!("{PROTO_NS}.space.listRepos"), get(list_repos)),
         (
             format!("{PROTO_NS}.space.getDelegationToken"),
@@ -929,6 +931,13 @@ async fn list_spaces(
     Query(query): Query<ListSpacesQuery>,
 ) -> Result<Json<serde_json::Value>, AppError> {
     let claims = require_auth(&xrpc_claims)?;
+    crate::spaces::scope::require_space_listing_scope(
+        &state,
+        claims,
+        query.space_type.as_deref(),
+        query.space_did.as_deref(),
+    )
+    .await?;
     let caller = claims.did();
     let did = query.did.unwrap_or_else(|| caller.to_string());
     // Another account's memberships are its own business; only a super admin
@@ -2238,18 +2247,34 @@ async fn list_repo_ops(
     })))
 }
 
-async fn list_repos(
-    State(state): State<AppState>,
-    claims: XrpcClaims,
-    Query(params): Query<ListReposQuery>,
-) -> Result<impl IntoResponse, AppError> {
-    let space = service::resolve_space(&state, &params.space).await?;
-    require_audience(&claims, &space.authority_did)?;
+/// One page of a space's writer set, for a caller allowed to read the whole
+/// space. Shared by `listWriters` and the G1 `listRepos`.
+///
+/// The caller is authenticated before the space is looked up. `space_not_found`
+/// names an unknown space `SpaceNotFound`, as the `listWriters` lexicon does;
+/// `listRepos` keeps its earlier answer.
+async fn authorized_writer_page(
+    state: &AppState,
+    claims: &XrpcClaims,
+    params: &ListReposQuery,
+    space_not_found: bool,
+) -> Result<Vec<crate::spaces::writers::Writer>, AppError> {
+    let did = require_auth_or_credential(state, claims).await?;
+    let space = service::resolve_space(state, &params.space)
+        .await
+        .map_err(|e| match e {
+            AppError::NotFound(_) if space_not_found => AppError::XrpcError {
+                status: StatusCode::BAD_REQUEST,
+                code: "SpaceNotFound",
+                message: "space not found".into(),
+            },
+            e => e,
+        })?;
+    require_audience(claims, &space.authority_did)?;
 
-    let did = require_auth_or_credential(&state, &claims).await?;
     let has_credential = claims.space_credential.is_some();
     let membership = service::require_membership(
-        &state,
+        state,
         &space,
         &did,
         false,
@@ -2258,8 +2283,8 @@ async fn list_repos(
     .await?;
     // Every writer's DID is a whole-space read, which read_self does not grant.
     authorize_space_read(
-        &state,
-        &claims,
+        state,
+        claims,
         &did,
         &space.authority_did,
         &space,
@@ -2269,41 +2294,77 @@ async fn list_repos(
     .await?;
 
     let limit = params.limit.unwrap_or(100).clamp(1, 1000);
-    let writers = crate::spaces::writers::list(
+    crate::spaces::writers::list(
         &state.db,
         state.db_backend,
         &space.id,
         params.cursor.as_deref(),
         limit,
     )
-    .await?;
+    .await
+}
 
-    // The cursor is the last space revision returned, so a syncer can also
-    // resume from any space revision it has already processed.
-    let next_cursor = writers.last().map(|w| w.space_rev.clone());
-    let repos: Vec<serde_json::Value> = writers
-        .iter()
-        .map(|w| {
-            use base64::Engine;
-            serde_json::json!({
-                "did": w.repo_did,
-                "repoRev": w.rev,
-                // The alpha lexicon's name for `repoRev`. Sent until v3.
-                "rev": w.rev,
-                "data": { "$bytes": base64::engine::general_purpose::STANDARD_NO_PAD.encode(&w.hash) },
-                // The name for `data` before proposal 0016. Sent until every
-                // syncer reads `data`.
-                "hash": { "$bytes": base64::engine::general_purpose::STANDARD_NO_PAD.encode(&w.hash) },
-                "spaceRev": w.space_rev,
-            })
-        })
-        .collect();
-
+/// The page body: the repos, and the last space revision returned as the
+/// cursor, so a syncer can also resume from any space revision it has
+/// already processed.
+fn writer_page_body(
+    writers: &[crate::spaces::writers::Writer],
+    repo: impl Fn(&crate::spaces::writers::Writer) -> serde_json::Value,
+) -> serde_json::Value {
+    let repos: Vec<serde_json::Value> = writers.iter().map(repo).collect();
     let mut body = serde_json::json!({ "repos": repos });
-    if let Some(cursor) = next_cursor {
-        body["cursor"] = cursor.into();
+    if let Some(last) = writers.last() {
+        body["cursor"] = last.space_rev.clone().into();
     }
-    Ok(Json(body))
+    body
+}
+
+fn writer_data(w: &crate::spaces::writers::Writer) -> serde_json::Value {
+    use base64::Engine;
+    serde_json::json!({ "$bytes": base64::engine::general_purpose::STANDARD_NO_PAD.encode(&w.hash) })
+}
+
+/// `com.atproto.space.listWriters`: the writer set, each entry a
+/// `com.atproto.space.defs#repoWrite`.
+async fn list_writers(
+    State(state): State<AppState>,
+    claims: XrpcClaims,
+    Query(params): Query<ListReposQuery>,
+) -> Result<impl IntoResponse, AppError> {
+    // `RepoTakendown` and `RepoDeactivated` are never answered: HappyView keeps
+    // no takedown or deactivation state for a space authority.
+    let writers = authorized_writer_page(&state, &claims, &params, true).await?;
+    Ok(Json(writer_page_body(&writers, |w| {
+        serde_json::json!({
+            "$type": "com.atproto.space.defs#repoWrite",
+            "repo": w.repo_did,
+            "repoRev": w.rev,
+            "data": writer_data(w),
+            "spaceRev": w.space_rev,
+        })
+    })))
+}
+
+/// The G1 name for the writer set, in its G1 shape.
+async fn list_repos(
+    State(state): State<AppState>,
+    claims: XrpcClaims,
+    Query(params): Query<ListReposQuery>,
+) -> Result<impl IntoResponse, AppError> {
+    let writers = authorized_writer_page(&state, &claims, &params, false).await?;
+    Ok(Json(writer_page_body(&writers, |w| {
+        serde_json::json!({
+            "did": w.repo_did,
+            "repoRev": w.rev,
+            // The alpha lexicon's name for `repoRev`. Sent until v3.
+            "rev": w.rev,
+            "data": writer_data(w),
+            // The name for `data` before proposal 0016. Sent until every
+            // syncer reads `data`.
+            "hash": writer_data(w),
+            "spaceRev": w.space_rev,
+        })
+    })))
 }
 
 async fn get_space_blob(
@@ -2817,11 +2878,31 @@ async fn notify_credential_revoked(
             },
             e => e,
         })?;
-    require_service_audience(&claims, &space)?;
+    // Addressed to this instance, to the space's DID, or to an account whose
+    // repo in the space this instance holds. The caller is checked first, so
+    // only the space's authority learns which accounts those are.
+    let repo_audience = claims
+        .service_auth
+        .as_ref()
+        .and_then(|sa| sa.repo_audience.as_deref());
+    if repo_audience.is_none() {
+        require_service_audience(&claims, &space)?;
+    }
     if caller != space.authority_did {
         return Err(AppError::Forbidden(
             "only the space's authority may revoke its credentials".into(),
         ));
+    }
+    if let Some(account) = repo_audience
+        && !db::holds_repo_in(&state.db, state.db_backend, &space.id, account).await?
+    {
+        return Err(AppError::XrpcError {
+            status: StatusCode::UNAUTHORIZED,
+            code: "BadServiceAudience",
+            message: format!(
+                "service auth is addressed to {account}, whose repo in this space is not held here"
+            ),
+        });
     }
     db::revoke_space_credentials_by_jti(&state.db, state.db_backend, &space.id, &input.credentials)
         .await?;
@@ -2946,12 +3027,29 @@ async fn get_space_credential(
         None => None,
     };
 
-    let space = service::resolve_space(&state, &space_uri)
-        .await
-        .map_err(|e| match e {
-            AppError::NotFound(_) => refused("SpaceNotFound", "space not found".into()),
-            e => e,
-        })?;
+    let space = match service::resolve_space(&state, &space_uri).await {
+        Ok(space) => space,
+        Err(AppError::NotFound(_)) => {
+            // A deleted space is named as such only to a request whose
+            // assertions verified; any other request is answered as for a
+            // space that never existed. Simplespace's error set has no
+            // `SpaceDeleted`, but a G0 request is told the same.
+            let verified = subject.is_some() || client_id.is_some();
+            if verified
+                && crate::spaces::authority::deleted_here(
+                    &state,
+                    &address.did,
+                    &address.type_nsid,
+                    &address.skey,
+                )
+                .await?
+            {
+                return Err(refused("SpaceDeleted", "space has been deleted".into()));
+            }
+            return Err(refused("SpaceNotFound", "space not found".into()));
+        }
+        Err(e) => return Err(e),
+    };
 
     // The account is settled before the app: an account the space does not
     // admit is answered `SpaceNotFound` (`refused_user`), whichever app it

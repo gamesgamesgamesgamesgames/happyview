@@ -1823,6 +1823,19 @@ pub(crate) async fn delete_space(
         if let Err(e) = db::delete_space(&mut tx, backend, &space.id).await {
             return Ok(Err(e));
         }
+        // The space DID's row stays, marked, so a later request is told the
+        // space was deleted.
+        if let Err(e) = crate::spaces::authority::mark_deleted(
+            &mut *tx,
+            backend,
+            &space.did,
+            &space.type_nsid,
+            &space.skey,
+        )
+        .await
+        {
+            return Ok(Err(e));
+        }
         // Spaces that nested this one stop naming it.
         let address = format!(
             "at://{}/space/{}/{}",

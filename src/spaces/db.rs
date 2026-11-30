@@ -1895,6 +1895,28 @@ pub async fn get_or_create_repo_state(
         .ok_or_else(|| AppError::Internal("repo state missing after insert".into()))
 }
 
+/// Whether this instance holds `did`'s repo in the space `space_id`: in
+/// `polyfill` mode, or `migrating` to the author's PDS.
+pub async fn holds_repo_in(
+    pool: &sqlx::AnyPool,
+    backend: DatabaseBackend,
+    space_id: &str,
+    did: &str,
+) -> Result<bool, AppError> {
+    let row: Option<(String,)> = crate::db::query_as(&adapt_sql(
+        "SELECT author_did FROM happyview_space_repo_state WHERE space_id = ? AND author_did = ? AND host_mode IN (?, ?)",
+        backend,
+    ))
+    .bind(space_id)
+    .bind(did)
+    .bind(crate::spaces::host_mode::HostMode::Polyfill.as_str())
+    .bind(crate::spaces::host_mode::HostMode::Migrating.as_str())
+    .fetch_optional(pool)
+    .await
+    .map_err(|e| AppError::Internal(format!("failed to look up a held repo: {e}")))?;
+    Ok(row.is_some())
+}
+
 /// An author's repo state, or `None` when they have never written here.
 /// Unlike [`get_or_create_repo_state`] it writes nothing, so it is safe
 /// outside a space write transaction.

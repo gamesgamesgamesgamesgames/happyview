@@ -490,7 +490,7 @@ impl RepoUpdate {
 ///
 /// Runs in the background, so neither a write nor an inbound notification waits
 /// on syncers. Delivery is best effort: a syncer that misses one catches up
-/// through `listRepos`.
+/// through `listWriters` (G1: `listRepos`).
 pub fn forward_repo_update(state: &crate::AppState, space_id: &str, update: RepoUpdate) {
     let state = state.clone();
     let space_id = space_id.to_string();
