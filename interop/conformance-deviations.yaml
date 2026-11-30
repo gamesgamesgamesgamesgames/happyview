@@ -10,7 +10,7 @@
 # Check: node cli/validate.ts --deviations <this file>   (in the suite repo)
 #
 # Recorded against the feat/spaces-sync-read-params build on 2026-11-22, graded
-# at both 2026-10-29 and 2026-11-12. An entry's `revisions` says which.
+# at 2026-10-29, 2026-11-12 and 2026-11-25. An entry's `revisions` says which.
 
 
 # --- no-host-mac ----------------------------------------------------------
@@ -20,7 +20,7 @@
   spec: "#commit-authenticity"
   tracking: HAP-507
   since: "2026-11-22"
-  revisions: ["2026-10-29", "2026-11-12"]
+  revisions: ["2026-10-29", "2026-11-12", "2026-11-25"]
   expect:
     message: "a read with a space credential and a MAC request came back with no MAC"
 - assertion: mac.commit-valid
@@ -29,7 +29,7 @@
   spec: "#commit-authenticity"
   tracking: HAP-507
   since: "2026-11-22"
-  revisions: ["2026-10-29", "2026-11-12"]
+  revisions: ["2026-10-29", "2026-11-12", "2026-11-25"]
   expect:
     message: "a read with a space credential and a MAC request came back with no MAC"
 - assertion: mac.vary-header
@@ -38,7 +38,7 @@
   spec: "#commit-authenticity"
   tracking: HAP-507
   since: "2026-11-22"
-  revisions: ["2026-10-29", "2026-11-12"]
+  revisions: ["2026-10-29", "2026-11-12", "2026-11-25"]
   expect:
     message: "a read with a space credential and a MAC request came back with no MAC"
 - assertion: mac.commit-bound-to-repo
@@ -47,7 +47,7 @@
   spec: "#commit-authenticity"
   tracking: HAP-507
   since: "2026-11-22"
-  revisions: ["2026-10-29", "2026-11-12"]
+  revisions: ["2026-10-29", "2026-11-12", "2026-11-25"]
   expect:
     message: "a read with a space credential and a MAC request came back with no MAC"
 - assertion: mac.list-repo-ops-every-page
@@ -56,7 +56,7 @@
   spec: "#commit-authenticity"
   tracking: HAP-507
   since: "2026-11-22"
-  revisions: ["2026-11-12"]
+  revisions: ["2026-11-12", "2026-11-25"]
   expect:
     message: "a read with a space credential and a MAC request came back with no MAC"
 - assertion: mac.record-valid
@@ -65,7 +65,7 @@
   spec: "#commit-authenticity"
   tracking: HAP-507
   since: "2026-11-22"
-  revisions: ["2026-11-12"]
+  revisions: ["2026-11-12", "2026-11-25"]
   expect:
     message: "a read with a space credential and a MAC request came back with no MAC"
 
@@ -85,7 +85,7 @@
   spec: "#space-deletion"
   tracking: HAP-388 (PR 7)
   since: "2026-11-22"
-  revisions: ["2026-11-12"]
+  revisions: ["2026-11-12", "2026-11-25"]
   expect:
     message: "authorizeSpaceSync for a deleted space answered SpaceNotFound, not SpaceDeleted"
 
@@ -105,7 +105,7 @@
   spec: "#registering-for-notifications"
   tracking: HAP-388 (PR 6)
   since: "2026-11-22"
-  revisions: ["2026-11-12"]
+  revisions: ["2026-11-12", "2026-11-25"]
   expect:
     message: 'authorizeSpaceSync with notify answered 400 \{"error":"InvalidRequest","message":"this host does not take notification registrations through authorizeSpaceSync yet; omit notify"\}, though it issues credentials without one'
 
