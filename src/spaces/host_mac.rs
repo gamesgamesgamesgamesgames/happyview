@@ -62,10 +62,6 @@ impl Profile {
         }
     }
 
-    fn tag(self) -> &'static str {
-        self.tags()[0]
-    }
-
     fn covered_header(self) -> &'static str {
         match self {
             Profile::Commit => COMMIT_MAC_HEADER,
@@ -191,8 +187,13 @@ fn parse_accept_signature(
         [one] => *one,
         _ => {
             return Err(invalid_mac(format!(
-                "more than one MAC requested with tag \"{}\"",
-                profile.tag()
+                "more than one MAC requested with tag {}",
+                profile
+                    .tags()
+                    .iter()
+                    .map(|t| format!("\"{t}\""))
+                    .collect::<Vec<_>>()
+                    .join(" or ")
             )));
         }
     };
@@ -507,13 +508,22 @@ pub fn record_mac(shared_secret: &[u8; 32], uri: &str, cid: &str) -> Result<[u8;
 /// The request headers a MAC answer varies with.
 const VARY: [&str; 2] = ["Accept-Signature", "Atproto-Space-Want-Mac"];
 
-/// Add a read's MAC headers to its response, and list the MAC request headers
-/// in `Vary`, whether or not a MAC was asked for.
+/// List the MAC request headers in `Vary` on a read's answer, whether it
+/// carries a MAC, carries none, or refuses the read.
+pub fn vary(response: Result<axum::response::Response, AppError>) -> axum::response::Response {
+    use axum::response::IntoResponse;
+    let mut response = response.unwrap_or_else(IntoResponse::into_response);
+    for vary in VARY {
+        response
+            .headers_mut()
+            .append(axum::http::header::VARY, HeaderValue::from_static(vary));
+    }
+    response
+}
+
+/// Add a read's MAC headers to its response.
 pub fn finish(mut response: axum::response::Response, mac: Headers) -> axum::response::Response {
     let headers = response.headers_mut();
-    for vary in VARY {
-        headers.append(axum::http::header::VARY, HeaderValue::from_static(vary));
-    }
     if !mac.is_empty() {
         // So that a browser app can read the MAC from a cross-origin response.
         let exposed = mac
@@ -1020,6 +1030,35 @@ mod tests {
     }
 
     #[test]
+    fn an_oct_29_request_split_across_lines_is_one_field() {
+        let key = space_mac::encapsulate(&author().public_key()).key_share;
+        let split = headers(&[
+            (WANT_MAC_HEADER, r#"type="atproto-space-repo", ver=1"#),
+            (WANT_MAC_HEADER, &format!(r#"key_share="{key}""#)),
+        ]);
+        assert_eq!(
+            parse_requests(&split, Profile::Commit).unwrap().legacy,
+            Some(key)
+        );
+    }
+
+    #[test]
+    fn a_request_written_differently_is_answered_as_written() {
+        let key = space_mac::encapsulate(&author().public_key()).key_share;
+        // `sf=?1` is `sf`, and whitespace around members isn't part of them.
+        let request = format!(
+            r#"  mac=("atproto-space-commit";sf=?1);keyid="{key}";tag="atproto-space-commit"  "#
+        );
+        let parsed = parse_accept_signature(&request, Profile::Commit)
+            .unwrap()
+            .unwrap();
+        assert_eq!(
+            parsed.signature_params,
+            format!(r#"("atproto-space-commit";sf);keyid="{key}";tag="atproto-space-commit""#)
+        );
+    }
+
+    #[test]
     fn a_request_split_across_lines_is_one_field() {
         let key = space_mac::encapsulate(&author().public_key()).key_share;
         let split = headers(&[
@@ -1039,11 +1078,19 @@ mod tests {
     }
 
     #[test]
-    fn finishing_a_response_lists_the_vary_headers_and_exposes_the_mac() {
+    fn every_answer_lists_the_vary_headers_and_a_mac_is_exposed() {
         use axum::response::IntoResponse;
-        let plain = finish(axum::http::StatusCode::OK.into_response(), Vec::new());
-        let vary: Vec<_> = plain.headers().get_all("vary").iter().collect();
-        assert_eq!(vary, ["Accept-Signature", "Atproto-Space-Want-Mac"]);
+        let plain = vary(Ok(finish(
+            axum::http::StatusCode::OK.into_response(),
+            Vec::new(),
+        )));
+        let listed: Vec<_> = plain.headers().get_all("vary").iter().collect();
+        assert_eq!(listed, ["Accept-Signature", "Atproto-Space-Want-Mac"]);
+        // A refusal varies with the request too.
+        let refused = vary(Err(invalid_mac("refused")));
+        assert_eq!(refused.status(), StatusCode::BAD_REQUEST);
+        let listed: Vec<_> = refused.headers().get_all("vary").iter().collect();
+        assert_eq!(listed, ["Accept-Signature", "Atproto-Space-Want-Mac"]);
         assert!(
             !plain
                 .headers()

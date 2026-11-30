@@ -701,3 +701,128 @@ async fn a_did_request_for_a_signed_commit_gets_it_unmaced() {
     let body = json_of(resp).await;
     assert!(body["commit"]["sig"].is_object(), "{body}");
 }
+
+/// The auth checks come first: a read refused for its auth is refused for
+/// that, whatever MAC it asked for.
+#[tokio::test]
+#[serial]
+async fn get_record_refuses_auth_before_judging_a_mac_request() {
+    common::require_db!();
+    let mut app = TestApp::new_with_encryption().await;
+    let f = setup(&mut app).await;
+    let p = path(
+        "getRecord",
+        &f.space,
+        &[
+            ("repo", &f.authority),
+            ("collection", POLICY),
+            ("rkey", "self"),
+        ],
+    );
+    // Addressed to the member, reading the authority's repo.
+    let resp = call(
+        &app,
+        read(&f, &p, MEMBER, &[("accept-signature", "???".to_string())]),
+    )
+    .await;
+    assert_eq!(resp.status(), StatusCode::UNAUTHORIZED);
+    assert!(vary(&resp).contains(&"accept-signature".to_string()));
+    assert_eq!(json_of(resp).await["error"], json!("BadSpaceAudience"));
+
+    // Addressed rightly, the same request is refused as malformed, and the
+    // refusal varies with it.
+    let resp = call(
+        &app,
+        read(
+            &f,
+            &p,
+            &f.authority,
+            &[("accept-signature", "???".to_string())],
+        ),
+    )
+    .await;
+    assert_eq!(resp.status(), StatusCode::BAD_REQUEST);
+    assert!(vary(&resp).contains(&"accept-signature".to_string()));
+    assert_eq!(json_of(resp).await["error"], json!("InvalidSpaceMac"));
+}
+
+/// The Oct 29 record MAC:
+/// `HMAC(shared_secret, "atproto-space-record-v1" || u16be(len(uri)) || uri || cid)`.
+#[tokio::test]
+#[serial]
+async fn get_record_answers_an_oct_29_record_mac() {
+    common::require_db!();
+    let mut app = TestApp::new_with_encryption().await;
+    let f = setup(&mut app).await;
+    let exchange = space_mac::encapsulate(&f.authority_kem);
+    let request = format!(
+        r#"type="atproto-space-record", ver=1, key_share="{}""#,
+        exchange.key_share
+    );
+    let resp = call(
+        &app,
+        read(
+            &f,
+            &path(
+                "getRecord",
+                &f.space,
+                &[
+                    ("repo", &f.authority),
+                    ("collection", POLICY),
+                    ("rkey", "self"),
+                ],
+            ),
+            &f.authority,
+            &[("atproto-space-want-mac", request)],
+        ),
+    )
+    .await;
+    assert_eq!(resp.status(), StatusCode::OK);
+    assert!(!resp.headers().contains_key("atproto-space-record"));
+    let header = resp.headers()["atproto-space-mac"]
+        .to_str()
+        .unwrap()
+        .to_string();
+    let body = json_of(resp).await;
+
+    let uri = body["uri"].as_str().unwrap();
+    let cid = cid::Cid::try_from(body["cid"].as_str().unwrap()).unwrap();
+    let mut message = b"atproto-space-record-v1".to_vec();
+    message.extend_from_slice(&(uri.len() as u16).to_be_bytes());
+    message.extend_from_slice(uri.as_bytes());
+    message.extend_from_slice(&cid.to_bytes());
+    use base64::Engine;
+    use hmac::{Hmac, KeyInit, Mac};
+    let mut mac = <Hmac<sha2::Sha256> as KeyInit>::new_from_slice(&exchange.shared_secret).unwrap();
+    mac.update(&message);
+    let expected = base64::engine::general_purpose::STANDARD.encode(mac.finalize().into_bytes());
+    assert_eq!(
+        header,
+        format!(r#"type="atproto-space-record", ver=1, mac=:{expected}:"#)
+    );
+}
+
+/// A session reader of a repo whose key is held gets a MAC when it asks.
+#[tokio::test]
+#[serial]
+async fn a_session_read_of_a_held_repo_gets_the_mac_it_asks_for() {
+    common::require_db!();
+    let mut app = TestApp::new_with_encryption().await;
+    let f = setup(&mut app).await;
+    let exchange = space_mac::encapsulate(&f.authority_kem);
+    let (name, value) = cookie_for(&app, CREATOR);
+    let resp = call(
+        &app,
+        Request::builder()
+            .uri(path("getLatestCommit", &f.space, &[("repo", &f.authority)]))
+            .header(name, value)
+            .header("accept-signature", accept_signature(&exchange).1)
+            .body(Body::empty())
+            .unwrap(),
+    )
+    .await;
+    assert_eq!(resp.status(), StatusCode::OK);
+    let headers = resp.headers().clone();
+    let body = json_of(resp).await;
+    verify_commit(&f, &headers, &body["commit"], &exchange);
+}

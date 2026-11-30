@@ -1584,7 +1584,17 @@ fn held_collections(records: Vec<(String, String, String, String)>, keep: &[&str
     collections
 }
 
+/// Lists the MAC request headers in `Vary` on every answer, a refusal included.
 async fn get_record(
+    state: State<AppState>,
+    xrpc_claims: XrpcClaims,
+    headers: axum::http::HeaderMap,
+    query: Query<GetRecordQuery>,
+) -> Response {
+    host_mac::vary(get_record_inner(state, xrpc_claims, headers, query).await)
+}
+
+async fn get_record_inner(
     State(state): State<AppState>,
     xrpc_claims: XrpcClaims,
     headers: axum::http::HeaderMap,
@@ -1601,7 +1611,6 @@ async fn get_record(
         xrpc_claims.space_credential.as_deref(),
     )
     .await?;
-    let mac_requests = host_mac::parse_requests(&headers, host_mac::Profile::Record)?;
 
     // A credential is addressed to the repo it reads, and a read_self member
     // can read only their own, so either names the repo when the query does not.
@@ -1632,6 +1641,8 @@ async fn get_record(
         has_credential,
     )
     .await?;
+    // Checked after the auth checks, so a refused read is refused for that.
+    let mac_requests = host_mac::parse_requests(&headers, host_mac::Profile::Record)?;
     let mac = host_mac::answer(&state, mac_requests, &record.author_did, has_credential).await?;
 
     let uri = crate::spaces::UriForm::of(&query.space).write(&record.uri);
@@ -1976,6 +1987,24 @@ fn hash_only_commit(
     lexicon_commit(Some(repo_state), &repo_state.author_did, space)
 }
 
+/// The commit a `did` request's body carries, and the 0016 commit a MAC
+/// covers, built from the same values so the two can't differ.
+fn did_commit(
+    repo_state: &RepoState,
+    space: &str,
+) -> Result<
+    (
+        Option<serde_json::Value>,
+        Option<crate::spaces::space_mac::Commit>,
+    ),
+    AppError,
+> {
+    match hash_only_commit(repo_state, space)? {
+        Some(commit) => Ok((Some(lexicon_commit_json(&commit)), Some(commit))),
+        None => Ok((repo_state_commit_json(repo_state, space)?, None)),
+    }
+}
+
 /// The MAC headers for a commit a read returns, when a MAC was asked for.
 fn commit_mac_headers(
     mac: Option<&host_mac::Answer>,
@@ -1987,7 +2016,17 @@ fn commit_mac_headers(
     }
 }
 
+/// Lists the MAC request headers in `Vary` on every answer, a refusal included.
 async fn get_latest_commit(
+    state: State<AppState>,
+    claims: XrpcClaims,
+    headers: axum::http::HeaderMap,
+    query: Query<LatestCommitQuery>,
+) -> Response {
+    host_mac::vary(get_latest_commit_inner(state, claims, headers, query).await)
+}
+
+async fn get_latest_commit_inner(
     State(state): State<AppState>,
     claims: XrpcClaims,
     headers: axum::http::HeaderMap,
@@ -2047,10 +2086,7 @@ async fn get_latest_commit(
         ));
     }
     let (commit, mac_commit) = match &repo_state {
-        Some(repo_state) => (
-            repo_state_commit_json(repo_state, &params.space)?,
-            hash_only_commit(repo_state, &params.space)?,
-        ),
+        Some(repo_state) => did_commit(repo_state, &params.space)?,
         None => (None, None),
     };
     let mac_headers = commit_mac_headers(mac.as_ref(), mac_commit.as_ref())?;
@@ -2065,7 +2101,17 @@ async fn get_latest_commit(
     ))
 }
 
+/// Lists the MAC request headers in `Vary` on every answer, a refusal included.
 async fn get_repo(
+    state: State<AppState>,
+    claims: XrpcClaims,
+    headers: axum::http::HeaderMap,
+    query: Query<GetRepoQuery>,
+) -> Response {
+    host_mac::vary(get_repo_inner(state, claims, headers, query).await)
+}
+
+async fn get_repo_inner(
     State(state): State<AppState>,
     claims: XrpcClaims,
     headers: axum::http::HeaderMap,
@@ -2190,7 +2236,17 @@ async fn get_repo(
     ))
 }
 
+/// Lists the MAC request headers in `Vary` on every answer, a refusal included.
 async fn list_repo_ops(
+    state: State<AppState>,
+    claims: XrpcClaims,
+    headers: axum::http::HeaderMap,
+    query: Query<ListRepoOpsQuery>,
+) -> Response {
+    host_mac::vary(list_repo_ops_inner(state, claims, headers, query).await)
+}
+
+async fn list_repo_ops_inner(
     State(state): State<AppState>,
     claims: XrpcClaims,
     headers: axum::http::HeaderMap,
@@ -2297,10 +2353,7 @@ async fn list_repo_ops(
             (Some(lexicon_commit_json(&commit)), Some(commit))
         }
         RepoParam::Did => match &repo_state {
-            Some(repo_state) => (
-                repo_state_commit_json(repo_state, &params.space)?,
-                hash_only_commit(repo_state, &params.space)?,
-            ),
+            Some(repo_state) => did_commit(repo_state, &params.space)?,
             None => (None, None),
         },
     };
