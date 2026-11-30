@@ -573,6 +573,8 @@ pub(crate) fn protocol_method_table() -> Vec<(String, MethodRouter<AppState>)> {
         ),
         (format!("{PROTO_NS}.space.getRepo"), get(get_repo)),
         (format!("{PROTO_NS}.space.listRepoOps"), get(list_repo_ops)),
+        (format!("{PROTO_NS}.space.listWriters"), get(list_writers)),
+        // The Oct 29 name of the writer listing, in its own shape.
         (format!("{PROTO_NS}.space.listRepos"), get(list_repos)),
         (
             format!("{PROTO_NS}.space.getDelegationToken"),
@@ -2247,18 +2249,34 @@ async fn list_repo_ops(
     })))
 }
 
-async fn list_repos(
-    State(state): State<AppState>,
-    claims: XrpcClaims,
-    Query(params): Query<ListReposQuery>,
-) -> Result<impl IntoResponse, AppError> {
-    let space = service::resolve_space(&state, &params.space).await?;
-    require_audience(&claims, &space.authority_did)?;
+/// One page of a space's writer set, for a caller allowed to read the whole
+/// space. Shared by `listWriters` and the G1 `listRepos`.
+///
+/// The caller is authenticated before the space is looked up. `space_not_found`
+/// names an unknown space `SpaceNotFound`, as the `listWriters` lexicon does;
+/// `listRepos` keeps its earlier answer.
+async fn authorized_writer_page(
+    state: &AppState,
+    claims: &XrpcClaims,
+    params: &ListReposQuery,
+    space_not_found: bool,
+) -> Result<Vec<crate::spaces::writers::Writer>, AppError> {
+    let did = require_auth_or_credential(state, claims).await?;
+    let space = service::resolve_space(state, &params.space)
+        .await
+        .map_err(|e| match e {
+            AppError::NotFound(_) if space_not_found => AppError::XrpcError {
+                status: StatusCode::BAD_REQUEST,
+                code: "SpaceNotFound",
+                message: "space not found".into(),
+            },
+            e => e,
+        })?;
+    require_audience(claims, &space.authority_did)?;
 
-    let did = require_auth_or_credential(&state, &claims).await?;
     let has_credential = claims.space_credential.is_some();
     let membership = service::require_membership(
-        &state,
+        state,
         &space,
         &did,
         false,
@@ -2267,8 +2285,8 @@ async fn list_repos(
     .await?;
     // Every writer's DID is a whole-space read, which read_self does not grant.
     authorize_space_read(
-        &state,
-        &claims,
+        state,
+        claims,
         &did,
         &space.authority_did,
         &space,
@@ -2278,41 +2296,77 @@ async fn list_repos(
     .await?;
 
     let limit = params.limit.unwrap_or(100).clamp(1, 1000);
-    let writers = crate::spaces::writers::list(
+    crate::spaces::writers::list(
         &state.db,
         state.db_backend,
         &space.id,
         params.cursor.as_deref(),
         limit,
     )
-    .await?;
+    .await
+}
 
-    // The cursor is the last space revision returned, so a syncer can also
-    // resume from any space revision it has already processed.
-    let next_cursor = writers.last().map(|w| w.space_rev.clone());
-    let repos: Vec<serde_json::Value> = writers
-        .iter()
-        .map(|w| {
-            use base64::Engine;
-            serde_json::json!({
-                "did": w.repo_did,
-                "repoRev": w.rev,
-                // The alpha lexicon's name for `repoRev`. Sent until v3.
-                "rev": w.rev,
-                "data": { "$bytes": base64::engine::general_purpose::STANDARD_NO_PAD.encode(&w.hash) },
-                // The name for `data` before proposal 0016. Sent until every
-                // syncer reads `data`.
-                "hash": { "$bytes": base64::engine::general_purpose::STANDARD_NO_PAD.encode(&w.hash) },
-                "spaceRev": w.space_rev,
-            })
-        })
-        .collect();
-
+/// The page body: the repos, and the last space revision returned as the
+/// cursor, so a syncer can also resume from any space revision it has
+/// already processed.
+fn writer_page_body(
+    writers: &[crate::spaces::writers::Writer],
+    repo: impl Fn(&crate::spaces::writers::Writer) -> serde_json::Value,
+) -> serde_json::Value {
+    let repos: Vec<serde_json::Value> = writers.iter().map(repo).collect();
     let mut body = serde_json::json!({ "repos": repos });
-    if let Some(cursor) = next_cursor {
-        body["cursor"] = cursor.into();
+    if let Some(last) = writers.last() {
+        body["cursor"] = last.space_rev.clone().into();
     }
-    Ok(Json(body))
+    body
+}
+
+fn writer_data(w: &crate::spaces::writers::Writer) -> serde_json::Value {
+    use base64::Engine;
+    serde_json::json!({ "$bytes": base64::engine::general_purpose::STANDARD_NO_PAD.encode(&w.hash) })
+}
+
+/// `com.atproto.space.listWriters`: the writer set, each entry a
+/// `com.atproto.space.defs#repoWrite`.
+async fn list_writers(
+    State(state): State<AppState>,
+    claims: XrpcClaims,
+    Query(params): Query<ListReposQuery>,
+) -> Result<impl IntoResponse, AppError> {
+    // `RepoTakendown` and `RepoDeactivated` are never answered: HappyView keeps
+    // no takedown or deactivation state for a space authority.
+    let writers = authorized_writer_page(&state, &claims, &params, true).await?;
+    Ok(Json(writer_page_body(&writers, |w| {
+        serde_json::json!({
+            "$type": "com.atproto.space.defs#repoWrite",
+            "repo": w.repo_did,
+            "repoRev": w.rev,
+            "data": writer_data(w),
+            "spaceRev": w.space_rev,
+        })
+    })))
+}
+
+/// The G1 name for the writer set, in its G1 shape.
+async fn list_repos(
+    State(state): State<AppState>,
+    claims: XrpcClaims,
+    Query(params): Query<ListReposQuery>,
+) -> Result<impl IntoResponse, AppError> {
+    let writers = authorized_writer_page(&state, &claims, &params, false).await?;
+    Ok(Json(writer_page_body(&writers, |w| {
+        serde_json::json!({
+            "did": w.repo_did,
+            "repoRev": w.rev,
+            // The alpha lexicon's name for `repoRev`. Sent until v3.
+            "rev": w.rev,
+            "data": writer_data(w),
+            // The name for `data` before proposal 0016. Sent until every
+            // syncer reads `data`.
+            "hash": writer_data(w),
+            "spaceRev": w.space_rev,
+        })
+    })))
 }
 
 async fn get_space_blob(
