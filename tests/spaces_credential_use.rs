@@ -268,6 +268,40 @@ async fn lists_a_spaces_repos_with_a_credential_addressed_to_its_authority() {
 
 #[tokio::test]
 #[serial]
+async fn lists_a_spaces_writers_with_a_credential_addressed_to_its_authority() {
+    common::require_db!();
+    let mut app = TestApp::new_with_encryption().await;
+    let key = key();
+    let (space, credential) = setup(&mut app, &key).await;
+    let authority = space
+        .strip_prefix("at://")
+        .unwrap()
+        .split('/')
+        .next()
+        .unwrap()
+        .to_string();
+
+    let path = format!(
+        "/xrpc/com.atproto.space.listWriters?space={}",
+        urlencoding::encode(&space)
+    );
+    let resp = call(&app, read(&path, &credential, &key, &authority)).await;
+    assert_eq!(resp.status(), StatusCode::OK);
+    let body = json_of(resp).await;
+    let writers = body["repos"].as_array().unwrap();
+    assert!(
+        writers
+            .iter()
+            .any(|w| w["repo"] == MEMBER && w["$type"] == "com.atproto.space.defs#repoWrite"),
+        "{body}"
+    );
+    let resp = call(&app, read(&path, &credential, &key, MEMBER)).await;
+    assert_eq!(resp.status(), StatusCode::UNAUTHORIZED);
+    assert_eq!(json_of(resp).await["error"], json!("BadSpaceAudience"));
+}
+
+#[tokio::test]
+#[serial]
 async fn gets_a_space_with_a_credential_addressed_to_its_authority() {
     common::require_db!();
     let mut app = TestApp::new_with_encryption().await;

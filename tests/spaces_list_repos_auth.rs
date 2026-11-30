@@ -98,8 +98,16 @@ fn cookie_for(app: &TestApp, did: &str) -> (HeaderName, HeaderValue) {
 }
 
 fn list_repos_req(skey: &str, cookie: Option<(HeaderName, HeaderValue)>) -> Request<Body> {
+    list_req("listRepos", skey, cookie)
+}
+
+fn list_writers_req(skey: &str, cookie: Option<(HeaderName, HeaderValue)>) -> Request<Body> {
+    list_req("listWriters", skey, cookie)
+}
+
+fn list_req(method: &str, skey: &str, cookie: Option<(HeaderName, HeaderValue)>) -> Request<Body> {
     let mut b = Request::builder().method("GET").uri(format!(
-        "/xrpc/com.atproto.space.listRepos?space={}",
+        "/xrpc/com.atproto.space.{method}?space={}",
         urlencoding::encode(&space_uri(skey))
     ));
     if let Some((name, value)) = cookie {
@@ -181,4 +189,42 @@ async fn list_repos_public_rejects_anonymous() {
         .await
         .unwrap();
     assert_eq!(resp.status(), StatusCode::UNAUTHORIZED);
+}
+
+/// listWriters is gated like listRepos: a non-member of a private space,
+/// a read_self member and an anonymous caller are refused; a member reads.
+#[tokio::test]
+#[serial]
+async fn list_writers_is_gated_like_list_repos() {
+    common::require_db!();
+    let app = TestApp::new().await;
+    enable_spaces(&app).await;
+    let id = create_space(&app, "lw-priv", false).await;
+    add_member(&app, &id, MEMBER).await;
+    let self_id = create_space(&app, "lw-self", false).await;
+    add_member_with(&app, &self_id, MEMBER, MemberAccess::READ_SELF).await;
+
+    let cases = [
+        (
+            "lw-priv",
+            Some(cookie_for(&app, OUTSIDER)),
+            StatusCode::FORBIDDEN,
+        ),
+        ("lw-priv", Some(cookie_for(&app, MEMBER)), StatusCode::OK),
+        (
+            "lw-self",
+            Some(cookie_for(&app, MEMBER)),
+            StatusCode::FORBIDDEN,
+        ),
+        ("lw-priv", None, StatusCode::UNAUTHORIZED),
+    ];
+    for (skey, cookie, want) in cases {
+        let resp = app
+            .router
+            .clone()
+            .oneshot(list_writers_req(skey, cookie))
+            .await
+            .unwrap();
+        assert_eq!(resp.status(), want, "{skey}");
+    }
 }
