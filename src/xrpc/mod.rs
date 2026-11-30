@@ -257,7 +257,6 @@ pub(crate) async fn forward_query_to_caller_pds(
     crate::repo::forward_pds_response(resp).await
 }
 
-/// Proxy an unrecognized XRPC method to its home AppView resolved via DNS.
 /// The protocol namespaces of atproto spaces, whose methods this instance
 /// serves on its space routes.
 const SPACE_NAMESPACES: &[&str] = &[
@@ -282,6 +281,7 @@ fn refuse_unserved_space_method(method: &str) -> Result<(), AppError> {
     Ok(())
 }
 
+/// Proxy an unrecognized XRPC method to its home AppView resolved via DNS.
 pub(crate) async fn proxy_to_authority(
     state: &AppState,
     method: &str,
@@ -594,6 +594,12 @@ pub async fn xrpc_get(
         Some(l) => l,
         None => {
             let proxy_config = state.proxy_config.load();
+            if matches!(
+                proxy_config.routing,
+                crate::proxy_config::ProxyRouting::Authority
+            ) {
+                refuse_unserved_space_method(&method)?;
+            }
             if !proxy_config.allows(&method) {
                 return Err(AppError::Forbidden(
                     "NSID not allowed by proxy policy".into(),
@@ -616,7 +622,6 @@ pub async fn xrpc_get(
                     forward_query_to_caller_pds(&state, claims, &method, &raw_query, &parts).await?
                 }
                 crate::proxy_config::ProxyRouting::Authority => {
-                    refuse_unserved_space_method(&method)?;
                     proxy_to_authority(&state, &method, &raw_query, None).await?
                 }
             };
@@ -792,6 +797,12 @@ pub async fn xrpc_post(
         Some(l) => l,
         None => {
             let proxy_config = state.proxy_config.load();
+            if matches!(
+                proxy_config.routing,
+                crate::proxy_config::ProxyRouting::Authority
+            ) {
+                refuse_unserved_space_method(&method)?;
+            }
             if !proxy_config.allows(&method) {
                 return Err(AppError::Forbidden(
                     "NSID not allowed by proxy policy".into(),
@@ -816,7 +827,6 @@ pub async fn xrpc_post(
                     .await?
                 }
                 crate::proxy_config::ProxyRouting::Authority => {
-                    refuse_unserved_space_method(&method)?;
                     proxy_to_authority(
                         &state,
                         &method,

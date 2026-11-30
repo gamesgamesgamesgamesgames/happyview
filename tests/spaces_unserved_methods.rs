@@ -50,7 +50,7 @@ async fn an_unserved_space_procedure_is_not_implemented() {
     let mut app = TestApp::new().await;
     let plc_store = common::plc::setup_mock_plc(&app.mock_server).await;
     let instance_did = app.setup_did_web().await;
-    let method = "com.atproto.space.removeWriter";
+    let method = "com.atproto.space.zzzNotAProcedure";
     let auth = app
         .service_auth_jwt_for(
             &plc_store,
@@ -74,4 +74,59 @@ async fn an_unserved_space_procedure_is_not_implemented() {
     let resp = app.router.clone().oneshot(req).await.unwrap();
     assert_eq!(resp.status(), StatusCode::NOT_IMPLEMENTED);
     assert_eq!(json_of(resp).await["error"], json!("MethodNotImplemented"));
+}
+
+/// The unimplemented methods HappyView forwards for spaces it doesn't host
+/// answer MethodNotImplemented for one it does, or for a caller it can't
+/// forward.
+#[tokio::test]
+#[serial]
+async fn forwarded_but_unserved_space_methods_are_not_implemented() {
+    common::require_db!();
+    let app = TestApp::new().await;
+    let (name, value) = app.admin_cookie();
+    let enable = Request::builder()
+        .method("PUT")
+        .uri("/admin/settings/feature.spaces_enabled")
+        .header(name, value)
+        .header("content-type", "application/json")
+        .body(Body::from(json!({ "value": "true" }).to_string()))
+        .unwrap();
+    assert!(
+        app.router
+            .clone()
+            .oneshot(enable)
+            .await
+            .unwrap()
+            .status()
+            .is_success()
+    );
+    let space = "at:space/did:plc:x/com.example.t/k";
+    for (verb, nsid) in [
+        ("POST", "com.atproto.space.removeWriter"),
+        ("GET", "com.atproto.space.exportSpaceMeta"),
+        ("POST", "com.atproto.space.importSpaceMeta"),
+        ("POST", "com.atproto.space.importRepo"),
+    ] {
+        let req = if verb == "GET" {
+            Request::builder()
+                .uri(format!("/xrpc/{nsid}?space={}", urlencoding::encode(space)))
+                .body(Body::empty())
+                .unwrap()
+        } else {
+            Request::builder()
+                .method("POST")
+                .uri(format!("/xrpc/{nsid}"))
+                .header("content-type", "application/json")
+                .body(Body::from(json!({ "space": space }).to_string()))
+                .unwrap()
+        };
+        let resp = app.router.clone().oneshot(req).await.unwrap();
+        assert_eq!(resp.status(), StatusCode::NOT_IMPLEMENTED, "{nsid}");
+        assert_eq!(
+            json_of(resp).await["error"],
+            json!("MethodNotImplemented"),
+            "{nsid}"
+        );
+    }
 }
