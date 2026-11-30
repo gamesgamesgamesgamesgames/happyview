@@ -808,3 +808,29 @@ async fn list_spaces_on_the_polyfill_path_asks_a_third_party_app_for_consent() {
     assert_eq!(status, StatusCode::FORBIDDEN, "{body}");
     assert_eq!(body["error"], "SpaceConsentRequired", "{body}");
 }
+
+/// The earlier alias is checked the same way.
+#[tokio::test]
+#[serial]
+async fn list_spaces_alias_checks_the_grant_against_the_filter() {
+    common::require_db!();
+    let app = new_app().await;
+    pds_with_spaces(&app).await;
+    seed_listed_space(&app).await;
+    let (client_key, dpop_key, _issuer) =
+        register_session(&app, REGISTERED, REGISTERED, false).await;
+
+    for (query, want) in [
+        (format!("spaceType={SPACE_TYPE}"), StatusCode::OK),
+        (String::new(), StatusCode::FORBIDDEN),
+    ] {
+        let uri = format!("/xrpc/dev.happyview.space.listSpaces?{query}");
+        let resp = app
+            .router
+            .clone()
+            .oneshot(dpop_request("GET", &uri, &client_key, &dpop_key, None))
+            .await
+            .unwrap();
+        assert_eq!(resp.status(), want, "{query}");
+    }
+}
