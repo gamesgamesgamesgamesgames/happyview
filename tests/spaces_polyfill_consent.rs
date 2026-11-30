@@ -834,3 +834,32 @@ async fn list_spaces_alias_checks_the_grant_against_the_filter() {
         assert_eq!(resp.status(), want, "{query}");
     }
 }
+
+/// Naming another account's spaces with `did` takes a super admin signed in to
+/// HappyView directly; an app's session can't, whoever it signs in.
+#[tokio::test]
+#[serial]
+async fn list_spaces_names_another_account_only_on_a_first_party_session() {
+    common::require_db!();
+    let app = new_app().await;
+    pds_with_spaces(&app).await;
+    seed_listed_space(&app).await;
+    happyview::db::query(&happyview::db::adapt_sql(
+        "INSERT INTO happyview_users (id, did, is_super, created_at) VALUES (?, ?, 1, ?)",
+        app.state.db_backend,
+    ))
+    .bind(uuid::Uuid::new_v4().to_string())
+    .bind(DID)
+    .bind(now_rfc3339())
+    .execute(&app.state.db)
+    .await
+    .unwrap();
+    let scopes = "atproto transition:generic space:*?authority=*&action=read_self";
+    let (client_key, dpop_key, _issuer) = register_session(&app, scopes, scopes, false).await;
+
+    let (status, body) =
+        list_spaces(&app, &client_key, &dpop_key, "did=did%3Aplc%3Asomeoneelse").await;
+    assert_eq!(status, StatusCode::FORBIDDEN, "{body}");
+    let (status, body) = list_spaces(&app, &client_key, &dpop_key, "").await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+}

@@ -939,8 +939,10 @@ async fn list_spaces(
     let caller = claims.did();
     let did = query.did.unwrap_or_else(|| caller.to_string());
     // Another account's memberships are its own business; only a super admin
-    // may ask for them, as with `getSpace`.
-    if did != caller && !service::is_super_admin(&state, caller).await? {
+    // may ask for them, as with `getSpace`, and only signed in to HappyView
+    // directly, not through an app's session or service auth.
+    let first_party = claims.dpop_key_id().is_none() && claims.service_auth_lxm().is_none();
+    if did != caller && !(first_party && service::is_super_admin(&state, caller).await?) {
         return Err(AppError::Forbidden(
             "listSpaces lists only the caller's own spaces".into(),
         ));
