@@ -1,5 +1,21 @@
 name: CI
 
+# A release run is named so nightly-release.yml can find it; every other run
+# keeps GitHub's own name (a blank run-name falls back to it).
+run-name: ${{ inputs.release && format('Release {0}', github.ref_name) || '' }}
+
+# Releases (HAP-552). A push or pull request runs the checks and never cuts a
+# version. A version is cut only by a dispatch with `release` set, which runs
+# the checks on the branch head and, if they pass, semantic-release; when that
+# cuts a version, release-artifacts.yml builds and publishes everything for it
+# in the same run. nightly-release.yml dispatches this every night for each
+# release branch; dispatch it by hand to release a branch now:
+#
+#   gh workflow run ci.yml --ref beta -f release=true
+#
+# NIGHTLY_RELEASE_CONTRACT: nightly-release.yml dispatches a branch only when
+# its ci.yml carries this marker, so a branch still on an older ci.yml (whose
+# dispatch with `server` set would release by itself) is never dispatched.
 on:
   push:
     branches: [main, beta, alpha]
@@ -10,8 +26,12 @@ on:
     types: [opened, synchronize, reopened, ready_for_review]
   workflow_dispatch:
     inputs:
+      release:
+        description: "Release: cut a version of whatever changed since the last release, and build it"
+        type: boolean
+        default: false
       server:
-        description: "Build server (unit tests, e2e, frontend, lint, release)"
+        description: "Build server (unit tests, e2e, frontend, lint; with Release, release it even if unchanged)"
         type: boolean
         default: true
       oauth-client:
@@ -46,8 +66,8 @@ permissions:
 # same branch, cancels the older run's checks (`ci-…` groups). The jobs that
 # cut a version (`release`, `release-*`) are never cancelled once started
 # (`release-…` groups, cancel-in-progress false; a newer run can only drop one
-# still pending, which has cut nothing), and the jobs after them (`build`,
-# `dispatch-native-release`, `tag-latest`) have no group and follow `release`
+# still pending, which has cut nothing), and the job after it (`artifacts`)
+# has no group and follows `release`
 # alone (`always() && needs.release.result == 'success'`). Each job that can be
 # first to cut a version (`release`, `release-oauth-client`, `release-nsid`)
 # needs every cancellable job, so none of those is still running, or
@@ -80,7 +100,10 @@ jobs:
     concurrency:
       group: ci-${{ github.event_name }}-${{ github.event.pull_request.number || github.ref }}-changes
       cancel-in-progress: true
-    if: github.event_name == 'pull_request' || github.event_name == 'push'
+    # On a release dispatch it also runs, and reports what changed since the
+    # last release tag instead of since the previous commit, so only what has
+    # unreleased changes is tested and released.
+    if: github.event_name == 'pull_request' || github.event_name == 'push' || (github.event_name == 'workflow_dispatch' && inputs.release)
     runs-on: depot-ubuntu-24.04
     permissions:
       contents: read
@@ -99,6 +122,27 @@ jobs:
     steps:
       - name: Checkout repository
         uses: actions/checkout@v7
+        with:
+          # A release dispatch needs the tags to find the last release. Strings,
+          # since a number 0 is falsy and `&& 0 || 1` would always give 1.
+          fetch-depth: ${{ github.event_name == 'workflow_dispatch' && '0' || '1' }}
+
+      # The last `v*` tag reachable from the head: the last server release on
+      # this branch's line. When the head is itself tagged nothing has changed,
+      # so nothing runs. With no tag at all, everything since the root commit
+      # counts as changed.
+      - name: Find the last release
+        id: last-release
+        if: github.event_name == 'workflow_dispatch'
+        run: |
+          set -euo pipefail
+          if tag=$(git describe --tags --abbrev=0 --match 'v[0-9]*' HEAD 2>/dev/null); then
+            echo "Changes are since $tag."
+            echo "sha=$(git rev-list -n 1 "$tag")" >> "$GITHUB_OUTPUT"
+          else
+            echo "No release tag yet; everything counts as changed."
+            echo "sha=$(git rev-list --max-parents=0 HEAD | tail -n 1)" >> "$GITHUB_OUTPUT"
+          fi
 
       # The event's own `draft` is the state when it fired. A push and "mark
       # ready" a second apart give a `synchronize` run that still says draft,
@@ -117,7 +161,9 @@ jobs:
         id: filter
         uses: dorny/paths-filter@v4
         with:
-          base: ${{ github.ref }}
+          # A commit SHA for a release dispatch (changes since it), the branch
+          # otherwise (changes in this push).
+          base: ${{ steps.last-release.outputs.sha || github.ref }}
           filters: |
             server:
               - 'src/**'
@@ -856,6 +902,9 @@ jobs:
       - name: Test the registry publishing scripts
         run: bash scripts/registry.test.sh
 
+      - name: Test the nightly release script
+        run: bash scripts/release/nightly.test.sh
+
       - name: Clippy
         run: cargo clippy --workspace --all-targets -- -D warnings
 
@@ -1166,6 +1215,7 @@ jobs:
       && !cancelled()
       && !contains(needs.*.result, 'cancelled')
       && contains(fromJSON('["refs/heads/main", "refs/heads/beta", "refs/heads/alpha"]'), github.ref)
+      && github.event_name == 'workflow_dispatch' && inputs.release
       && (needs.changes.outputs.server == 'true' || (github.event_name == 'workflow_dispatch' && inputs.server))
       && needs.unit-tests.result == 'success'
       && needs.e2e-tests.result == 'success'
@@ -1213,401 +1263,32 @@ jobs:
           GITHUB_TOKEN: ${{ secrets.DISPATCH_GH_TOKEN }}
         run: npx -p semantic-release@25.0.9 -p semantic-release-gha-output@1.1.6 semantic-release
 
-  # Starts release.yml for the tag semantic-release just created. A job of its
-  # own so a failed dispatch is a visible red job that can be re-run, rather
-  # than a failure in `release` that would skip the image build for a version
-  # whose tag and GitHub release already exist. The PAT needs actions:write.
-  dispatch-native-release:
+  # Everything a release publishes, for the version `release` just cut:
+  # native binaries, container images, `latest`, the GitHub release itself
+  # (semantic-release leaves it a draft until the binaries and images exist),
+  # and the release records. In this run, so a version cut here is either
+  # fully published or leaves this run red with its release still a draft;
+  # the failed job's summary says how to rebuild it.
+  #
+  # `always()` and an explicit `needs.release.result`: a bare condition is
+  # wrapped in an implicit `success()`, which also requires every job
+  # upstream of `release` to have succeeded. `release` needs every
+  # cancellable job, so an informational one failing (coverage, audit)
+  # would skip this after a version was already cut, leaving a release
+  # with no binaries or images (v3.0.0-alpha.45).
+  artifacts:
     needs: release
-    # `always()` and an explicit `needs.release.result`: a bare condition is
-    # wrapped in an implicit `success()`, which also requires every job
-    # upstream of `release` to have succeeded. `release` needs every
-    # cancellable job, so an informational one failing (coverage, audit)
-    # would skip this after a version was already cut, leaving a release
-    # with no binaries or images (v3.0.0-alpha.45).
-    #
-    # A prerelease cut (alpha or beta) gets native binaries at most once a
-    # day. They cost about $2 a cut, three quarters of it the two macOS legs,
-    # and alpha was cutting twenty a week. The tag and the container images still come with every
-    # cut. A cut skips the build while another native build has succeeded, or
-    # is still running, within `NATIVE_PRERELEASE_INTERVAL_HOURS`, so a quiet day
-    # builds nothing. `hpy` pins the newest release that has this machine's
-    # binary, so it follows the last built cut, and native-catch-up.yml builds
-    # the newest skipped cut once a day so a burst's last cut is not left
-    # without. A stable version always builds. To build a skipped cut now,
-    # dispatch it by hand:
-    #
-    #   gh workflow run release.yml --ref vX.Y.Z-alpha.N -f tag=vX.Y.Z-alpha.N
     if: always() && needs.release.result == 'success' && needs.release.outputs.version != ''
-    runs-on: depot-ubuntu-24.04
-    permissions: {}
-    env:
-      GH_TOKEN: ${{ secrets.DISPATCH_GH_TOKEN }}
-      TAG: v${{ needs.release.outputs.version }}
-      NATIVE_PRERELEASE_INTERVAL_HOURS: "20"
-    steps:
-      - name: Decide whether this cut gets native binaries
-        id: due
-        run: |
-          set -euo pipefail
-          case "$TAG" in
-            *-alpha.* | *-beta.*) ;;
-            *) echo "due=true" >> "$GITHUB_OUTPUT"; exit 0 ;;
-          esac
-          since=$(date -u -d "-$NATIVE_PRERELEASE_INTERVAL_HOURS hours" +%Y-%m-%dT%H:%M:%SZ)
-          # Only prerelease builds count, and one that failed or was cancelled left
-          # no binaries, so it doesn't hold the next cut back. A dispatched
-          # run's head branch is the tag it built.
-          recent=$(gh run list --repo "$GITHUB_REPOSITORY" --workflow release.yml \
-            --event workflow_dispatch --limit 100 \
-            --json createdAt,status,conclusion,headBranch \
-            --jq "[.[] | select(.createdAt >= \"$since\")
-                       | select(.headBranch | contains(\"-alpha.\") or contains(\"-beta.\"))
-                       | select(.status != \"completed\" or .conclusion == \"success\")] | length")
-          if [ "$recent" -gt 0 ]; then
-            echo "due=false" >> "$GITHUB_OUTPUT"
-            {
-              echo "No native binaries for $TAG: another native build ran in the last $NATIVE_PRERELEASE_INTERVAL_HOURS hours."
-              echo
-              echo "To build them now: \`gh workflow run release.yml --ref $TAG -f tag=$TAG\`"
-            } >> "$GITHUB_STEP_SUMMARY"
-          else
-            echo "due=true" >> "$GITHUB_OUTPUT"
-          fi
-
-      - name: Build native binaries
-        if: steps.due.outputs.due == 'true'
-        run: gh workflow run release.yml --repo "$GITHUB_REPOSITORY" --ref "$TAG" -f tag="$TAG"
-
-  # ---------------------------------------------------------------------------
-  # Build + Docker — compile per-platform, push image
-  # ---------------------------------------------------------------------------
-  build:
-    needs: release
-    # `always()` and an explicit `needs.release.result`: a bare condition is
-    # wrapped in an implicit `success()`, which also requires every job
-    # upstream of `release` to have succeeded. `release` needs every
-    # cancellable job, so an informational one failing (coverage, audit)
-    # would skip these after a version was already cut, leaving a release
-    # with no binaries or images (v3.0.0-alpha.45).
-    if: always() && needs.release.result == 'success' && needs.release.outputs.version != ''
-    runs-on: ${{ matrix.runs-on }}
     permissions:
+      contents: write
       packages: write
       id-token: write
-    strategy:
-      fail-fast: false
-      matrix:
-        include:
-          - platform: linux/amd64
-            runs-on: depot-ubuntu-24.04
-            arch: amd64
-          - platform: linux/arm64
-            runs-on: depot-ubuntu-24.04-arm
-            arch: arm64
-    env:
-      GHCR_IMAGE: ghcr.io/${{ github.repository }}
-      ATCR_IMAGE: atcr.io/${{ secrets.ATCR_NAMESPACE }}/happyview
-    steps:
-      - name: Checkout repository
-        uses: actions/checkout@v7
-
-      - name: Set up Docker Buildx
-        uses: docker/setup-buildx-action@v4
-
-      - name: Build release binary
-        uses: docker/build-push-action@v7
-        with:
-          context: .
-          target: binary
-          platforms: ${{ matrix.platform }}
-          build-args: |
-            HAPPYVIEW_VERSION=v${{ needs.release.outputs.version }}
-          cache-from: type=gha,scope=builder-${{ matrix.platform }}
-          cache-to: type=gha,scope=builder-${{ matrix.platform }},mode=max,ignore-error=true
-          outputs: type=local,dest=.
-
-      - name: Prepare binary override
-        run: |
-          mkdir -p .builder-override/app/target/release
-          cp target/release/happyview target/release/happyview-codemod .builder-override/app/target/release/
-
-      - name: Log in to GitHub Container Registry
-        uses: docker/login-action@v4
-        with:
-          registry: ghcr.io
-          username: ${{ github.actor }}
-          password: ${{ secrets.GITHUB_TOKEN }}
-
-      # TODO: Re-enable once ATCR rate limit issue is resolved
-      # - name: Log in to ATCR
-      #   uses: docker/login-action@v4
-      #   with:
-      #     registry: atcr.io
-      #     username: ${{ secrets.ATCR_USERNAME }}
-      #     password: ${{ secrets.ATCR_PASSWORD }}
-
-      - name: Parse version
-        id: version
-        run: |
-          VERSION="${{ needs.release.outputs.version }}"
-          MAJOR="${VERSION%%.*}"
-          MINOR="${VERSION#*.}"
-          MINOR="${MINOR%%.*}"
-          # A `-` suffix marks a prerelease (e.g. 3.0.0-alpha.1), which must
-          # never move the stable moving tags.
-          case "$VERSION" in
-            *-*) PRERELEASE=true ;;
-            *)   PRERELEASE=false ;;
-          esac
-          echo "full=${VERSION}" >> "$GITHUB_OUTPUT"
-          echo "major=${MAJOR}" >> "$GITHUB_OUTPUT"
-          echo "major_minor=${MAJOR}.${MINOR}" >> "$GITHUB_OUTPUT"
-          echo "prerelease=${PRERELEASE}" >> "$GITHUB_OUTPUT"
-
-      - name: Extract GHCR metadata
-        id: meta-ghcr
-        uses: docker/metadata-action@v6
-        with:
-          images: ${{ env.GHCR_IMAGE }}
-          tags: |
-            type=raw,value=${{ steps.version.outputs.full }}
-            type=raw,value=${{ steps.version.outputs.major_minor }},enable=${{ steps.version.outputs.prerelease == 'false' }}
-            type=raw,value=${{ steps.version.outputs.major }},enable=${{ steps.version.outputs.prerelease == 'false' }}
-            type=sha
-
-      # TODO: Re-enable once ATCR rate limit issue is resolved
-      # - name: Extract ATCR metadata
-      #   id: meta-atcr
-      #   uses: docker/metadata-action@v6
-      #   with:
-      #     images: ${{ env.ATCR_IMAGE }}
-      #     tags: |
-      #       type=semver,pattern={{version}}
-      #       type=semver,pattern={{major}}.{{minor}}
-      #       type=semver,pattern={{major}}
-      #       type=sha
-
-      - name: Build and push to GHCR by digest
-        id: build
-        uses: docker/build-push-action@v7
-        with:
-          context: .
-          platforms: ${{ matrix.platform }}
-          labels: ${{ steps.meta-ghcr.outputs.labels }}
-          build-contexts: |
-            builder=.builder-override
-          cache-from: type=gha,scope=build-${{ matrix.platform }}
-          cache-to: type=gha,scope=build-${{ matrix.platform }},mode=max,ignore-error=true
-          outputs: type=image,"name=${{ env.GHCR_IMAGE }}",push-by-digest=true,name-canonical=true,push=true
-
-      # TODO: Re-enable once ATCR rate limit issue is resolved
-      # - name: Push to ATCR by digest
-      #   id: build-atcr
-      #   continue-on-error: true
-      #   uses: docker/build-push-action@v7
-      #   with:
-      #     context: .
-      #     platforms: ${{ matrix.platform }}
-      #     labels: ${{ steps.meta-atcr.outputs.labels }}
-      #     build-contexts: |
-      #       builder=.builder-override
-      #     cache-from: type=gha,scope=build-${{ matrix.platform }}
-      #     outputs: type=image,"name=${{ env.ATCR_IMAGE }}",push-by-digest=true,name-canonical=true,push=true
-
-      - name: Create GHCR manifest
-        run: |
-          GHCR_TAGS=$(jq -cr '.tags | map("-t " + .) | join(" ")' <<< '${{ steps.meta-ghcr.outputs.json }}')
-          docker buildx imagetools create --append $GHCR_TAGS \
-            ${{ env.GHCR_IMAGE }}@${{ steps.build.outputs.digest }} 2>/dev/null || \
-          docker buildx imagetools create $GHCR_TAGS \
-            ${{ env.GHCR_IMAGE }}@${{ steps.build.outputs.digest }}
-
-      # TODO: Re-enable once ATCR rate limit issue is resolved
-      # - name: Create ATCR manifest
-      #   if: steps.build-atcr.outcome == 'success'
-      #   continue-on-error: true
-      #   run: |
-      #     ATCR_TAGS=$(jq -cr '.tags | map("-t " + .) | join(" ")' <<< '${{ steps.meta-atcr.outputs.json }}')
-      #     if [ -n "$ATCR_TAGS" ]; then
-      #       docker buildx imagetools create --append $ATCR_TAGS \
-      #         ${{ env.ATCR_IMAGE }}@${{ steps.build-atcr.outputs.digest }} 2>/dev/null || \
-      #       docker buildx imagetools create $ATCR_TAGS \
-      #         ${{ env.ATCR_IMAGE }}@${{ steps.build-atcr.outputs.digest }}
-      #     fi
-
-  # ---------------------------------------------------------------------------
-  # `latest` — retag the finished multi-arch manifest.
-  #
-  # Deliberately not part of `build`'s tag set: those tags are applied per-arch
-  # with `imagetools create --append`, which would append this release's digests
-  # onto whatever index `latest` already points at. `latest` needs no build at
-  # all — once `build` completes, the versioned manifest exists and this is a
-  # single atomic retag of it.
-  #
-  # Skipped for prereleases, since `release` also runs on the prerelease
-  # branches.
-  # ---------------------------------------------------------------------------
-  tag-latest:
-    needs: [release, build]
-    # As on `build`: only `release` and `build` decide, not what ran before.
-    if: >-
-      always()
-      && needs.release.result == 'success'
-      && needs.build.result == 'success'
-      && needs.release.outputs.version != ''
-      && !contains(needs.release.outputs.version, '-')
-    runs-on: depot-ubuntu-24.04
-    permissions:
-      packages: write
-    env:
-      GHCR_IMAGE: ghcr.io/${{ github.repository }}
-    steps:
-      - name: Set up Docker Buildx
-        uses: docker/setup-buildx-action@v4
-
-      - name: Log in to GitHub Container Registry
-        uses: docker/login-action@v4
-        with:
-          registry: ghcr.io
-          username: ${{ github.actor }}
-          password: ${{ secrets.GITHUB_TOKEN }}
-
-      - name: Point latest at the released version
-        run: |
-          docker buildx imagetools create \
-            -t "${GHCR_IMAGE}:latest" \
-            "${GHCR_IMAGE}:${{ needs.release.outputs.version }}"
-
-  # ---------------------------------------------------------------------------
-  # Release records — the release as software.release records in
-  # happyview.dev's repo, which running instances read to learn of a newer
-  # HappyView. Written straight to the publisher's PDS by
-  # happyproto/actions/release-publish; nothing goes through a registry.
-  #
-  # Every release runs one of two jobs. Until the repository variable
-  # PUBLISH_RELEASE_RECORDS is `true`, plan-release-records runs the action as
-  # a dry run, with public reads only and no credentials, so each release
-  # shows what it would write. Once it is `true`, publish-release-records
-  # writes, in the release-records environment that holds the app password
-  # and that only the release branches can use. Neither is upstream of
-  # anything, so a PDS outage leaves a red job to re-run, never a release
-  # without images.
-  #
-  # REGISTRY_LATEST_MAJOR names the stable major `latest` follows (2 until
-  # 3.0.0 ships). release/v2 publishes 2.x releases with a job of its own.
-  # ---------------------------------------------------------------------------
-  plan-release-records:
-    needs: [release, build]
-    if: >-
-      always()
-      && vars.PUBLISH_RELEASE_RECORDS != 'true'
-      && needs.release.result == 'success'
-      && needs.build.result == 'success'
-      && needs.release.outputs.version != ''
-    runs-on: depot-ubuntu-24.04
-    concurrency:
-      group: publish-release-records
-      cancel-in-progress: false
-    permissions:
-      contents: read
-    env:
-      TAG: v${{ needs.release.outputs.version }}
-      REGISTRY_LATEST_MAJOR: ${{ vars.REGISTRY_LATEST_MAJOR }}
-    steps:
-      - name: Checkout repository
-        uses: actions/checkout@v7
-        with:
-          persist-credentials: false
-
-      - name: Describe the release
-        id: release
-        env:
-          GH_TOKEN: ${{ github.token }}
-        run: |
-          entry="$(bash scripts/registry/release-inputs.sh "$TAG")"
-          echo "$entry" | jq .
-          {
-            echo "version=$(jq -r .version <<<"$entry")"
-            echo "repository=$(jq -r .repository <<<"$entry")"
-            echo "commit=$(jq -r .commit <<<"$entry")"
-            echo "tag=$(jq -r .tag <<<"$entry")"
-            echo "changelog-url=$(jq -r '."changelog-url"' <<<"$entry")"
-            echo "published-at=$(jq -r '."published-at"' <<<"$entry")"
-            echo "channels=$(jq -r '.channels | join(",")' <<<"$entry")"
-          } >> "$GITHUB_OUTPUT"
-
-      - name: Plan the release records (dry run)
-        uses: happyproto/actions/release-publish@v1
-        with:
-          identifier: did:plc:qneu5uamqs6cug7sjobbaexm
-          publisher-did: did:plc:qneu5uamqs6cug7sjobbaexm
-          project: happyview
-          version: ${{ steps.release.outputs.version }}
-          repository: ${{ steps.release.outputs.repository }}
-          commit: ${{ steps.release.outputs.commit }}
-          tag: ${{ steps.release.outputs.tag }}
-          changelog-url: ${{ steps.release.outputs.changelog-url }}
-          published-at: ${{ steps.release.outputs.published-at }}
-          channels: ${{ steps.release.outputs.channels }}
-          dry-run: "true"
-
-  publish-release-records:
-    needs: [release, build]
-    if: >-
-      always()
-      && vars.PUBLISH_RELEASE_RECORDS == 'true'
-      && needs.release.result == 'success'
-      && needs.build.result == 'success'
-      && needs.release.outputs.version != ''
-    runs-on: depot-ubuntu-24.04
-    environment: release-records
-    concurrency:
-      group: publish-release-records
-      cancel-in-progress: false
-    permissions:
-      contents: read
-    env:
-      TAG: v${{ needs.release.outputs.version }}
-      REGISTRY_LATEST_MAJOR: ${{ vars.REGISTRY_LATEST_MAJOR }}
-    steps:
-      - name: Checkout repository
-        uses: actions/checkout@v7
-        with:
-          persist-credentials: false
-
-      - name: Describe the release
-        id: release
-        env:
-          GH_TOKEN: ${{ github.token }}
-        run: |
-          entry="$(bash scripts/registry/release-inputs.sh "$TAG")"
-          echo "$entry" | jq .
-          {
-            echo "version=$(jq -r .version <<<"$entry")"
-            echo "repository=$(jq -r .repository <<<"$entry")"
-            echo "commit=$(jq -r .commit <<<"$entry")"
-            echo "tag=$(jq -r .tag <<<"$entry")"
-            echo "changelog-url=$(jq -r '."changelog-url"' <<<"$entry")"
-            echo "published-at=$(jq -r '."published-at"' <<<"$entry")"
-            echo "channels=$(jq -r '.channels | join(",")' <<<"$entry")"
-          } >> "$GITHUB_OUTPUT"
-
-      - name: Publish the release records
-        uses: happyproto/actions/release-publish@v1
-        with:
-          identifier: ${{ secrets.RELEASE_RECORDS_IDENTIFIER }}
-          password: ${{ secrets.RELEASE_RECORDS_APP_PASSWORD }}
-          publisher-did: did:plc:qneu5uamqs6cug7sjobbaexm
-          project: happyview
-          version: ${{ steps.release.outputs.version }}
-          repository: ${{ steps.release.outputs.repository }}
-          commit: ${{ steps.release.outputs.commit }}
-          tag: ${{ steps.release.outputs.tag }}
-          changelog-url: ${{ steps.release.outputs.changelog-url }}
-          published-at: ${{ steps.release.outputs.published-at }}
-          channels: ${{ steps.release.outputs.channels }}
-          dry-run: "false"
+    uses: ./.github/workflows/release-artifacts.yml
+    with:
+      tag: v${{ needs.release.outputs.version }}
+    # ATCR_NAMESPACE names the image; the release-records environment's own
+    # secrets reach its job there without being passed.
+    secrets: inherit
 
   # ---------------------------------------------------------------------------
   # SDK — per-package tests + releases
@@ -1760,6 +1441,7 @@ jobs:
       && !cancelled()
       && !contains(needs.*.result, 'cancelled')
       && contains(fromJSON('["refs/heads/main", "refs/heads/beta", "refs/heads/alpha"]'), github.ref)
+      && github.event_name == 'workflow_dispatch' && inputs.release
       && (needs.changes.outputs.oauth-client == 'true' || (github.event_name == 'workflow_dispatch' && inputs.oauth-client))
       && needs.test-oauth-client.result == 'success'
     needs: [changes, test-oauth-client, build-server, unit-tests, e2e-tests, e2e-tests-sqlite, lua-differential, coverage, frontend, lint, portability, audit, playwright, pr-build, pr-build-metadata, test-oauth-client-browser, test-oauth-client-node, test-lex-agent, test-nsid, mirror, e2e-tests-shard, e2e-tests-sqlite-shard, docs-moved]
@@ -1805,6 +1487,7 @@ jobs:
       && !cancelled()
       && !contains(needs.*.result, 'cancelled')
       && contains(fromJSON('["refs/heads/main", "refs/heads/beta", "refs/heads/alpha"]'), github.ref)
+      && github.event_name == 'workflow_dispatch' && inputs.release
       && (needs.changes.outputs.oauth-client-browser == 'true' || (github.event_name == 'workflow_dispatch' && inputs.oauth-client-browser))
       && needs.test-oauth-client-browser.result == 'success'
       && (needs.release-oauth-client.result == 'success' || needs.changes.outputs.oauth-client != 'true')
@@ -1854,6 +1537,7 @@ jobs:
       && !cancelled()
       && !contains(needs.*.result, 'cancelled')
       && contains(fromJSON('["refs/heads/main", "refs/heads/beta", "refs/heads/alpha"]'), github.ref)
+      && github.event_name == 'workflow_dispatch' && inputs.release
       && (needs.changes.outputs.oauth-client-node == 'true' || (github.event_name == 'workflow_dispatch' && inputs.oauth-client-node))
       && needs.test-oauth-client-node.result == 'success'
       && (needs.release-oauth-client.result == 'success' || needs.changes.outputs.oauth-client != 'true')
@@ -1903,6 +1587,7 @@ jobs:
       && !cancelled()
       && !contains(needs.*.result, 'cancelled')
       && contains(fromJSON('["refs/heads/main", "refs/heads/beta", "refs/heads/alpha"]'), github.ref)
+      && github.event_name == 'workflow_dispatch' && inputs.release
       && (needs.changes.outputs.lex-agent == 'true' || (github.event_name == 'workflow_dispatch' && inputs.lex-agent))
       && needs.test-lex-agent.result == 'success'
       && (needs.release-oauth-client.result == 'success' || needs.changes.outputs.oauth-client != 'true')
@@ -1952,6 +1637,7 @@ jobs:
       && !cancelled()
       && !contains(needs.*.result, 'cancelled')
       && contains(fromJSON('["refs/heads/main", "refs/heads/beta", "refs/heads/alpha"]'), github.ref)
+      && github.event_name == 'workflow_dispatch' && inputs.release
       && (needs.changes.outputs.nsid == 'true' || (github.event_name == 'workflow_dispatch' && inputs.nsid))
       && needs.test-nsid.result == 'success'
     needs: [changes, test-nsid, build-server, unit-tests, e2e-tests, e2e-tests-sqlite, lua-differential, coverage, frontend, lint, portability, audit, playwright, pr-build, pr-build-metadata, test-oauth-client, test-oauth-client-browser, test-oauth-client-node, test-lex-agent, mirror, e2e-tests-shard, e2e-tests-sqlite-shard, docs-moved]

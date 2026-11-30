@@ -16,8 +16,9 @@ targets = [
   "x86_64-unknown-linux-musl",
   "aarch64-unknown-linux-musl",
 ]
-# semantic-release (ci.yml) tags the release, creates it on GitHub, and then
-# dispatches release.yml with the tag; dist uploads into that release.
+# semantic-release (ci.yml) tags the release and creates it on GitHub as a
+# draft; release-artifacts.yml then calls release.yml with the tag, dist
+# uploads into that release, and release-artifacts.yml publishes it.
 dispatch-releases = true
 create-release = false
 # Builds the dashboard and stamps the tag's version before each local build.
