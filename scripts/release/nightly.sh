@@ -1,33 +1,39 @@
 #!/usr/bin/env bash
-# Starts a release run of ci.yml for each release branch that has something
-# to release, waits for them, and fails if any failed (HAP-552). Run by
-# nightly-release.yml from a full clone (every branch and tag fetched):
+# Starts a release run of ci.yml for each release branch whose head passed
+# CI and is not released yet, waits for them, and fails if any failed
+# (HAP-552). Run by nightly-release.yml from a full clone (every branch and
+# tag fetched):
 #
-#   BRANCHES="main beta alpha release/v2" scripts/release/nightly.sh
+#   BRANCHES="main beta alpha" scripts/release/nightly.sh
 #
-# A branch is skipped when:
-#   - its ci.yml lacks the NIGHTLY_RELEASE_CONTRACT marker: an older ci.yml,
-#     whose dispatch with `server` set would release by itself;
-#   - its head already carries a v* tag: released, nothing new;
-#   - a release run for its head already succeeded (it had nothing to
-#     release) or is still running.
-# A release run for the head that failed is not retried until the branch
-# moves, so a red branch is not re-tested every night, but it still fails
-# this run, so the failure is reported every night until it is dealt with.
-# A cancelled one is retried.
+# For each branch, in order:
+#   - its ci.yml lacks the NIGHTLY_RELEASE_CONTRACT marker: skipped. That is
+#     an older ci.yml, whose dispatch with `server` set would release by
+#     itself.
+#   - its head carries a v* tag: already released, skipped. If that release
+#     is still a draft, its build failed: reported as failed, with the
+#     command that rebuilds it.
+#   - the push run of ci.yml for its head (ci-gate.sh): only `passed` is
+#     released. `failed` is reported as failed; `running`, `cancelled` and
+#     `missing` are reported and wait for tomorrow, without failing this run.
+#   - a release run for its head still running: left to finish.
+#   - otherwise a release run is started.
+# A release run tests nothing, so starting one for a head with nothing to
+# release costs a minute or two.
 #
 # Nothing here depends on the time of day, so a scheduled run that starts
 # hours late, or two runs back to back, do the same as one on time.
 #
 # Env: GITHUB_REPOSITORY (owner/repo), GH_TOKEN (actions: write),
-# BRANCHES, POLL_SECONDS (300), MAX_WAIT_SECONDS (14400),
+# BRANCHES, POLL_SECONDS (300), MAX_WAIT_SECONDS (7200),
 # GITHUB_STEP_SUMMARY (stdout when unset).
 set -euo pipefail
 
+here="$(cd "$(dirname "$0")" && pwd)"
 repo="${GITHUB_REPOSITORY:?GITHUB_REPOSITORY must be owner/repo}"
-branches="${BRANCHES:-main beta alpha release/v2}"
+branches="${BRANCHES:-main beta alpha}"
 poll="${POLL_SECONDS:-300}"
-max_wait="${MAX_WAIT_SECONDS:-14400}"
+max_wait="${MAX_WAIT_SECONDS:-7200}"
 summary="${GITHUB_STEP_SUMMARY:-/dev/stdout}"
 marker=NIGHTLY_RELEASE_CONTRACT
 
@@ -51,40 +57,45 @@ for b in $branches; do
         continue
     fi
     if tag="$(git describe --tags --exact-match --match 'v[0-9]*' "$head" 2>/dev/null)"; then
-        note "$b" skipped "$short is already released as $tag"
+        draft="$(gh release view "$tag" -R "$repo" --json isDraft --jq .isDraft 2>/dev/null || echo unknown)"
+        if [ "$draft" = true ]; then
+            note "$b" "**failed**" "$tag is still a draft: its build failed. Rebuild it with \`gh workflow run release-artifacts.yml --ref $b -f tag=$tag\`"
+            failed=1
+        else
+            note "$b" skipped "$short is already released as $tag"
+        fi
         continue
     fi
 
+    gate="$(bash "$here/ci-gate.sh" "$b" "$head")"
+    IFS=$'\t' read -r state url <<<"$gate"
+    case "$state" in
+        passed) ;;
+        failed)
+            note "$b" "**failed**" "the push run for $short failed, so it is not released: $url"
+            failed=1
+            continue ;;
+        *)
+            note "$b" waiting "the push run for $short is $state, so it is not released tonight${url:+: $url}"
+            continue ;;
+    esac
+
     # ci.yml names a release run "Release <branch>"; a plain dispatch of it
     # keeps GitHub's own name, so it is not mistaken for one.
-    prev="$(gh run list -R "$repo" --workflow ci.yml --branch "$b" --event workflow_dispatch \
-        --limit 50 --json headSha,status,conclusion,displayTitle,url \
-        --jq "[.[] | select(.headSha == \"$head\" and (.displayTitle | startswith(\"Release \")))]
-              | first // empty | \"\(.status)\t\(.conclusion)\t\(.url)\"")"
-    if [ -n "$prev" ]; then
-        IFS=$'\t' read -r status conclusion url <<<"$prev"
-        if [ "$status" != completed ]; then
-            note "$b" running "a release run for $short is already running: $url"
-            continue
-        fi
-        case "$conclusion" in
-            success)
-                note "$b" skipped "$short already had a release run, with nothing to release: $url"
-                continue ;;
-            cancelled | skipped) ;;
-            *)
-                note "$b" "**failed**" "the release run for $short failed ($conclusion) and is not retried until $b moves; re-run it once fixed: $url"
-                failed=1
-                continue ;;
-        esac
+    running="$(gh run list -R "$repo" --workflow ci.yml --branch "$b" --event workflow_dispatch \
+        --limit 50 --json headSha,status,displayTitle,url \
+        --jq "[.[] | select(.headSha == \"$head\" and .status != \"completed\"
+                           and (.displayTitle | startswith(\"Release \")))]
+              | first // empty | .url")"
+    if [ -n "$running" ]; then
+        note "$b" running "a release run for $short is already running: $running"
+        continue
     fi
 
-    # Only `release`: `changes` decides what to test and release from what
-    # changed since the last release, and `server` (on by default) would
-    # force a server release.
+    # Only `release`: a release run releases what changed since the last
+    # release and ignores the other inputs.
     if ! resp="$(gh api -X POST "repos/$repo/actions/workflows/ci.yml/dispatches" \
-        -f ref="$b" -f 'inputs[release]=true' -f 'inputs[server]=false' \
-        -F return_run_details=true)"; then
+        -f ref="$b" -f 'inputs[release]=true' -F return_run_details=true)"; then
         note "$b" "**failed**" "could not dispatch the release run"
         failed=1
         continue

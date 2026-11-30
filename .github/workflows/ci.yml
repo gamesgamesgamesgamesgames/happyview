@@ -5,13 +5,17 @@ name: CI
 run-name: ${{ inputs.release && format('Release {0}', github.ref_name) || '' }}
 
 # Releases (HAP-552). A push or pull request runs the checks and never cuts a
-# version. A version is cut only by a dispatch with `release` set, which runs
-# the checks on the branch head and, if they pass, semantic-release; when that
-# cuts a version, release-artifacts.yml builds and publishes everything for it
-# in the same run. nightly-release.yml dispatches this every night for each
-# release branch; dispatch it by hand to release a branch now:
+# version. A version is cut only by a dispatch with `release` set: a release
+# run. It runs none of the checks. `ci-gate` instead requires the push run of
+# ci.yml for the same commit on the same branch to have succeeded, and then
+# semantic-release releases whatever changed since the last release; when it
+# cuts a server version, release-artifacts.yml builds and publishes everything
+# for it in the same run. nightly-release.yml dispatches a release run every
+# night for each release branch whose head passed; to release one now:
 #
 #   gh workflow run ci.yml --ref beta -f release=true
+#
+# `skip_ci_gate` releases without that check, for an emergency only.
 #
 # NIGHTLY_RELEASE_CONTRACT: nightly-release.yml dispatches a branch only when
 # its ci.yml carries this marker, so a branch still on an older ci.yml (whose
@@ -27,11 +31,15 @@ on:
   workflow_dispatch:
     inputs:
       release:
-        description: "Release: cut a version of whatever changed since the last release, and build it"
+        description: "Release what changed since the last release, and build it. Runs no checks: needs this commit's push run to have passed. Ignores the boxes below."
+        type: boolean
+        default: false
+      skip_ci_gate:
+        description: "With Release: release even if this commit's push run has not passed (emergencies only)"
         type: boolean
         default: false
       server:
-        description: "Build server (unit tests, e2e, frontend, lint; with Release, release it even if unchanged)"
+        description: "Build server (unit tests, e2e, frontend, lint)"
         type: boolean
         default: true
       oauth-client:
@@ -68,13 +76,11 @@ permissions:
 # (`release-…` groups, cancel-in-progress false; a newer run can only drop one
 # still pending, which has cut nothing), and the job after it (`artifacts`)
 # has no group and follows `release`
-# alone (`always() && needs.release.result == 'success'`). Each job that can be
-# first to cut a version (`release`, `release-oauth-client`, `release-nsid`)
-# needs every cancellable job, so none of those is still running, or
-# cancellable, once a version may have been cut, and refuses to run if any
-# of its needs was cancelled: `always()` alone would let a run whose tests a
-# newer push cancelled cut a version anyway. The event name in the `ci-`
-# group keeps a branch deletion's run from cancelling a push's.
+# alone (`always() && needs.release.result == 'success'`). The release jobs
+# run only in a release run, where none of the checks run; each needs only
+# `changes` and `ci-gate`. The event name in the `ci-` group keeps a branch
+# deletion's run from cancelling a push's, and a release run's from
+# cancelling a push run's.
 #
 # DRAFT_HOLD: a draft pull request runs none of the costly jobs, and marking
 # it ready for review fires `ready_for_review`, which runs everything on the
@@ -112,12 +118,20 @@ jobs:
       # DRAFT_HOLD: whether the pull request is a draft when this job runs,
       # not when the event fired. `true` only for a pull request still a draft.
       draft: ${{ steps.draft.outputs.draft }}
-      server: ${{ steps.filter.outputs.server }}
-      oauth-client: ${{ steps.filter.outputs.oauth-client }}
-      oauth-client-browser: ${{ steps.filter.outputs.oauth-client-browser }}
-      oauth-client-node: ${{ steps.filter.outputs.oauth-client-node }}
-      lex-agent: ${{ steps.filter.outputs.lex-agent }}
-      nsid: ${{ steps.filter.outputs.nsid }}
+      # A release run tests nothing: it leaves these empty, and reports what
+      # changed since the last release under `release-*` instead.
+      server: ${{ !inputs.release && steps.filter.outputs.server || '' }}
+      oauth-client: ${{ !inputs.release && steps.filter.outputs.oauth-client || '' }}
+      oauth-client-browser: ${{ !inputs.release && steps.filter.outputs.oauth-client-browser || '' }}
+      oauth-client-node: ${{ !inputs.release && steps.filter.outputs.oauth-client-node || '' }}
+      lex-agent: ${{ !inputs.release && steps.filter.outputs.lex-agent || '' }}
+      nsid: ${{ !inputs.release && steps.filter.outputs.nsid || '' }}
+      release-server: ${{ inputs.release && steps.filter.outputs.server || '' }}
+      release-oauth-client: ${{ inputs.release && steps.filter.outputs.oauth-client || '' }}
+      release-oauth-client-browser: ${{ inputs.release && steps.filter.outputs.oauth-client-browser || '' }}
+      release-oauth-client-node: ${{ inputs.release && steps.filter.outputs.oauth-client-node || '' }}
+      release-lex-agent: ${{ inputs.release && steps.filter.outputs.lex-agent || '' }}
+      release-nsid: ${{ inputs.release && steps.filter.outputs.nsid || '' }}
       moved-docs: ${{ steps.filter.outputs.moved-docs }}
     steps:
       - name: Checkout repository
@@ -244,7 +258,7 @@ jobs:
       group: ci-${{ github.event_name }}-${{ github.event.pull_request.number || github.ref }}-build-server
       cancel-in-progress: true
     needs: changes
-    if: always() && (needs.changes.outputs.server == 'true' || (github.event_name == 'workflow_dispatch' && inputs.server)) && needs.changes.outputs.draft != 'true'
+    if: always() && (needs.changes.outputs.server == 'true' || (github.event_name == 'workflow_dispatch' && !inputs.release && inputs.server)) && needs.changes.outputs.draft != 'true'
     runs-on: depot-ubuntu-24.04
     timeout-minutes: 25
     steps:
@@ -277,7 +291,7 @@ jobs:
       group: ci-${{ github.event_name }}-${{ github.event.pull_request.number || github.ref }}-unit-tests
       cancel-in-progress: true
     needs: changes
-    if: always() && (needs.changes.outputs.server == 'true' || (github.event_name == 'workflow_dispatch' && inputs.server)) && needs.changes.outputs.draft != 'true'
+    if: always() && (needs.changes.outputs.server == 'true' || (github.event_name == 'workflow_dispatch' && !inputs.release && inputs.server)) && needs.changes.outputs.draft != 'true'
     runs-on: depot-ubuntu-24.04
     timeout-minutes: 25
     env:
@@ -330,7 +344,7 @@ jobs:
       group: ci-${{ github.event_name }}-${{ github.event.pull_request.number || github.ref }}-e2e-tests-shard-${{ matrix.shard }}
       cancel-in-progress: true
     needs: changes
-    if: always() && (needs.changes.outputs.server == 'true' || (github.event_name == 'workflow_dispatch' && inputs.server)) && needs.changes.outputs.draft != 'true'
+    if: always() && (needs.changes.outputs.server == 'true' || (github.event_name == 'workflow_dispatch' && !inputs.release && inputs.server)) && needs.changes.outputs.draft != 'true'
     runs-on: depot-ubuntu-24.04
     timeout-minutes: 65
     strategy:
@@ -531,7 +545,7 @@ jobs:
       group: ci-${{ github.event_name }}-${{ github.event.pull_request.number || github.ref }}-e2e-tests
       cancel-in-progress: true
     needs: [changes, e2e-tests-shard]
-    if: always() && (needs.changes.outputs.server == 'true' || (github.event_name == 'workflow_dispatch' && inputs.server))
+    if: always() && (needs.changes.outputs.server == 'true' || (github.event_name == 'workflow_dispatch' && !inputs.release && inputs.server))
     runs-on: depot-ubuntu-24.04
     steps:
       - name: Hold a draft pull request
@@ -554,7 +568,7 @@ jobs:
       group: ci-${{ github.event_name }}-${{ github.event.pull_request.number || github.ref }}-e2e-tests-sqlite-shard-${{ matrix.shard }}
       cancel-in-progress: true
     needs: changes
-    if: always() && (needs.changes.outputs.server == 'true' || (github.event_name == 'workflow_dispatch' && inputs.server)) && needs.changes.outputs.draft != 'true'
+    if: always() && (needs.changes.outputs.server == 'true' || (github.event_name == 'workflow_dispatch' && !inputs.release && inputs.server)) && needs.changes.outputs.draft != 'true'
     runs-on: depot-ubuntu-24.04
     timeout-minutes: 55
     strategy:
@@ -678,7 +692,7 @@ jobs:
       group: ci-${{ github.event_name }}-${{ github.event.pull_request.number || github.ref }}-e2e-tests-sqlite
       cancel-in-progress: true
     needs: [changes, e2e-tests-sqlite-shard]
-    if: always() && (needs.changes.outputs.server == 'true' || (github.event_name == 'workflow_dispatch' && inputs.server)) && needs.changes.outputs.draft != 'true'
+    if: always() && (needs.changes.outputs.server == 'true' || (github.event_name == 'workflow_dispatch' && !inputs.release && inputs.server)) && needs.changes.outputs.draft != 'true'
     runs-on: depot-ubuntu-24.04
     steps:
       - name: Every shard passed
@@ -696,7 +710,7 @@ jobs:
       group: ci-${{ github.event_name }}-${{ github.event.pull_request.number || github.ref }}-lua-differential
       cancel-in-progress: true
     needs: changes
-    if: always() && (needs.changes.outputs.server == 'true' || (github.event_name == 'workflow_dispatch' && inputs.server)) && needs.changes.outputs.draft != 'true'
+    if: always() && (needs.changes.outputs.server == 'true' || (github.event_name == 'workflow_dispatch' && !inputs.release && inputs.server)) && needs.changes.outputs.draft != 'true'
     runs-on: depot-ubuntu-24.04
     timeout-minutes: 30
     env:
@@ -760,7 +774,7 @@ jobs:
     needs: [changes, e2e-tests-shard]
     if: >-
       always()
-      && (needs.changes.outputs.server == 'true' || (github.event_name == 'workflow_dispatch' && inputs.server))
+      && (needs.changes.outputs.server == 'true' || (github.event_name == 'workflow_dispatch' && !inputs.release && inputs.server))
       && needs.e2e-tests-shard.result == 'success'
       && needs.changes.outputs.draft != 'true'
     runs-on: depot-ubuntu-24.04
@@ -812,7 +826,7 @@ jobs:
       group: ci-${{ github.event_name }}-${{ github.event.pull_request.number || github.ref }}-frontend
       cancel-in-progress: true
     needs: changes
-    if: always() && (needs.changes.outputs.server == 'true' || (github.event_name == 'workflow_dispatch' && inputs.server)) && needs.changes.outputs.draft != 'true'
+    if: always() && (needs.changes.outputs.server == 'true' || (github.event_name == 'workflow_dispatch' && !inputs.release && inputs.server)) && needs.changes.outputs.draft != 'true'
     runs-on: depot-ubuntu-24.04
     steps:
       - name: Checkout repository
@@ -871,7 +885,7 @@ jobs:
       group: ci-${{ github.event_name }}-${{ github.event.pull_request.number || github.ref }}-lint
       cancel-in-progress: true
     needs: changes
-    if: always() && (needs.changes.outputs.server == 'true' || (github.event_name == 'workflow_dispatch' && inputs.server)) && needs.changes.outputs.draft != 'true'
+    if: always() && (needs.changes.outputs.server == 'true' || (github.event_name == 'workflow_dispatch' && !inputs.release && inputs.server)) && needs.changes.outputs.draft != 'true'
     runs-on: depot-ubuntu-24.04
     steps:
       - name: Checkout repository
@@ -924,7 +938,7 @@ jobs:
       group: ci-${{ github.event_name }}-${{ github.event.pull_request.number || github.ref }}-portability-${{ matrix.target }}
       cancel-in-progress: true
     needs: changes
-    if: always() && (needs.changes.outputs.server == 'true' || (github.event_name == 'workflow_dispatch' && inputs.server)) && needs.changes.outputs.draft != 'true'
+    if: always() && (needs.changes.outputs.server == 'true' || (github.event_name == 'workflow_dispatch' && !inputs.release && inputs.server)) && needs.changes.outputs.draft != 'true'
     strategy:
       fail-fast: false
       matrix:
@@ -975,7 +989,7 @@ jobs:
       group: ci-${{ github.event_name }}-${{ github.event.pull_request.number || github.ref }}-audit
       cancel-in-progress: true
     needs: changes
-    if: always() && (needs.changes.outputs.server == 'true' || (github.event_name == 'workflow_dispatch' && inputs.server))
+    if: always() && (needs.changes.outputs.server == 'true' || (github.event_name == 'workflow_dispatch' && !inputs.release && inputs.server))
     runs-on: depot-ubuntu-24.04
     steps:
       - name: Checkout repository
@@ -998,7 +1012,7 @@ jobs:
     needs: [changes, frontend, build-server]
     if: >-
       always()
-      && (needs.changes.outputs.server == 'true' || (github.event_name == 'workflow_dispatch' && inputs.server))
+      && (needs.changes.outputs.server == 'true' || (github.event_name == 'workflow_dispatch' && !inputs.release && inputs.server))
       && needs.frontend.result == 'success'
       && needs.build-server.result == 'success'
       && needs.changes.outputs.draft != 'true'
@@ -1204,6 +1218,57 @@ jobs:
           retention-days: 7
 
   # ---------------------------------------------------------------------------
+  # Release gate: a release run releases a commit only if its push run passed.
+  # A failed push run fails this job, and so the release run. One still
+  # running, cancelled or missing releases nothing and leaves the run green,
+  # with the reason in the summary: there is nothing wrong yet, only nothing
+  # to release tonight.
+  # ---------------------------------------------------------------------------
+  ci-gate:
+    if: github.event_name == 'workflow_dispatch' && inputs.release
+    runs-on: ubuntu-latest
+    permissions:
+      actions: read
+      contents: read
+    outputs:
+      passed: ${{ steps.gate.outputs.passed }}
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v7
+        with:
+          persist-credentials: false
+          sparse-checkout: scripts/release
+
+      - name: Check this commit's push run
+        id: gate
+        env:
+          GH_TOKEN: ${{ github.token }}
+          SKIP: ${{ inputs.skip_ci_gate }}
+          BRANCH: ${{ github.ref_name }}
+          SHA: ${{ github.sha }}
+        run: |
+          set -euo pipefail
+          if [ "$SKIP" = true ]; then
+            echo "::warning::skip_ci_gate is set: releasing ${SHA:0:12} without checking its push run."
+            echo "passed=true" >> "$GITHUB_OUTPUT"
+            exit 0
+          fi
+          gate="$(bash scripts/release/ci-gate.sh "$BRANCH" "$SHA")"
+          IFS=$'\t' read -r state url <<<"$gate"
+          echo "Push run for ${SHA:0:12} on $BRANCH: $state ${url:-}"
+          case "$state" in
+            passed)
+              echo "passed=true" >> "$GITHUB_OUTPUT" ;;
+            failed)
+              echo "::error::The push run for ${SHA:0:12} failed, so it is not released: $url"
+              exit 1 ;;
+            *)
+              echo "passed=false" >> "$GITHUB_OUTPUT"
+              echo "::notice::Nothing released: the push run for ${SHA:0:12} is $state. ${url:-}"
+              echo "Nothing released: the push run for \`${SHA:0:12}\` is **$state**. ${url:-}" >> "$GITHUB_STEP_SUMMARY" ;;
+          esac
+
+  # ---------------------------------------------------------------------------
   # Server release
   # ---------------------------------------------------------------------------
   release:
@@ -1211,21 +1276,11 @@ jobs:
       group: release-${{ github.ref }}-release
       cancel-in-progress: false
     if: >-
-      always()
-      && !cancelled()
-      && !contains(needs.*.result, 'cancelled')
-      && contains(fromJSON('["refs/heads/main", "refs/heads/beta", "refs/heads/alpha"]'), github.ref)
+      contains(fromJSON('["refs/heads/main", "refs/heads/beta", "refs/heads/alpha"]'), github.ref)
       && github.event_name == 'workflow_dispatch' && inputs.release
-      && (needs.changes.outputs.server == 'true' || (github.event_name == 'workflow_dispatch' && inputs.server))
-      && needs.unit-tests.result == 'success'
-      && needs.e2e-tests.result == 'success'
-      && needs.e2e-tests-sqlite.result == 'success'
-      && needs.lua-differential.result == 'success'
-      && needs.frontend.result == 'success'
-      && needs.playwright.result == 'success'
-      && needs.lint.result == 'success'
-      && needs.portability.result == 'success'
-    needs: [changes, unit-tests, e2e-tests, e2e-tests-sqlite, lua-differential, frontend, playwright, lint, portability, build-server, coverage, audit, pr-build, pr-build-metadata, test-oauth-client, test-oauth-client-browser, test-oauth-client-node, test-lex-agent, test-nsid, mirror, e2e-tests-shard, e2e-tests-sqlite-shard, docs-moved]
+      && needs.ci-gate.outputs.passed == 'true'
+      && needs.changes.outputs.release-server == 'true'
+    needs: [changes, ci-gate]
     runs-on: depot-ubuntu-24.04
     outputs:
       version: ${{ steps.semantic.outputs.version }}
@@ -1298,7 +1353,7 @@ jobs:
       group: ci-${{ github.event_name }}-${{ github.event.pull_request.number || github.ref }}-test-oauth-client
       cancel-in-progress: true
     needs: changes
-    if: always() && (needs.changes.outputs.oauth-client == 'true' || (github.event_name == 'workflow_dispatch' && inputs.oauth-client))
+    if: always() && (needs.changes.outputs.oauth-client == 'true' || (github.event_name == 'workflow_dispatch' && !inputs.release && inputs.oauth-client))
     runs-on: depot-ubuntu-24.04
     steps:
       - name: Checkout repository
@@ -1324,7 +1379,7 @@ jobs:
       group: ci-${{ github.event_name }}-${{ github.event.pull_request.number || github.ref }}-test-oauth-client-browser
       cancel-in-progress: true
     needs: changes
-    if: always() && (needs.changes.outputs.oauth-client-browser == 'true' || (github.event_name == 'workflow_dispatch' && inputs.oauth-client-browser))
+    if: always() && (needs.changes.outputs.oauth-client-browser == 'true' || (github.event_name == 'workflow_dispatch' && !inputs.release && inputs.oauth-client-browser))
     runs-on: depot-ubuntu-24.04
     steps:
       - name: Checkout repository
@@ -1353,7 +1408,7 @@ jobs:
       group: ci-${{ github.event_name }}-${{ github.event.pull_request.number || github.ref }}-test-oauth-client-node
       cancel-in-progress: true
     needs: changes
-    if: always() && (needs.changes.outputs.oauth-client-node == 'true' || (github.event_name == 'workflow_dispatch' && inputs.oauth-client-node))
+    if: always() && (needs.changes.outputs.oauth-client-node == 'true' || (github.event_name == 'workflow_dispatch' && !inputs.release && inputs.oauth-client-node))
     runs-on: depot-ubuntu-24.04
     steps:
       - name: Checkout repository
@@ -1382,7 +1437,7 @@ jobs:
       group: ci-${{ github.event_name }}-${{ github.event.pull_request.number || github.ref }}-test-lex-agent
       cancel-in-progress: true
     needs: changes
-    if: always() && (needs.changes.outputs.lex-agent == 'true' || (github.event_name == 'workflow_dispatch' && inputs.lex-agent))
+    if: always() && (needs.changes.outputs.lex-agent == 'true' || (github.event_name == 'workflow_dispatch' && !inputs.release && inputs.lex-agent))
     runs-on: depot-ubuntu-24.04
     steps:
       - name: Checkout repository
@@ -1411,7 +1466,7 @@ jobs:
       group: ci-${{ github.event_name }}-${{ github.event.pull_request.number || github.ref }}-test-nsid
       cancel-in-progress: true
     needs: changes
-    if: always() && (needs.changes.outputs.nsid == 'true' || (github.event_name == 'workflow_dispatch' && inputs.nsid))
+    if: always() && (needs.changes.outputs.nsid == 'true' || (github.event_name == 'workflow_dispatch' && !inputs.release && inputs.nsid))
     runs-on: depot-ubuntu-24.04
     steps:
       - name: Checkout repository
@@ -1437,14 +1492,11 @@ jobs:
       group: release-${{ github.ref }}-release-oauth-client
       cancel-in-progress: false
     if: >-
-      always()
-      && !cancelled()
-      && !contains(needs.*.result, 'cancelled')
-      && contains(fromJSON('["refs/heads/main", "refs/heads/beta", "refs/heads/alpha"]'), github.ref)
+      contains(fromJSON('["refs/heads/main", "refs/heads/beta", "refs/heads/alpha"]'), github.ref)
       && github.event_name == 'workflow_dispatch' && inputs.release
-      && (needs.changes.outputs.oauth-client == 'true' || (github.event_name == 'workflow_dispatch' && inputs.oauth-client))
-      && needs.test-oauth-client.result == 'success'
-    needs: [changes, test-oauth-client, build-server, unit-tests, e2e-tests, e2e-tests-sqlite, lua-differential, coverage, frontend, lint, portability, audit, playwright, pr-build, pr-build-metadata, test-oauth-client-browser, test-oauth-client-node, test-lex-agent, test-nsid, mirror, e2e-tests-shard, e2e-tests-sqlite-shard, docs-moved]
+      && needs.ci-gate.outputs.passed == 'true'
+      && needs.changes.outputs.release-oauth-client == 'true'
+    needs: [changes, ci-gate]
     runs-on: ubuntu-latest
     permissions:
       contents: write
@@ -1485,13 +1537,13 @@ jobs:
     if: >-
       always()
       && !cancelled()
-      && !contains(needs.*.result, 'cancelled')
+      && needs.changes.result == 'success'
       && contains(fromJSON('["refs/heads/main", "refs/heads/beta", "refs/heads/alpha"]'), github.ref)
       && github.event_name == 'workflow_dispatch' && inputs.release
-      && (needs.changes.outputs.oauth-client-browser == 'true' || (github.event_name == 'workflow_dispatch' && inputs.oauth-client-browser))
-      && needs.test-oauth-client-browser.result == 'success'
-      && (needs.release-oauth-client.result == 'success' || needs.changes.outputs.oauth-client != 'true')
-    needs: [changes, test-oauth-client-browser, release-oauth-client]
+      && needs.ci-gate.outputs.passed == 'true'
+      && needs.changes.outputs.release-oauth-client-browser == 'true'
+      && (needs.release-oauth-client.result == 'success' || needs.changes.outputs.release-oauth-client != 'true')
+    needs: [changes, ci-gate, release-oauth-client]
     runs-on: ubuntu-latest
     permissions:
       contents: write
@@ -1535,13 +1587,13 @@ jobs:
     if: >-
       always()
       && !cancelled()
-      && !contains(needs.*.result, 'cancelled')
+      && needs.changes.result == 'success'
       && contains(fromJSON('["refs/heads/main", "refs/heads/beta", "refs/heads/alpha"]'), github.ref)
       && github.event_name == 'workflow_dispatch' && inputs.release
-      && (needs.changes.outputs.oauth-client-node == 'true' || (github.event_name == 'workflow_dispatch' && inputs.oauth-client-node))
-      && needs.test-oauth-client-node.result == 'success'
-      && (needs.release-oauth-client.result == 'success' || needs.changes.outputs.oauth-client != 'true')
-    needs: [changes, test-oauth-client-node, release-oauth-client]
+      && needs.ci-gate.outputs.passed == 'true'
+      && needs.changes.outputs.release-oauth-client-node == 'true'
+      && (needs.release-oauth-client.result == 'success' || needs.changes.outputs.release-oauth-client != 'true')
+    needs: [changes, ci-gate, release-oauth-client]
     runs-on: ubuntu-latest
     permissions:
       contents: write
@@ -1585,13 +1637,13 @@ jobs:
     if: >-
       always()
       && !cancelled()
-      && !contains(needs.*.result, 'cancelled')
+      && needs.changes.result == 'success'
       && contains(fromJSON('["refs/heads/main", "refs/heads/beta", "refs/heads/alpha"]'), github.ref)
       && github.event_name == 'workflow_dispatch' && inputs.release
-      && (needs.changes.outputs.lex-agent == 'true' || (github.event_name == 'workflow_dispatch' && inputs.lex-agent))
-      && needs.test-lex-agent.result == 'success'
-      && (needs.release-oauth-client.result == 'success' || needs.changes.outputs.oauth-client != 'true')
-    needs: [changes, test-lex-agent, release-oauth-client]
+      && needs.ci-gate.outputs.passed == 'true'
+      && needs.changes.outputs.release-lex-agent == 'true'
+      && (needs.release-oauth-client.result == 'success' || needs.changes.outputs.release-oauth-client != 'true')
+    needs: [changes, ci-gate, release-oauth-client]
     runs-on: ubuntu-latest
     permissions:
       contents: write
@@ -1633,14 +1685,11 @@ jobs:
       group: release-${{ github.ref }}-release-nsid
       cancel-in-progress: false
     if: >-
-      always()
-      && !cancelled()
-      && !contains(needs.*.result, 'cancelled')
-      && contains(fromJSON('["refs/heads/main", "refs/heads/beta", "refs/heads/alpha"]'), github.ref)
+      contains(fromJSON('["refs/heads/main", "refs/heads/beta", "refs/heads/alpha"]'), github.ref)
       && github.event_name == 'workflow_dispatch' && inputs.release
-      && (needs.changes.outputs.nsid == 'true' || (github.event_name == 'workflow_dispatch' && inputs.nsid))
-      && needs.test-nsid.result == 'success'
-    needs: [changes, test-nsid, build-server, unit-tests, e2e-tests, e2e-tests-sqlite, lua-differential, coverage, frontend, lint, portability, audit, playwright, pr-build, pr-build-metadata, test-oauth-client, test-oauth-client-browser, test-oauth-client-node, test-lex-agent, mirror, e2e-tests-shard, e2e-tests-sqlite-shard, docs-moved]
+      && needs.ci-gate.outputs.passed == 'true'
+      && needs.changes.outputs.release-nsid == 'true'
+    needs: [changes, ci-gate]
     runs-on: ubuntu-latest
     permissions:
       contents: write

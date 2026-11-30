@@ -1,11 +1,15 @@
 name: Nightly release
 
-# Every night, a release run of ci.yml for each release branch with
-# something to release (HAP-552). That run tests the branch head, cuts a
-# version with semantic-release if the commits call for one, and builds and
-# publishes all of it (release-artifacts.yml) before it finishes. This run
-# waits for them and fails if any failed. scripts/release/nightly.sh says
-# which branches it skips and why.
+# Every night, a release run of ci.yml for each release branch whose head
+# passed its push run of CI and is not released yet (HAP-552). A release run
+# tests nothing: it cuts a version with semantic-release if the commits call
+# for one, and builds and publishes all of it (release-artifacts.yml) before
+# it finishes. This run waits for them and fails if any failed, if a branch's
+# push run failed, or if a release is still a draft because its build failed.
+# A push run still going, cancelled or missing only puts the branch off to
+# tomorrow. scripts/release/nightly.sh has the rules.
+#
+# release/v2 is not here: it still releases on push, from its own ci.yml.
 #
 # To release a branch now rather than tonight:
 #
@@ -30,7 +34,7 @@ on:
       branches:
         description: Branches to release, space-separated
         type: string
-        default: main beta alpha release/v2
+        default: main beta alpha
 
 permissions: {}
 
@@ -41,9 +45,9 @@ concurrency:
 jobs:
   release:
     runs-on: ubuntu-latest
-    # The release runs take about an hour; nightly.sh gives up on them after
-    # four.
-    timeout-minutes: 270
+    # A release run that releases takes about half an hour, mostly the native
+    # build; nightly.sh gives up on them after two hours.
+    timeout-minutes: 150
     permissions:
       actions: write
       contents: read
@@ -57,5 +61,5 @@ jobs:
       - name: Release each branch
         env:
           GH_TOKEN: ${{ github.token }}
-          BRANCHES: ${{ inputs.branches || 'main beta alpha release/v2' }}
+          BRANCHES: ${{ inputs.branches || 'main beta alpha' }}
         run: bash scripts/release/nightly.sh
