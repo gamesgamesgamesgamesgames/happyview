@@ -794,6 +794,298 @@ async fn revokes_by_jti(method: &str) {
     );
 }
 
+/// Proposal 0016 addresses a revocation to the DID of an account whose repo
+/// the receiving host serves. One addressed to an account whose repo in the
+/// space this instance holds is taken, from the space's authority only; one
+/// addressed to an account whose repo is held only in another space, or not
+/// at all, is not.
+#[tokio::test]
+#[serial]
+async fn a_revocation_addressed_to_an_account_whose_repo_is_held_here_is_taken() {
+    common::require_db!();
+    let mut app = TestApp::new_with_encryption().await;
+    let plc_store = common::plc::setup_mock_plc(&app.mock_server).await;
+    app.setup_did_web().await;
+    let token = setup_and_get_delegation_token(&app).await;
+    let resp = app
+        .router
+        .clone()
+        .oneshot(credential_req(&token, Some(&syncer_key())))
+        .await
+        .unwrap();
+    assert_eq!(resp.status(), StatusCode::OK);
+    let credential = json_of(resp).await["credential"]
+        .as_str()
+        .unwrap()
+        .to_string();
+    let jti = claims_of(&credential)["jti"].as_str().unwrap().to_string();
+    let space = spaces_db::get_space_by_address(
+        &app.state.db,
+        app.state.db_backend,
+        AUTHORITY,
+        "com.example.mint",
+        "main",
+    )
+    .await
+    .unwrap()
+    .unwrap();
+
+    // MEMBER's repo in this space is held here; ELSEWHERE's is held only in
+    // another space.
+    const ELSEWHERE: &str = "did:plc:mint-elsewhere";
+    {
+        let mut conn = app.state.db.acquire().await.unwrap();
+        spaces_db::get_or_create_repo_state(&mut conn, app.state.db_backend, &space.id, MEMBER)
+            .await
+            .unwrap();
+    }
+    let other = seed_space(&app, "other", Policy::MemberList).await;
+    let other = spaces_db::get_space_by_address(
+        &app.state.db,
+        app.state.db_backend,
+        AUTHORITY,
+        "com.example.mint",
+        "other",
+    )
+    .await
+    .unwrap()
+    .unwrap_or_else(|| panic!("{other} was seeded"));
+    {
+        let mut conn = app.state.db.acquire().await.unwrap();
+        spaces_db::get_or_create_repo_state(&mut conn, app.state.db_backend, &other.id, ELSEWHERE)
+            .await
+            .unwrap();
+    }
+
+    let revoked = || async {
+        spaces_db::is_space_credential_jti_revoked(
+            &app.state.db,
+            app.state.db_backend,
+            &space.id,
+            &jti,
+        )
+        .await
+        .unwrap()
+    };
+    for method in [
+        "com.atproto.space.notifyCredentialsRevoked",
+        "com.atproto.space.notifyCredentialRevoked",
+    ] {
+        let revoke = |auth: String| {
+            Request::builder()
+                .method("POST")
+                .uri(format!("/xrpc/{method}"))
+                .header("content-type", "application/json")
+                .header("authorization", auth)
+                .header("host", "127.0.0.1:0")
+                .body(Body::from(
+                    json!({ "space": space_uri(), "credentials": [jti] }).to_string(),
+                ))
+                .unwrap()
+        };
+        let lxm = Some(method);
+
+        for aud in [ELSEWHERE, "did:plc:mint-nobody"] {
+            let auth = app
+                .service_auth_jwt_for(&plc_store, AUTHORITY, aud, "", lxm)
+                .await;
+            let resp = app.router.clone().oneshot(revoke(auth)).await.unwrap();
+            assert_eq!(resp.status(), StatusCode::UNAUTHORIZED, "{method} {aud}");
+            assert!(!revoked().await, "{method} {aud}");
+        }
+
+        // Anyone else gets one answer, whoever the token is addressed to.
+        let mut answers = Vec::new();
+        for aud in [MEMBER, ELSEWHERE, "did:plc:mint-nobody"] {
+            let stranger = app
+                .service_auth_jwt_for(&plc_store, "did:plc:stranger", aud, "", lxm)
+                .await;
+            let resp = app.router.clone().oneshot(revoke(stranger)).await.unwrap();
+            assert_eq!(resp.status(), StatusCode::FORBIDDEN, "{method} {aud}");
+            answers.push(json_of(resp).await);
+        }
+        assert!(answers.windows(2).all(|w| w[0] == w[1]), "{answers:?}");
+        assert!(!revoked().await, "{method}");
+    }
+
+    // Only the revocation methods take a token addressed to an account.
+    let lxm = "com.atproto.space.notifyRepoUpdate";
+    let auth = app
+        .service_auth_jwt_for(&plc_store, AUTHORITY, MEMBER, "", Some(lxm))
+        .await;
+    let resp = app
+        .router
+        .clone()
+        .oneshot(
+            Request::builder()
+                .method("POST")
+                .uri(format!("/xrpc/{lxm}"))
+                .header("content-type", "application/json")
+                .header("authorization", auth)
+                .header("host", "127.0.0.1:0")
+                .body(Body::from(json!({ "space": space_uri() }).to_string()))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(resp.status(), StatusCode::UNAUTHORIZED);
+
+    let method = "com.atproto.space.notifyCredentialsRevoked";
+    for _ in 0..2 {
+        let auth = app
+            .service_auth_jwt_for(&plc_store, AUTHORITY, MEMBER, "", Some(method))
+            .await;
+        let resp = app
+            .router
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method("POST")
+                    .uri(format!("/xrpc/{method}"))
+                    .header("content-type", "application/json")
+                    .header("authorization", auth)
+                    .header("host", "127.0.0.1:0")
+                    .body(Body::from(
+                        json!({ "space": space_uri(), "credentials": [jti] }).to_string(),
+                    ))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(resp.status(), StatusCode::OK);
+    }
+    assert!(revoked().await);
+
+    // A repo migrating to its author's PDS is still held here.
+    let mut conn = app.state.db.acquire().await.unwrap();
+    let mut st =
+        spaces_db::get_or_create_repo_state(&mut conn, app.state.db_backend, &space.id, ELSEWHERE)
+            .await
+            .unwrap();
+    st.host_mode = happyview::spaces::host_mode::HostMode::Migrating;
+    spaces_db::update_repo_state(&mut *conn, app.state.db_backend, &st)
+        .await
+        .unwrap();
+    drop(conn);
+    let auth = app
+        .service_auth_jwt_for(&plc_store, AUTHORITY, ELSEWHERE, "", Some(method))
+        .await;
+    let resp = app
+        .router
+        .clone()
+        .oneshot(
+            Request::builder()
+                .method("POST")
+                .uri(format!("/xrpc/{method}"))
+                .header("content-type", "application/json")
+                .header("authorization", auth)
+                .header("host", "127.0.0.1:0")
+                .body(Body::from(
+                    json!({ "space": space_uri(), "credentials": ["another-jti"] }).to_string(),
+                ))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(resp.status(), StatusCode::OK);
+}
+
+/// A revocation addressed to an account needs no instance identity, and is
+/// bound to the method its `lxm` names.
+#[tokio::test]
+#[serial]
+async fn a_revocation_addressed_to_an_account_needs_no_instance_identity() {
+    common::require_db!();
+    let mut app = TestApp::new_with_encryption().await;
+    let plc_store = common::plc::setup_mock_plc(&app.mock_server).await;
+    app.setup_not_exposed().await;
+    let token = setup_and_get_delegation_token(&app).await;
+    let resp = app
+        .router
+        .clone()
+        .oneshot(credential_req(&token, Some(&syncer_key())))
+        .await
+        .unwrap();
+    assert_eq!(resp.status(), StatusCode::OK);
+    let credential = json_of(resp).await["credential"]
+        .as_str()
+        .unwrap()
+        .to_string();
+    let jti = claims_of(&credential)["jti"].as_str().unwrap().to_string();
+    let space = spaces_db::get_space_by_address(
+        &app.state.db,
+        app.state.db_backend,
+        AUTHORITY,
+        "com.example.mint",
+        "main",
+    )
+    .await
+    .unwrap()
+    .unwrap();
+    {
+        let mut conn = app.state.db.acquire().await.unwrap();
+        spaces_db::get_or_create_repo_state(&mut conn, app.state.db_backend, &space.id, MEMBER)
+            .await
+            .unwrap();
+    }
+    let revoke = |method: &str, auth: String| {
+        Request::builder()
+            .method("POST")
+            .uri(format!("/xrpc/{method}"))
+            .header("content-type", "application/json")
+            .header("authorization", auth)
+            .body(Body::from(
+                json!({ "space": space_uri(), "credentials": [jti] }).to_string(),
+            ))
+            .unwrap()
+    };
+    let plural = "com.atproto.space.notifyCredentialsRevoked";
+    let singular = "com.atproto.space.notifyCredentialRevoked";
+
+    // Bound to the other revocation method: refused.
+    let auth = app
+        .service_auth_jwt_for(&plc_store, AUTHORITY, MEMBER, "", Some(singular))
+        .await;
+    let resp = app
+        .router
+        .clone()
+        .oneshot(revoke(plural, auth))
+        .await
+        .unwrap();
+    assert_eq!(resp.status(), StatusCode::UNAUTHORIZED);
+    assert!(
+        !spaces_db::is_space_credential_jti_revoked(
+            &app.state.db,
+            app.state.db_backend,
+            &space.id,
+            &jti
+        )
+        .await
+        .unwrap()
+    );
+
+    let auth = app
+        .service_auth_jwt_for(&plc_store, AUTHORITY, MEMBER, "", Some(plural))
+        .await;
+    let resp = app
+        .router
+        .clone()
+        .oneshot(revoke(plural, auth))
+        .await
+        .unwrap();
+    assert_eq!(resp.status(), StatusCode::OK);
+    assert!(
+        spaces_db::is_space_credential_jti_revoked(
+            &app.state.db,
+            app.state.db_backend,
+            &space.id,
+            &jti
+        )
+        .await
+        .unwrap()
+    );
+}
+
 /// A client attestation is addressed to the space host as the authority's
 /// `#atproto_pds`, and is single use.
 #[tokio::test]
