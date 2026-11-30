@@ -68,6 +68,24 @@
   revisions: ["2026-11-12", "2026-11-25"]
   expect:
     message: "a read with a space credential and a MAC request came back with no MAC"
+- assertion: mac.authority-repo-commit-valid
+  cause: no-host-mac
+  reason: "The host doesn't serve MACs yet (HAP-570): reads of the authority's repo with a space credential come back without one."
+  spec: "#commit-mac"
+  tracking: HAP-570
+  since: "2026-11-30"
+  revisions: ["2026-11-12", "2026-11-25"]
+  expect:
+    message: "a read of the authority repo with a space credential and a MAC request came back with no MAC"
+- assertion: mac.authority-repo-record-valid
+  cause: no-host-mac
+  reason: "The host doesn't serve MACs yet (HAP-570): reads of the authority's repo with a space credential come back without one."
+  spec: "#record-mac"
+  tracking: HAP-570
+  since: "2026-11-30"
+  revisions: ["2026-11-12", "2026-11-25"]
+  expect:
+    message: "a read of the authority repo with a space credential and a MAC request came back with no MAC"
 
 # --- unregister-notify-auth ------------------------------------------------
 - assertion: writers.register-expiry
