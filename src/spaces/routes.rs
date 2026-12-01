@@ -1264,6 +1264,7 @@ async fn apply_writes(
     let signing_key = service::service_signing_key(&state).await?;
 
     let mut tx = service::begin_space_write(&state, &space.id).await?;
+    service::ensure_still_hosted_here(&mut tx, state.db_backend, &space.id, &did).await?;
 
     for op in writes {
         match op {
