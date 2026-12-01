@@ -873,6 +873,17 @@ async fn register_session(
     )
     .await;
 
+    // A session whose grant covers a space this user's repo is still held
+    // here in may move it to their PDS.
+    crate::spaces::migration_trigger::on_registered(
+        &state,
+        crate::spaces::migration_trigger::ApiSession {
+            api_client_id: client.id.clone(),
+            did: body.did.clone(),
+            dpop_key_id: dpop_key_id.clone(),
+        },
+    );
+
     let scopes: Vec<String> = body.scopes.split_whitespace().map(String::from).collect();
 
     Ok((
