@@ -877,10 +877,9 @@ async fn latest_migration(app: &TestApp) -> (String, Value) {
     wait_for_migration(app).await
 }
 
-/// A migration that ended after the PDS took its records, as a failed
-/// verify, a pause or a cancel leaves it, can be run again: the next run
-/// sends only the difference, including deletes of records it sent before
-/// and HappyView no longer holds, and hands off.
+/// A repo whose records the PDS already holds (here, from a finished move
+/// the repo was then taken back from) can be migrated again: the next run
+/// sends only the difference and hands off.
 #[tokio::test]
 #[ignore]
 #[serial]
@@ -906,10 +905,6 @@ async fn a_migration_that_ended_partway_can_be_run_again() {
             "com.atproto.space.putRecord",
             json!({ "space": space_uri, "collection": COLLECTION, "rkey": "pre00001",
                     "record": { "$type": COLLECTION, "text": "changed after the first run" } }),
-        ),
-        (
-            "com.atproto.space.deleteRecord",
-            json!({ "space": space_uri, "collection": COLLECTION, "rkey": "pre00002" }),
         ),
     ] {
         let (status, resp) = hv_post(&app, &account.did, method, body).await;
@@ -1044,4 +1039,106 @@ async fn a_migration_whose_worker_died_is_resumed() {
         pds_texts(&account, &space_uri).await,
         texts_here(&app, &space, &account.did).await
     );
+}
+
+/// A migration paused partway resumes from what the PDS holds, including
+/// changes made on HappyView while it waited: a record it had sent and
+/// HappyView then deleted is deleted on the PDS too.
+#[tokio::test]
+#[ignore]
+#[serial]
+async fn a_paused_migration_resumes_from_what_the_pds_holds() {
+    common::require_db!();
+    let (app, account, space_uri, space, scope) = space_with_records(400).await;
+    sign_in(&app, &account, &scope).await;
+    let workers = Workers::one(&app.state);
+
+    let sql = happyview::db::adapt_sql(
+        "SELECT status, progress FROM happyview_jobs WHERE job_type = ?",
+        app.state.db_backend,
+    );
+    let read = || async {
+        let (status, progress): (String, String) = happyview::db::query_as(&sql)
+            .bind(happyview::jobs::native::migrate_space_repo::JOB_TYPE)
+            .fetch_one(&app.state.db)
+            .await
+            .unwrap();
+        let written = serde_json::from_str::<Value>(&progress)
+            .ok()
+            .and_then(|p| p["records_written"].as_u64())
+            .unwrap_or(0);
+        (status, written)
+    };
+    let mut paused = false;
+    for _ in 0..600 {
+        let (status, written) = read().await;
+        if status == "running" && written > 0 {
+            set_job_status(&app, "running", "pausing").await;
+            paused = true;
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+    assert!(paused, "the replay never got going");
+    for _ in 0..240 {
+        if read().await.0 != "pausing" {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(250)).await;
+    }
+    assert_eq!(read().await.0, "paused");
+    assert_eq!(
+        repo_host_mode(&app, &space.id, &account.did).await,
+        HostMode::Polyfill
+    );
+    let partial = pds_texts(&account, &space_uri).await;
+    assert!(
+        partial.contains_key("pre00001"),
+        "the first batch is on the PDS"
+    );
+    assert!(partial.len() < 400, "the pause stopped the replay");
+
+    for (method, body) in [
+        (
+            "com.atproto.space.createRecord",
+            json!({ "space": space_uri, "collection": COLLECTION, "rkey": "whilepaused",
+                    "record": { "$type": COLLECTION, "text": "written while paused" } }),
+        ),
+        (
+            "com.atproto.space.putRecord",
+            json!({ "space": space_uri, "collection": COLLECTION, "rkey": "pre00000",
+                    "record": { "$type": COLLECTION, "text": "changed while paused" } }),
+        ),
+        (
+            "com.atproto.space.deleteRecord",
+            json!({ "space": space_uri, "collection": COLLECTION, "rkey": "pre00001" }),
+        ),
+    ] {
+        let (status, resp) = hv_post(&app, &account.did, method, body).await;
+        assert!(status.is_success(), "{method} ({status}): {resp}");
+    }
+
+    set_job_status(&app, "paused", "pending").await;
+    let (status, result) = latest_migration(&app).await;
+    workers.stop().await;
+    assert_eq!(status, "completed", "{result}");
+    assert_eq!(result["status"], "migrated", "{result}");
+    assert_eq!(
+        pds_texts(&account, &space_uri).await,
+        texts_here(&app, &space, &account.did).await
+    );
+}
+
+async fn set_job_status(app: &TestApp, from: &str, to: &str) {
+    let sql = happyview::db::adapt_sql(
+        "UPDATE happyview_jobs SET status = ? WHERE job_type = ? AND status = ?",
+        app.state.db_backend,
+    );
+    happyview::db::query(&sql)
+        .bind(to)
+        .bind(happyview::jobs::native::migrate_space_repo::JOB_TYPE)
+        .bind(from)
+        .execute(&app.state.db)
+        .await
+        .unwrap();
 }

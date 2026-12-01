@@ -372,7 +372,7 @@ async fn migrate(state: &AppState, job: &Job, input: &Input) -> Result<NativeOut
     let here = keyed(&records);
     let strangers: Vec<String> = on_pds
         .keys()
-        .filter(|k| !ours.contains(*k) && !here.contains_key(*k))
+        .filter(|k| !ours.contains_key(*k) && !here.contains_key(*k))
         .map(|(c, r)| format!("{c}/{r}"))
         .collect();
     if !strangers.is_empty() {
@@ -383,16 +383,6 @@ async fn migrate(state: &AppState, job: &Job, input: &Input) -> Result<NativeOut
             strangers[0]
         )));
     }
-    // What the PDS holds of this repo's records is the user's data as
-    // HappyView holds it, whichever run (or a native sync, before a fall
-    // back to polyfill) put it there: list it, so a record HappyView later
-    // deletes is deleted there too rather than taken for a stranger.
-    let adopted: Vec<(&Key, Option<&str>)> = on_pds
-        .iter()
-        .filter(|(k, _)| here.contains_key(*k) && !ours.contains(*k))
-        .map(|(k, cid)| (k, Some(cid.as_str())))
-        .collect();
-    note(state, input, &adopted).await?;
 
     let writes = delta_writes(&on_pds, &records);
     let total = writes.len();
@@ -538,22 +528,22 @@ async fn host_records(state: &AppState, target: &Target<'_>) -> Result<HostSet, 
 
 /// The records migrations of this repo have written to the PDS and not
 /// deleted since.
-async fn sent_ledger(
-    state: &AppState,
-    input: &Input,
-) -> Result<std::collections::BTreeSet<Key>, AppError> {
+async fn sent_ledger(state: &AppState, input: &Input) -> Result<HostSet, AppError> {
     let sql = crate::db::adapt_sql(
-        "SELECT collection, rkey FROM happyview_space_migration_sent \
+        "SELECT collection, rkey, cid FROM happyview_space_migration_sent \
           WHERE space_id = ? AND author_did = ?",
         state.db_backend,
     );
-    let rows: Vec<(String, String)> = crate::db::query_as(&sql)
+    let rows: Vec<(String, String, String)> = crate::db::query_as(&sql)
         .bind(&input.space_id)
         .bind(&input.author_did)
         .fetch_all(&state.db)
         .await
         .map_err(|e| AppError::Internal(format!("failed to read the migration ledger: {e}")))?;
-    Ok(rows.into_iter().collect())
+    Ok(rows
+        .into_iter()
+        .map(|(collection, rkey, cid)| ((collection, rkey), cid))
+        .collect())
 }
 
 /// Which half of a batch [`note_batch`] records.
@@ -876,6 +866,18 @@ async fn hand_off(
     repo_state.sync_cursor = Some(rev.to_string());
     repo_state.host_mode = HostMode::Native;
     db::update_repo_state(&mut *tx, state.db_backend, &repo_state).await?;
+    // The PDS copy is the repo now, not something a migration left there:
+    // nothing may ever clean it up as one.
+    let forget = crate::db::adapt_sql(
+        "DELETE FROM happyview_space_migration_sent WHERE space_id = ? AND author_did = ?",
+        state.db_backend,
+    );
+    crate::db::query(&forget)
+        .bind(&input.space_id)
+        .bind(&input.author_did)
+        .execute(&mut *tx)
+        .await
+        .map_err(|e| AppError::Internal(format!("failed to clear the migration ledger: {e}")))?;
     service::release_writes(
         &mut *tx,
         state.db_backend,
@@ -1023,6 +1025,11 @@ where
                     let wait = std::time::Duration::from_secs(retry_after);
                     waited += wait;
                     if wait > LONGEST_WAIT_IN_RUN || waited > WAITING_IN_RUN {
+                        // A stop asked during the refused batch wins: a
+                        // cancelled run cleans up rather than waits.
+                        if let Some(reason) = jobs_db::should_stop(state, &job.id).await {
+                            return Ok(Replayed::Stopped { reason, written });
+                        }
                         return Ok(Replayed::Deferred {
                             not_before_ms: chrono::Utc::now().timestamp_millis()
                                 + wait.as_millis() as i64,
@@ -1522,6 +1529,13 @@ mod tests {
     #[tokio::test]
     async fn a_handoff_not_asked_to_stop_flips_the_repo() {
         let (state, job, input) = migrating().await;
+        sent_ok(
+            &state,
+            &input,
+            &delta_writes(&HostSet::new(), &[record("a.b", "1", "c1")]),
+        )
+        .await
+        .unwrap();
 
         assert!(matches!(
             hand_off(&state, &job, &input, &[], "rev1", false)
@@ -1532,6 +1546,8 @@ mod tests {
         let repo = repo(&state, &input).await;
         assert_eq!(repo.host_mode, HostMode::Native);
         assert_eq!(repo.sync_cursor.as_deref(), Some("rev1"));
+        // The PDS copy is the repo now: nothing lists it as a leftover.
+        assert!(sent_ledger(&state, &input).await.unwrap().is_empty());
     }
 
     fn record(collection: &str, rkey: &str, cid: &str) -> SpaceRecord {
@@ -1646,7 +1662,7 @@ mod tests {
         let listed: Vec<Key> = sent_ledger(&state, &input)
             .await
             .unwrap()
-            .into_iter()
+            .into_keys()
             .collect();
         let key = |r: &str| ("a.b".to_string(), r.to_string());
         assert_eq!(listed, vec![key("1"), key("2"), key("3")]);
@@ -1669,7 +1685,7 @@ mod tests {
         let ledger = sent_ledger(&state, &input).await.unwrap();
         assert_eq!(
             ledger.into_iter().collect::<Vec<_>>(),
-            vec![("a.b".to_string(), "2".to_string())]
+            vec![(("a.b".to_string(), "2".to_string()), "c2x".to_string())]
         );
         let (cid,): (String,) =
             crate::db::query_as("SELECT cid FROM happyview_space_migration_sent")
