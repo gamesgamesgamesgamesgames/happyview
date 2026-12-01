@@ -13,14 +13,15 @@
 //!
 //! - `feature.spaces_pds_migration` is on;
 //! - the repo is `polyfill`;
-//! - the session's granted scope (as the authorization server reported it,
-//!   never the scopes the app registered) permits writing the repo's records
-//!   in that space, as the job itself checks;
-//! - the user's PDS serves spaces ([`Verdict::Present`]).
+//! - the session's grant, as the authorization server reported it within the
+//!   current token's lifetime (never the scopes the app registered), permits
+//!   creating the repo's records in that space, as the job itself checks. An
+//!   empty repo needs a grant to create some record there;
+//! - the user's PDS serves spaces ([`Verdict::Present`]), as last detected.
 //!
-//! The last one is what makes a PDS that gains spaces support trigger the
-//! migration: the verdict is re-read at each check, so the next session use
-//! after it turns `present` enqueues.
+//! The last one is what lets a PDS that gains spaces support trigger the
+//! migration: the verdict is read again at each check, so the first check
+//! after the cached verdict turns `present` enqueues.
 //!
 //! A session registered on the polyfill path (`spaces::polyfill_consent`)
 //! holds `space:` scopes the authorization server did not grant. Those never
@@ -34,14 +35,14 @@ use std::time::{Duration, Instant};
 use crate::AppState;
 use crate::db::adapt_sql;
 use crate::error::AppError;
+use crate::jobs::native::migrate_space_repo::{self as migrate, Enqueued, MigrationVia};
 use crate::spaces::polyfill_consent::{self as consent, Verdict};
+use crate::spaces::types::Space;
 
 /// How often one session's use is checked again.
 ///
 /// Every authenticated API-client request passes through here, and a check
-/// reads the database, so a busy session is checked at most this often. It
-/// also bounds how late a verdict flip is noticed, beside the verdict's own
-/// one-hour cache.
+/// reads the database, so a busy session is checked at most this often.
 pub const USE_INTERVAL: Duration = Duration::from_secs(10 * 60);
 
 /// The API-client session a check is about.
@@ -62,27 +63,52 @@ impl ApiSession {
     }
 }
 
-/// When each session was last checked.
-static LAST_CHECKED: LazyLock<std::sync::Mutex<HashMap<String, Instant>>> =
-    LazyLock::new(Default::default);
+/// When each session was last checked, and when the map was last swept.
+struct Checked {
+    at: HashMap<String, Instant>,
+    swept: Instant,
+}
+
+static LAST_CHECKED: LazyLock<std::sync::Mutex<Checked>> = LazyLock::new(|| {
+    std::sync::Mutex::new(Checked {
+        at: HashMap::new(),
+        swept: Instant::now(),
+    })
+});
 
 /// Claim this session's check slot, unless it was checked within `interval`.
 fn claim(session: &ApiSession, interval: Duration) -> bool {
     let now = Instant::now();
-    let mut last = LAST_CHECKED.lock().unwrap_or_else(|e| e.into_inner());
-    // Bound memory: forget sessions not seen for an interval.
-    if last.len() > 10_000 {
-        last.retain(|_, at| now.duration_since(*at) < interval);
+    let mut checked = LAST_CHECKED.lock().unwrap_or_else(|e| e.into_inner());
+    // Bound memory: once an interval, forget sessions not checked within one.
+    // The map then holds at most the sessions used in two intervals.
+    if now.duration_since(checked.swept) >= USE_INTERVAL {
+        checked
+            .at
+            .retain(|_, at| now.duration_since(*at) < USE_INTERVAL);
+        checked.swept = now;
     }
     let key = session.key();
-    if last
+    if checked
+        .at
         .get(&key)
         .is_some_and(|at| now.duration_since(*at) < interval)
     {
         return false;
     }
-    last.insert(key, now);
+    checked.at.insert(key, now);
     true
+}
+
+/// Forget when every session was last checked, so the next use of each is
+/// checked. For tests that use a session soon after registering it.
+#[doc(hidden)]
+pub fn forget_checks() {
+    LAST_CHECKED
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .at
+        .clear();
 }
 
 /// A session was registered: check it now, in the background. Never fails
@@ -118,7 +144,7 @@ fn spawn(state: &AppState, session: ApiSession) {
 
 /// Enqueue a migration for each of the session user's polyfill repos the
 /// session may migrate, when their PDS serves spaces. Answers the spaces
-/// whose repo was enqueued; one already queued is not enqueued again.
+/// whose repo was newly enqueued.
 pub async fn check(state: &AppState, session: &ApiSession) -> Result<Vec<String>, AppError> {
     if !crate::feature_flags::is_enabled(
         &state.db,
@@ -130,17 +156,19 @@ pub async fn check(state: &AppState, session: &ApiSession) -> Result<Vec<String>
         return Ok(Vec::new());
     }
 
-    // What the authorization server granted. A session whose grant HappyView
-    // has not read yet has none on record, and is checked again later.
-    let Some((Some(granted), _)) = crate::oauth::sessions::get_granted_scope_and_expiry(
+    // Checked before the grant, which may cost a token refresh: a user with
+    // nothing on HappyView has nothing to migrate.
+    let repos = crate::spaces::db::list_polyfill_repos_for_author(
         &state.db,
         state.db_backend,
-        &session.api_client_id,
         &session.did,
-        &session.dpop_key_id,
     )
-    .await?
-    else {
+    .await?;
+    if repos.is_empty() {
+        return Ok(Vec::new());
+    }
+
+    let Some(granted) = granted_scope(state, session).await else {
         return Ok(Vec::new());
     };
     if !granted
@@ -150,12 +178,6 @@ pub async fn check(state: &AppState, session: &ApiSession) -> Result<Vec<String>
         return Ok(Vec::new());
     }
 
-    let repos = crate::spaces::db::list_polyfill_repos_for_author(
-        &state.db,
-        state.db_backend,
-        &session.did,
-    )
-    .await?;
     let mut covered = Vec::new();
     for (space_id, author_did) in repos {
         let space = {
@@ -167,12 +189,7 @@ pub async fn check(state: &AppState, session: &ApiSession) -> Result<Vec<String>
         };
         let Some(space) = space else { continue };
         let collections = repo_collections(state, &space_id, &author_did).await?;
-        if crate::jobs::native::migrate_space_repo::scope_permits_migration(
-            &granted,
-            &author_did,
-            &space,
-            &collections,
-        ) {
+        if may_migrate(&granted, &author_did, &space, &collections) {
             covered.push(space_id);
         }
     }
@@ -186,8 +203,12 @@ pub async fn check(state: &AppState, session: &ApiSession) -> Result<Vec<String>
 
     let mut enqueued = Vec::new();
     for space_id in covered {
-        match enqueue(state, session, &space_id).await {
-            Ok(Some(job_id)) => {
+        let via = MigrationVia::ApiClient {
+            api_client_id: session.api_client_id.clone(),
+            dpop_key_id: session.dpop_key_id.clone(),
+        };
+        match migrate::enqueue_space_migration(state, &space_id, &session.did, via).await {
+            Ok(Enqueued::New(job_id)) => {
                 tracing::info!(
                     did = %session.did,
                     space_id,
@@ -196,7 +217,7 @@ pub async fn check(state: &AppState, session: &ApiSession) -> Result<Vec<String>
                 );
                 enqueued.push(space_id);
             }
-            Ok(None) => {}
+            Ok(_) => {}
             Err(e) => {
                 tracing::warn!(did = %session.did, space_id, error = %e, "failed to enqueue migration");
             }
@@ -205,8 +226,65 @@ pub async fn check(state: &AppState, session: &ApiSession) -> Result<Vec<String>
     Ok(enqueued)
 }
 
-/// Whether the session user's PDS serves spaces. The cached verdict, or, when
-/// there is no conclusive one, a probe now: this runs off the request path.
+/// The session's grant, as its authorization server reported it within the
+/// current token's lifetime: the cached one while it lasts, otherwise read
+/// again with a refresh. `None` when it can't be had, which a later check
+/// tries again.
+async fn granted_scope(state: &AppState, session: &ApiSession) -> Option<String> {
+    let keyring = state.config.keyring()?;
+    match crate::oauth::pds_write::verified_granted_scope(
+        &state.http,
+        &state.db,
+        state.db_backend,
+        &keyring,
+        &state.oauth,
+        &state.config.plc_url,
+        &session.api_client_id,
+        &session.did,
+        &session.dpop_key_id,
+    )
+    .await
+    {
+        Ok(granted) => Some(granted),
+        Err(e) => {
+            tracing::debug!(did = %session.did, error = %e, "no current grant for a session");
+            None
+        }
+    }
+}
+
+/// Whether `granted` lets the job move this repo: create each of its
+/// collections, as the job checks, or, for an empty repo, create some record
+/// in the space.
+fn may_migrate(granted: &str, author_did: &str, space: &Space, collections: &[String]) -> bool {
+    if !collections.is_empty() {
+        return migrate::scope_permits_migration(granted, author_did, space, collections);
+    }
+    happyview_scopes::parse_scope_list(granted)
+        .iter()
+        .filter_map(|s| happyview_scopes::SpacePermission::parse(s))
+        .map(|p| p.with_resolved_authority(author_did))
+        .any(|p| {
+            p.collection.iter().any(|c| {
+                // A wildcard grant names no collection to test with.
+                let collection = if c == "*" { "app.example.any" } else { c };
+                p.matches(
+                    &space.type_nsid,
+                    &space.authority_did,
+                    &space.skey,
+                    happyview_scopes::SpaceTarget::Write {
+                        action: happyview_scopes::SpaceAction::Create,
+                        collection,
+                    },
+                )
+            })
+        })
+}
+
+/// Whether the session user's PDS serves spaces, as last detected. Never
+/// probes here: a missing or stale verdict starts the one background refresh
+/// `cached_verdict` allows, and reads `Unknown` until it lands; a later check
+/// picks it up.
 async fn pds_verdict(state: &AppState, session: &ApiSession) -> Result<Verdict, AppError> {
     let Some(pds) =
         consent::session_pds(state, &session.api_client_id, &session.dpop_key_id).await?
@@ -218,11 +296,7 @@ async fn pds_verdict(state: &AppState, session: &ApiSession) -> Result<Verdict, 
         api_client_id: session.api_client_id.clone(),
         dpop_key_id: session.dpop_key_id.clone(),
     };
-    let cached = consent::cached_verdict(state, &pds, Some(probe.clone())).await;
-    if cached != Verdict::Unknown {
-        return Ok(cached);
-    }
-    Ok(consent::refresh_verdict(state, &pds, Some(&probe)).await)
+    Ok(consent::cached_verdict(state, &pds, Some(probe)).await)
 }
 
 /// The collections a repo holds records in.
@@ -243,44 +317,6 @@ async fn repo_collections(
         .await
         .map_err(|e| AppError::Internal(format!("failed to list a repo's collections: {e}")))?;
     Ok(rows.into_iter().map(|(c,)| c).collect())
-}
-
-/// Enqueue one repo's migration with this session, unless one is queued.
-///
-/// TODO(HAP-584): call migrate-core's `enqueue_space_migration` once it lands;
-/// this stand-in only exists so the trigger can be built and tested first.
-async fn enqueue(
-    state: &AppState,
-    session: &ApiSession,
-    space_id: &str,
-) -> Result<Option<String>, AppError> {
-    let sql = adapt_sql(
-        "SELECT COUNT(*) FROM happyview_jobs WHERE job_type = ? AND created_by = ? \
-         AND status IN ('pending', 'running', 'paused') AND input LIKE ?",
-        state.db_backend,
-    );
-    let (active,): (i64,) = crate::db::query_as(&sql)
-        .bind(crate::jobs::native::migrate_space_repo::JOB_TYPE)
-        .bind(&session.did)
-        .bind(format!("%\"space_id\":\"{space_id}\"%"))
-        .fetch_one(&state.db)
-        .await
-        .map_err(|e| AppError::Internal(format!("failed to read queued migrations: {e}")))?;
-    if active > 0 {
-        return Ok(None);
-    }
-    let input = serde_json::json!({ "space_id": space_id, "author_did": session.did });
-    crate::jobs::db::create_job(
-        state,
-        crate::jobs::native::migrate_space_repo::JOB_TYPE,
-        &input,
-        &session.did,
-        false,
-        Some(&session.api_client_id),
-        Some(&session.dpop_key_id),
-    )
-    .await
-    .map(Some)
 }
 
 #[cfg(test)]
@@ -344,6 +380,15 @@ mod tests {
             .expect("enable flag");
     }
 
+    async fn disable_flag(state: &AppState) {
+        exec(
+            state,
+            "DELETE FROM happyview_instance_settings WHERE key = ?",
+            &[crate::feature_flags::FeatureFlag::SPACES_PDS_MIGRATION],
+        )
+        .await;
+    }
+
     /// An API-client session for the fixture's user, on [`PDS`], whose
     /// authorization server granted `granted`.
     async fn seed_api_session(f: &Fixture, granted: Option<&str>) {
@@ -378,8 +423,8 @@ mod tests {
             .await
             .expect("seed key");
         let sql = adapt_sql(
-            "INSERT INTO happyview_dpop_sessions (id, api_client_id, dpop_key_id, user_did, access_token_enc, scopes, granted_scope, pds_url, created_at, updated_at) \
-             VALUES (?, ?, ?, ?, ?, 'atproto', ?, ?, ?, ?)",
+            "INSERT INTO happyview_dpop_sessions (id, api_client_id, dpop_key_id, user_did, access_token_enc, scopes, granted_scope, token_expires_at, pds_url, created_at, updated_at) \
+             VALUES (?, ?, ?, ?, ?, 'atproto', ?, ?, ?, ?, ?)",
             f.state.db_backend,
         );
         crate::db::query(&sql)
@@ -389,6 +434,7 @@ mod tests {
             .bind(&s.did)
             .bind(vec![0u8])
             .bind(granted)
+            .bind((chrono::Utc::now() + chrono::Duration::hours(1)).to_rfc3339())
             .bind(PDS)
             .bind(&now)
             .bind(&now)
@@ -403,6 +449,18 @@ mod tests {
     const OPEN: &str = r#"{"$type":"com.atproto.simplespace.defs#open"}"#;
 
     async fn seed_polyfill_repo(f: &Fixture) {
+        seed_empty_polyfill_repo(f).await;
+        let (did, id) = (&f.session.did, &f.space_id);
+        exec(
+            &f.state,
+            "INSERT INTO happyview_space_records (uri, space_id, author_did, collection, rkey, record, cid, indexed_at) \
+             VALUES (?, ?, ?, 'com.example.forum.post', 'r1', '{}', 'bafyfake', ?)",
+            &[&format!("at://{did}/space/{id}/r1"), id, did, &now_rfc3339()],
+        )
+        .await;
+    }
+
+    async fn seed_empty_polyfill_repo(f: &Fixture) {
         let (did, id) = (&f.session.did, &f.space_id);
         let now = now_rfc3339();
         exec(
@@ -425,13 +483,6 @@ mod tests {
             .execute(&f.state.db)
             .await
             .expect("seed repo");
-        exec(
-            &f.state,
-            "INSERT INTO happyview_space_records (uri, space_id, author_did, collection, rkey, record, cid, indexed_at) \
-             VALUES (?, ?, ?, 'com.example.forum.post', 'r1', '{}', 'bafyfake', ?)",
-            &[&format!("at://{did}/space/{id}/r1"), id, did, &now],
-        )
-        .await;
     }
 
     async fn set_verdict(f: &Fixture, verdict: &str) {
@@ -494,6 +545,7 @@ mod tests {
             assert_eq!(input["author_did"], f.session.did.as_str());
             assert_eq!(client.as_deref(), Some(f.session.api_client_id.as_str()));
             assert_eq!(key.as_deref(), Some(f.session.dpop_key_id.as_str()));
+            disable_flag(&f.state).await;
         }
     }
 
@@ -512,6 +564,7 @@ mod tests {
 
             assert!(check(&f.state, &f.session).await.unwrap().is_empty());
             assert!(jobs_for(&f).await.is_empty(), "{}", backend(&f));
+            disable_flag(&f.state).await;
         }
     }
 
@@ -532,6 +585,7 @@ mod tests {
 
             assert!(check(&f.state, &f.session).await.unwrap().is_empty());
             assert!(jobs_for(&f).await.is_empty(), "{}", backend(&f));
+            disable_flag(&f.state).await;
         }
     }
 
@@ -553,6 +607,7 @@ mod tests {
 
             assert!(check(&f.state, &f.session).await.unwrap().is_empty());
             assert!(jobs_for(&f).await.is_empty(), "{}", backend(&f));
+            disable_flag(&f.state).await;
         }
     }
 
@@ -576,6 +631,7 @@ mod tests {
 
             assert!(check(&f.state, &f.session).await.unwrap().is_empty());
             assert!(jobs_for(&f).await.is_empty(), "{}", backend(&f));
+            disable_flag(&f.state).await;
         }
     }
 
@@ -597,6 +653,7 @@ mod tests {
             assert!(check(&f.state, &f.session).await.unwrap().is_empty());
             assert!(jobs_for(&f).await.is_empty(), "{}", backend(&f));
             enable_flag(&f.state).await;
+            disable_flag(&f.state).await;
         }
     }
 
@@ -619,6 +676,7 @@ mod tests {
                 "{}",
                 backend(&f)
             );
+            disable_flag(&f.state).await;
         }
     }
 
@@ -639,6 +697,89 @@ mod tests {
 
             assert!(check(&f.state, &f.session).await.unwrap().is_empty());
             assert!(jobs_for(&f).await.is_empty(), "{}", backend(&f));
+            disable_flag(&f.state).await;
+        }
+    }
+
+    /// A grant read in an earlier token's lifetime is read again before it
+    /// counts; one that can't be is not acted on.
+    #[tokio::test]
+    async fn a_grant_from_an_earlier_token_is_read_again_first() {
+        let (_serial, fixtures) = fixtures().await;
+        for f in fixtures {
+            enable_flag(&f.state).await;
+            seed_api_session(&f, Some(COVERING)).await;
+            exec(
+                &f.state,
+                "UPDATE happyview_dpop_sessions SET token_expires_at = ? WHERE dpop_key_id = ?",
+                &["2020-01-01T00:00:00+00:00", &f.session.dpop_key_id],
+            )
+            .await;
+            seed_polyfill_repo(&f).await;
+            set_verdict(&f, "present").await;
+
+            assert!(check(&f.state, &f.session).await.unwrap().is_empty());
+            assert!(jobs_for(&f).await.is_empty(), "{}", backend(&f));
+            disable_flag(&f.state).await;
+        }
+    }
+
+    /// With no verdict on record, nothing is enqueued now; a later check,
+    /// once detection has answered, may.
+    #[tokio::test]
+    async fn an_unknown_pds_enqueues_nothing() {
+        let (_serial, fixtures) = fixtures().await;
+        for f in fixtures {
+            enable_flag(&f.state).await;
+            seed_api_session(&f, Some(COVERING)).await;
+            // A PDS no other test has a verdict for.
+            exec(
+                &f.state,
+                "UPDATE happyview_dpop_sessions SET pds_url = ? WHERE dpop_key_id = ?",
+                &[
+                    &format!("https://{}.pds.invalid", f.session.dpop_key_id),
+                    &f.session.dpop_key_id,
+                ],
+            )
+            .await;
+            seed_polyfill_repo(&f).await;
+
+            assert!(check(&f.state, &f.session).await.unwrap().is_empty());
+            assert!(jobs_for(&f).await.is_empty(), "{}", backend(&f));
+            disable_flag(&f.state).await;
+        }
+    }
+
+    /// An empty repo moves only for a grant to create records in its space.
+    #[tokio::test]
+    async fn an_empty_repo_needs_a_grant_to_create_in_its_space() {
+        let (_serial, fixtures) = fixtures().await;
+        for f in fixtures {
+            enable_flag(&f.state).await;
+            seed_api_session(
+                &f,
+                Some(
+                    "atproto space:com.example.forum?collection=com.example.forum.post&action=read",
+                ),
+            )
+            .await;
+            seed_empty_polyfill_repo(&f).await;
+            set_verdict(&f, "present").await;
+            assert!(check(&f.state, &f.session).await.unwrap().is_empty());
+
+            exec(
+                &f.state,
+                "UPDATE happyview_dpop_sessions SET granted_scope = ? WHERE dpop_key_id = ?",
+                &[COVERING, &f.session.dpop_key_id],
+            )
+            .await;
+            assert_eq!(
+                check(&f.state, &f.session).await.unwrap(),
+                vec![f.space_id.clone()],
+                "{}",
+                backend(&f)
+            );
+            disable_flag(&f.state).await;
         }
     }
 
