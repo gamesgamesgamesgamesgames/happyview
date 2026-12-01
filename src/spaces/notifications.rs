@@ -603,7 +603,9 @@ const REVOCATION_REFUSED: &str = "RevocationRefused";
 /// How many `jti`s one `notifyCredentialRevoked` call may carry.
 const MAX_REVOKED_PER_CALL: usize = 100;
 
-/// Tell the hosts of a space's native repos that credentials were revoked.
+/// Tell the hosts that hold a space's repos, in whole or in part, that
+/// credentials were revoked: those of `native` repos, and of repos being
+/// moved to their author's PDS.
 ///
 /// Those hosts verify this instance's credentials without asking it, so until
 /// they hear, a revoked credential keeps working there until it expires. Only
@@ -651,7 +653,9 @@ async fn deliver_revocations(
         space.did, space.type_nsid, space.skey
     );
 
-    for repo in db::list_native_repo_authors(&state.db, state.db_backend, &space.id).await? {
+    for repo in
+        db::list_repo_authors_on_remote_hosts(&state.db, state.db_backend, &space.id).await?
+    {
         let Some(endpoint) = crate::spaces::auth::resolve_service_identifier(
             &state.http,
             &state.config.plc_url,
@@ -661,7 +665,7 @@ async fn deliver_revocations(
         else {
             tracing::warn!(
                 repo,
-                "could not resolve a native repo's host to revoke credentials"
+                "could not resolve a repo's host to revoke credentials"
             );
             continue;
         };
