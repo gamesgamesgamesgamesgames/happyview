@@ -960,3 +960,46 @@ async fn a_did_request_for_a_hash_only_repo_is_maced() {
     assert_eq!(resp.status(), StatusCode::BAD_REQUEST);
     assert_eq!(json_of(resp).await["error"], json!("InvalidSpaceMac"));
 }
+
+/// A cross-origin read keeps the MAC headers in `Vary` beside `origin`, and
+/// exposes the MAC to the page.
+#[tokio::test]
+#[serial]
+async fn a_cross_origin_read_varies_with_the_mac_request_and_origin() {
+    common::require_db!();
+    let mut app = TestApp::new_with_encryption().await;
+    let f = setup(&mut app).await;
+    let exchange = space_mac::encapsulate(&f.authority_kem);
+    let resp = call(
+        &app,
+        read(
+            &f,
+            &path("getLatestCommit", &f.space, &[("repo", &f.authority)]),
+            &f.authority,
+            &[
+                accept_signature(&exchange),
+                ("origin", "https://app.example".to_string()),
+            ],
+        ),
+    )
+    .await;
+    assert_eq!(resp.status(), StatusCode::OK);
+    assert_eq!(
+        resp.headers()["access-control-allow-origin"],
+        "https://app.example"
+    );
+    let listed = vary(&resp);
+    for name in ["accept-signature", "atproto-space-want-mac", "origin"] {
+        assert!(listed.contains(&name.to_string()), "{name} in {listed:?}");
+    }
+    let exposed = resp.headers()["access-control-expose-headers"]
+        .to_str()
+        .unwrap()
+        .to_string();
+    for name in ["atproto-space-commit", "signature-input", "signature"] {
+        assert!(exposed.contains(name), "{name} in {exposed:?}");
+    }
+    let headers = resp.headers().clone();
+    let body = json_of(resp).await;
+    verify_commit(&f, &headers, &body["commit"], &exchange);
+}
