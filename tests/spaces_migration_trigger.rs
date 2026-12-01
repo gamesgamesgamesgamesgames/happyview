@@ -110,6 +110,35 @@ async fn register_session(app: &TestApp) -> (String, Value, MockServer) {
     let provision_id = key_body["provision_id"].as_str().unwrap().to_string();
     let dpop_key = key_body["dpop_key"].clone();
 
+    // The user's DID document, naming their PDS and a `#atproto_kem` key, as
+    // an account ready to receive its space repos. Mounted ahead of the one
+    // session verification serves, which names no key.
+    let kem = {
+        use p256::elliptic_curve::sec1::ToSec1Point;
+        let key = p256::SecretKey::from_slice(&[0x11u8; 32]).unwrap();
+        let mut bytes = vec![0x80, 0x24];
+        bytes.extend_from_slice(key.public_key().to_sec1_point(true).as_bytes());
+        multibase::encode(multibase::Base::Base58Btc, bytes)
+    };
+    Mock::given(http_method("GET"))
+        .and(path(format!("/{DID}")))
+        .respond_with(ResponseTemplate::new(200).set_body_json(json!({
+            "id": DID,
+            "verificationMethod": [{
+                "id": format!("{DID}#atproto_kem"),
+                "type": "Multikey",
+                "controller": DID,
+                "publicKeyMultibase": kem,
+            }],
+            "service": [{
+                "id": "#atproto_pds",
+                "type": "AtprotoPersonalDataServer",
+                "serviceEndpoint": pds_url(app),
+            }],
+        })))
+        .with_priority(1)
+        .mount(&app.mock_server)
+        .await;
     app.mock_session_verification(DID, DID).await;
     let session_req = Request::builder()
         .method("POST")
