@@ -23,7 +23,9 @@ const TOKEN: &str = "migration-trigger-access-token";
 const SPACE_TYPE: &str = "com.example.gallery";
 const COLLECTION: &str = "com.example.gallery.photo";
 /// A grant that lets an app create the repo's records in the space.
-const GRANT: &str = "atproto space:com.example.gallery?collection=*";
+const GRANT: &str = "atproto space:com.example.gallery?authority=*&collection=*";
+/// The space's own DID, its authority.
+const SPACE_DID: &str = "did:plc:spacespacespacespacespace";
 
 async fn response_json(resp: axum::response::Response) -> Value {
     let body = resp.into_body().collect().await.unwrap().to_bytes();
@@ -179,14 +181,14 @@ async fn pds_with_spaces(app: &TestApp) {
     .unwrap();
 }
 
-/// A space the user is the authority of, where HappyView holds their repo
-/// (`polyfill`) with one record.
+/// A space with a DID of its own, where HappyView holds the user's repo
+/// (`polyfill`) with one record. (A space's authority repo never migrates.)
 async fn seed_polyfill_repo(app: &TestApp) -> Space {
     let now = now_rfc3339();
     let space = Space {
         id: uuid::Uuid::new_v4().to_string(),
-        did: DID.into(),
-        authority_did: DID.into(),
+        did: SPACE_DID.into(),
+        authority_did: SPACE_DID.into(),
         creator_did: DID.into(),
         type_nsid: SPACE_TYPE.into(),
         skey: "main".into(),
@@ -211,7 +213,7 @@ async fn seed_polyfill_repo(app: &TestApp) -> Space {
         &mut conn,
         app.state.db_backend,
         &SpaceRecord {
-            uri: format!("at://{DID}/space/{SPACE_TYPE}/main/{DID}/{COLLECTION}/r1"),
+            uri: format!("at://{SPACE_DID}/space/{SPACE_TYPE}/main/{DID}/{COLLECTION}/r1"),
             space_id: space.id.clone(),
             author_did: DID.into(),
             collection: COLLECTION.into(),
