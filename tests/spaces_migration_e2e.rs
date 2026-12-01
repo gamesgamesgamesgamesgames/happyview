@@ -812,6 +812,11 @@ async fn writes_accepted_while_a_repo_migrates_reach_the_pds() {
             "an acknowledged write to {rkey} is not on the PDS"
         );
     }
+    // A write acknowledged after the hand-off was forwarded to the PDS, and
+    // reaches HappyView's index by sync, as for any native repo.
+    sync_repo(&app.state, &space, &account.did)
+        .await
+        .expect("sync after the hand-off");
     let here: std::collections::BTreeMap<String, String> =
         happyview::spaces::db::list_all_space_records(
             &app.state.db,
