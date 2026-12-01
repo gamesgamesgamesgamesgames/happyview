@@ -878,6 +878,85 @@ async fn a_client_with_its_rate_limit_off_is_never_limited() {
     assert_eq!(bucket(&app, &client_key), None);
     let got = json_body(get(&app).await.unwrap()).await;
     assert_eq!(got["rate_limit_enabled"], false, "{got}");
+    assert_eq!(got["rate_limit_mode"], "off", "{got}");
+
+    // Deactivated and reactivated, it is still unlimited.
+    for active in [false, true] {
+        let resp = app
+            .router
+            .clone()
+            .oneshot(admin_put(
+                &format!("/admin/api-clients/{id}"),
+                app.admin_cookie(),
+                &json!({ "is_active": active }),
+            ))
+            .await
+            .unwrap();
+        assert_eq!(resp.status(), StatusCode::NO_CONTENT);
+    }
+    assert_eq!(bucket(&app, &client_key), None);
+
+    // And after a restart, which loads every client from the table.
+    let restarted = happyview::rate_limit::RateLimiter::new(app.state.rate_limiter.defaults());
+    happyview::rate_limit::load_api_clients(&restarted, &app.state.db, &app.state.config).await;
+    assert!(restarted.get_client_config(&client_key).is_none());
+    assert!(restarted.is_valid_client_key(&client_key));
+}
+
+/// Turning a custom limit off keeps its values, so turning it back on
+/// restores them; the mode names each state.
+#[tokio::test]
+#[serial]
+async fn turning_a_custom_limit_off_and_on_keeps_its_values() {
+    common::require_db!();
+    let app = TestApp::new().await;
+    let mut body = sample_api_client_body();
+    body["rate_limit_capacity"] = json!(7);
+    body["rate_limit_refill_rate"] = json!(0.5);
+    let resp = app
+        .router
+        .clone()
+        .oneshot(admin_post("/admin/api-clients", app.admin_cookie(), &body))
+        .await
+        .unwrap();
+    assert_eq!(resp.status(), StatusCode::CREATED);
+    let created = json_body(resp).await;
+    let id = created["id"].as_str().unwrap().to_string();
+    let client_key = created["client_key"].as_str().unwrap().to_string();
+
+    let put = |change: Value| {
+        app.router.clone().oneshot(admin_put(
+            &format!("/admin/api-clients/{id}"),
+            app.admin_cookie(),
+            &change,
+        ))
+    };
+    let get = || {
+        app.router.clone().oneshot(admin_get(
+            &format!("/admin/api-clients/{id}"),
+            app.admin_cookie(),
+        ))
+    };
+
+    let got = json_body(get().await.unwrap()).await;
+    assert_eq!(got["rate_limit_mode"], "custom", "{got}");
+
+    put(json!({ "rate_limit_enabled": false })).await.unwrap();
+    let got = json_body(get().await.unwrap()).await;
+    assert_eq!(got["rate_limit_mode"], "off", "{got}");
+    assert_eq!(got["rate_limit_capacity"], 7, "{got}");
+    assert_eq!(bucket(&app, &client_key), None);
+
+    put(json!({ "rate_limit_enabled": true })).await.unwrap();
+    let got = json_body(get().await.unwrap()).await;
+    assert_eq!(got["rate_limit_mode"], "custom", "{got}");
+    assert_eq!(bucket(&app, &client_key), Some((7, 0.5)));
+
+    put(json!({ "rate_limit_capacity": null, "rate_limit_refill_rate": null }))
+        .await
+        .unwrap();
+    let got = json_body(get().await.unwrap()).await;
+    assert_eq!(got["rate_limit_mode"], "default", "{got}");
 }
 
 // Self-service client creation tests removed — the /oauth/api-clients route

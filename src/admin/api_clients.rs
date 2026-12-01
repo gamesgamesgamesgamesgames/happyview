@@ -217,6 +217,11 @@ pub(super) async fn list_api_clients(
                 client_type: row.get("client_type"),
                 allowed_origins,
                 rate_limit_enabled: row.get::<i32, _>("rate_limit_enabled") != 0,
+                rate_limit_mode: rate_limit_mode(
+                    row.get::<i32, _>("rate_limit_enabled") != 0,
+                    row.get("rate_limit_capacity"),
+                    row.get("rate_limit_refill_rate"),
+                ),
                 rate_limit_capacity: row.get("rate_limit_capacity"),
                 rate_limit_refill_rate: row.get("rate_limit_refill_rate"),
                 is_active: is_active != 0,
@@ -274,6 +279,11 @@ pub(super) async fn get_api_client(
         client_type: row.get("client_type"),
         allowed_origins,
         rate_limit_enabled: row.get::<i32, _>("rate_limit_enabled") != 0,
+        rate_limit_mode: rate_limit_mode(
+            row.get::<i32, _>("rate_limit_enabled") != 0,
+            row.get("rate_limit_capacity"),
+            row.get("rate_limit_refill_rate"),
+        ),
         rate_limit_capacity: row.get("rate_limit_capacity"),
         rate_limit_refill_rate: row.get("rate_limit_refill_rate"),
         is_active: is_active != 0,
@@ -283,6 +293,16 @@ pub(super) async fn get_api_client(
         parent_client_id: row.get("parent_client_id"),
         owner_did: row.get("owner_did"),
     }))
+}
+
+/// A client's rate limit as the admin API names it. The limiter reads the
+/// same three cases (see `RateLimiter::apply_client_limit`).
+fn rate_limit_mode(enabled: bool, capacity: Option<i32>, refill_rate: Option<f64>) -> &'static str {
+    match (enabled, capacity, refill_rate) {
+        (false, _, _) => "off",
+        (true, Some(_), Some(_)) => "custom",
+        (true, _, _) => "default",
+    }
 }
 
 /// PUT /admin/api-clients/:id — update an API client.
@@ -1009,6 +1029,8 @@ pub(super) async fn delete_api_client(
 
 #[cfg(test)]
 mod tests {
+    use super::*;
+
     #[test]
     fn test_client_key_prefix() {
         let mut random_bytes = [0u8; 16];
@@ -1016,5 +1038,13 @@ mod tests {
         let key = format!("hvc_{}", hex::encode(random_bytes));
         assert!(key.starts_with("hvc_"));
         assert_eq!(key.len(), 4 + 32); // "hvc_" + 32 hex chars
+    }
+
+    #[test]
+    fn rate_limit_mode_names_the_three_states() {
+        assert_eq!(rate_limit_mode(false, Some(5), Some(1.0)), "off");
+        assert_eq!(rate_limit_mode(true, Some(5), Some(1.0)), "custom");
+        assert_eq!(rate_limit_mode(true, None, None), "default");
+        assert_eq!(rate_limit_mode(true, Some(5), None), "default");
     }
 }
