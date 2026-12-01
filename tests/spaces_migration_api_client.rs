@@ -435,8 +435,8 @@ async fn a_migration_for_an_account_without_a_kem_key_writes_nothing() {
 
 /// A cleanup deletes from the PDS only what a migration listed and the PDS
 /// still holds at that version, with the session it names: a record changed
-/// on the PDS since, and one no migration sent, stay. Once nothing is
-/// listed, the repo's copy marker is cleared.
+/// on the PDS since, and one no migration sent, stay, and so does the repo's
+/// copy marker while the PDS holds them.
 #[tokio::test]
 #[serial]
 async fn a_cleanup_removes_only_what_a_migration_sent() {
@@ -548,5 +548,7 @@ async fn a_cleanup_removes_only_what_a_migration_sent() {
     .fetch_one(&app.state.db)
     .await
     .unwrap();
-    assert_eq!(marker, None);
+    // The PDS still holds records of the space (one rewritten there, one
+    // never sent): its revocations must keep reaching it.
+    assert!(marker.is_some());
 }

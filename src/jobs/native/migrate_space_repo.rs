@@ -426,6 +426,31 @@ async fn mark_remote_copy(
     Ok(())
 }
 
+/// Clear the repo's copy marker, under the space's write lock, only while the
+/// repo is on HappyView and its ledger lists nothing: a run that took the
+/// job over and marked it since keeps its mark.
+async fn clear_remote_copy(state: &AppState, input: &Input) -> Result<(), AppError> {
+    let mut tx = crate::spaces::service::begin_space_write(state, &input.space_id).await?;
+    let sql = crate::db::adapt_sql(
+        "UPDATE happyview_space_repo_state SET remote_copy_at = NULL \
+          WHERE space_id = ? AND author_did = ? AND host_mode = 'polyfill' \
+            AND NOT EXISTS (SELECT 1 FROM happyview_space_migration_sent l \
+                             WHERE l.space_id = ? AND l.author_did = ?)",
+        state.db_backend,
+    );
+    crate::db::query(&sql)
+        .bind(&input.space_id)
+        .bind(&input.author_did)
+        .bind(&input.space_id)
+        .bind(&input.author_did)
+        .execute(&mut *tx)
+        .await
+        .map_err(|e| AppError::Internal(format!("failed to clear the repo's copy marker: {e}")))?;
+    tx.commit()
+        .await
+        .map_err(|e| AppError::Internal(format!("failed to clear the repo's copy marker: {e}")))
+}
+
 /// Move the repo to `migrating` and mark that its PDS may hold a copy, in one
 /// transaction under the space's write lock, so a space deletion racing it
 /// sees the new host and announces to it. A repo already migrating (a
@@ -1000,7 +1025,10 @@ async fn migrate(state: &AppState, job: &Job, input: &Input) -> Result<NativeOut
             )
             .await);
         }
-        Err(e) if e.to_string().contains("can't sign revocations") => {
+        Err(e)
+            if e.to_string().contains("can't sign revocations")
+                || e.to_string().contains("required to sign revocations") =>
+        {
             return Ok(skipped_after_revert(
                 state,
                 input,
@@ -1601,10 +1629,6 @@ async fn clean_up(state: &AppState, job: &Job, input: &Input) -> Result<CleanUp,
         )));
     }
     let ledger = sent_ledger(state, input).await?;
-    if ledger.is_empty() {
-        mark_remote_copy(&state.db, state.db_backend, input, false).await?;
-        return Ok(CleanUp::Removed(0));
-    }
     let Some((access, _)) = migration_access(state, job, input).await? else {
         return Err(AppError::Internal(
             "no session the cleanup may write with is held for this account".into(),
@@ -1690,8 +1714,14 @@ async fn clean_up(state: &AppState, job: &Job, input: &Input) -> Result<CleanUp,
         })
         .collect();
     note(state, input, &gone).await?;
-    if sent_ledger(state, input).await?.is_empty() {
-        mark_remote_copy(&state.db, state.db_backend, input, false).await?;
+    // The marker goes only once the PDS holds nothing of the space for this
+    // repo: records rewritten there or never sent by a migration still need
+    // the space's revocations to reach it.
+    if !lost().await
+        && sent_ledger(state, input).await?.is_empty()
+        && host_records(state, &target).await?.is_empty()
+    {
+        clear_remote_copy(state, input).await?;
     }
     Ok(CleanUp::Removed(removed))
 }
@@ -1699,14 +1729,14 @@ async fn clean_up(state: &AppState, job: &Job, input: &Input) -> Result<CleanUp,
 /// A run enqueued by [`enqueue_space_cleanup`].
 async fn clean_up_run(state: &AppState, job: &Job, input: &Input) -> NativeOutcome {
     // A migration of the repo is running or queued: it, or its own failure,
-    // decides what is left; look again later.
+    // decides what is left.
     match active_migration(state, &dedupe_key(&input.space_id, &input.author_did)).await {
         Ok(None) => {}
+        // Superseded rather than waiting on it, which could leave the two
+        // waiting on each other: the migration's own failure or cancel
+        // cleans up, and the sweep comes back for anything left.
         Ok(Some(_)) => {
-            return NativeOutcome::RetryAt {
-                not_before_ms: (chrono::Utc::now() + COOLDOWNS[0]).timestamp_millis(),
-                result: serde_json::json!({ "status": "waiting_for_migration" }),
-            };
+            return NativeOutcome::Completed(serde_json::json!({ "status": "superseded" }));
         }
         Err(e) => return NativeOutcome::Failed(e.to_string()),
     }
@@ -3433,7 +3463,7 @@ mod tests {
         };
         assert!(matches!(
             clean_up_run(&state, &job, &cleanup_input).await,
-            NativeOutcome::RetryAt { ref result, .. } if result["status"] == "waiting_for_migration"
+            NativeOutcome::Completed(ref result) if result["status"] == "superseded"
         ));
     }
 
@@ -3468,6 +3498,55 @@ mod tests {
                 .unwrap(),
             HandOff::Done
         ));
+        assert_eq!(remote_copy_at(&state, &input).await, None);
+    }
+
+    /// A repo back on HappyView whose PDS may hold a migration's copy is
+    /// still among those the space's revocations go to.
+    #[tokio::test]
+    async fn a_marked_repo_stays_in_the_revocation_fan_out() {
+        let (state, _, input) = migrating().await;
+        let hosts = |state: &AppState| {
+            let state = state.clone();
+            async move {
+                db::list_repo_authors_on_remote_hosts(&state.db, state.db_backend, "sp1")
+                    .await
+                    .unwrap()
+            }
+        };
+        enter_migrating(&state, &input).await.unwrap();
+        revert(&state, &input).await.unwrap();
+        assert_eq!(repo_mode(&state, &input).await, HostMode::Polyfill);
+        assert_eq!(hosts(&state).await, vec![USER.to_string()]);
+        clear_remote_copy(&state, &input).await.unwrap();
+        assert!(hosts(&state).await.is_empty());
+    }
+
+    /// The marker is cleared only for a repo on HappyView whose ledger lists
+    /// nothing.
+    #[tokio::test]
+    async fn the_copy_marker_clears_only_when_nothing_is_listed() {
+        let (state, _, input) = migrating().await;
+        enter_migrating(&state, &input).await.unwrap();
+        // Migrating: kept.
+        clear_remote_copy(&state, &input).await.unwrap();
+        assert!(remote_copy_at(&state, &input).await.is_some());
+        sent_ok(
+            &state,
+            &input,
+            &delta_writes(&HostSet::new(), &[record("a.b", "1", "c1")]),
+        )
+        .await
+        .unwrap();
+        revert(&state, &input).await.unwrap();
+        // Listed: kept.
+        clear_remote_copy(&state, &input).await.unwrap();
+        assert!(remote_copy_at(&state, &input).await.is_some());
+        crate::db::query("DELETE FROM happyview_space_migration_sent")
+            .execute(&state.db)
+            .await
+            .unwrap();
+        clear_remote_copy(&state, &input).await.unwrap();
         assert_eq!(remote_copy_at(&state, &input).await, None);
     }
 

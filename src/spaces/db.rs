@@ -888,7 +888,8 @@ pub async fn outstanding_credential_subjects(
 }
 
 /// The members whose repos in a space are held on their own PDS, in whole
-/// or in part: `native` repos, and repos being moved there (`migrating`).
+/// or in part: `native` repos, repos being moved there (`migrating`), and
+/// repos a migration left a copy of there (`remote_copy_at` set).
 pub async fn list_repo_authors_on_remote_hosts(
     executor: impl sqlx::Executor<'_, Database = sqlx::Any>,
     backend: DatabaseBackend,
@@ -896,7 +897,9 @@ pub async fn list_repo_authors_on_remote_hosts(
 ) -> Result<Vec<String>, AppError> {
     let rows: Vec<(String,)> = crate::db::query_as(&adapt_sql(
         "SELECT author_did FROM happyview_space_repo_state \
-         WHERE space_id = ? AND host_mode IN ('native', 'migrating') ORDER BY author_did",
+         WHERE space_id = ? \
+           AND (host_mode IN ('native', 'migrating') OR remote_copy_at IS NOT NULL) \
+         ORDER BY author_did",
         backend,
     ))
     .bind(space_id)
