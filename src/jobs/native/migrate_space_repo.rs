@@ -390,11 +390,6 @@ async fn revert(state: &AppState, input: &Input) -> Result<(), AppError> {
         .map_err(|e| AppError::Internal(format!("failed to return the repo: {e}")))
 }
 
-/// Whether `author_did`'s repo in `space` is the space authority's own.
-pub fn is_authority_repo(space: &crate::spaces::types::Space, author_did: &str) -> bool {
-    space.authority_did == author_did || space.did == author_did
-}
-
 /// [`skipped`], with the repo returned to polyfill first: a run resumed after
 /// an interruption may have moved it to `migrating` before it found reason
 /// to skip.
