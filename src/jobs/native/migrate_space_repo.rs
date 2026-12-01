@@ -210,16 +210,35 @@ async fn set_mode(state: &AppState, input: &Input, to: HostMode) -> Result<(), A
 
 /// Return the repo to polyfill after a run that did not hand off, and release
 /// any hold on its writes.
+///
+/// Only a `migrating` repo goes back, and under the space's write lock, the
+/// one the hand-off flips under: a run that failed late, after another run
+/// that took its job over finished the move, leaves the native repo alone.
 async fn revert(state: &AppState, input: &Input) -> Result<(), AppError> {
-    let mode = set_mode(state, input, HostMode::Polyfill).await;
-    let released = crate::spaces::service::release_writes(
-        &state.db,
+    use crate::spaces::service;
+    let mut tx = service::begin_space_write(state, &input.space_id).await?;
+    if let Some(mut repo_state) = db::read_repo_state(
+        &mut tx,
         state.db_backend,
         &input.space_id,
         &input.author_did,
     )
-    .await;
-    mode.and(released)
+    .await?
+        && repo_state.host_mode == HostMode::Migrating
+    {
+        repo_state.host_mode = HostMode::Polyfill;
+        db::update_repo_state(&mut *tx, state.db_backend, &repo_state).await?;
+    }
+    service::release_writes(
+        &mut *tx,
+        state.db_backend,
+        &input.space_id,
+        &input.author_did,
+    )
+    .await?;
+    tx.commit()
+        .await
+        .map_err(|e| AppError::Internal(format!("failed to return the repo: {e}")))
 }
 
 fn skipped(reason: &str, detail: &str) -> NativeOutcome {
@@ -409,14 +428,31 @@ async fn migrate(state: &AppState, job: &Job, input: &Input) -> Result<NativeOut
         let hold = round >= 1;
         let now = match hand_off(state, job, input, &sent, commit.rev(), hold).await? {
             HandOff::Done => {
+                // Writes made on the PDS since the verified commit, and any
+                // notification of them dropped while the repo was migrating.
+                if let Err(e) =
+                    crate::spaces::native_sync::sync_repo(state, &space, &input.author_did).await
+                {
+                    tracing::warn!(
+                        space_id = %input.space_id,
+                        author_did = %input.author_did,
+                        error = %e,
+                        "first sync after a migration failed; the next one catches up"
+                    );
+                }
                 return Ok(NativeOutcome::Completed(serde_json::json!({
                     "status": "migrated",
                     "records": sent.len(),
                     "rev": commit.rev(),
                 })));
             }
+            HandOff::AlreadyNative => {
+                return Ok(NativeOutcome::Completed(serde_json::json!({
+                    "status": "already-native",
+                })));
+            }
             HandOff::Stopped(reason) => {
-                return Ok(stopped(state, input, reason, total, total).await);
+                return Ok(stopped(state, input, reason, sent.len(), sent.len()).await);
             }
             HandOff::Changed(now) => now,
         };
@@ -433,7 +469,7 @@ async fn migrate(state: &AppState, job: &Job, input: &Input) -> Result<NativeOut
         let count = changes.len();
         let batches = delta_batches(&space_uri, &input.author_did, &changes);
         if let Replayed::Stopped { reason, .. } = replay(state, job, batches, count, &send).await? {
-            return Ok(stopped(state, input, reason, total, total).await);
+            return Ok(stopped(state, input, reason, sent.len(), now.len()).await);
         }
         sent = now;
     }
@@ -489,6 +525,8 @@ enum HandOff {
     /// The repo here no longer matches what was sent; nothing was written.
     /// Carries the records as they are now.
     Changed(Vec<SpaceRecord>),
+    /// Already native: another run, which took this one's job over, moved it.
+    AlreadyNative,
 }
 
 /// Make the PDS the repo's source of truth, if the repo here is still exactly
@@ -548,12 +586,15 @@ async fn hand_off(
         &input.author_did,
     )
     .await?;
-    if !can_transition(repo_state.host_mode, HostMode::Native) {
-        return Err(AppError::Internal(format!(
-            "illegal host mode transition {} -> {}",
-            repo_state.host_mode,
-            HostMode::Native
-        )));
+    match repo_state.host_mode {
+        HostMode::Migrating => {}
+        // A run that took this one's job over finished the move.
+        HostMode::Native => return Ok(HandOff::AlreadyNative),
+        HostMode::Polyfill => {
+            return Err(AppError::Internal(
+                "the repo was returned to HappyView during its hand-off".into(),
+            ));
+        }
     }
     repo_state.sync_cursor = Some(rev.to_string());
     repo_state.host_mode = HostMode::Native;
@@ -1318,6 +1359,55 @@ mod tests {
 
     async fn repo_mode(state: &AppState, input: &Input) -> HostMode {
         repo(state, input).await.host_mode
+    }
+
+    async fn force_mode(state: &AppState, input: &Input, mode: HostMode) {
+        let mut conn = state.db.acquire().await.unwrap();
+        let mut st = db::get_or_create_repo_state(
+            &mut conn,
+            state.db_backend,
+            &input.space_id,
+            &input.author_did,
+        )
+        .await
+        .unwrap();
+        st.host_mode = mode;
+        db::update_repo_state(&mut *conn, state.db_backend, &st)
+            .await
+            .unwrap();
+    }
+
+    /// A run that failed or stopped late returns only a migrating repo: one
+    /// that another run already moved stays native.
+    #[tokio::test]
+    async fn returning_a_repo_never_undoes_a_finished_move() {
+        for (from, to) in [
+            (HostMode::Migrating, HostMode::Polyfill),
+            (HostMode::Polyfill, HostMode::Polyfill),
+            (HostMode::Native, HostMode::Native),
+        ] {
+            let (state, _, input) = migrating().await;
+            force_mode(&state, &input, from).await;
+            revert(&state, &input).await.unwrap();
+            assert_eq!(repo_mode(&state, &input).await, to, "{from}");
+        }
+    }
+
+    /// A hand-off that finds the repo already native, moved by the run that
+    /// took its job over, writes nothing and says so.
+    #[tokio::test]
+    async fn a_handoff_of_a_repo_already_native_changes_nothing() {
+        let (state, job, input) = migrating().await;
+        force_mode(&state, &input, HostMode::Native).await;
+        assert!(matches!(
+            hand_off(&state, &job, &input, &[], "rev1", false)
+                .await
+                .unwrap(),
+            HandOff::AlreadyNative
+        ));
+        let repo = repo(&state, &input).await;
+        assert_eq!(repo.host_mode, HostMode::Native);
+        assert_eq!(repo.sync_cursor, None);
     }
 
     /// A write that read the repo as hosted here, and took the space's lock

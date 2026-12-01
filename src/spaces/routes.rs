@@ -1536,15 +1536,10 @@ async fn clear_records(
     let signing_key = service::service_signing_key(&state).await?;
     let mut tx = service::begin_space_write(&state, &space.id).await?;
     // A repo that moved to its PDS since it was read above is cleared there,
-    // after the check for that.
-    if !on_pds
-        && db::read_repo_state(&mut tx, state.db_backend, &space.id, &did)
-            .await?
-            .is_some_and(|s| !s.host_mode.is_authoritative_here())
-    {
-        return Err(AppError::Conflict(
-            "the repo moved to its PDS while it was being cleared; try again".into(),
-        ));
+    // after the check for that; one whose writes a migration holds, once the
+    // hold is over.
+    if !on_pds {
+        service::ensure_still_hosted_here(&mut tx, state.db_backend, &space.id, &did).await?;
     }
     let records: Vec<_> = db::list_space_record_keys(&mut tx, state.db_backend, &space.id, &did)
         .await?
