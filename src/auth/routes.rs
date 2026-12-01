@@ -93,10 +93,12 @@ async fn enqueue_space_migrations(state: &AppState, did: &str) {
     }
 }
 
-/// Whether the account's stored session can still be resumed: it is pinned
-/// to a key this instance still holds, or to none.
+/// Whether the account's stored session still works: it is pinned to a key
+/// this instance still holds (or to none), and its PDS still accepts it,
+/// refreshing it if its access token has expired. A refresh token that
+/// expired or was revoked fails here.
 async fn kept_session_usable(state: &AppState, did: &str) -> bool {
-    match crate::auth::oauth_store::lookup_signing_kid(
+    let key_held = match crate::auth::oauth_store::lookup_signing_kid(
         &state.db,
         state.db_backend,
         crate::auth::oauth_store::SESSIONS_TABLE,
@@ -110,7 +112,16 @@ async fn kept_session_usable(state: &AppState, did: &str) -> bool {
             .is_some(),
         Ok(None) => true,
         Err(_) => false,
+    };
+    if !key_held {
+        return false;
     }
+    let Ok(session) = crate::repo::get_oauth_session(state, did).await else {
+        return false;
+    };
+    crate::repo::pds::pds_get_json(state, &session, "com.atproto.server.getSession", &[])
+        .await
+        .is_ok()
 }
 
 /// Remove `space:` scopes when the user's PDS cannot serve spaces.
@@ -1071,7 +1082,8 @@ mod space_scope_gate_tests {
     }
 
     /// A session pinned to a key this instance no longer holds can't be
-    /// resumed, so a sign-in doesn't keep it; one pinned to none can.
+    /// resumed, and one its PDS doesn't accept doesn't work: a sign-in keeps
+    /// neither.
     #[tokio::test]
     async fn a_kept_session_must_be_pinned_to_a_held_key() {
         let state = crate::test_support::test_state_with_pool(
@@ -1091,7 +1103,8 @@ mod space_scope_gate_tests {
             .unwrap();
         }
         assert!(!kept_session_usable(&state, "did:plc:keptgonekid").await);
-        assert!(kept_session_usable(&state, "did:plc:keptnokid").await);
+        // Pinned to no key, but its PDS can't be reached to accept it.
+        assert!(!kept_session_usable(&state, "did:plc:keptnokid").await);
     }
 
     #[tokio::test]

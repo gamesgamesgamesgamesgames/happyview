@@ -712,10 +712,18 @@ pub(crate) fn define_host_functions(
                     super::spaces::SpacesError::code,
                     |state,
                      caller_did,
-                     _session,
+                     session,
                      spec: happyview_plugin_sdk::wire::SpaceRecordWrite| async move {
                         let caller_did = require_spaces_caller(caller_did)?;
-                        super::spaces::write_record(&state, &caller_did, spec).await
+                        // A write to a repo on its author's PDS goes through
+                        // the session of the request the plugin runs for.
+                        let write_caller =
+                            crate::spaces::repo_access::caller_of_plugin(session.as_deref());
+                        crate::spaces::repo_access::as_caller(
+                            write_caller,
+                            super::spaces::write_record(&state, &caller_did, spec),
+                        )
+                        .await
                     },
                 )
                 .await
@@ -735,10 +743,18 @@ pub(crate) fn define_host_functions(
                     super::spaces::SpacesError::code,
                     |state,
                      caller_did,
-                     _session,
+                     session,
                      spec: happyview_plugin_sdk::wire::SpaceRecordPut| async move {
                         let caller_did = require_spaces_caller(caller_did)?;
-                        super::spaces::put_record(&state, &caller_did, spec).await
+                        // A write to a repo on its author's PDS goes through
+                        // the session of the request the plugin runs for.
+                        let write_caller =
+                            crate::spaces::repo_access::caller_of_plugin(session.as_deref());
+                        crate::spaces::repo_access::as_caller(
+                            write_caller,
+                            super::spaces::put_record(&state, &caller_did, spec),
+                        )
+                        .await
                     },
                 )
                 .await
@@ -758,10 +774,18 @@ pub(crate) fn define_host_functions(
                     super::spaces::SpacesError::code,
                     |state,
                      caller_did,
-                     _session,
+                     session,
                      spec: happyview_plugin_sdk::wire::SpaceRecordDelete| async move {
                         let caller_did = require_spaces_caller(caller_did)?;
-                        super::spaces::delete_record(&state, &caller_did, spec).await
+                        // A write to a repo on its author's PDS goes through
+                        // the session of the request the plugin runs for.
+                        let write_caller =
+                            crate::spaces::repo_access::caller_of_plugin(session.as_deref());
+                        crate::spaces::repo_access::as_caller(
+                            write_caller,
+                            super::spaces::delete_record(&state, &caller_did, spec),
+                        )
+                        .await
                     },
                 )
                 .await

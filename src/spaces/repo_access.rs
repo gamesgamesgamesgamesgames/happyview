@@ -182,6 +182,10 @@ impl RepoAccess {
         }
     }
 
+    /// For a caller that already holds the access it may write with, such as
+    /// a migration job's own session: never one from [`readers`], which may
+    /// be another app's. A forwarded write takes its access from [`writer`].
+    ///
     /// Upload a blob to the author's PDS (`com.atproto.repo.uploadBlob`),
     /// with `content_type` as its media type, and answer the PDS's JSON
     /// (the blob ref). A refusal is an error carrying its status and body. A
@@ -288,8 +292,8 @@ tokio::task_local! {
     static WRITE_CALLER: WriteCaller;
 }
 
-/// Run `fut` with writes forwarded for `caller`. Outside one, a write is
-/// HappyView's own.
+/// Run `fut` with writes forwarded for `caller`. Outside one, a write goes
+/// through no session: every path that forwards writes names its caller.
 pub async fn as_caller<F: std::future::Future>(caller: WriteCaller, fut: F) -> F::Output {
     WRITE_CALLER.scope(caller, fut).await
 }
@@ -297,7 +301,25 @@ pub async fn as_caller<F: std::future::Future>(caller: WriteCaller, fut: F) -> F
 fn current_caller() -> WriteCaller {
     WRITE_CALLER
         .try_with(Clone::clone)
-        .unwrap_or(WriteCaller::HappyView)
+        .unwrap_or(WriteCaller::Unknown)
+}
+
+/// The caller a plugin's write is made for: the request it runs for, by the
+/// session that request authenticated with. A plugin with no request behind
+/// it writes through no session.
+pub fn caller_of_plugin(session: Option<&crate::plugin::caller::CallerSession>) -> WriteCaller {
+    match session.map(|s| s.pds_auth.as_ref()) {
+        Some(crate::repo::pds::PdsAuth::Dpop {
+            api_client_id,
+            dpop_key_id,
+            ..
+        }) => WriteCaller::ApiClient {
+            api_client_id: api_client_id.clone(),
+            dpop_key_id: dpop_key_id.clone(),
+        },
+        Some(crate::repo::pds::PdsAuth::OAuth(_)) => WriteCaller::HappyView,
+        Some(crate::repo::pds::PdsAuth::Fake(_)) | None => WriteCaller::Unknown,
+    }
 }
 
 /// The caller an XRPC request writes for: the app and session it
@@ -320,13 +342,17 @@ pub async fn caller_of(
                 Err(_) => WriteCaller::Unknown,
             }
         }
-        (Some(_), None) => WriteCaller::Unknown,
+        // A sign-in through an app's client id: a cookie session, whose
+        // session is HappyView's own OAuth session.
+        (Some(_), None) => WriteCaller::HappyView,
     }
 }
 
-/// What a write needs a grant for: each `(action, collection)`. Empty means
-/// the write names none, and a grant reaching the space is enough.
-pub type WriteTargets = Vec<(happyview_scopes::SpaceAction, String)>;
+/// What a write needs a grant for: every entry, each met by any one of its
+/// `(action, collection)` alternatives (a putRecord creates or updates). Empty
+/// means the write names no collection, and a grant to create or delete
+/// some record in the space is needed.
+pub type WriteTargets = Vec<Vec<(happyview_scopes::SpaceAction, String)>>;
 
 /// The targets of a forwarded write's body.
 pub fn write_targets(method: &str, body: &serde_json::Value) -> WriteTargets {
@@ -338,11 +364,13 @@ pub fn write_targets(method: &str, body: &serde_json::Value) -> WriteTargets {
             .to_string()
     };
     match method {
-        "com.atproto.space.createRecord" => vec![(Create, collection(body))],
+        "com.atproto.space.createRecord" => vec![vec![(Create, collection(body))]],
+        // Creates or updates, as the record is there or not; the route asks
+        // for the one it does.
         "com.atproto.space.putRecord" => {
-            vec![(Create, collection(body)), (Update, collection(body))]
+            vec![vec![(Create, collection(body)), (Update, collection(body))]]
         }
-        "com.atproto.space.deleteRecord" => vec![(Delete, collection(body))],
+        "com.atproto.space.deleteRecord" => vec![vec![(Delete, collection(body))]],
         "com.atproto.space.applyWrites" => body
             .get("writes")
             .and_then(|w| w.as_array())
@@ -359,7 +387,7 @@ pub fn write_targets(method: &str, body: &serde_json::Value) -> WriteTargets {
                 } else {
                     return None;
                 };
-                Some((action, collection(w)))
+                Some(vec![(action, collection(w))])
             })
             .collect(),
         _ => Vec::new(),
@@ -377,46 +405,48 @@ fn covers_read(granted: &str, author_did: &str, space: &Space) -> bool {
     )
 }
 
-/// Whether `granted` permits every one of `targets` in the repo. With none,
-/// a grant to create or delete some record in the space is needed.
-fn covers_write(granted: &str, author_did: &str, space: &Space, targets: &WriteTargets) -> bool {
-    let permissions = happyview_scopes::ScopePermissions::parse(granted);
-    let allows = |action, collection: &str| {
-        permissions.allows_space_for_user(
-            author_did,
-            &space.type_nsid,
-            &space.authority_did,
-            &space.skey,
-            happyview_scopes::SpaceTarget::Write { action, collection },
-        )
-    };
+/// Whether `granted` permits every one of `targets` in the repo, a bare
+/// grant taking the space type's `declared` collections, as the space routes
+/// check it. With no targets, a grant to create or delete some record in the
+/// space is needed.
+fn covers_write(
+    granted: &str,
+    author_did: &str,
+    space: &Space,
+    declared: &[String],
+    targets: &WriteTargets,
+) -> bool {
+    use crate::spaces::scope::{grants_action_somewhere, grants_cover};
+    use happyview_scopes::SpaceAction::{Create, Delete};
     if targets.is_empty() {
-        return happyview_scopes::parse_scope_list(granted)
-            .iter()
-            .filter_map(|s| happyview_scopes::SpacePermission::parse(s))
-            .map(|p| p.with_resolved_authority(author_did))
-            .any(|p| {
-                p.collection.iter().any(|c| {
-                    let collection = if c == "*" { "app.example.any" } else { c };
-                    [
-                        happyview_scopes::SpaceAction::Create,
-                        happyview_scopes::SpaceAction::Delete,
-                    ]
-                    .into_iter()
-                    .any(|action| {
-                        p.matches(
-                            &space.type_nsid,
-                            &space.authority_did,
-                            &space.skey,
-                            happyview_scopes::SpaceTarget::Write { action, collection },
-                        )
-                    })
-                })
-            });
+        return [Create, Delete].into_iter().any(|action| {
+            grants_action_somewhere(
+                granted,
+                author_did,
+                declared,
+                &space.type_nsid,
+                &space.authority_did,
+                &space.skey,
+                action,
+            )
+        });
     }
-    targets
-        .iter()
-        .all(|(action, collection)| allows(*action, collection))
+    targets.iter().all(|alternatives| {
+        alternatives.iter().any(|(action, collection)| {
+            grants_cover(
+                granted,
+                author_did,
+                declared,
+                &space.type_nsid,
+                &space.authority_did,
+                &space.skey,
+                happyview_scopes::SpaceTarget::Write {
+                    action: *action,
+                    collection,
+                },
+            )
+        })
+    })
 }
 
 /// HappyView's own session for the author, when its grant passes `ok`.
@@ -513,9 +543,14 @@ pub async fn writer(
     author_did: &str,
     targets: &WriteTargets,
 ) -> Result<Option<RepoAccess>, AppError> {
-    match current_caller() {
+    let caller = current_caller();
+    if caller == WriteCaller::Unknown {
+        return Ok(None);
+    }
+    let declared = crate::spaces::scope::declared_collections(state, &space.type_nsid).await;
+    match caller {
         WriteCaller::HappyView => Ok(oauth_session(state, author_did, |g| {
-            covers_write(g, author_did, space, targets)
+            covers_write(g, author_did, space, &declared, targets)
         })
         .await),
         WriteCaller::Unknown => Ok(None),
@@ -552,7 +587,7 @@ pub async fn writer(
                     return Ok(None);
                 }
             };
-            if !covers_write(&granted, author_did, space, targets) {
+            if !covers_write(&granted, author_did, space, &declared, targets) {
                 return Ok(None);
             }
             Ok(Some(RepoAccess::ApiClient {
@@ -749,10 +784,31 @@ mod tests {
     }
 
     fn create() -> WriteTargets {
-        vec![(
+        vec![vec![(
             happyview_scopes::SpaceAction::Create,
             "com.example.forum.post".to_string(),
-        )]
+        )]]
+    }
+
+    /// Declare `com.example.forum` as a space type whose records are
+    /// `com.example.forum.post`.
+    async fn declare_forum(state: &AppState) {
+        let parsed = crate::lexicon::ParsedLexicon::parse(
+            serde_json::json!({
+                "lexicon": 1,
+                "id": "com.example.forum",
+                "defs": { "main": {
+                    "type": "space",
+                    "key": "any",
+                    "name": "Forum",
+                    "collections": ["com.example.forum.post"],
+                }},
+            }),
+            1,
+            None,
+        )
+        .unwrap();
+        state.lexicons.upsert(parsed).await;
     }
 
     async fn written_by(
@@ -925,6 +981,125 @@ mod tests {
         }
     }
 
+    /// A bare grant writes the collections its space type declares, as the
+    /// space routes let it; a putRecord needs create or update, not both.
+    #[tokio::test]
+    async fn a_bare_grant_writes_its_types_declared_collections() {
+        for (pool, backend) in crate::test_support::test_pools().await {
+            let state = crate::test_support::test_state_with_pool_on(pool, backend);
+            declare_forum(&state).await;
+            let n = uuid::Uuid::new_v4().simple().to_string();
+            let did = format!("did:plc:{}", &n[..24]);
+            let (bare, update) = (format!("{n}a"), format!("{n}u"));
+            seed_api_session(
+                &state,
+                &did,
+                &bare,
+                Some("atproto space:com.example.forum"),
+                "atproto",
+                &in_an_hour(),
+            )
+            .await;
+            seed_api_session(
+                &state,
+                &did,
+                &update,
+                Some("atproto space:com.example.forum?collection=com.example.forum.post&action=update"),
+                "atproto",
+                &in_an_hour(),
+            )
+            .await;
+            let as_app = |n: &str| WriteCaller::ApiClient {
+                api_client_id: format!("c-{n}"),
+                dpop_key_id: format!("k-{n}"),
+            };
+            let put = write_targets(
+                "com.atproto.space.putRecord",
+                &serde_json::json!({ "collection": "com.example.forum.post" }),
+            );
+            let clear = write_targets("com.atproto.space.clearRecords", &serde_json::json!({}));
+
+            assert_eq!(
+                written_by(&state, &did, as_app(&bare), create()).await,
+                Some(format!("c-{bare}")),
+                "{backend:?}"
+            );
+            assert_eq!(
+                written_by(&state, &did, as_app(&bare), clear).await,
+                Some(format!("c-{bare}"))
+            );
+            assert_eq!(
+                written_by(&state, &did, as_app(&update), put).await,
+                Some(format!("c-{update}"))
+            );
+            assert_eq!(
+                written_by(&state, &did, as_app(&update), create()).await,
+                None
+            );
+        }
+    }
+
+    /// A sign-in through an app's client id is a cookie session with no DPoP
+    /// key: its session is HappyView's own.
+    #[tokio::test]
+    async fn a_cookie_session_from_an_apps_sign_in_writes_as_happyview() {
+        let state = crate::test_support::test_state_with_pool(
+            crate::test_support::migrated_memory_pool().await,
+        );
+        let claims = crate::auth::middleware::XrpcClaims {
+            identity: Some(crate::auth::Claims::for_test(
+                "did:plc:cookie",
+                Some("hvc_app"),
+                None,
+            )),
+            space_credential: None,
+            space_audience: None,
+            service_auth: None,
+        };
+        assert_eq!(caller_of(&state, &claims).await, WriteCaller::HappyView);
+        let no_identity = crate::auth::middleware::XrpcClaims {
+            identity: None,
+            space_credential: Some("credential".into()),
+            space_audience: None,
+            service_auth: None,
+        };
+        assert_eq!(
+            caller_of(&state, &no_identity).await,
+            WriteCaller::HappyView
+        );
+    }
+
+    /// A plugin writes for the request it runs for, and with none, through no
+    /// session; so does any write path that names no caller.
+    #[tokio::test]
+    async fn a_plugin_writes_for_the_request_it_runs_for() {
+        let state = crate::test_support::test_state_with_pool(
+            crate::test_support::migrated_memory_pool().await,
+        );
+        let session = |pds_auth: crate::repo::pds::PdsAuth| crate::plugin::caller::CallerSession {
+            did: "did:plc:p".into(),
+            delegate_did: None,
+            claims: std::sync::Arc::new(crate::auth::Claims::for_test("did:plc:p", None, None)),
+            pds_auth: std::sync::Arc::new(pds_auth),
+            delegate_pds_auth: None,
+            app_state: state.clone(),
+        };
+        let app = session(crate::repo::pds::PdsAuth::Dpop {
+            api_client_id: "c-app".into(),
+            dpop_key_id: "k-app".into(),
+            encryption_key: state.config.keyring().unwrap(),
+        });
+        assert_eq!(
+            caller_of_plugin(Some(&app)),
+            WriteCaller::ApiClient {
+                api_client_id: "c-app".into(),
+                dpop_key_id: "k-app".into(),
+            }
+        );
+        assert_eq!(caller_of_plugin(None), WriteCaller::Unknown);
+        assert_eq!(current_caller(), WriteCaller::Unknown);
+    }
+
     #[test]
     fn a_writes_targets_come_from_its_body() {
         use happyview_scopes::SpaceAction::{Create, Delete, Update};
@@ -934,7 +1109,7 @@ mod tests {
                 "com.atproto.space.putRecord",
                 &serde_json::json!({ "collection": c })
             ),
-            vec![(Create, c.clone()), (Update, c.clone())]
+            vec![vec![(Create, c.clone()), (Update, c.clone())]]
         );
         assert_eq!(
             write_targets(
@@ -944,7 +1119,7 @@ mod tests {
                     { "$type": "com.atproto.space.applyWrites#delete", "collection": c },
                 ]})
             ),
-            vec![(Create, c.clone()), (Delete, c.clone())]
+            vec![vec![(Create, c.clone())], vec![(Delete, c.clone())]]
         );
         assert!(write_targets("com.atproto.space.clearRecords", &serde_json::json!({})).is_empty());
     }
