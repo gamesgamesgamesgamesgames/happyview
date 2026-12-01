@@ -21,6 +21,10 @@ name: Nightly release
 # a night GitHub skips is caught up by the next, since semantic-release
 # releases every commit since the last tag.
 #
+# To check the gates without releasing anything:
+#
+#   gh workflow run nightly-release.yml -f dry_run=true
+#
 # The dispatches use this run's GITHUB_TOKEN (actions: write). Runs it
 # starts belong to github-actions[bot], so GitHub emails no one when one
 # fails; this run failing is the alarm.
@@ -35,6 +39,10 @@ on:
         description: Branches to release, space-separated
         type: string
         default: main beta alpha
+      dry_run:
+        description: Check each branch's gate and start no release run
+        type: boolean
+        default: false
 
 permissions: {}
 
@@ -50,6 +58,8 @@ jobs:
     timeout-minutes: 150
     permissions:
       actions: write
+      # ci-gate.sh reads each run's job results from its check runs.
+      checks: read
       contents: read
     steps:
       - name: Checkout repository
@@ -62,4 +72,5 @@ jobs:
         env:
           GH_TOKEN: ${{ github.token }}
           BRANCHES: ${{ inputs.branches || 'main beta alpha' }}
+          DRY_RUN: ${{ inputs.dry_run || false }}
         run: bash scripts/release/nightly.sh
