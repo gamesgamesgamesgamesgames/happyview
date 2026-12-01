@@ -16,9 +16,7 @@
 
 use crate::AppState;
 use crate::error::AppError;
-use crate::spaces::host_mode::HostMode;
-#[cfg(test)]
-use crate::spaces::host_mode::can_transition;
+use crate::spaces::host_mode::{HostMode, can_transition};
 use crate::spaces::lthash::{self, LtHashState};
 use crate::spaces::types::SpaceRecord;
 use crate::spaces::{db, native_client};
@@ -602,12 +600,7 @@ pub async fn kem_key_ready(
     did: &str,
     pds: Option<&str>,
 ) -> Result<bool, AppError> {
-    use std::collections::HashMap;
-    use std::sync::{LazyLock, Mutex};
     use std::time::Instant;
-    /// (DID, PDS) → when it was answered, and the answer.
-    type Answers = HashMap<(String, Option<String>), (Instant, bool)>;
-    static READY: LazyLock<Mutex<Answers>> = LazyLock::new(Default::default);
     let key = (
         did.to_string(),
         pds.map(|p| p.trim_end_matches('/').to_string()),
@@ -622,6 +615,18 @@ pub async fn kem_key_ready(
     answers.retain(|_, (at, _)| at.elapsed() < KEM_READY_FOR);
     answers.insert(key, (Instant::now(), ready));
     Ok(ready)
+}
+
+/// [`kem_key_ready`]'s answers: (DID, PDS) → when answered, and the answer.
+type ReadyAnswers = std::collections::HashMap<(String, Option<String>), (std::time::Instant, bool)>;
+static READY: std::sync::LazyLock<std::sync::Mutex<ReadyAnswers>> =
+    std::sync::LazyLock::new(Default::default);
+
+/// Forget every [`kem_key_ready`] answer, so the next check resolves afresh.
+/// For tests that change an account's DID document.
+#[doc(hidden)]
+pub fn forget_kem_answers() {
+    READY.lock().unwrap_or_else(|e| e.into_inner()).clear();
 }
 
 /// How long [`kem_key_ready`] keeps an answer.
@@ -756,8 +761,12 @@ pub fn scope_permits_migration(
     })
 }
 
-/// Move a repo's mode, refusing transitions the flow does not define.
-#[cfg(test)]
+/// Move a repo's mode, refusing transitions the flow does not define. Every
+/// change outside the migration's own steps goes through here: a repo going
+/// from `native` back to `polyfill` leaves its whole repo on the PDS, so it
+/// is marked as holding a copy (`remote_copy_at`), and the space's
+/// revocations keep reaching that PDS.
+#[allow(dead_code)]
 async fn set_mode(state: &AppState, input: &Input, to: HostMode) -> Result<(), AppError> {
     let mut conn = state
         .db
@@ -782,8 +791,13 @@ async fn set_mode(state: &AppState, input: &Input, to: HostMode) -> Result<(), A
         )));
     }
 
+    let from = repo_state.host_mode;
     repo_state.host_mode = to;
-    db::update_repo_state(&mut *conn, state.db_backend, &repo_state).await
+    db::update_repo_state(&mut *conn, state.db_backend, &repo_state).await?;
+    if from == HostMode::Native && to == HostMode::Polyfill {
+        mark_remote_copy(&mut *conn, state.db_backend, input, true).await?;
+    }
+    Ok(())
 }
 
 /// Return the repo to polyfill after a run that did not hand off, and release
@@ -1006,6 +1020,18 @@ async fn migrate(state: &AppState, job: &Job, input: &Input) -> Result<NativeOut
     if ready != Readiness::Ready {
         let (reason, detail) = ready.reason();
         return Ok(skipped_after_revert(state, input, reason, detail).await);
+    }
+    // And the PDS must serve spaces now, asked afresh rather than from the
+    // detection cache: the account's readiness says nothing about its host.
+    let support = crate::spaces::pds_support::probe(&state.http, &access.pds()).await;
+    if !support.supported {
+        return Ok(skipped_after_revert(
+            state,
+            input,
+            "pds_unsupported",
+            "the PDS the job writes to doesn't serve spaces now",
+        )
+        .await);
     }
 
     enter_migrating(state, input).await?;
@@ -1360,6 +1386,37 @@ async fn note(state: &AppState, input: &Input, entries: &[Entry<'_>]) -> Result<
         .map_err(|e| AppError::Internal(format!("failed to update the migration ledger: {e}")))
 }
 
+/// Whether an API-client session the job writes with is still there, for an
+/// app still active. The sign-in session has no app to deactivate.
+async fn session_still_usable(
+    state: &AppState,
+    access: &crate::spaces::repo_access::RepoAccess,
+    author_did: &str,
+) -> Result<bool, AppError> {
+    let crate::spaces::repo_access::RepoAccess::ApiClient {
+        api_client_id,
+        dpop_key_id,
+        ..
+    } = access
+    else {
+        return Ok(true);
+    };
+    let sql = crate::db::adapt_sql(
+        "SELECT s.id FROM happyview_dpop_sessions s \
+         JOIN happyview_api_clients c ON c.id = s.api_client_id AND c.is_active = 1 \
+         WHERE s.api_client_id = ? AND s.user_did = ? AND s.dpop_key_id = ?",
+        state.db_backend,
+    );
+    let row: Option<(String,)> = crate::db::query_as(&sql)
+        .bind(api_client_id)
+        .bind(author_did)
+        .bind(dpop_key_id)
+        .fetch_optional(&state.db)
+        .await
+        .map_err(|e| AppError::Internal(format!("failed to read a session: {e}")))?;
+    Ok(row.is_some())
+}
+
 /// Where a run's writes go.
 struct Target<'a> {
     job_id: &'a str,
@@ -1404,6 +1461,14 @@ impl Target<'_> {
         // nothing more: the run that took it may have moved the repo.
         if jobs_db::should_stop(state, self.job_id).await == Some("lost") {
             return Err(AppError::Internal("the job was taken over".into()));
+        }
+        // An app deactivated, or its session gone, since the run started
+        // writes nothing more.
+        if !session_still_usable(state, self.access, &self.input.author_did).await? {
+            return Err(AppError::Internal(
+                "the job's session is no longer usable (its app was deactivated, or the session removed)"
+                    .into(),
+            ));
         }
         note_batch(state, self.input, chunk, Noting::Sending).await?;
         let writes: Vec<&serde_json::Value> = chunk.iter().map(|w| &w.op).collect();
@@ -3520,6 +3585,22 @@ mod tests {
         assert_eq!(hosts(&state).await, vec![USER.to_string()]);
         clear_remote_copy(&state, &input).await.unwrap();
         assert!(hosts(&state).await.is_empty());
+    }
+
+    /// A repo going from native back to polyfill keeps its whole repo on
+    /// the PDS: it is marked, and stays in the revocation fan-out.
+    #[tokio::test]
+    async fn a_native_repo_returned_to_polyfill_is_marked() {
+        let (state, _, input) = migrating().await;
+        force_mode(&state, &input, HostMode::Native).await;
+        set_mode(&state, &input, HostMode::Polyfill).await.unwrap();
+        assert!(remote_copy_at(&state, &input).await.is_some());
+        assert_eq!(
+            db::list_repo_authors_on_remote_hosts(&state.db, state.db_backend, "sp1")
+                .await
+                .unwrap(),
+            vec![USER.to_string()]
+        );
     }
 
     /// The marker is cleared only for a repo on HappyView whose ledger lists
