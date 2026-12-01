@@ -647,6 +647,10 @@ pub(super) struct ApiClientSummary {
     /// `rate_limit_capacity` and `rate_limit_refill_rate` when both are set,
     /// and by the instance default when they are not.
     pub(super) rate_limit_enabled: bool,
+    /// The client's rate limit as one of three states: `"default"` (the
+    /// instance default), `"custom"` (its own capacity and refill rate) or
+    /// `"off"` (no limit).
+    pub(super) rate_limit_mode: &'static str,
     pub(super) rate_limit_capacity: Option<i32>,
     pub(super) rate_limit_refill_rate: Option<f64>,
     pub(super) is_active: bool,

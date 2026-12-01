@@ -136,22 +136,22 @@ function initialClientForm(
 type RateLimitMode = "default" | "custom" | "off";
 
 function rateLimitModeOf(client: ApiClientSummary): RateLimitMode {
-  if (!client.rate_limit_enabled) return "off";
-  return client.rate_limit_capacity != null &&
-    client.rate_limit_refill_rate != null
-    ? "custom"
-    : "default";
+  return client.rate_limit_mode;
 }
 
-/** The rate limit fields an API client create or update sends. */
+/**
+ * The rate limit fields an API client create or update sends. "No limit"
+ * leaves the stored values alone, so switching back to Custom finds them.
+ */
 function rateLimitPayload(
   mode: RateLimitMode,
   capacity: string,
   refillRate: string,
 ) {
+  if (mode === "off") return { rate_limit_enabled: false };
   const custom = mode === "custom";
   return {
-    rate_limit_enabled: mode !== "off",
+    rate_limit_enabled: true,
     rate_limit_capacity: custom ? Number(capacity) : null,
     rate_limit_refill_rate: custom ? Number(refillRate) : null,
   };

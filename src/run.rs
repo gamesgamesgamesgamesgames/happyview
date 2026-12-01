@@ -656,55 +656,7 @@ async fn boot(
     tokio::spawn(rate_limiter.clone().spawn_cleanup());
 
     // Load per-client rate limit configs and identities from api_clients table.
-    {
-        type ClientRow = (
-            String,
-            String,
-            String,
-            i32,
-            Option<i32>,
-            Option<f64>,
-            Option<String>,
-        );
-        let client_rows: Vec<ClientRow> = crate::db::query_as(
-            "SELECT id, client_key, client_uri, rate_limit_enabled, rate_limit_capacity, rate_limit_refill_rate, parent_client_id FROM happyview_api_clients WHERE is_active = 1",
-        )
-        .fetch_all(&db_pool)
-        .await
-        .unwrap_or_default();
-
-        for (client_id, client_key, client_uri, rate_limit_enabled, capacity, refill_rate, _) in
-            &client_rows
-        {
-            if let Err(e) = crate::oauth::client_secrets::register_identity(
-                &rate_limiter,
-                &db_pool,
-                db_backend,
-                client_id,
-                client_key,
-                client_uri,
-            )
-            .await
-            {
-                tracing::error!(client_key, error = %e, "could not load an API client's secrets; it is registered with none");
-                rate_limiter.register_client_identity(
-                    client_key.clone(),
-                    crate::rate_limit::ClientIdentity {
-                        secrets: Vec::new(),
-                        client_uri: client_uri.clone(),
-                    },
-                );
-            }
-            rate_limiter.apply_client_limit(
-                client_key.clone(),
-                *rate_limit_enabled != 0,
-                *capacity,
-                *refill_rate,
-                config.default_rate_limit_capacity,
-                config.default_rate_limit_refill_rate,
-            );
-        }
-    }
+    load_api_clients(&rate_limiter, &db_pool, db_backend, &config).await;
 
     // Seed and load domain cache
     let domain_cache = crate::domain::DomainCache::new();
@@ -1362,6 +1314,64 @@ pub async fn boot_for_test(config: Config, providers: Providers) -> AppState {
     match boot(config, false, providers).await {
         Ok(booted) => booted.state,
         Err(code) => panic!("boot failed: {code:?}"),
+    }
+}
+
+/// Register every active API client with `rate_limiter`: its identity and
+/// secrets, and its rate limit. What startup does, and what a test calls to
+/// see an instance as it is after a restart.
+pub async fn load_api_clients(
+    rate_limiter: &RateLimiter,
+    db_pool: &sqlx::AnyPool,
+    db_backend: crate::db::DatabaseBackend,
+    config: &Config,
+) {
+    type ClientRow = (
+        String,
+        String,
+        String,
+        i32,
+        Option<i32>,
+        Option<f64>,
+        Option<String>,
+    );
+    let client_rows: Vec<ClientRow> = crate::db::query_as(
+        "SELECT id, client_key, client_uri, rate_limit_enabled, rate_limit_capacity, rate_limit_refill_rate, parent_client_id FROM happyview_api_clients WHERE is_active = 1",
+    )
+    .fetch_all(db_pool)
+    .await
+    .unwrap_or_default();
+
+    for (client_id, client_key, client_uri, rate_limit_enabled, capacity, refill_rate, _) in
+        &client_rows
+    {
+        if let Err(e) = crate::oauth::client_secrets::register_identity(
+            rate_limiter,
+            db_pool,
+            db_backend,
+            client_id,
+            client_key,
+            client_uri,
+        )
+        .await
+        {
+            tracing::error!(client_key, error = %e, "could not load an API client's secrets; it is registered with none");
+            rate_limiter.register_client_identity(
+                client_key.clone(),
+                crate::rate_limit::ClientIdentity {
+                    secrets: Vec::new(),
+                    client_uri: client_uri.clone(),
+                },
+            );
+        }
+        rate_limiter.apply_client_limit(
+            client_key.clone(),
+            *rate_limit_enabled != 0,
+            *capacity,
+            *refill_rate,
+            config.default_rate_limit_capacity,
+            config.default_rate_limit_refill_rate,
+        );
     }
 }
 

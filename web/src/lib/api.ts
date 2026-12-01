@@ -1319,8 +1319,8 @@ export function createApiClient(body: {
   client_type?: string;
   allowed_origins?: string[];
   rate_limit_enabled?: boolean;
-  rate_limit_capacity: number | null;
-  rate_limit_refill_rate: number | null;
+  rate_limit_capacity?: number | null;
+  rate_limit_refill_rate?: number | null;
   require_space_consent?: boolean;
 }) {
   return apiFetch<CreateApiClientResponse>("/admin/api-clients", {
