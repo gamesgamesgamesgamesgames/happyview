@@ -80,6 +80,10 @@ fn dedupe_key(space_id: &str, author_did: &str) -> String {
 /// across instances sharing one database. The caller checks the
 /// `feature.spaces_pds_migration` flag and the author's grant; this checks
 /// neither.
+///
+/// When a migration is already active, `via` is dropped: that job keeps the
+/// session it was enqueued with. Should that session no longer work, the job
+/// ends, and the next enqueue creates one with the newer session.
 pub async fn enqueue_space_migration(
     state: &AppState,
     space_id: &str,
