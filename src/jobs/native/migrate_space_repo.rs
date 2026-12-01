@@ -241,31 +241,29 @@ async fn revert(state: &AppState, input: &Input) -> Result<(), AppError> {
         .map_err(|e| AppError::Internal(format!("failed to return the repo: {e}")))
 }
 
-/// A run whose job was taken over leaves the repo's mode to the run that
-/// took it, but not a hold on its writes it may have taken: writes would
-/// wait out the hold for nothing. Should the new run be in a held round
-/// itself, its next hand-off finds the change and holds again.
-async fn release_after_takeover(state: &AppState, input: &Input) {
-    if let Err(e) = crate::spaces::service::release_writes(
-        &state.db,
-        state.db_backend,
-        &input.space_id,
-        &input.author_did,
-    )
-    .await
-    {
-        tracing::warn!(
-            space_id = %input.space_id,
-            author_did = %input.author_did,
-            error = %e,
-            "could not release a write hold after a takeover; it runs out on its own"
-        );
-    }
-}
-
 /// Whether `author_did`'s repo in `space` is the space authority's own.
 pub fn is_authority_repo(space: &crate::spaces::types::Space, author_did: &str) -> bool {
     space.authority_did == author_did || space.did == author_did
+}
+
+/// [`skipped`], with the repo returned to polyfill first: a run resumed after
+/// an interruption may have moved it to `migrating` before it found reason
+/// to skip.
+async fn skipped_after_revert(
+    state: &AppState,
+    input: &Input,
+    reason: &str,
+    detail: &str,
+) -> NativeOutcome {
+    if let Err(e) = revert(state, input).await {
+        tracing::error!(
+            space_id = %input.space_id,
+            author_did = %input.author_did,
+            error = %e,
+            "failed to return repo to polyfill before skipping its migration"
+        );
+    }
+    skipped(reason, detail)
 }
 
 fn skipped(reason: &str, detail: &str) -> NativeOutcome {
@@ -296,9 +294,12 @@ pub async fn run(state: &AppState, job: &Job) -> NativeOutcome {
 /// failed (a run stuck in a call to the PDS across the takeover): the run
 /// that took it may have moved the repo on already, and the mode is its.
 async fn failed(state: &AppState, job: &Job, input: &Input, e: AppError) -> NativeOutcome {
-    if jobs_db::should_stop(state, &job.id).await == Some("lost") {
-        release_after_takeover(state, input).await;
-    } else if let Err(revert) = revert(state, input).await {
+    // A run whose job was taken over leaves the repo to the run that took
+    // it, holds included: a hold row is the repo's, likely the new run's own
+    // by now, and one this run left runs out on its own.
+    if jobs_db::should_stop(state, &job.id).await != Some("lost")
+        && let Err(revert) = revert(state, input).await
+    {
         tracing::error!(
             space_id = %input.space_id,
             author_did = %input.author_did,
@@ -324,10 +325,13 @@ async fn migrate(state: &AppState, job: &Job, input: &Input) -> Result<NativeOut
     // The space's own authority repo stays on HappyView, which hosts the
     // space: its published records are written here.
     if is_authority_repo(&space, &input.author_did) {
-        return Ok(skipped(
+        return Ok(skipped_after_revert(
+            state,
+            input,
             "authority_repo",
             "a space's authority repo is not migrated automatically",
-        ));
+        )
+        .await);
     }
 
     // Idempotent: the worker resumes interrupted jobs, and a repo already moved
@@ -370,16 +374,22 @@ async fn migrate(state: &AppState, job: &Job, input: &Input) -> Result<NativeOut
     // Consent gate. Records written through an API client may belong to a DID
     // with no session here at all.
     let Some(scope) = granted_scope(state, &input.author_did).await? else {
-        return Ok(skipped(
+        return Ok(skipped_after_revert(
+            state,
+            input,
             "awaiting_authorization",
             "no OAuth session is held for this account",
-        ));
+        )
+        .await);
     };
     if !scope_permits_migration(&scope, &input.author_did, &space, &collections) {
-        return Ok(skipped(
+        return Ok(skipped_after_revert(
+            state,
+            input,
             "awaiting_authorization",
             "the account's session does not grant space: access for this space",
-        ));
+        )
+        .await);
     }
 
     let session = crate::repo::get_oauth_session(state, &input.author_did).await?;
@@ -588,6 +598,25 @@ async fn hand_off(
         return Ok(HandOff::Stopped(reason));
     }
     let mut tx = service::begin_space_write(state, &input.space_id).await?;
+    let mut repo_state = db::get_or_create_repo_state(
+        &mut tx,
+        state.db_backend,
+        &input.space_id,
+        &input.author_did,
+    )
+    .await?;
+    // The mode first: a repo another run moved is not this run's to
+    // compare, hold or send to.
+    match repo_state.host_mode {
+        HostMode::Migrating => {}
+        // A run that took this one's job over finished the move.
+        HostMode::Native => return Ok(HandOff::AlreadyNative),
+        HostMode::Polyfill => {
+            return Err(AppError::Internal(
+                "the repo was returned to HappyView during its hand-off".into(),
+            ));
+        }
+    }
     let now = db::list_all_space_records(
         &mut *tx,
         state.db_backend,
@@ -615,23 +644,6 @@ async fn hand_off(
         return Ok(HandOff::Changed(now));
     }
 
-    let mut repo_state = db::get_or_create_repo_state(
-        &mut tx,
-        state.db_backend,
-        &input.space_id,
-        &input.author_did,
-    )
-    .await?;
-    match repo_state.host_mode {
-        HostMode::Migrating => {}
-        // A run that took this one's job over finished the move.
-        HostMode::Native => return Ok(HandOff::AlreadyNative),
-        HostMode::Polyfill => {
-            return Err(AppError::Internal(
-                "the repo was returned to HappyView during its hand-off".into(),
-            ));
-        }
-    }
     repo_state.sync_cursor = Some(rev.to_string());
     repo_state.host_mode = HostMode::Native;
     db::update_repo_state(&mut *tx, state.db_backend, &repo_state).await?;
@@ -763,9 +775,9 @@ async fn stopped(
     written: usize,
     total: usize,
 ) -> NativeOutcome {
-    if reason == "lost" {
-        release_after_takeover(state, input).await;
-    } else if let Err(e) = revert(state, input).await {
+    if reason != "lost"
+        && let Err(e) = revert(state, input).await
+    {
         tracing::error!(
             space_id = %input.space_id,
             author_did = %input.author_did,
@@ -1460,27 +1472,13 @@ mod tests {
                 NativeOutcome::Failed(e) => e.clone(),
             }
         );
+        // `migrating()` left the repo migrating, as an interrupted run would.
+        assert_eq!(repo_mode(&state, &input).await, HostMode::Polyfill);
         assert!(is_authority_repo(&a_space(), USER));
         assert!(!is_authority_repo(
             &a_space(),
             "did:plc:bbbbbbbbbbbbbbbbbbbbbbbb"
         ));
-    }
-
-    /// A run that lost its job releases a hold on the repo's writes, and
-    /// leaves the mode alone.
-    #[tokio::test]
-    async fn a_run_that_lost_its_job_releases_held_writes() {
-        let (state, _, input) = migrating().await;
-        let mut conn = state.db.acquire().await.unwrap();
-        let until = chrono::Utc::now().timestamp_millis() + 60_000;
-        crate::spaces::service::hold_writes(&mut conn, state.db_backend, "sp1", USER, until)
-            .await
-            .unwrap();
-        drop(conn);
-        stopped(&state, &input, "lost", 0, 0).await;
-        assert_eq!(holds(&state).await, 0);
-        assert_eq!(repo_mode(&state, &input).await, HostMode::Migrating);
     }
 
     /// A write that read the repo as hosted here, and took the space's lock
