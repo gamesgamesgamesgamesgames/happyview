@@ -247,7 +247,9 @@ tokio::task_local! {
     static NEW_AUTHORIZATION: std::sync::Mutex<Option<String>>;
 
     /// Set while a sign-in that only re-authenticates exchanges its code.
-    static DISCARD_SESSION: ();
+    /// Holds the session the exchange yields, as (DID, JSON), in memory only:
+    /// the exchange reads it straight back to build its session object.
+    static DISCARD_SESSION: std::sync::Mutex<Option<(String, String)>>;
 }
 
 /// Run a re-authentication's code exchange without storing the session it
@@ -255,8 +257,31 @@ tokio::task_local! {
 /// HappyView to keep. Storing it would replace the account's stored session,
 /// which the write bridge, space sync and lexicon publishing act through,
 /// with this narrower one.
+///
+/// Inside the scope, every session store keeps the new session in the
+/// scope's memory instead of its table: `set` puts it there, `get` of that
+/// DID reads it back, and `del` clears it. Nothing in the table is read,
+/// written or deleted for that DID, and the session is gone when the scope
+/// ends. atrium writes the session and reads it straight back in the same
+/// task, so the scope covers both.
 pub async fn without_storing_session<F: std::future::Future>(fut: F) -> F::Output {
-    DISCARD_SESSION.scope((), fut).await
+    DISCARD_SESSION
+        .scope(std::sync::Mutex::new(None), fut)
+        .await
+}
+
+/// The session held in a [`without_storing_session`] scope for `did`:
+/// `None` outside a scope, `Some(None)` inside one that holds nothing for it.
+fn discarded_session(did: &str) -> Option<Option<String>> {
+    DISCARD_SESSION
+        .try_with(|held| {
+            held.lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .as_ref()
+                .filter(|(held_did, _)| held_did == did)
+                .map(|(_, json)| json.clone())
+        })
+        .ok()
 }
 
 /// Run a sign-in's code exchange, keeping the account's stored session when
@@ -324,6 +349,9 @@ impl Store<Did, Session> for DbSessionStore {
     type Error = StoreError;
 
     async fn get(&self, key: &Did) -> Result<Option<Session>, Self::Error> {
+        if let Some(held) = discarded_session(key.as_ref()) {
+            return Ok(held.map(|json| serde_json::from_str(&json)).transpose()?);
+        }
         let data = stored_session_json(
             &self.pool,
             self.backend,
@@ -336,10 +364,16 @@ impl Store<Did, Session> for DbSessionStore {
     }
 
     async fn set(&self, key: Did, value: Session) -> Result<(), Self::Error> {
-        if DISCARD_SESSION.try_with(|_| ()).is_ok() {
+        let json = serde_json::to_string(&value)?;
+        if DISCARD_SESSION
+            .try_with(|held| {
+                *held.lock().unwrap_or_else(|e| e.into_inner()) =
+                    Some((key.as_ref().to_string(), json.clone()));
+            })
+            .is_ok()
+        {
             return Ok(());
         }
-        let json = serde_json::to_string(&value)?;
         if self.table == SESSIONS_TABLE
             && NEW_AUTHORIZATION.try_with(|_| ()).is_ok()
             && let Some(old) = self.read_json(key.as_ref()).await?
@@ -383,6 +417,17 @@ impl Store<Did, Session> for DbSessionStore {
     }
 
     async fn del(&self, key: &Did) -> Result<(), Self::Error> {
+        if DISCARD_SESSION
+            .try_with(|held| {
+                let mut held = held.lock().unwrap_or_else(|e| e.into_inner());
+                if held.as_ref().is_some_and(|(did, _)| did == key.as_ref()) {
+                    *held = None;
+                }
+            })
+            .is_ok()
+        {
+            return Ok(());
+        }
         crate::db::query(&adapt_sql(
             &format!("DELETE FROM {} WHERE did = ?", self.table),
             self.backend,
@@ -657,6 +702,33 @@ pub(crate) mod tests {
                 .access_token,
             "tok-new"
         );
+    }
+
+    /// An account with no stored session can still re-authenticate: the
+    /// exchange reads back the session it just yielded, from memory, and
+    /// nothing reaches the table.
+    #[tokio::test]
+    async fn a_reauth_exchange_reads_its_own_session_back_and_stores_none() {
+        let pool = sessions_pool().await;
+        let did = Did::new("did:plc:newcomer".to_string()).unwrap();
+        let store = DbSessionStore::new(pool.clone(), DatabaseBackend::Sqlite, Some(KEY.into()));
+        let read_back = super::without_storing_session(async {
+            store
+                .set(did.clone(), sample_session("tok-reauth"))
+                .await
+                .unwrap();
+            let other = Did::new("did:plc:someoneelse".to_string()).unwrap();
+            assert!(store.get(&other).await.unwrap().is_none());
+            store.get(&did).await.unwrap()
+        })
+        .await;
+        assert_eq!(read_back.unwrap().token_set.access_token, "tok-reauth");
+        let (rows,): (i64,) = crate::db::query_as("SELECT COUNT(*) FROM happyview_oauth_sessions")
+            .fetch_one(&pool)
+            .await
+            .unwrap();
+        assert_eq!(rows, 0);
+        assert!(store.get(&did).await.unwrap().is_none());
     }
 
     /// A refresh after sealing rewrites the row under the same flag, and a row
