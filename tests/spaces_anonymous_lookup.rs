@@ -97,14 +97,14 @@ fn own_key() -> p256::ecdsa::SigningKey {
 
 /// A credential for `space` that this instance never issued, bound to
 /// `own_key()`, so the request signature verifies and the credential doesn't.
-fn self_minted_credential(space: &str) -> String {
+fn self_minted_credential(authority: &str, space: &str) -> String {
     use happyview::spaces::credential::{Confirmation, SpaceCredentialClaims};
     let now = std::time::SystemTime::now()
         .duration_since(std::time::UNIX_EPOCH)
         .unwrap()
         .as_secs();
     let claims = SpaceCredentialClaims {
-        iss: AUTHORITY.into(),
+        iss: authority.into(),
         sub: space.into(),
         iat: now,
         exp: now + 600,
@@ -120,10 +120,11 @@ async fn answer(
     app: &TestApp,
     verb: &str,
     nsid: &str,
+    authority: &str,
     space: &str,
     credential: Option<&str>,
 ) -> (StatusCode, String) {
-    let repo = AUTHORITY;
+    let repo = authority;
     let mut req = if verb == "GET" {
         Request::builder().uri(format!(
             "/xrpc/{nsid}?space={}&repo={repo}&did={repo}&collection=com.example.note&rkey=a&cid=bafkreigh2akiscaildcqabsyg3dfr6chu3fgpregiymsck7e7aqa4s52zy",
@@ -136,7 +137,7 @@ async fn answer(
             .header("content-type", "application/json")
     };
     if let Some(audience) = credential {
-        let token = self_minted_credential(space);
+        let token = self_minted_credential(authority, space);
         let signed = happyview::spaces::http_signature::sign(
             &own_key(),
             &format!("Atproto-Space-Credential {token}"),
@@ -157,7 +158,7 @@ async fn answer(
                 "rkey": "a", "record": { "$type": "com.example.note" }, "writes": [],
                 "members": [], "dids": [], "credentials": ["j"], "repoRev": "3l2tkbx7225co",
                 "data": { "$bytes": "AA" }, "service": "did:web:x#s", "inviteId": "x", "token": "x",
-                "nested": format!("at://{AUTHORITY}/space/{TYPE}/other"),
+                "nested": format!("at://{authority}/space/{TYPE}/other"),
                 "read": false, "write": false,
                 "policy": { "$type": "com.atproto.memberspace.policy" },
                 "credentialKey": happyview::spaces::http_signature::did_key(own_key().verifying_key()),
@@ -223,36 +224,82 @@ async fn an_anonymous_request_gets_one_answer_whether_the_space_exists() {
     .await
     .unwrap();
 
+    // A space on its own DID, created as any is, so it holds a real signing
+    // key and a self-minted credential fails on its signature.
+    let (name, value) =
+        common::auth::admin_cookie_header("did:plc:anonlookup-creator", &app.state.cookie_key);
+    let created = app
+        .router
+        .clone()
+        .oneshot(
+            Request::builder()
+                .method("POST")
+                .uri("/xrpc/com.atproto.space.createSpace")
+                .header(name, value)
+                .header("content-type", "application/json")
+                .body(Body::from(
+                    json!({
+                        "spaceType": TYPE,
+                        "skey": "here",
+                        "policy": { "$type": "com.atproto.memberspace.policy" },
+                    })
+                    .to_string(),
+                ))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert!(
+        created.status().is_success(),
+        "createSpace: {}",
+        created.status()
+    );
+    let created: serde_json::Value =
+        serde_json::from_slice(&created.into_body().collect().await.unwrap().to_bytes()).unwrap();
+    let own_did = created["uri"]
+        .as_str()
+        .unwrap()
+        .trim_start_matches("at://")
+        .split('/')
+        .next()
+        .unwrap()
+        .to_string();
+
     let mut differ = Vec::new();
-    // Anonymous; then a self-minted credential, addressed to the space's
-    // authority and to another DID.
-    for credential in [None, Some(AUTHORITY), Some("did:plc:anonlookup-elsewhere")] {
-        for (verb, nsid) in METHODS {
-            let here = answer(
-                &app,
-                verb,
-                nsid,
-                &format!("at://{AUTHORITY}/space/{TYPE}/here"),
-                credential,
-            )
-            .await;
-            let gone = answer(
-                &app,
-                verb,
-                nsid,
-                &format!("at://{AUTHORITY}/space/{TYPE}/gone"),
-                credential,
-            )
-            .await;
-            if here != gone {
-                differ.push(format!(
-                    "{} {verb} {nsid}: {} {} | {} {}",
-                    credential.unwrap_or("anonymous"),
-                    here.0,
-                    here.1,
-                    gone.0,
-                    gone.1
-                ));
+    // A space seeded with no signing key, and one with its own; each asked
+    // anonymously, then with a self-minted credential addressed to the
+    // space's authority and to another DID.
+    for authority in [AUTHORITY, own_did.as_str()] {
+        for credential in [None, Some(authority), Some("did:plc:anonlookup-elsewhere")] {
+            for (verb, nsid) in METHODS {
+                let here = answer(
+                    &app,
+                    verb,
+                    nsid,
+                    authority,
+                    &format!("at://{authority}/space/{TYPE}/here"),
+                    credential,
+                )
+                .await;
+                let gone = answer(
+                    &app,
+                    verb,
+                    nsid,
+                    authority,
+                    &format!("at://{authority}/space/{TYPE}/gone"),
+                    credential,
+                )
+                .await;
+                if here != gone {
+                    differ.push(format!(
+                        "{authority} {} {verb} {nsid}: {} {} | {} {}",
+                        credential.unwrap_or("anonymous"),
+                        here.0,
+                        here.1,
+                        gone.0,
+                        gone.1
+                    ));
+                }
             }
         }
     }

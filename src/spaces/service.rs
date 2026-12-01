@@ -95,8 +95,9 @@ pub(crate) async fn verify_space_credential(
     })?;
     // Until the credential's signature verifies, every failure is answered
     // alike, and as for a space that doesn't exist: the token's claims are
-    // the caller's own until then.
-    let key = crate::spaces::auth::space_verifying_key(
+    // the caller's own until then. A key that can't be read is logged and
+    // answered the same way.
+    let key = match crate::spaces::auth::space_verifying_key(
         &state.db,
         state.db_backend,
         encryption_key,
@@ -104,12 +105,25 @@ pub(crate) async fn verify_space_credential(
         space,
     )
     .await
-    .map_err(|e| match e {
-        AppError::Internal(_) => e,
-        _ => invalid_space_credential(),
-    })?;
-    let claims = crate::spaces::credential::verify_credential_with_key(token, &key)
-        .map_err(|_| invalid_space_credential())?;
+    {
+        Ok(key) => key,
+        Err(e) => {
+            if let AppError::Internal(detail) = &e {
+                tracing::error!(space = %space.id, error = %detail, "a space's credential key is unreadable");
+            }
+            check_credential_against_nothing(token);
+            return Err(invalid_space_credential());
+        }
+    };
+    let claims =
+        crate::spaces::credential::verify_credential_staged(token, &key).map_err(|failure| {
+            match failure {
+                crate::spaces::credential::CredentialFailure::Unverified(_) => {
+                    invalid_space_credential()
+                }
+                crate::spaces::credential::CredentialFailure::Verified(e) => e,
+            }
+        })?;
 
     let space_uri = format!(
         "at://{}/space/{}/{}",
