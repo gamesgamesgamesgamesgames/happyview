@@ -25,6 +25,10 @@ TYPESCRIPT_PLUGIN_SHA256="9232e0614fec929a1323b24cbfb2a02dc6538812c643d7d4d80f5d
 
 REPO="happyproto/plugins"
 
+# GitHub's release downloads fail now and then with a 5xx or a stray status
+# (618 on Nov 30), or stall, which would otherwise fail or hang the whole job.
+retry=(--retry 5 --retry-all-errors --retry-delay 5 --connect-timeout 20 --max-time 300)
+
 root=${1:-tests/fixtures}
 
 # Linux ships one, macOS the other.
@@ -59,7 +63,7 @@ fetch() {
   fi
 
   mkdir -p "$dest"
-  curl -fsSL -o "$dest/manifest.json" "$base/manifest.json"
+  curl -fsSL "${retry[@]}" -o "$dest/manifest.json" "$base/manifest.json"
 
   local wasm
   wasm=$(read_wasm_file "$dest/manifest.json")
@@ -68,7 +72,7 @@ fetch() {
     exit 1
   fi
 
-  curl -fsSL -o "$dest/$wasm" "$base/$wasm"
+  curl -fsSL "${retry[@]}" -o "$dest/$wasm" "$base/$wasm"
 
   local got
   got=$(hash_of "$dest/$wasm")

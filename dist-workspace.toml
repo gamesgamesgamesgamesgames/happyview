@@ -25,7 +25,8 @@ create-release = false
 github-build-setup = "../build-setup.yml"
 # release.yml carries hand-added version-stamp steps in the plan, global and
 # host jobs; `dist generate` would drop them, so it is told not to own the file.
-# After regenerating, re-add the three "Stamp the release version" steps.
+# After regenerating, re-add the three "Stamp the release version" steps
+# and the retries in the plan job's "Install dist" step.
 allow-dirty = ["ci"]
 
 [dist.github-custom-runners]
