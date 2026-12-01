@@ -269,8 +269,9 @@ pub async fn list_jobs_any(
     Ok(rows.into_iter().map(row_to_job).collect())
 }
 
-/// Separates a job's `created_at` from its id in a `list_jobs` cursor. Not a
-/// character either one contains, and safe in a query string unescaped.
+/// Separates a job's `created_at` from its id in a `list_jobs` cursor: a
+/// character neither one contains. The cursor as a whole still needs
+/// URL-encoding, since a timestamp's `+00:00` offset has a `+` in it.
 const CURSOR_SEPARATOR: char = '~';
 
 /// A `list_jobs` cursor: the last job's `created_at` and id. A cursor with no
