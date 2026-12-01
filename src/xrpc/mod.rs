@@ -520,10 +520,16 @@ pub(crate) async fn space_rate_limit(
             .extensions
             .get::<axum::extract::ConnectInfo<std::net::SocketAddr>>()
             .map(|info| info.0.ip());
+        // Every `X-Forwarded-For` line, in order: a proxy may add its own
+        // rather than append to the one it was sent.
         let forwarded_for = parts
             .headers
-            .get("x-forwarded-for")
-            .and_then(|v| v.to_str().ok());
+            .get_all("x-forwarded-for")
+            .iter()
+            .filter_map(|v| v.to_str().ok())
+            .collect::<Vec<_>>()
+            .join(",");
+        let forwarded_for = (!forwarded_for.is_empty()).then_some(forwarded_for.as_str());
         crate::rate_limit::client_ip(peer, forwarded_for, &state.config.trusted_proxies)
             .map(crate::rate_limit::address_key)
             .unwrap_or_else(|| ANONYMOUS_CLIENT_KEY.to_string())
@@ -569,9 +575,26 @@ pub(crate) async fn space_rate_limit(
         match (client, &claims.identity) {
             (Ok(key), _) if key != ANONYMOUS_CLIENT_KEY => key,
             (_, Some(identity)) => format!("user:{}", identity.did()),
-            (_, None) => address_key,
+            (_, None) => address_key.clone(),
         }
     };
+    // A service DID this instance hasn't seen lately also spends its
+    // address's budget: verifying it took a DID resolution, and a caller
+    // minting a DID per call would otherwise have a fresh budget each time.
+    if claims.service_auth.is_some()
+        && !state.rate_limiter.has_bucket(&rate_key)
+        && let CheckResult::Limited {
+            retry_after,
+            limit,
+            reset,
+        } = spend_space_budget(&state, &address_key, method_kind(&parts))
+    {
+        return Err(AppError::RateLimited {
+            retry_after,
+            limit,
+            reset,
+        });
+    }
     let check = spend_space_budget(&state, &rate_key, method_kind(&parts));
     if let CheckResult::Limited {
         retry_after,

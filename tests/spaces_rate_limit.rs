@@ -173,8 +173,8 @@ async fn a_service_auth_caller_spends_its_own_budget() {
         status(&app, call(auth)).await,
         StatusCode::TOO_MANY_REQUESTS
     );
-    // Its budget is its own: the address it called from still has one.
-    assert_ne!(
+    // Being new, its first call also spent the address's budget.
+    assert_eq!(
         status(&app, get_space("203.0.113.7", None)).await,
         StatusCode::TOO_MANY_REQUESTS
     );
@@ -395,6 +395,62 @@ async fn an_anonymous_call_from_a_proven_client_spends_the_clients_budget() {
     assert_eq!(status(&app, call()).await, StatusCode::TOO_MANY_REQUESTS);
     assert_ne!(
         status(&app, get_space("203.0.113.22", None)).await,
+        StatusCode::TOO_MANY_REQUESTS
+    );
+}
+
+/// A service DID not seen lately also spends its address's budget; one seen
+/// lately spends only its own.
+#[tokio::test]
+#[serial]
+async fn a_new_service_did_spends_its_address_budget() {
+    common::require_db!();
+    let mut app = app_with_budget_of_one().await;
+    app.state.config.default_rate_limit_capacity = 2;
+    app.rebuild_router();
+    let plc_store = common::plc::setup_mock_plc(&app.mock_server).await;
+    let instance_did = app.setup_did_web().await;
+    let method = "com.atproto.space.notifyRepoUpdate";
+    let call = |auth: String| {
+        Request::builder()
+            .method("POST")
+            .uri(format!("/xrpc/{method}"))
+            .header("authorization", auth)
+            .header("host", "127.0.0.1:0")
+            .header("content-type", "application/json")
+            .extension(ConnectInfo(
+                "203.0.113.30:4000".parse::<SocketAddr>().unwrap(),
+            ))
+            .body(Body::from(json!({ "space": SPACE }).to_string()))
+            .unwrap()
+    };
+    let as_did = |did: &'static str| {
+        let app = &app;
+        let plc_store = &plc_store;
+        let instance_did = instance_did.clone();
+        async move {
+            app.service_auth_jwt_for(plc_store, did, &instance_did, "", Some(method))
+                .await
+        }
+    };
+    // A new DID: its own budget and the address's.
+    assert_ne!(
+        status(&app, call(as_did("did:plc:minted-a").await)).await,
+        StatusCode::TOO_MANY_REQUESTS
+    );
+    // Seen: only its own.
+    assert_ne!(
+        status(&app, call(as_did("did:plc:minted-a").await)).await,
+        StatusCode::TOO_MANY_REQUESTS
+    );
+    // Another new DID spends the address's second call.
+    assert_ne!(
+        status(&app, call(as_did("did:plc:minted-b").await)).await,
+        StatusCode::TOO_MANY_REQUESTS
+    );
+    // A third new DID finds the address's budget spent.
+    assert_eq!(
+        status(&app, call(as_did("did:plc:minted-c").await)).await,
         StatusCode::TOO_MANY_REQUESTS
     );
 }

@@ -135,6 +135,12 @@ impl RateLimiter {
         }
     }
 
+    /// Whether `key` has spent from its budget recently enough that its
+    /// bucket hasn't been swept as idle.
+    pub fn has_bucket(&self, key: &str) -> bool {
+        self.buckets.contains_key(key)
+    }
+
     fn spend(&self, key: &str, cost: u32, capacity: u32, refill_rate: f64) -> CheckResult {
         let cost_f64 = cost as f64;
 
@@ -352,7 +358,13 @@ pub fn client_ip(
     }
     let mut client = peer;
     for hop in forwarded_for.unwrap_or_default().rsplit(',') {
-        let Ok(ip) = hop.trim().parse::<std::net::IpAddr>() else {
+        let hop = hop.trim();
+        // An address, or one with a port, as some proxies write it.
+        let Some(ip) = hop
+            .parse::<std::net::IpAddr>()
+            .ok()
+            .or_else(|| hop.parse::<std::net::SocketAddr>().ok().map(|a| a.ip()))
+        else {
             break;
         };
         let ip = ip.to_canonical();
@@ -366,7 +378,6 @@ pub fn client_ip(
 
 #[cfg(test)]
 mod tests {
-
     use super::*;
 
     #[test]
