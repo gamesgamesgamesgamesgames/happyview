@@ -499,9 +499,30 @@ async fn removing_a_member_notifies_the_hosts_of_native_repos() {
     .await;
 }
 
+/// A repo being moved to its author's PDS has its host told too.
+#[tokio::test]
+#[serial]
+async fn revoking_a_credential_notifies_the_host_of_a_migrating_repo() {
+    revocation_reaches_the_repo_host(happyview::spaces::host_mode::HostMode::Migrating, |space| {
+        (
+            "com.atproto.memberspace.removeMembers",
+            json!({ "space": space, "dids": [MEMBER] }),
+        )
+    })
+    .await;
+}
+
 /// Revoke `MEMBER`'s credential with the request `revoke` builds, and check
 /// that the host of `MEMBER`'s native repo hears about it once, as the space.
 async fn revocation_reaches_the_native_host(revoke: impl Fn(&str) -> (&'static str, Value)) {
+    revocation_reaches_the_repo_host(happyview::spaces::host_mode::HostMode::Native, revoke).await;
+}
+
+/// [`revocation_reaches_the_native_host`], with `MEMBER`'s repo in `mode`.
+async fn revocation_reaches_the_repo_host(
+    mode: happyview::spaces::host_mode::HostMode,
+    revoke: impl Fn(&str) -> (&'static str, Value),
+) {
     use wiremock::matchers::{method, path};
     use wiremock::{Mock, MockServer, ResponseTemplate};
 
@@ -552,7 +573,7 @@ async fn revocation_reaches_the_native_host(revoke: impl Fn(&str) -> (&'static s
     )
     .await
     .unwrap();
-    repo_state.host_mode = happyview::spaces::host_mode::HostMode::Native;
+    repo_state.host_mode = mode;
     happyview::spaces::db::update_repo_state(&mut *conn, app.state.db_backend, &repo_state)
         .await
         .unwrap();
@@ -569,7 +590,7 @@ async fn revocation_reaches_the_native_host(revoke: impl Fn(&str) -> (&'static s
         }
         tokio::time::sleep(std::time::Duration::from_millis(100)).await;
     }
-    assert_eq!(received.len(), 1, "the native repo's host should hear once");
+    assert_eq!(received.len(), 1, "the {mode} repo's host should hear once");
     let body: Value = serde_json::from_slice(&received[0].body).unwrap();
     let jti = {
         use base64::Engine;

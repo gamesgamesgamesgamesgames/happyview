@@ -887,20 +887,22 @@ pub async fn outstanding_credential_subjects(
     Ok(rows.into_iter().map(|(did,)| did).collect())
 }
 
-/// The members whose repos in a space are hosted on their own PDS.
-pub async fn list_native_repo_authors(
+/// The members whose repos in a space are held on their own PDS, in whole
+/// or in part: `native` repos, and repos being moved there (`migrating`).
+pub async fn list_repo_authors_on_remote_hosts(
     pool: &sqlx::AnyPool,
     backend: DatabaseBackend,
     space_id: &str,
 ) -> Result<Vec<String>, AppError> {
     let rows: Vec<(String,)> = crate::db::query_as(&adapt_sql(
-        "SELECT author_did FROM happyview_space_repo_state WHERE space_id = ? AND host_mode = 'native'",
+        "SELECT author_did FROM happyview_space_repo_state \
+         WHERE space_id = ? AND host_mode IN ('native', 'migrating') ORDER BY author_did",
         backend,
     ))
     .bind(space_id)
     .fetch_all(pool)
     .await
-    .map_err(|e| AppError::Internal(format!("failed to list native repos: {e}")))?;
+    .map_err(|e| AppError::Internal(format!("failed to list repos on remote hosts: {e}")))?;
     Ok(rows.into_iter().map(|(did,)| did).collect())
 }
 
@@ -2458,4 +2460,58 @@ fn parse_invite_row(r: InviteRow) -> Result<SpaceInvite, AppError> {
         revoked: r.10 != 0,
         created_at: r.11,
     })
+}
+
+#[cfg(test)]
+mod remote_host_tests {
+    use super::*;
+    use crate::spaces::host_mode::HostMode;
+
+    /// Native and migrating repos are held on their author's PDS; a polyfill
+    /// one isn't.
+    #[tokio::test]
+    async fn repos_on_remote_hosts_are_native_and_migrating_ones() {
+        for (pool, backend) in crate::test_support::test_pools().await {
+            let n = uuid::Uuid::new_v4().simple().to_string();
+            let space = Space {
+                id: format!("sp-{n}"),
+                did: format!("did:plc:{}", &n[..24]),
+                authority_did: format!("did:plc:{}", &n[..24]),
+                creator_did: format!("did:plc:{}", &n[..24]),
+                type_nsid: "com.example.forum".into(),
+                skey: n.clone(),
+                display_name: None,
+                description: None,
+                read_policy: crate::spaces::types::Policy::MemberList,
+                write_policy: crate::spaces::types::Policy::MemberList,
+                app_access: crate::spaces::types::AppAccess::Open,
+                config: Default::default(),
+                revision: None,
+                created_at: now_rfc3339(),
+                updated_at: now_rfc3339(),
+            };
+            create_space(&pool, backend, &space).await.unwrap();
+            let mut conn = pool.acquire().await.unwrap();
+            for (author, mode) in [
+                ("did:plc:anative", HostMode::Native),
+                ("did:plc:bmigrating", HostMode::Migrating),
+                ("did:plc:cpolyfill", HostMode::Polyfill),
+            ] {
+                let mut repo = get_or_create_repo_state(&mut conn, backend, &space.id, author)
+                    .await
+                    .unwrap();
+                repo.host_mode = mode;
+                update_repo_state(&mut *conn, backend, &repo).await.unwrap();
+            }
+            drop(conn);
+
+            assert_eq!(
+                list_repo_authors_on_remote_hosts(&pool, backend, &space.id)
+                    .await
+                    .unwrap(),
+                vec!["did:plc:anative", "did:plc:bmigrating"],
+                "{backend:?}"
+            );
+        }
+    }
 }
