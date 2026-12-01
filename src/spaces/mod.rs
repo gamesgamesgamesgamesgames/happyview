@@ -28,6 +28,7 @@ pub mod policy;
 pub mod polyfill_consent;
 pub mod publish;
 pub mod rebuild;
+pub mod repo_access;
 pub mod retired;
 pub mod routes;
 pub mod scope;
