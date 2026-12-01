@@ -44,6 +44,72 @@ fn parse_input(input: &serde_json::Value) -> Option<Input> {
     })
 }
 
+/// The session a migration job writes to the PDS with.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum MigrationVia {
+    /// The author's HappyView sign-in session (`happyview_oauth_sessions`).
+    OAuthSession,
+    /// An API client's DPoP session for the author
+    /// (`happyview_dpop_sessions`), named by its client and key.
+    ApiClient {
+        api_client_id: String,
+        dpop_key_id: String,
+    },
+}
+
+/// What [`enqueue_space_migration`] did.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum Enqueued {
+    /// A new migration job, with its id.
+    New(String),
+    /// A migration of this repo is already pending, running, pausing, paused
+    /// or cancelling; nothing was enqueued. Carries that job's id.
+    AlreadyPending(String),
+}
+
+/// The dedupe key of the migration of one repo: `space_id` and `author_did`.
+fn dedupe_key(space_id: &str, author_did: &str) -> String {
+    format!("{space_id} {author_did}")
+}
+
+/// Enqueue the migration of `author_did`'s repo in `space_id`, unless one is
+/// already active for that repo.
+///
+/// Every path that starts a migration goes through here, so two jobs never
+/// move the same repo at once. The guard is a unique index, so it holds
+/// across instances sharing one database. The caller checks the
+/// `feature.spaces_pds_migration` flag and the author's grant; this checks
+/// neither.
+pub async fn enqueue_space_migration(
+    state: &AppState,
+    space_id: &str,
+    author_did: &str,
+    via: MigrationVia,
+) -> Result<Enqueued, AppError> {
+    let input = serde_json::json!({ "space_id": space_id, "author_did": author_did });
+    let (api_client_id, dpop_key_id) = match &via {
+        MigrationVia::OAuthSession => (None, None),
+        MigrationVia::ApiClient {
+            api_client_id,
+            dpop_key_id,
+        } => (Some(api_client_id.as_str()), Some(dpop_key_id.as_str())),
+    };
+    let created = jobs_db::create_job_once(
+        state,
+        JOB_TYPE,
+        &dedupe_key(space_id, author_did),
+        &input,
+        author_did,
+        api_client_id,
+        dpop_key_id,
+    )
+    .await?;
+    Ok(match created {
+        jobs_db::CreatedOnce::Created(id) => Enqueued::New(id),
+        jobs_db::CreatedOnce::AlreadyActive(id) => Enqueued::AlreadyPending(id),
+    })
+}
+
 /// The scope string a stored OAuth session was granted.
 ///
 /// Read from the persisted session rather than from what was *requested* at
@@ -654,6 +720,139 @@ mod tests {
         )
         .await
         .unwrap()
+    }
+
+    async fn set_job_status(state: &AppState, id: &str, status: &str) {
+        let sql = crate::db::adapt_sql(
+            "UPDATE happyview_jobs SET status = ? WHERE id = ?",
+            state.db_backend,
+        );
+        crate::db::query(&sql)
+            .bind(status)
+            .bind(id)
+            .execute(&state.db)
+            .await
+            .unwrap();
+    }
+
+    /// A state per backend under test, and a space id no other test uses
+    /// (the Postgres database is shared).
+    async fn enqueue_states() -> Vec<(AppState, String)> {
+        crate::test_support::test_pools()
+            .await
+            .into_iter()
+            .map(|(pool, backend)| {
+                (
+                    crate::test_support::test_state_with_pool_on(pool, backend),
+                    format!("sp-{}", uuid::Uuid::new_v4().simple()),
+                )
+            })
+            .collect()
+    }
+
+    fn api_client(client: &str, key: &str) -> MigrationVia {
+        MigrationVia::ApiClient {
+            api_client_id: client.into(),
+            dpop_key_id: key.into(),
+        }
+    }
+
+    /// One active migration per repo: a second enqueue answers the first
+    /// job, whichever state short of finished it is in.
+    #[tokio::test]
+    async fn a_repo_has_at_most_one_active_migration() {
+        for (state, space) in enqueue_states().await {
+            let backend = state.db_backend;
+            let Enqueued::New(first) =
+                enqueue_space_migration(&state, &space, USER, MigrationVia::OAuthSession)
+                    .await
+                    .unwrap()
+            else {
+                panic!("{backend:?}: the first enqueue creates a job");
+            };
+            for status in ["pending", "running", "pausing", "paused", "cancelling"] {
+                set_job_status(&state, &first, status).await;
+                let again = enqueue_space_migration(&state, &space, USER, api_client("c", "k"))
+                    .await
+                    .unwrap();
+                assert_eq!(
+                    again,
+                    Enqueued::AlreadyPending(first.clone()),
+                    "{backend:?} {status}"
+                );
+            }
+
+            // Another repo, by space or by author, is not a duplicate.
+            let other_space = format!("{space}-2");
+            assert!(matches!(
+                enqueue_space_migration(&state, &other_space, USER, MigrationVia::OAuthSession)
+                    .await
+                    .unwrap(),
+                Enqueued::New(_)
+            ));
+            assert!(matches!(
+                enqueue_space_migration(
+                    &state,
+                    &space,
+                    "did:plc:bbbbbbbbbbbbbbbbbbbbbbbb",
+                    MigrationVia::OAuthSession
+                )
+                .await
+                .unwrap(),
+                Enqueued::New(_)
+            ));
+        }
+    }
+
+    /// Once the active job finishes, however it finishes, a new one can be
+    /// enqueued, and it carries the session it was enqueued with.
+    #[tokio::test]
+    async fn a_finished_migration_does_not_block_the_next() {
+        for (state, space) in enqueue_states().await {
+            let backend = state.db_backend;
+            for status in ["completed", "failed", "cancelled"] {
+                let Enqueued::New(id) =
+                    enqueue_space_migration(&state, &space, USER, MigrationVia::OAuthSession)
+                        .await
+                        .unwrap()
+                else {
+                    panic!("{backend:?} {status}: no active job, so a new one");
+                };
+                set_job_status(&state, &id, status).await;
+            }
+            let Enqueued::New(id) =
+                enqueue_space_migration(&state, &space, USER, api_client("client", "key"))
+                    .await
+                    .unwrap()
+            else {
+                panic!("{backend:?}: no active job, so a new one");
+            };
+            let job = jobs_db::get_job(&state, &id).await.unwrap().unwrap();
+            assert_eq!(job.status, "pending");
+            assert_eq!(job.created_by, USER);
+            assert!(!job.inherit_auth);
+            assert_eq!(job.api_client_id.as_deref(), Some("client"));
+            assert_eq!(job.dpop_key_id.as_deref(), Some("key"));
+            assert_eq!(job.input["space_id"], space.as_str());
+            assert_eq!(job.input["author_did"], USER);
+        }
+    }
+
+    /// Enqueues racing on one repo create one job between them.
+    #[tokio::test]
+    async fn concurrent_enqueues_create_one_job() {
+        for (state, space) in enqueue_states().await {
+            let results = futures::future::join_all((0..8).map(|_| {
+                enqueue_space_migration(&state, &space, USER, MigrationVia::OAuthSession)
+            }))
+            .await;
+            let new = results
+                .iter()
+                .filter(|r| matches!(r, Ok(Enqueued::New(_))))
+                .count();
+            assert_eq!(new, 1, "{:?} {results:?}", state.db_backend);
+            assert!(results.iter().all(Result::is_ok), "{results:?}");
+        }
     }
 
     /// A pause or cancel asked mid-replay sends no batch after it.
