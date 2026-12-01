@@ -138,7 +138,7 @@ impl RepoAccess {
     /// job, whose reads must not fail when a token lapses mid-run. Never for
     /// a session from [`readers`], which may be another app's.
     #[allow(clippy::too_many_arguments)]
-    pub async fn get_json_refreshing(
+    pub(crate) async fn get_json_refreshing(
         &self,
         state: &AppState,
         space: &Space,
@@ -1220,5 +1220,377 @@ mod tests {
             .await
             .expect_err("a host credential is read-only");
         assert!(matches!(err, AppError::Forbidden(_)), "{err:?}");
+    }
+}
+
+#[cfg(test)]
+mod refresh_tests {
+    use super::*;
+    use crate::db::{DatabaseBackend, adapt_sql, now_rfc3339};
+    use wiremock::matchers::{header, method, path};
+    use wiremock::{Mock, MockServer, ResponseTemplate};
+
+    const GRANT: &str = "atproto space:com.example.gallery?authority=*&collection=*";
+    /// The session's token as stored.
+    const FIRST: &str = "token-first";
+    /// The token a refresh hands out, the only one the PDS takes.
+    const SECOND: &str = "token-second";
+
+    fn token_response(token: &str) -> ResponseTemplate {
+        ResponseTemplate::new(200).set_body_json(serde_json::json!({
+            "access_token": token,
+            "refresh_token": format!("{token}-refresh"),
+            "token_type": "DPoP",
+            "expires_in": 3600,
+            "scope": GRANT,
+        }))
+    }
+
+    struct Fixture {
+        state: AppState,
+        did: String,
+        dpop_key_id: String,
+        access: RepoAccess,
+        issuer: MockServer,
+        _pds: MockServer,
+    }
+
+    /// An app's session for a new user, its token `FIRST` expiring at
+    /// `expires_at`; an authorization server that answers refreshes with
+    /// `refresh`; and a PDS that takes only `SECOND`, answering others with
+    /// `refused`.
+    async fn fixture(
+        pool: sqlx::AnyPool,
+        backend: DatabaseBackend,
+        expires_at: Option<&str>,
+        refresh: ResponseTemplate,
+        refused: ResponseTemplate,
+    ) -> Fixture {
+        let state = crate::test_support::test_state_with_pool_on(pool, backend);
+        let n = uuid::Uuid::new_v4().simple().to_string();
+        let did = format!("did:plc:{}", &n[..24]);
+        let (api_client_id, dpop_key_id) = (format!("c-{n}"), format!("k-{n}"));
+
+        let issuer = MockServer::start().await;
+        Mock::given(method("GET"))
+            .and(path("/.well-known/oauth-authorization-server"))
+            .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({
+                "issuer": issuer.uri(),
+                "token_endpoint": format!("{}/oauth/token", issuer.uri()),
+            })))
+            .mount(&issuer)
+            .await;
+        Mock::given(method("POST"))
+            .and(path("/oauth/token"))
+            .respond_with(refresh)
+            .mount(&issuer)
+            .await;
+        let pds = MockServer::start().await;
+        Mock::given(method("GET"))
+            .and(path("/xrpc/com.atproto.space.listRepoOps"))
+            .and(header("authorization", format!("DPoP {SECOND}").as_str()))
+            .respond_with(
+                ResponseTemplate::new(200).set_body_json(serde_json::json!({ "ops": [] })),
+            )
+            .with_priority(1)
+            .mount(&pds)
+            .await;
+        Mock::given(method("GET"))
+            .and(path("/xrpc/com.atproto.space.listRepoOps"))
+            .respond_with(refused)
+            .with_priority(2)
+            .mount(&pds)
+            .await;
+
+        let now = now_rfc3339();
+        crate::db::query(&adapt_sql(
+            "INSERT INTO happyview_api_clients (id, client_key, client_secret_hash, name, client_id_url, client_uri, redirect_uris, scopes, client_type, is_active, created_by, created_at, updated_at) \
+             VALUES (?, ?, '', 'test', ?, '', '[]', ?, 'public', 1, ?, ?, ?)",
+            backend,
+        ))
+        .bind(&api_client_id)
+        .bind(format!("hvc_{n}"))
+        .bind(format!("https://{n}.example/client-metadata.json"))
+        .bind(GRANT)
+        .bind(&did)
+        .bind(&now)
+        .bind(&now)
+        .execute(&state.db)
+        .await
+        .unwrap();
+        let keyring = state.config.keyring().unwrap();
+        let keypair = crate::oauth::keys::generate_dpop_keypair().unwrap();
+        crate::oauth::keys::store_dpop_key(
+            &state.db,
+            backend,
+            keyring.current(),
+            &dpop_key_id,
+            &format!("p-{n}"),
+            &api_client_id,
+            &keypair,
+            None,
+        )
+        .await
+        .unwrap();
+        crate::oauth::sessions::store_dpop_session(
+            &state.db,
+            backend,
+            keyring.current(),
+            &format!("s-{n}"),
+            &api_client_id,
+            &dpop_key_id,
+            &did,
+            FIRST,
+            Some("refresh-first"),
+            expires_at,
+            GRANT,
+            Some(&pds.uri()),
+            Some(&issuer.uri()),
+            None,
+        )
+        .await
+        .unwrap();
+        crate::oauth::sessions::mark_verified(
+            &state.db,
+            backend,
+            &api_client_id,
+            &did,
+            &dpop_key_id,
+            &pds.uri(),
+        )
+        .await
+        .unwrap();
+        let access = RepoAccess::ApiClient {
+            api_client_id,
+            dpop_key_id: dpop_key_id.clone(),
+            pds: pds.uri(),
+        };
+        Fixture {
+            state,
+            did,
+            dpop_key_id,
+            access,
+            issuer,
+            _pds: pds,
+        }
+    }
+
+    fn expired() -> ResponseTemplate {
+        ResponseTemplate::new(401)
+            .set_body_json(serde_json::json!({ "error": "ExpiredToken", "message": "expired" }))
+    }
+
+    fn in_an_hour() -> String {
+        (chrono::Utc::now() + chrono::Duration::hours(1)).to_rfc3339()
+    }
+
+    const LONG_AGO: &str = "2020-01-01T00:00:00+00:00";
+
+    fn space(did: &str) -> Space {
+        Space {
+            id: "sp".into(),
+            did: did.into(),
+            authority_did: did.into(),
+            creator_did: did.into(),
+            type_nsid: "com.example.gallery".into(),
+            skey: "main".into(),
+            display_name: None,
+            description: None,
+            read_policy: crate::spaces::types::Policy::MemberList,
+            write_policy: crate::spaces::types::Policy::MemberList,
+            app_access: crate::spaces::types::AppAccess::Open,
+            config: Default::default(),
+            revision: None,
+            created_at: now_rfc3339(),
+            updated_at: now_rfc3339(),
+        }
+    }
+
+    impl Fixture {
+        fn params(&self) -> [(&'static str, String); 2] {
+            [("space", "at:space/x".into()), ("repo", self.did.clone())]
+        }
+
+        async fn read(&self, refreshing: bool) -> Result<serde_json::Value, AppError> {
+            let (space, params) = (space(&self.did), self.params());
+            let method = "com.atproto.space.listRepoOps";
+            let answer = if refreshing {
+                self.access
+                    .get_json_refreshing(
+                        &self.state,
+                        &space,
+                        &self.did,
+                        method,
+                        &params,
+                        Vec::new(),
+                    )
+                    .await
+            } else {
+                self.access
+                    .get_json(&self.state, &space, &self.did, method, &params, Vec::new())
+                    .await
+            };
+            answer.map(|(body, _)| body)
+        }
+
+        async fn refreshes(&self) -> usize {
+            self.issuer
+                .received_requests()
+                .await
+                .unwrap_or_default()
+                .iter()
+                .filter(|r| r.url.path() == "/oauth/token")
+                .count()
+        }
+
+        async fn expires_at(&self) -> Option<String> {
+            let (expires_at,): (Option<String>,) = crate::db::query_as(&adapt_sql(
+                "SELECT token_expires_at FROM happyview_dpop_sessions WHERE dpop_key_id = ?",
+                self.state.db_backend,
+            ))
+            .bind(&self.dpop_key_id)
+            .fetch_one(&self.state.db)
+            .await
+            .unwrap();
+            expires_at
+        }
+    }
+
+    /// A token the PDS refuses as expired, though its expiry hasn't passed,
+    /// is refreshed and the read made again; a sync read never refreshes.
+    #[tokio::test]
+    async fn a_refused_token_is_refreshed_for_the_read() {
+        for (pool, backend) in crate::test_support::test_pools().await {
+            let f = fixture(
+                pool,
+                backend,
+                Some(&in_an_hour()),
+                token_response(SECOND),
+                expired(),
+            )
+            .await;
+            assert!(f.read(false).await.is_err(), "{backend:?}");
+            assert_eq!(f.refreshes().await, 0);
+            assert_eq!(
+                f.read(true).await.unwrap(),
+                serde_json::json!({ "ops": [] })
+            );
+            assert_eq!(f.refreshes().await, 1, "{backend:?}");
+        }
+    }
+
+    /// Past its expiry, or with none on record, a token is refreshed before
+    /// the read, and the new expiry recorded.
+    #[tokio::test]
+    async fn an_expired_or_unknown_token_is_refreshed_first() {
+        for (pool, backend) in crate::test_support::test_pools().await {
+            for expiry in [Some(LONG_AGO), None] {
+                let f = fixture(
+                    pool.clone(),
+                    backend,
+                    expiry,
+                    token_response(SECOND),
+                    expired(),
+                )
+                .await;
+                assert_eq!(
+                    f.read(true).await.unwrap(),
+                    serde_json::json!({ "ops": [] })
+                );
+                assert_eq!(f.refreshes().await, 1, "{expiry:?} on {backend:?}");
+                let expires_at = f.expires_at().await.unwrap();
+                let expires_at = chrono::DateTime::parse_from_rfc3339(&expires_at).unwrap();
+                assert!(expires_at > chrono::Utc::now());
+            }
+        }
+    }
+
+    /// A current token the PDS takes is not refreshed.
+    #[tokio::test]
+    async fn a_current_token_is_not_refreshed() {
+        for (pool, backend) in crate::test_support::test_pools().await {
+            let f = fixture(
+                pool,
+                backend,
+                Some(&in_an_hour()),
+                token_response(SECOND),
+                expired(),
+            )
+            .await;
+            f.read(true).await.unwrap();
+            let after_first = f.refreshes().await;
+            for _ in 0..3 {
+                f.read(true).await.unwrap();
+            }
+            assert_eq!(f.refreshes().await, after_first, "{backend:?}");
+        }
+    }
+
+    /// Reads at once on an expired token refresh it once.
+    #[tokio::test]
+    async fn concurrent_reads_on_an_expired_token_refresh_it_once() {
+        for (pool, backend) in crate::test_support::test_pools().await {
+            let f = fixture(
+                pool,
+                backend,
+                Some(LONG_AGO),
+                token_response(SECOND),
+                expired(),
+            )
+            .await;
+            let reads = futures::future::join_all((0..5).map(|_| f.read(true))).await;
+            for read in reads {
+                assert_eq!(read.unwrap(), serde_json::json!({ "ops": [] }));
+            }
+            assert_eq!(f.refreshes().await, 1, "{backend:?}");
+        }
+    }
+
+    /// A refresh the authorization server refuses leaves the session in
+    /// place, and asks for a new sign-in.
+    #[tokio::test]
+    async fn a_refused_refresh_leaves_the_session_and_asks_to_sign_in_again() {
+        for (pool, backend) in crate::test_support::test_pools().await {
+            let refused = ResponseTemplate::new(400).set_body_json(serde_json::json!({
+                "error": "invalid_grant",
+                "error_description": "refresh token revoked",
+            }));
+            let f = fixture(pool, backend, Some(LONG_AGO), refused, expired()).await;
+            let err = f.read(true).await.unwrap_err();
+            assert!(matches!(err, AppError::Auth(_)), "{err:?}");
+            assert!(err.to_string().contains("re-authenticate"), "{err}");
+            let (sessions,): (i64,) = crate::db::query_as(&adapt_sql(
+                "SELECT COUNT(*) FROM happyview_dpop_sessions WHERE dpop_key_id = ?",
+                backend,
+            ))
+            .bind(&f.dpop_key_id)
+            .fetch_one(&f.state.db)
+            .await
+            .unwrap();
+            assert_eq!(sessions, 1, "the session is left for re-authentication");
+        }
+    }
+
+    /// A refusal that isn't about the token (here, missing scope) is the
+    /// PDS's answer, not a reason to refresh.
+    #[tokio::test]
+    async fn a_refusal_not_about_the_token_is_not_refreshed() {
+        for (pool, backend) in crate::test_support::test_pools().await {
+            let insufficient = ResponseTemplate::new(401).set_body_json(serde_json::json!({
+                "error": "InsufficientScope",
+                "message": "missing space scope",
+            }));
+            let f = fixture(
+                pool,
+                backend,
+                Some(&in_an_hour()),
+                token_response(SECOND),
+                insufficient,
+            )
+            .await;
+            let err = f.read(true).await.unwrap_err();
+            assert!(err.to_string().contains("InsufficientScope"), "{err}");
+            assert_eq!(f.refreshes().await, 0, "{backend:?}");
+        }
     }
 }
