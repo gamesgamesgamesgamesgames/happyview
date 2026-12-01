@@ -217,6 +217,9 @@ pub async fn bind_did(
 /// flagged, an error event goes to the event log, so an operator sees it
 /// before the writes that depend on the grant start failing.
 pub async fn mark_needs_reauth(state: &AppState, id: &str, error: &str) -> Result<(), AppError> {
+    // Read before flagging, so a failed read can't leave a grant flagged with
+    // no event.
+    let did = get(state, id).await?.and_then(|grant| grant.did);
     let sql = adapt_sql(
         "UPDATE happyview_linked_repos SET status = ?, last_error = ? WHERE id = ? AND status <> ?",
         state.db_backend,
@@ -237,7 +240,6 @@ pub async fn mark_needs_reauth(state: &AppState, id: &str, error: &str) -> Resul
         return record_error(state, id, error).await;
     }
 
-    let did = get(state, id).await?.and_then(|grant| grant.did);
     crate::event_log::log_event(
         &state.db,
         crate::event_log::EventLog {
@@ -344,6 +346,17 @@ mod tests {
             assert_eq!(
                 grant.last_error.as_deref(),
                 Some("invalid_grant again"),
+                "{backend:?}"
+            );
+
+            // Authorized again, then refused again: a new event.
+            bind_did(&state, &grant.id, "did:plc:linkedreauth", None)
+                .await
+                .unwrap();
+            mark_needs_reauth(&state, &grant.id, "revoked").await.unwrap();
+            assert_eq!(
+                needs_reauth_events(&state, &grant.id).await.len(),
+                2,
                 "{backend:?}"
             );
         }
