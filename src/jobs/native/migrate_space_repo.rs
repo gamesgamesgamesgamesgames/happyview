@@ -200,6 +200,66 @@ async fn migration_access(
     }
 }
 
+/// Whether `did`'s account is ready for its space repos to move to its PDS:
+/// its DID document names a P-256 `#atproto_kem` key, which MACs on space
+/// commits need, and, when `pds` is given, names that host as its
+/// `#atproto_pds`. A PDS publishes the key only once it holds it, so an
+/// account without one isn't ready yet; that is not an error.
+///
+/// Whether the PDS serves spaces at all is the probe's to decide
+/// (`spaces::pds_support`); both must pass. Answers are kept for
+/// [`KEM_READY_FOR`]; [`kem_key_ready_now`] resolves afresh.
+pub async fn kem_key_ready(
+    state: &AppState,
+    did: &str,
+    pds: Option<&str>,
+) -> Result<bool, AppError> {
+    use std::collections::HashMap;
+    use std::sync::{LazyLock, Mutex};
+    use std::time::Instant;
+    /// (DID, PDS) → when it was answered, and the answer.
+    type Answers = HashMap<(String, Option<String>), (Instant, bool)>;
+    static READY: LazyLock<Mutex<Answers>> = LazyLock::new(Default::default);
+    let key = (
+        did.to_string(),
+        pds.map(|p| p.trim_end_matches('/').to_string()),
+    );
+    if let Some((at, ready)) = READY.lock().unwrap_or_else(|e| e.into_inner()).get(&key)
+        && at.elapsed() < KEM_READY_FOR
+    {
+        return Ok(*ready);
+    }
+    let ready = kem_key_ready_now(state, did, pds).await?;
+    READY
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .insert(key, (Instant::now(), ready));
+    Ok(ready)
+}
+
+/// How long [`kem_key_ready`] keeps an answer.
+pub const KEM_READY_FOR: std::time::Duration = std::time::Duration::from_secs(300);
+
+/// [`kem_key_ready`], resolving the DID document now.
+pub async fn kem_key_ready_now(
+    state: &AppState,
+    did: &str,
+    pds: Option<&str>,
+) -> Result<bool, AppError> {
+    let doc = crate::profile::resolve_did_document(&state.http, &state.config.plc_url, did).await?;
+    Ok(kem_ready_in(&doc, pds))
+}
+
+/// [`kem_key_ready`] for a resolved document.
+fn kem_ready_in(doc: &crate::profile::DidDocument, pds: Option<&str>) -> bool {
+    let has_key = matches!(crate::spaces::space_mac::author_kem_key(doc), Ok(Some(_)));
+    let same_host = pds.is_none_or(|pds| {
+        crate::profile::find_service_endpoint(doc, "atproto_pds")
+            .is_some_and(|named| named.trim_end_matches('/') == pds.trim_end_matches('/'))
+    });
+    has_key && same_host
+}
+
 /// The scope string a stored OAuth session was granted.
 ///
 /// Read from the persisted session rather than from what was *requested* at
@@ -482,6 +542,18 @@ async fn migrate(state: &AppState, job: &Job, input: &Input) -> Result<NativeOut
             input,
             "awaiting_authorization",
             "the account's session does not grant space: access for this space",
+        )
+        .await);
+    }
+
+    // The account must be ready on the host the job writes to: resolved
+    // afresh, since the key may have changed since the repo was enqueued.
+    if !kem_key_ready_now(state, &input.author_did, Some(&access.pds())).await? {
+        return Ok(skipped_after_revert(
+            state,
+            input,
+            "no_kem_key",
+            "the account's DID document names no #atproto_kem key at the PDS the job writes to",
         )
         .await);
     }
@@ -1579,6 +1651,50 @@ mod tests {
             &a_space(),
             &undeclared,
             &declared
+        ));
+    }
+
+    fn did_doc(kem: bool, pds: &str) -> crate::profile::DidDocument {
+        let mut raw = [7u8; 32];
+        raw[0] = 1;
+        let did_key = happyview_plc::private_key_to_did_key(&raw).unwrap();
+        let multibase = did_key.trim_start_matches("did:key:").to_string();
+        serde_json::from_value(serde_json::json!({
+            "id": USER,
+            "verificationMethod": if kem {
+                serde_json::json!([{
+                    "id": format!("{USER}#atproto_kem"),
+                    "type": "Multikey",
+                    "publicKeyMultibase": multibase,
+                }])
+            } else {
+                serde_json::json!([])
+            },
+            "service": [{
+                "id": "#atproto_pds",
+                "type": "AtprotoPersonalDataServer",
+                "serviceEndpoint": pds,
+            }],
+        }))
+        .unwrap()
+    }
+
+    /// An account is ready with a P-256 `#atproto_kem` key, at the PDS its
+    /// document names; not without one, or at another host.
+    #[test]
+    fn an_account_is_ready_with_a_kem_key_at_its_pds() {
+        let pds = "https://pds.example";
+        assert!(kem_ready_in(&did_doc(true, pds), Some(pds)));
+        assert!(kem_ready_in(
+            &did_doc(true, "https://pds.example/"),
+            Some(pds)
+        ));
+        assert!(kem_ready_in(&did_doc(true, pds), None));
+        assert!(!kem_ready_in(&did_doc(false, pds), Some(pds)));
+        assert!(!kem_ready_in(&did_doc(false, pds), None));
+        assert!(!kem_ready_in(
+            &did_doc(true, "https://other.example"),
+            Some(pds)
         ));
     }
 
