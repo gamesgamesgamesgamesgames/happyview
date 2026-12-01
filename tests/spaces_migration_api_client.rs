@@ -568,3 +568,56 @@ async fn a_cleanup_removes_only_what_a_migration_sent() {
     // never sent): its revocations must keep reaching it.
     assert!(marker.is_some());
 }
+
+/// The PDS hears the space's revoked credentials before it is sent
+/// anything. When this instance can't sign them, nothing is sent at all: the
+/// run skips, and the repo stays on HappyView.
+#[tokio::test]
+#[serial]
+async fn a_migration_that_cant_announce_revocations_sends_nothing() {
+    common::require_db!();
+    let (app, named, _other, _issuers) = environment().await;
+    let space = polyfill_repo(&app).await;
+    // A revoked credential still unexpired, for a space whose authority this
+    // instance doesn't hold.
+    happyview::db::query(&adapt_sql(
+        "INSERT INTO happyview_space_credentials \
+         (id, space_id, issued_to, token_hash, expires_at, created_at, revoked_at, jti) \
+         VALUES (?, ?, ?, ?, ?, ?, ?, ?)",
+        app.state.db_backend,
+    ))
+    .bind(uuid::Uuid::new_v4().to_string())
+    .bind(&space.id)
+    .bind("did:plc:someoneelse")
+    .bind("hash")
+    .bind((chrono::Utc::now() + chrono::Duration::hours(1)).to_rfc3339())
+    .bind(now_rfc3339())
+    .bind(now_rfc3339())
+    .bind("jti-revoked")
+    .execute(&app.state.db)
+    .await
+    .unwrap();
+    let job_id = enqueue(&app, &space, named).await;
+
+    let workers = Workers::one(&app.state);
+    let (status, result, _) = finished(&app, &job_id).await;
+    workers.stop().await;
+    assert_eq!(status, "completed");
+    let result: Value = serde_json::from_str(&result.unwrap()).unwrap();
+    assert_eq!(result["reason"], "cannot_sign_revocations", "{result}");
+    assert!(
+        !pds_requests(&app)
+            .await
+            .iter()
+            .any(|(p, _)| p.ends_with("applyWrites") || p.ends_with("listRepoOps")),
+        "nothing is read or written"
+    );
+    let mut conn = app.state.db.acquire().await.unwrap();
+    let repo = spaces_db::get_or_create_repo_state(&mut conn, app.state.db_backend, &space.id, DID)
+        .await
+        .unwrap();
+    assert_eq!(
+        repo.host_mode,
+        happyview::spaces::host_mode::HostMode::Polyfill
+    );
+}
