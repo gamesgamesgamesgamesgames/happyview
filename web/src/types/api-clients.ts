@@ -8,6 +8,8 @@ export interface ApiClientSummary {
   scopes: string;
   client_type: string;
   allowed_origins: string[] | null;
+  /** False: no rate limit. True: the client's own limit when both values are set, the instance default when not. */
+  rate_limit_enabled: boolean;
   rate_limit_capacity: number | null;
   rate_limit_refill_rate: number | null;
   is_active: boolean;

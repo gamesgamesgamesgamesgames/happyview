@@ -481,6 +481,11 @@ pub(super) struct CreateApiClientBody {
     pub(super) redirect_uris: Vec<String>,
     #[serde(default = "default_scopes")]
     pub(super) scopes: String,
+    /// Whether the client is rate limited at all. Omitted, it is: by its own
+    /// capacity and refill rate when both are set, by the instance default
+    /// otherwise.
+    #[serde(default = "default_rate_limit_enabled")]
+    pub(super) rate_limit_enabled: bool,
     pub(super) rate_limit_capacity: Option<i32>,
     pub(super) rate_limit_refill_rate: Option<f64>,
     #[serde(default = "default_client_type")]
@@ -490,6 +495,10 @@ pub(super) struct CreateApiClientBody {
 
 fn default_scopes() -> String {
     "atproto".to_string()
+}
+
+fn default_rate_limit_enabled() -> bool {
+    true
 }
 
 fn default_client_type() -> String {
@@ -504,6 +513,7 @@ pub(super) struct UpdateApiClientBody {
     pub(super) scopes: Option<String>,
     #[serde(default, deserialize_with = "double_option")]
     pub(super) allowed_origins: Option<Option<Vec<String>>>,
+    pub(super) rate_limit_enabled: Option<bool>,
     #[serde(default, deserialize_with = "double_option")]
     pub(super) rate_limit_capacity: Option<Option<i32>>,
     #[serde(default, deserialize_with = "double_option")]
@@ -533,6 +543,10 @@ pub(super) struct ApiClientSummary {
     pub(super) scopes: String,
     pub(super) client_type: String,
     pub(super) allowed_origins: Option<Vec<String>>,
+    /// False: the client has no rate limit. True: it is limited by
+    /// `rate_limit_capacity` and `rate_limit_refill_rate` when both are set,
+    /// and by the instance default when they are not.
+    pub(super) rate_limit_enabled: bool,
     pub(super) rate_limit_capacity: Option<i32>,
     pub(super) rate_limit_refill_rate: Option<f64>,
     pub(super) is_active: bool,

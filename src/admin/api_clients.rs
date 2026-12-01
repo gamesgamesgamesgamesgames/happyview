@@ -66,7 +66,7 @@ pub(super) async fn create_api_client(
         .map(|origins| serde_json::to_string(origins).unwrap_or_else(|_| "[]".to_string()));
 
     let insert_sql = adapt_sql(
-        "INSERT INTO happyview_api_clients (id, client_key, client_secret_hash, name, client_id_url, client_uri, redirect_uris, scopes, rate_limit_capacity, rate_limit_refill_rate, client_type, allowed_origins, is_active, created_by, created_at, updated_at) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 1, ?, ?, ?)",
+        "INSERT INTO happyview_api_clients (id, client_key, client_secret_hash, name, client_id_url, client_uri, redirect_uris, scopes, rate_limit_enabled, rate_limit_capacity, rate_limit_refill_rate, client_type, allowed_origins, is_active, created_by, created_at, updated_at) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 1, ?, ?, ?)",
         state.db_backend,
     );
 
@@ -79,6 +79,7 @@ pub(super) async fn create_api_client(
         .bind(&body.client_uri)
         .bind(&redirect_uris_json)
         .bind(&body.scopes)
+        .bind(i32::from(body.rate_limit_enabled))
         .bind(body.rate_limit_capacity)
         .bind(body.rate_limit_refill_rate)
         .bind(&body.client_type)
@@ -118,8 +119,9 @@ pub(super) async fn create_api_client(
         },
     );
 
-    state.rate_limiter.register_client_limit(
+    state.rate_limiter.apply_client_limit(
         client_key.clone(),
+        body.rate_limit_enabled,
         body.rate_limit_capacity,
         body.rate_limit_refill_rate,
         state.config.default_rate_limit_capacity,
@@ -166,7 +168,7 @@ pub(super) async fn list_api_clients(
     let (select_sql, parent_filter) = if let Some(ref parent_id) = query.parent_id {
         (
             adapt_sql(
-                "SELECT id, client_key, name, client_id_url, client_uri, redirect_uris, scopes, client_type, allowed_origins, rate_limit_capacity, rate_limit_refill_rate, is_active, created_by, created_at, updated_at, parent_client_id, owner_did FROM happyview_api_clients WHERE parent_client_id = ? ORDER BY created_at DESC",
+                "SELECT id, client_key, name, client_id_url, client_uri, redirect_uris, scopes, client_type, allowed_origins, rate_limit_enabled, rate_limit_capacity, rate_limit_refill_rate, is_active, created_by, created_at, updated_at, parent_client_id, owner_did FROM happyview_api_clients WHERE parent_client_id = ? ORDER BY created_at DESC",
                 state.db_backend,
             ),
             Some(parent_id.clone()),
@@ -174,7 +176,7 @@ pub(super) async fn list_api_clients(
     } else {
         (
             adapt_sql(
-                "SELECT id, client_key, name, client_id_url, client_uri, redirect_uris, scopes, client_type, allowed_origins, rate_limit_capacity, rate_limit_refill_rate, is_active, created_by, created_at, updated_at, parent_client_id, owner_did FROM happyview_api_clients ORDER BY created_at DESC",
+                "SELECT id, client_key, name, client_id_url, client_uri, redirect_uris, scopes, client_type, allowed_origins, rate_limit_enabled, rate_limit_capacity, rate_limit_refill_rate, is_active, created_by, created_at, updated_at, parent_client_id, owner_did FROM happyview_api_clients ORDER BY created_at DESC",
                 state.db_backend,
             ),
             None,
@@ -214,6 +216,7 @@ pub(super) async fn list_api_clients(
                 scopes: row.get("scopes"),
                 client_type: row.get("client_type"),
                 allowed_origins,
+                rate_limit_enabled: row.get::<i32, _>("rate_limit_enabled") != 0,
                 rate_limit_capacity: row.get("rate_limit_capacity"),
                 rate_limit_refill_rate: row.get("rate_limit_refill_rate"),
                 is_active: is_active != 0,
@@ -238,7 +241,7 @@ pub(super) async fn get_api_client(
     auth.require(Permission::ApiClientsView).await?;
 
     let select_sql = adapt_sql(
-        "SELECT id, client_key, name, client_id_url, client_uri, redirect_uris, scopes, client_type, allowed_origins, rate_limit_capacity, rate_limit_refill_rate, is_active, created_by, created_at, updated_at, parent_client_id, owner_did FROM happyview_api_clients WHERE id = ?",
+        "SELECT id, client_key, name, client_id_url, client_uri, redirect_uris, scopes, client_type, allowed_origins, rate_limit_enabled, rate_limit_capacity, rate_limit_refill_rate, is_active, created_by, created_at, updated_at, parent_client_id, owner_did FROM happyview_api_clients WHERE id = ?",
         state.db_backend,
     );
 
@@ -270,6 +273,7 @@ pub(super) async fn get_api_client(
         scopes: row.get("scopes"),
         client_type: row.get("client_type"),
         allowed_origins,
+        rate_limit_enabled: row.get::<i32, _>("rate_limit_enabled") != 0,
         rate_limit_capacity: row.get("rate_limit_capacity"),
         rate_limit_refill_rate: row.get("rate_limit_refill_rate"),
         is_active: is_active != 0,
@@ -292,7 +296,7 @@ pub(super) async fn update_api_client(
 
     // Read current values
     let select_sql = adapt_sql(
-        "SELECT client_key, client_secret_hash, name, client_id_url, client_uri, redirect_uris, scopes, allowed_origins, rate_limit_capacity, rate_limit_refill_rate, is_active FROM happyview_api_clients WHERE id = ?",
+        "SELECT client_key, client_secret_hash, name, client_id_url, client_uri, redirect_uris, scopes, allowed_origins, rate_limit_enabled, rate_limit_capacity, rate_limit_refill_rate, is_active FROM happyview_api_clients WHERE id = ?",
         state.db_backend,
     );
 
@@ -305,6 +309,7 @@ pub(super) async fn update_api_client(
         String,
         String,
         Option<String>,
+        i32,
         Option<i32>,
         Option<f64>,
         i32,
@@ -324,6 +329,7 @@ pub(super) async fn update_api_client(
         cur_redirect_uris,
         cur_scopes,
         cur_allowed_origins,
+        cur_rate_limit_enabled,
         cur_capacity,
         cur_refill,
         cur_active,
@@ -346,6 +352,10 @@ pub(super) async fn update_api_client(
         Some(None) => None,
         None => cur_allowed_origins,
     };
+    let rate_limit_enabled = body
+        .rate_limit_enabled
+        .map(i32::from)
+        .unwrap_or(cur_rate_limit_enabled);
     let capacity = body.rate_limit_capacity.unwrap_or(cur_capacity);
     let refill_rate = body.rate_limit_refill_rate.unwrap_or(cur_refill);
     let is_active = body
@@ -355,7 +365,7 @@ pub(super) async fn update_api_client(
     let now = now_rfc3339();
 
     let update_sql = adapt_sql(
-        "UPDATE happyview_api_clients SET name = ?, client_uri = ?, redirect_uris = ?, scopes = ?, allowed_origins = ?, rate_limit_capacity = ?, rate_limit_refill_rate = ?, is_active = ?, updated_at = ? WHERE id = ?",
+        "UPDATE happyview_api_clients SET name = ?, client_uri = ?, redirect_uris = ?, scopes = ?, allowed_origins = ?, rate_limit_enabled = ?, rate_limit_capacity = ?, rate_limit_refill_rate = ?, is_active = ?, updated_at = ? WHERE id = ?",
         state.db_backend,
     );
 
@@ -365,6 +375,7 @@ pub(super) async fn update_api_client(
         .bind(&redirect_uris_json)
         .bind(&scopes)
         .bind(&allowed_origins_json)
+        .bind(rate_limit_enabled)
         .bind(capacity)
         .bind(refill_rate)
         .bind(is_active)
@@ -410,8 +421,9 @@ pub(super) async fn update_api_client(
                 client_uri: client_uri.clone(),
             },
         );
-        state.rate_limiter.register_client_limit(
+        state.rate_limiter.apply_client_limit(
             client_key,
+            rate_limit_enabled != 0,
             capacity,
             refill_rate,
             state.config.default_rate_limit_capacity,

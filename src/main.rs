@@ -393,18 +393,21 @@ async fn main() {
             String,
             String,
             String,
+            i32,
             Option<i32>,
             Option<f64>,
             Option<String>,
         );
         let client_rows: Vec<ClientRow> = crate::db::query_as(
-            "SELECT client_key, client_secret_hash, client_uri, rate_limit_capacity, rate_limit_refill_rate, parent_client_id FROM happyview_api_clients WHERE is_active = 1",
+            "SELECT client_key, client_secret_hash, client_uri, rate_limit_enabled, rate_limit_capacity, rate_limit_refill_rate, parent_client_id FROM happyview_api_clients WHERE is_active = 1",
         )
         .fetch_all(&db_pool)
         .await
         .unwrap_or_default();
 
-        for (client_key, secret_hash, client_uri, capacity, refill_rate, _) in &client_rows {
+        for (client_key, secret_hash, client_uri, rate_limit_enabled, capacity, refill_rate, _) in
+            &client_rows
+        {
             rate_limiter.register_client_identity(
                 client_key.clone(),
                 happyview::rate_limit::ClientIdentity {
@@ -412,8 +415,9 @@ async fn main() {
                     client_uri: client_uri.clone(),
                 },
             );
-            rate_limiter.register_client_limit(
+            rate_limiter.apply_client_limit(
                 client_key.clone(),
+                *rate_limit_enabled != 0,
                 *capacity,
                 *refill_rate,
                 config.default_rate_limit_capacity,
