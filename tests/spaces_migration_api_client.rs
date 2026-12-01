@@ -212,6 +212,14 @@ async fn finished(app: &TestApp, id: &str) -> (String, Option<String>, Option<St
 /// takes writes, and has no commit to show, so a run stops before handing
 /// off. Two apps hold sessions for `DID`, each its own token; answers both.
 async fn environment() -> (TestApp, (String, String), (String, String), [MockServer; 2]) {
+    environment_with(true).await
+}
+
+/// [`environment`], with an account whose document names a `#atproto_kem`
+/// key or not.
+async fn environment_with(
+    kem_key: bool,
+) -> (TestApp, (String, String), (String, String), [MockServer; 2]) {
     let mut app = TestApp::new_with_encryption().await;
     app.state.config.public_url = "http://hv.test".into();
     app.rebuild_router();
@@ -219,6 +227,31 @@ async fn environment() -> (TestApp, (String, String), (String, String), [MockSer
         authorization_server(TOKEN).await,
         authorization_server(OTHER_TOKEN).await,
     );
+    // The account is ready for spaces: its document names its PDS and a
+    // `#atproto_kem` key. Ahead of the verification mock's document.
+    let kem = happyview_plc::private_key_to_did_key(&[7u8; 32]).unwrap();
+    Mock::given(http_method("GET"))
+        .and(path(format!("/{DID}")))
+        .respond_with(ResponseTemplate::new(200).set_body_json(json!({
+            "id": DID,
+            "verificationMethod": if kem_key {
+                json!([{
+                    "id": format!("{DID}#atproto_kem"),
+                    "type": "Multikey",
+                    "publicKeyMultibase": kem.trim_start_matches("did:key:"),
+                }])
+            } else {
+                json!([])
+            },
+            "service": [{
+                "id": "#atproto_pds",
+                "type": "AtprotoPersonalDataServer",
+                "serviceEndpoint": format!("{}/pds/{DID}", app.mock_server.uri()),
+            }],
+        })))
+        .with_priority(1)
+        .mount(&app.mock_server)
+        .await;
     app.mock_session_verification(DID, DID).await;
     Mock::given(http_method("GET"))
         .and(path(format!(
@@ -357,6 +390,39 @@ async fn a_migration_for_an_inactive_apps_session_writes_nothing() {
     let result: Value = serde_json::from_str(&result.unwrap()).unwrap();
     assert_eq!(result["reason"], "awaiting_authorization", "{result}");
     assert!(pds_requests(&app).await.is_empty());
+    let mut conn = app.state.db.acquire().await.unwrap();
+    let repo = spaces_db::get_or_create_repo_state(&mut conn, app.state.db_backend, &space.id, DID)
+        .await
+        .unwrap();
+    assert_eq!(
+        repo.host_mode,
+        happyview::spaces::host_mode::HostMode::Polyfill
+    );
+}
+
+/// An account whose DID document names no `#atproto_kem` key isn't ready:
+/// the run skips, writes nothing, and leaves the repo on HappyView.
+#[tokio::test]
+#[serial]
+async fn a_migration_for_an_account_without_a_kem_key_writes_nothing() {
+    common::require_db!();
+    let (app, named, _other, _issuers) = environment_with(false).await;
+    let space = polyfill_repo(&app).await;
+    let job_id = enqueue(&app, &space, named).await;
+
+    let workers = Workers::one(&app.state);
+    let (status, result, _) = finished(&app, &job_id).await;
+    workers.stop().await;
+    assert_eq!(status, "completed");
+    let result: Value = serde_json::from_str(&result.unwrap()).unwrap();
+    assert_eq!(result["reason"], "no_kem_key", "{result}");
+    assert!(
+        !pds_requests(&app)
+            .await
+            .iter()
+            .any(|(p, _)| p.ends_with("applyWrites") || p.ends_with("listRepoOps")),
+        "nothing is read or written"
+    );
     let mut conn = app.state.db.acquire().await.unwrap();
     let repo = spaces_db::get_or_create_repo_state(&mut conn, app.state.db_backend, &space.id, DID)
         .await
