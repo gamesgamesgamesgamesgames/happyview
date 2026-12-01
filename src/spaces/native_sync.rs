@@ -13,6 +13,7 @@ use crate::error::AppError;
 use crate::spaces::host_mode::HostMode;
 use crate::spaces::lthash::{self, LtHashState};
 use crate::spaces::native_client::OpAction;
+use crate::spaces::repo_access::{self, RepoAccess};
 use crate::spaces::types::{Space, SpaceRecord};
 use crate::spaces::{db, native_client};
 
@@ -64,11 +65,10 @@ pub async fn sync_repo(
         return Ok(SyncOutcome::NotNative);
     }
 
-    let session = crate::repo::get_oauth_session(state, author_did).await?;
     let uri = space_uri(space);
-    let ops = native_client::list_repo_ops(
+    let (access, ops) = list_ops_with_any(
         state,
-        &session,
+        space,
         &uri,
         author_did,
         repo_state.sync_cursor.as_deref(),
@@ -116,7 +116,7 @@ pub async fn sync_repo(
                     cid: cid.to_string(),
                     indexed_at: crate::db::now_rfc3339(),
                 };
-                db::upsert_space_record(&mut *conn, state.db_backend, &record).await?;
+                db::upsert_space_record(&mut conn, state.db_backend, &record).await?;
             }
         }
     }
@@ -124,7 +124,8 @@ pub async fn sync_repo(
 
     // Check the index against the host's commit. Incremental sync can miss ops
     // if a notification is lost, and the commit hash detects that.
-    let commit = native_client::get_verified_commit(state, &session, &uri, author_did).await?;
+    let commit =
+        native_client::get_verified_commit_with(state, &access, space, &uri, author_did).await?;
 
     let records =
         db::list_all_space_records(&state.db, state.db_backend, &space.id, author_did).await?;
@@ -175,6 +176,43 @@ pub async fn sync_repo(
         ops: applied,
         rev: last_rev,
     })
+}
+
+/// The repo's ops since `since`, read with the first of the ways HappyView
+/// can reach its host that works ([`repo_access::readers`]), and that way,
+/// for the rest of the sync. Only when none works is the sync refused, with
+/// each one's error.
+async fn list_ops_with_any(
+    state: &AppState,
+    space: &Space,
+    uri: &str,
+    author_did: &str,
+    since: Option<&str>,
+) -> Result<(RepoAccess, Vec<native_client::RepoOp>), AppError> {
+    let mut errors = Vec::new();
+    for access in repo_access::readers(state, space, author_did).await {
+        match native_client::list_repo_ops(state, &access, space, uri, author_did, since).await {
+            Ok(ops) => return Ok((access, ops)),
+            Err(e) => {
+                tracing::debug!(
+                    space_id = %space.id,
+                    author_did,
+                    access = access.kind(),
+                    error = %e,
+                    "listRepoOps failed; trying the next way to reach the host"
+                );
+                errors.push(format!("{}: {e}", access.kind()));
+            }
+        }
+    }
+    Err(AppError::BadGateway(format!(
+        "HappyView can't read {author_did}'s repo on their PDS ({})",
+        if errors.is_empty() {
+            "no session or host credential".to_string()
+        } else {
+            errors.join("; ")
+        }
+    )))
 }
 
 /// Record a commit pulled from a repo's host as the space's view of that
@@ -451,5 +489,274 @@ mod tests {
             .await
             .expect("no error");
         assert_eq!(outcome, SyncOutcome::NotNative);
+    }
+
+    /// Answers a space query the way a PDS does for a host credential: one
+    /// issued by the space's authority, bound to the key that signed the
+    /// request, addressed to the author. Anything else is refused.
+    struct HostCredentialOnly {
+        authority_key: crate::spaces::commit::SpaceVerifyingKey,
+        author: String,
+        body: serde_json::Value,
+    }
+
+    impl wiremock::Respond for HostCredentialOnly {
+        fn respond(&self, req: &wiremock::Request) -> wiremock::ResponseTemplate {
+            let refuse = |why: &str| {
+                wiremock::ResponseTemplate::new(401)
+                    .set_body_json(serde_json::json!({ "error": "AuthRequired", "message": why }))
+            };
+            let mut headers = axum::http::HeaderMap::new();
+            for (name, value) in req.headers.iter() {
+                if let (Ok(name), Ok(value)) = (
+                    axum::http::HeaderName::from_bytes(name.as_str().as_bytes()),
+                    axum::http::HeaderValue::from_bytes(value.as_bytes()),
+                ) {
+                    headers.append(name, value);
+                }
+            }
+            let Some(token) = headers
+                .get("authorization")
+                .and_then(|v| v.to_str().ok())
+                .and_then(|v| v.strip_prefix("Atproto-Space-Credential "))
+            else {
+                return refuse("no space credential");
+            };
+            let Ok(claims) =
+                crate::spaces::credential::verify_credential_with_key(token, &self.authority_key)
+            else {
+                return refuse("credential not signed by the authority");
+            };
+            let Some(cnf) = claims.cnf else {
+                return refuse("credential is not bound");
+            };
+            if crate::spaces::http_signature::verify(&headers, &cnf.kid).is_err() {
+                return refuse("request not signed by the bound key");
+            }
+            if headers
+                .get("atproto-space-audience")
+                .and_then(|v| v.to_str().ok())
+                != Some(self.author.as_str())
+            {
+                return refuse("not addressed to the author");
+            }
+            wiremock::ResponseTemplate::new(200).set_body_json(self.body.clone())
+        }
+    }
+
+    /// How the author's session stands when the sync runs.
+    #[derive(Clone, Copy, Debug)]
+    enum SessionState {
+        /// Signed out: no session row at all.
+        LoggedOut,
+        /// Signed in again later with a grant that has no `space` scope.
+        Narrower,
+        /// A session with the space grant whose tokens have expired, and
+        /// whose authorization server can't be reached to refresh them.
+        Expired,
+    }
+
+    /// A native repo whose host holds one record, synced while the author's
+    /// HappyView session is in `session_state`. The repo still syncs, with a
+    /// host credential.
+    async fn sync_with(
+        pool: sqlx::AnyPool,
+        backend: crate::db::DatabaseBackend,
+        session_state: SessionState,
+    ) {
+        use wiremock::matchers::{method, path};
+        let mut state = crate::test_support::test_state_with_pool_on(pool, backend);
+        state.test = Some(std::sync::Arc::new(crate::testing::TestHarness::new(
+            "src/a.test.lua",
+        )));
+        let n = uuid::Uuid::new_v4().simple().to_string();
+        let author = format!("did:plc:{}", &n[..24]);
+        let creator = format!("did:plc:c{}", &n[..23]);
+        let authority =
+            crate::spaces::authority::create(&state, &creator, "com.example.forum", "main", None)
+                .await
+                .expect("a space DID");
+        let keyring = state.config.keyring().unwrap();
+        let authority_key = crate::spaces::authority::signing_key(
+            &state.db,
+            state.db_backend,
+            &keyring,
+            &authority,
+        )
+        .await
+        .unwrap()
+        .expect("the authority's key");
+        let space = Space {
+            id: format!("sp-{n}"),
+            did: authority.clone(),
+            authority_did: authority.clone(),
+            creator_did: creator.clone(),
+            ..test_space("unused")
+        };
+        let space = Space {
+            skey: "main".into(),
+            ..space
+        };
+        db::create_space(&state.db, state.db_backend, &space)
+            .await
+            .unwrap();
+        {
+            let mut conn = state.db.acquire().await.unwrap();
+            let mut repo =
+                db::get_or_create_repo_state(&mut conn, state.db_backend, &space.id, &author)
+                    .await
+                    .unwrap();
+            repo.host_mode = HostMode::Native;
+            db::update_repo_state(&mut *conn, state.db_backend, &repo)
+                .await
+                .unwrap();
+        }
+
+        let grant = "atproto space:com.example.forum?collection=com.example.forum.post";
+        let (scope, expires_at) = match session_state {
+            SessionState::LoggedOut => (None, None),
+            SessionState::Narrower => (Some("atproto"), None),
+            SessionState::Expired => (Some(grant), Some("2020-01-01T00:00:00.000Z")),
+        };
+        if let Some(scope) = scope {
+            let mut session = crate::auth::oauth_store::tests::sample_session("tok");
+            let mut token_set = serde_json::to_value(&session.token_set).unwrap();
+            token_set["scope"] = scope.into();
+            token_set["sub"] = author.clone().into();
+            token_set["expires_at"] = expires_at.into();
+            session.token_set = serde_json::from_value(token_set).unwrap();
+            let store = crate::auth::oauth_store::DbSessionStore::new(
+                state.db.clone(),
+                state.db_backend,
+                state.config.keyring(),
+            );
+            atrium_common::store::Store::set(
+                &store,
+                atrium_api::types::string::Did::new(author.clone()).unwrap(),
+                session,
+            )
+            .await
+            .unwrap();
+        }
+
+        // The host: the author's DID document, and their repo's one record.
+        let author_key = p256::ecdsa::SigningKey::from_slice(&[0x62u8; 32]).unwrap();
+        let (collection, rkey, cid, rev) = (
+            "com.example.forum.post",
+            "r1",
+            "bafyreib2rxk3rh6kzwq",
+            "3kaaaaaaaaaa2",
+        );
+        let mut fold = LtHashState::new();
+        fold.add(&lthash::record_element(collection, rkey, cid));
+        let commit = crate::spaces::commit::sign_commit(
+            &fold.hash(),
+            &crate::spaces::canonical_uri(&space_uri(&space)),
+            &author,
+            rev,
+            &author_key,
+        )
+        .unwrap();
+        let enc = crate::spaces::commit::encode_lex_bytes;
+        let server = wiremock::MockServer::start().await;
+        let multikey = {
+            let mut bytes = vec![0x80, 0x24];
+            bytes.extend_from_slice(author_key.verifying_key().to_sec1_point(true).as_bytes());
+            multibase::encode(multibase::Base::Base58Btc, bytes)
+        };
+        wiremock::Mock::given(method("GET"))
+            .and(path(format!("/{author}")))
+            .respond_with(
+                wiremock::ResponseTemplate::new(200).set_body_json(serde_json::json!({
+                    "id": author,
+                    "verificationMethod": [{
+                        "id": format!("{author}#atproto"),
+                        "type": "Multikey",
+                        "controller": author,
+                        "publicKeyMultibase": multikey,
+                    }],
+                    "service": [{
+                        "id": "#atproto_pds",
+                        "type": "AtprotoPersonalDataServer",
+                        "serviceEndpoint": server.uri(),
+                    }],
+                })),
+            )
+            .mount(&server)
+            .await;
+        let host = |body: serde_json::Value| HostCredentialOnly {
+            authority_key: crate::spaces::commit::SpaceVerifyingKey::P256(
+                *authority_key.verifying_key(),
+            ),
+            author: author.clone(),
+            body,
+        };
+        wiremock::Mock::given(method("GET"))
+            .and(path("/xrpc/com.atproto.space.listRepoOps"))
+            .respond_with(host(serde_json::json!({
+                "ops": [{
+                    "rev": rev,
+                    "collection": collection,
+                    "rkey": rkey,
+                    "cid": cid,
+                    "prev": null,
+                    "value": { "$type": collection, "text": "hello" },
+                }],
+            })))
+            .mount(&server)
+            .await;
+        wiremock::Mock::given(method("GET"))
+            .and(path("/xrpc/com.atproto.space.getLatestCommit"))
+            .respond_with(host(serde_json::json!({
+                "commit": {
+                    "ver": commit.ver,
+                    "hash": enc(&commit.hash),
+                    "ikm": enc(&commit.ikm),
+                    "sig": enc(&commit.sig),
+                    "mac": enc(&commit.mac),
+                    "rev": commit.rev,
+                },
+            })))
+            .mount(&server)
+            .await;
+        state.config.plc_url = server.uri();
+
+        let outcome = sync_repo(&state, &space, &author)
+            .await
+            .unwrap_or_else(|e| panic!("{session_state:?} on {backend:?}: {e}"));
+        assert_eq!(
+            outcome,
+            SyncOutcome::Applied {
+                ops: 1,
+                rev: rev.into()
+            },
+            "{session_state:?} on {backend:?}"
+        );
+        let records = db::list_all_space_records(&state.db, state.db_backend, &space.id, &author)
+            .await
+            .unwrap();
+        assert_eq!(records.len(), 1, "{session_state:?} on {backend:?}");
+        assert_eq!(records[0].rkey, rkey);
+    }
+
+    #[tokio::test]
+    async fn a_native_repo_syncs_after_its_author_signs_out() {
+        for (pool, backend) in crate::test_support::test_pools().await {
+            sync_with(pool, backend, SessionState::LoggedOut).await;
+        }
+    }
+
+    #[tokio::test]
+    async fn a_native_repo_syncs_after_a_narrower_sign_in() {
+        for (pool, backend) in crate::test_support::test_pools().await {
+            sync_with(pool, backend, SessionState::Narrower).await;
+        }
+    }
+
+    #[tokio::test]
+    async fn a_native_repo_syncs_after_its_session_expires() {
+        for (pool, backend) in crate::test_support::test_pools().await {
+            sync_with(pool, backend, SessionState::Expired).await;
+        }
     }
 }

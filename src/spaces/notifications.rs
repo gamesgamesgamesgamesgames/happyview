@@ -490,7 +490,7 @@ impl RepoUpdate {
 ///
 /// Runs in the background, so neither a write nor an inbound notification waits
 /// on syncers. Delivery is best effort: a syncer that misses one catches up
-/// through `listRepos`.
+/// through `listWriters` (G1: `listRepos`).
 pub fn forward_repo_update(state: &crate::AppState, space_id: &str, update: RepoUpdate) {
     let state = state.clone();
     let space_id = space_id.to_string();
@@ -567,14 +567,45 @@ async fn deliver_repo_update(
     Ok(())
 }
 
-/// The method that tells a repo host a credential is revoked, and the `lxm` its
-/// service auth is bound to.
-const NOTIFY_CREDENTIAL_REVOKED_LXM: &str = "com.atproto.space.notifyCredentialRevoked";
+/// The methods that tell a repo host credentials are revoked, newest first,
+/// each also the `lxm` its service auth is bound to: the Nov 12 name, then the
+/// earlier one for a host that doesn't implement it.
+const NOTIFY_CREDENTIALS_REVOKED_LXMS: [&str; 2] = [
+    "com.atproto.space.notifyCredentialsRevoked",
+    "com.atproto.space.notifyCredentialRevoked",
+];
+
+/// Whether a host's answer to a revocation says it doesn't implement the
+/// method called: a 404 or 501, or an error named so.
+fn method_not_implemented(err: &AppError) -> bool {
+    match err {
+        AppError::XrpcError {
+            status,
+            code: REVOCATION_REFUSED,
+            message,
+        } => {
+            matches!(status.as_u16(), 404 | 501)
+                || serde_json::from_str::<serde_json::Value>(message)
+                    .ok()
+                    .and_then(|body| body.get("error")?.as_str().map(str::to_string))
+                    .is_some_and(|e| {
+                        matches!(e.as_str(), "MethodNotImplemented" | "XRPCNotSupported")
+                    })
+        }
+        _ => false,
+    }
+}
+
+/// The code a repo host's refusal of a revocation is carried under, with its
+/// status and its body as the message.
+const REVOCATION_REFUSED: &str = "RevocationRefused";
 
 /// How many `jti`s one `notifyCredentialRevoked` call may carry.
 const MAX_REVOKED_PER_CALL: usize = 100;
 
-/// Tell the hosts of a space's native repos that credentials were revoked.
+/// Tell the hosts that hold a space's repos, in whole or in part, that
+/// credentials were revoked: those of `native` repos, and of repos being
+/// moved to their author's PDS.
 ///
 /// Those hosts verify this instance's credentials without asking it, so until
 /// they hear, a revoked credential keeps working there until it expires. Only
@@ -600,75 +631,372 @@ async fn deliver_revocations(
     space: &crate::spaces::types::Space,
     jtis: &[String],
 ) -> Result<(), AppError> {
+    let repos =
+        db::list_repo_authors_on_remote_hosts(&state.db, state.db_backend, &space.id).await?;
+    deliver_revocations_to(state, space, &repos, jtis).await
+}
+
+/// The key a revocation from `space`'s authority is signed with, or `None`
+/// when this instance can't sign as that authority. A space on its own DID
+/// revokes as that DID. One created before space DIDs existed can sign only
+/// as this instance, so it revokes only when its authority is this instance.
+async fn revocation_signer(
+    state: &crate::AppState,
+    space: &crate::spaces::types::Space,
+) -> Result<Option<crate::plugin::encryption::Keyring>, AppError> {
     let instance = crate::auth::service_auth::instance_did(
         &state.db,
         state.db_backend,
         &state.config.public_url,
     )
     .await;
-    // A space on its own DID revokes as that DID. One created before space
-    // DIDs existed can sign only as this instance, so it revokes only when its
-    // authority is this instance.
     let own_did =
         crate::spaces::authority::holds(&state.db, state.db_backend, &space.authority_did).await?;
     if !own_did && instance.ok().as_deref() != Some(space.authority_did.as_str()) {
+        return Ok(None);
+    }
+    state.config.keyring().map(Some).ok_or_else(|| {
+        AppError::Internal("TOKEN_ENCRYPTION_KEY is required to sign revocations".into())
+    })
+}
+
+/// Tell the hosts of `repos` in `space` that `jtis` were revoked. Best
+/// effort: a host that can't be reached or refuses is logged and skipped.
+async fn deliver_revocations_to(
+    state: &crate::AppState,
+    space: &crate::spaces::types::Space,
+    repos: &[String],
+    jtis: &[String],
+) -> Result<(), AppError> {
+    if repos.is_empty() || jtis.is_empty() {
         return Ok(());
     }
-    let encryption_key = &state.config.keyring().ok_or_else(|| {
-        AppError::Internal("TOKEN_ENCRYPTION_KEY is required to sign revocations".into())
-    })?;
+    let Some(keyring) = revocation_signer(state, space).await? else {
+        return Ok(());
+    };
     let space_uri = format!(
         "at://{}/space/{}/{}",
         space.did, space.type_nsid, space.skey
     );
+    for repo in repos {
+        // Each host's failure is logged where it happens; the others are
+        // still told.
+        let _ = deliver_to_repo_host(state, space, &keyring, &space_uri, repo, jtis).await;
+    }
+    Ok(())
+}
 
-    for repo in db::list_native_repo_authors(&state.db, state.db_backend, &space.id).await? {
-        let Some(endpoint) = crate::spaces::auth::resolve_service_identifier(
-            &state.http,
-            &state.config.plc_url,
-            &repo,
-        )
-        .await
-        else {
-            tracing::warn!(
-                repo,
-                "could not resolve a native repo's host to revoke credentials"
-            );
-            continue;
-        };
-        let url = format!(
-            "{}/xrpc/{NOTIFY_CREDENTIAL_REVOKED_LXM}",
-            endpoint.trim_end_matches('/')
+/// Tell `repo`'s host that `jtis` were revoked, in batches.
+async fn deliver_to_repo_host(
+    state: &crate::AppState,
+    space: &crate::spaces::types::Space,
+    encryption_key: &crate::plugin::encryption::Keyring,
+    space_uri: &str,
+    repo: &str,
+    jtis: &[String],
+) -> Result<(), String> {
+    let mut failure = None;
+    let repo = repo.to_string();
+    let space_uri = space_uri.to_string();
+    let Some(endpoint) =
+        crate::spaces::auth::resolve_service_identifier(&state.http, &state.config.plc_url, &repo)
+            .await
+    else {
+        tracing::warn!(
+            repo,
+            "could not resolve a repo's host to revoke credentials"
         );
-        for batch in jtis.chunks(MAX_REVOKED_PER_CALL) {
+        return Err(format!("{repo}'s host could not be resolved"));
+    };
+    'batches: for batch in jtis.chunks(MAX_REVOKED_PER_CALL) {
+        for (i, lxm) in NOTIFY_CREDENTIALS_REVOKED_LXMS.iter().enumerate() {
+            let url = format!("{}/xrpc/{lxm}", endpoint.trim_end_matches('/'));
             // Addressed to the repo, which is what its host accepts service auth for.
-            let token = crate::spaces::authority::mint_service_auth_or_instance(
+            let token = match crate::spaces::authority::mint_service_auth_or_instance(
                 &state.db,
                 state.db_backend,
                 encryption_key,
                 &state.config.public_url,
                 &space.authority_did,
                 &repo,
-                NOTIFY_CREDENTIAL_REVOKED_LXM,
+                lxm,
             )
-            .await?;
-            let result = state
-                .http
-                .post(&url)
-                .bearer_auth(token)
-                .json(&serde_json::json!({ "space": space_uri, "credentials": batch }))
-                .send()
-                .await;
-            match result {
-                Ok(resp) if !resp.status().is_success() => {
-                    tracing::warn!(repo, status = %resp.status(), "repo host did not accept a revocation");
+            .await
+            {
+                Ok(token) => token,
+                Err(e) => {
+                    // One repo's host is told nothing; the others still are.
+                    tracing::warn!(repo, error = %e, "could not authenticate a revocation");
+                    failure = Some(format!("could not authenticate a revocation: {e}"));
+                    break 'batches;
                 }
-                Err(e) => tracing::warn!(repo, error = %e, "could not deliver a revocation"),
-                Ok(_) => {}
+            };
+            // The space named in the form the host takes; once more in the
+            // other form if it refuses that one as malformed.
+            let result = crate::spaces::pds_support::with_space_uri_form(
+                state,
+                Some(&endpoint),
+                &space_uri,
+                |space| {
+                    let request = state
+                        .http
+                        .post(&url)
+                        .bearer_auth(&token)
+                        .json(&serde_json::json!({ "space": space, "credentials": batch }));
+                    async move {
+                        let resp = request.send().await.map_err(|e| {
+                            AppError::Internal(format!("could not deliver a revocation: {e}"))
+                        })?;
+                        let status = resp.status();
+                        if status.is_success() {
+                            return Ok(());
+                        }
+                        let body = resp.text().await.unwrap_or_default();
+                        Err(AppError::XrpcError {
+                            status: axum::http::StatusCode::from_u16(status.as_u16())
+                                .unwrap_or(axum::http::StatusCode::BAD_GATEWAY),
+                            code: REVOCATION_REFUSED,
+                            message: body,
+                        })
+                    }
+                },
+            )
+            .await;
+            match result {
+                Err(e)
+                    if i + 1 < NOTIFY_CREDENTIALS_REVOKED_LXMS.len()
+                        && method_not_implemented(&e) =>
+                {
+                    continue;
+                }
+                Err(e) => {
+                    tracing::warn!(repo, error = %e, "repo host did not accept a revocation");
+                    failure = Some(format!("{repo}'s host did not accept a revocation: {e}"));
+                }
+                Ok(()) => {}
             }
+            break;
         }
     }
-    Ok(())
+    failure.map_or(Ok(()), Err)
+}
+
+/// Tell the host of `author_did`'s repo in `space` every credential of the
+/// space that is revoked and not yet expired. For a host about to receive
+/// the repo, which heard none of the revocations made before.
+///
+/// Call it only once the repo's mode is `migrating` and committed: from then
+/// on a new revocation reaches this host through the fan-out, so nothing
+/// revoked between the two is missed.
+///
+/// Answers whether the host has heard: `true` when it accepted every
+/// revocation, or there was none to send; `false` when it couldn't be reached
+/// or refused one, and the caller should hold off sending it the repo. An
+/// error is HappyView's own: the database, or no key to sign with.
+pub async fn announce_revoked_to_host(
+    state: &crate::AppState,
+    space: &crate::spaces::types::Space,
+    author_did: &str,
+) -> Result<bool, AppError> {
+    let jtis =
+        db::list_unexpired_credential_jtis(&state.db, state.db_backend, &space.id, true).await?;
+    if jtis.is_empty() {
+        return Ok(true);
+    }
+    let keyring = revocation_signer(state, space).await?.ok_or_else(|| {
+        AppError::Internal(format!(
+            "this instance can't sign revocations for {}",
+            space.authority_did
+        ))
+    })?;
+    let space_uri = format!(
+        "at://{}/space/{}/{}",
+        space.did, space.type_nsid, space.skey
+    );
+    Ok(
+        deliver_to_repo_host(state, space, &keyring, &space_uri, author_did, &jtis)
+            .await
+            .is_ok(),
+    )
+}
+
+/// Tell `repos`' hosts that `jtis`, the credentials of a space that was
+/// deleted, no longer hold. Read before the deletion, which takes the rows
+/// that name them.
+pub fn announce_deleted_space_credentials(
+    state: &crate::AppState,
+    space: &crate::spaces::types::Space,
+    repos: Vec<String>,
+    jtis: Vec<String>,
+) {
+    if repos.is_empty() || jtis.is_empty() {
+        return;
+    }
+    let state = state.clone();
+    let space = space.clone();
+    tokio::spawn(async move {
+        if let Err(e) = deliver_revocations_to(&state, &space, &repos, &jtis).await {
+            tracing::warn!(space_id = %space.id, error = %e, "failed to announce a deleted space's credentials");
+        }
+    });
+}
+
+/// The most `notifyRepoUpdate` calls one sender may make in an hour, and in
+/// a day, as the reference space host allows. Its host retries when refused.
+const REPO_UPDATES_PER_HOUR: u32 = 1500;
+const REPO_UPDATES_PER_DAY: u32 = 10_000;
+
+/// The most senders tracked at once. Past it, senders whose day has ended
+/// are dropped (at most once a minute), and otherwise the stalest of a few
+/// is, so a new sender is always counted.
+const MAX_REPO_UPDATE_SENDERS: usize = 100_000;
+/// How many tracked senders are looked at to choose one to drop.
+const EVICTION_SAMPLE: usize = 16;
+
+/// Per sender: the start of its current hour and day windows, and its calls
+/// in each.
+#[derive(Default)]
+pub struct SenderLimits {
+    senders: dashmap::DashMap<String, [(i64, u32); 2]>,
+    /// When senders whose day has ended were last dropped.
+    last_sweep: std::sync::atomic::AtomicI64,
+}
+
+impl SenderLimits {
+    /// Count a `notifyRepoUpdate` from `sender`, refusing it as
+    /// `RateLimited` once the sender is over either limit.
+    pub fn charge(&self, sender: &str) -> Result<(), AppError> {
+        self.charge_at(sender, chrono::Utc::now().timestamp())
+    }
+
+    fn charge_at(&self, sender: &str, now: i64) -> Result<(), AppError> {
+        const WINDOWS: [(i64, u32); 2] = [
+            (3600, REPO_UPDATES_PER_HOUR),
+            (86_400, REPO_UPDATES_PER_DAY),
+        ];
+        if !self.senders.contains_key(sender) && self.senders.len() >= MAX_REPO_UPDATE_SENDERS {
+            use std::sync::atomic::Ordering;
+            let last = self.last_sweep.load(Ordering::Relaxed);
+            if now - last >= 60
+                && self
+                    .last_sweep
+                    .compare_exchange(last, now, Ordering::Relaxed, Ordering::Relaxed)
+                    .is_ok()
+            {
+                self.senders
+                    .retain(|_, windows| now - windows[1].0 < WINDOWS[1].0);
+            }
+            if self.senders.len() >= MAX_REPO_UPDATE_SENDERS {
+                // The sender whose hour began longest ago, of a few.
+                let stalest = self
+                    .senders
+                    .iter()
+                    .take(EVICTION_SAMPLE)
+                    .min_by_key(|e| e.value()[0].0)
+                    .map(|e| e.key().clone());
+                if let Some(key) = stalest {
+                    self.senders.remove(&key);
+                }
+            }
+        }
+        let mut entry = self
+            .senders
+            .entry(sender.to_string())
+            .or_insert([(now, 0), (now, 0)]);
+        for (i, (length, _)) in WINDOWS.iter().enumerate() {
+            if now - entry[i].0 >= *length {
+                entry[i] = (now, 0);
+            }
+        }
+        for (i, (length, limit)) in WINDOWS.iter().enumerate() {
+            if entry[i].1 >= *limit {
+                let reset = (entry[i].0 + length).max(now) as u64;
+                return Err(AppError::RateLimited {
+                    retry_after: reset - now as u64,
+                    limit: *limit,
+                    reset,
+                });
+            }
+        }
+        for counted in entry.iter_mut() {
+            counted.1 += 1;
+        }
+        Ok(())
+    }
+}
+
+#[cfg(test)]
+mod repo_update_limit_tests {
+    use super::*;
+
+    #[test]
+    fn a_sender_is_limited_per_hour_and_per_day() {
+        let limits = SenderLimits::default();
+        let sender = format!("did:plc:{}", uuid::Uuid::new_v4().simple());
+        let t = 1_000_000;
+        for _ in 0..REPO_UPDATES_PER_HOUR {
+            limits.charge_at(&sender, t).unwrap();
+        }
+        let err = limits.charge_at(&sender, t + 10).unwrap_err();
+        assert!(
+            matches!(
+                err,
+                AppError::RateLimited {
+                    limit: REPO_UPDATES_PER_HOUR,
+                    retry_after: 3590,
+                    ..
+                }
+            ),
+            "{err:?}"
+        );
+        // Another sender is untouched.
+        limits.charge_at(&format!("{sender}x"), t).unwrap();
+
+        // The next hour admits it again, until the day's limit.
+        let mut now = t;
+        let mut admitted = REPO_UPDATES_PER_HOUR;
+        while admitted < REPO_UPDATES_PER_DAY {
+            now += 3600;
+            for _ in 0..REPO_UPDATES_PER_HOUR.min(REPO_UPDATES_PER_DAY - admitted) {
+                limits.charge_at(&sender, now).unwrap();
+                admitted += 1;
+            }
+        }
+        let err = limits.charge_at(&sender, now + 3600).unwrap_err();
+        assert!(
+            matches!(
+                err,
+                AppError::RateLimited {
+                    limit: REPO_UPDATES_PER_DAY,
+                    ..
+                }
+            ),
+            "{err:?}"
+        );
+        // A day on, it is admitted.
+        limits.charge_at(&sender, t + 86_400).unwrap();
+    }
+
+    #[test]
+    fn the_senders_tracked_are_bounded() {
+        let limits = SenderLimits::default();
+        let t = 1_000_000;
+        for i in 0..MAX_REPO_UPDATE_SENDERS {
+            limits
+                .charge_at(&format!("did:web:s{i}.example"), t)
+                .unwrap();
+        }
+        // Full, with every sender's day still running: a new sender is
+        // counted, in place of one already tracked.
+        limits.charge_at("did:web:new.example", t + 10).unwrap();
+        assert_eq!(limits.senders.len(), MAX_REPO_UPDATE_SENDERS);
+        assert!(limits.senders.contains_key("did:web:new.example"));
+        // Once their days end, they're dropped together.
+        limits
+            .charge_at("did:web:later.example", t + 86_400)
+            .unwrap();
+        assert!(limits.senders.len() <= 3, "{}", limits.senders.len());
+    }
 }
 
 #[cfg(test)]

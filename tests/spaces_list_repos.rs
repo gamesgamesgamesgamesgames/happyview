@@ -1,4 +1,5 @@
-//! `com.atproto.space.listRepos`: the writer set a space host serves to syncers.
+//! `com.atproto.space.listWriters`, and its G1 name `listRepos`: the writer
+//! set a space host serves to syncers.
 
 mod common;
 
@@ -118,9 +119,17 @@ async fn write(app: &TestApp, space_id: &str, repo: &str) -> String {
 }
 
 async fn list(app: &TestApp, query: &str) -> Value {
+    call(app, "listRepos", query).await
+}
+
+async fn list_writers(app: &TestApp, query: &str) -> Value {
+    call(app, "listWriters", query).await
+}
+
+async fn call(app: &TestApp, method: &str, query: &str) -> Value {
     let (name, value) = common::auth::admin_cookie_header(AUTHORITY, &app.state.cookie_key);
     let req = Request::builder()
-        .uri(format!("/xrpc/com.atproto.space.listRepos?{query}"))
+        .uri(format!("/xrpc/com.atproto.space.{method}?{query}"))
         .header(name, value)
         .body(Body::empty())
         .unwrap();
@@ -209,4 +218,107 @@ async fn a_cursor_lists_only_repos_updated_after_it() {
     )
     .await;
     assert_eq!(dids(&body), ["did:plc:late"]);
+}
+
+fn writer_repos(body: &Value) -> Vec<String> {
+    body["repos"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|r| r["repo"].as_str().unwrap().to_string())
+        .collect()
+}
+
+/// listWriters answers in the lexicon's shape: `#repoWrite` items with
+/// `repo`, `repoRev`, `data` and `spaceRev`.
+#[tokio::test]
+#[serial]
+async fn list_writers_answers_repo_write_items() {
+    common::require_db!();
+    let app = TestApp::new().await;
+    enable_spaces(&app).await;
+    let (space_id, space) = create_space(&app).await;
+    let space_rev = write(&app, &space_id, "did:plc:alice").await;
+
+    let body = list_writers(&app, &format!("space={}", urlencoding::encode(&space))).await;
+    let repo = &body["repos"][0];
+    assert_eq!(repo["$type"], json!("com.atproto.space.defs#repoWrite"));
+    assert_eq!(repo["repo"], json!("did:plc:alice"));
+    assert!(repo["repoRev"].is_string());
+    assert_eq!(
+        repo["data"]["$bytes"],
+        json!("BwcHBwcHBwcHBwcHBwcHBwcHBwcHBwcHBwcHBwcHBwc")
+    );
+    assert_eq!(repo["spaceRev"], json!(space_rev));
+    assert!(repo.get("prevSpaceRev").is_none());
+    assert_eq!(body["cursor"], json!(space_rev));
+}
+
+/// The `at:space/` form of the space ref reaches the same space.
+#[tokio::test]
+#[serial]
+async fn list_writers_takes_the_at_space_ref() {
+    common::require_db!();
+    let app = TestApp::new().await;
+    enable_spaces(&app).await;
+    let (space_id, space) = create_space(&app).await;
+    write(&app, &space_id, "did:plc:alice").await;
+
+    let at_space = space
+        .replacen("at://", "at:space/", 1)
+        .replacen("/space/", "/", 1);
+    let body = list_writers(&app, &format!("space={}", urlencoding::encode(&at_space))).await;
+    assert_eq!(writer_repos(&body), ["did:plc:alice"]);
+}
+
+/// listWriters pages in space revision order, and its cursor is the space
+/// revision to resume after (exclusive).
+#[tokio::test]
+#[serial]
+async fn list_writers_pages_and_resumes_after_a_space_revision() {
+    common::require_db!();
+    let app = TestApp::new().await;
+    enable_spaces(&app).await;
+    let (space_id, space) = create_space(&app).await;
+    write(&app, &space_id, "did:plc:c").await;
+    let seen = write(&app, &space_id, "did:plc:a").await;
+    write(&app, &space_id, "did:plc:b").await;
+
+    let space = urlencoding::encode(&space);
+    let first = list_writers(&app, &format!("space={space}&limit=2")).await;
+    assert_eq!(writer_repos(&first), ["did:plc:c", "did:plc:a"]);
+    assert_eq!(first["cursor"], json!(seen));
+
+    let second = list_writers(&app, &format!("space={space}&limit=2&cursor={seen}")).await;
+    assert_eq!(writer_repos(&second), ["did:plc:b"]);
+    let cursor = second["cursor"].as_str().unwrap();
+
+    let third = list_writers(&app, &format!("space={space}&cursor={cursor}")).await;
+    assert!(writer_repos(&third).is_empty());
+    assert!(third.get("cursor").is_none());
+}
+
+/// An unknown space answers SpaceNotFound.
+#[tokio::test]
+#[serial]
+async fn list_writers_answers_space_not_found_for_an_unknown_space() {
+    common::require_db!();
+    let app = TestApp::new().await;
+    enable_spaces(&app).await;
+    let (name, value) = common::auth::admin_cookie_header(AUTHORITY, &app.state.cookie_key);
+    let space = format!("at:space/{AUTHORITY}/{SPACE_TYPE}/missing");
+    let req = Request::builder()
+        .uri(format!(
+            "/xrpc/com.atproto.space.listWriters?space={}",
+            urlencoding::encode(&space)
+        ))
+        .header(name, value)
+        .body(Body::empty())
+        .unwrap();
+    let resp = app.router.clone().oneshot(req).await.unwrap();
+    let status = resp.status();
+    let body: Value =
+        serde_json::from_slice(&resp.into_body().collect().await.unwrap().to_bytes()).unwrap();
+    assert_eq!(status, StatusCode::BAD_REQUEST, "{body}");
+    assert_eq!(body["error"], json!("SpaceNotFound"));
 }

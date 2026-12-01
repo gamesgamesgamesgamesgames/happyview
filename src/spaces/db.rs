@@ -887,21 +887,64 @@ pub async fn outstanding_credential_subjects(
     Ok(rows.into_iter().map(|(did,)| did).collect())
 }
 
-/// The members whose repos in a space are hosted on their own PDS.
-pub async fn list_native_repo_authors(
-    pool: &sqlx::AnyPool,
+/// The members whose repos in a space are held on their own PDS, in whole
+/// or in part: `native` repos, and repos being moved there (`migrating`).
+pub async fn list_repo_authors_on_remote_hosts(
+    executor: impl sqlx::Executor<'_, Database = sqlx::Any>,
     backend: DatabaseBackend,
     space_id: &str,
 ) -> Result<Vec<String>, AppError> {
     let rows: Vec<(String,)> = crate::db::query_as(&adapt_sql(
-        "SELECT author_did FROM happyview_space_repo_state WHERE space_id = ? AND host_mode = 'native'",
+        "SELECT author_did FROM happyview_space_repo_state \
+         WHERE space_id = ? AND host_mode IN ('native', 'migrating') ORDER BY author_did",
         backend,
     ))
     .bind(space_id)
-    .fetch_all(pool)
+    .fetch_all(executor)
     .await
-    .map_err(|e| AppError::Internal(format!("failed to list native repos: {e}")))?;
+    .map_err(|e| AppError::Internal(format!("failed to list repos on remote hosts: {e}")))?;
     Ok(rows.into_iter().map(|(did,)| did).collect())
+}
+
+/// The `jti`s of a space's credentials that haven't expired: the revoked
+/// ones, or (`revoked` false) the ones still in force.
+///
+/// `expires_at` is text in more than one shape, so expiry is decided by
+/// comparing times, after a loose cut in SQL.
+pub async fn list_unexpired_credential_jtis(
+    executor: impl sqlx::Executor<'_, Database = sqlx::Any>,
+    backend: DatabaseBackend,
+    space_id: &str,
+    revoked: bool,
+) -> Result<Vec<String>, AppError> {
+    // A loose cut in SQL, a day early, so a shape that sorts differently is
+    // still read; the comparison as times below decides.
+    let sql = if revoked {
+        "SELECT jti, expires_at FROM happyview_space_credentials \
+         WHERE space_id = ? AND jti IS NOT NULL AND revoked_at IS NOT NULL AND expires_at > ?"
+    } else {
+        "SELECT jti, expires_at FROM happyview_space_credentials \
+         WHERE space_id = ? AND jti IS NOT NULL AND revoked_at IS NULL AND expires_at > ?"
+    };
+    let rows: Vec<(String, String)> = crate::db::query_as(&adapt_sql(sql, backend))
+        .bind(space_id)
+        .bind((chrono::Utc::now() - chrono::Duration::days(1)).to_rfc3339())
+        .fetch_all(executor)
+        .await
+        .map_err(|e| AppError::Internal(format!("failed to list space credentials: {e}")))?;
+    let now = chrono::Utc::now();
+    // Written in more than one RFC 3339 shape, so compared as times. One
+    // that doesn't parse is kept: telling a host too much is harmless.
+    let mut jtis: Vec<String> = rows
+        .into_iter()
+        .filter(|(_, expires_at)| {
+            chrono::DateTime::parse_from_rfc3339(expires_at).map_or(true, |e| e > now)
+        })
+        .map(|(jti, _)| jti)
+        .collect();
+    jtis.sort();
+    jtis.dedup();
+    Ok(jtis)
 }
 
 /// Mark this space's credentials with any of `jtis` revoked, as an authority's
@@ -1373,7 +1416,7 @@ fn parse_member_row(r: MemberRow) -> Result<SpaceMember, AppError> {
 // ---------------------------------------------------------------------------
 
 pub async fn upsert_space_record(
-    executor: impl sqlx::Executor<'_, Database = sqlx::Any>,
+    conn: &mut sqlx::AnyConnection,
     backend: DatabaseBackend,
     record: &SpaceRecord,
 ) -> Result<(), AppError> {
@@ -1400,11 +1443,18 @@ pub async fn upsert_space_record(
         .bind(&record_json)
         .bind(&record.cid)
         .bind(&now)
-        .execute(executor)
+        .execute(&mut *conn)
         .await
         .map_err(|e| AppError::Internal(format!("failed to upsert space record: {e}")))?;
 
-    Ok(())
+    crate::spaces::blob_store::index_refs(
+        conn,
+        backend,
+        &record.uri,
+        &record.author_did,
+        &record.record,
+    )
+    .await
 }
 
 pub async fn get_space_record(
@@ -1628,7 +1678,7 @@ pub async fn list_author_spaces(
 }
 
 pub async fn list_all_space_records(
-    pool: &sqlx::AnyPool,
+    executor: impl sqlx::Executor<'_, Database = sqlx::Any>,
     backend: DatabaseBackend,
     space_id: &str,
     author_did: &str,
@@ -1641,7 +1691,7 @@ pub async fn list_all_space_records(
     let rows: Vec<RecordRow> = crate::db::query_as(&sql)
         .bind(space_id)
         .bind(author_did)
-        .fetch_all(pool)
+        .fetch_all(executor)
         .await
         .map_err(|e| AppError::Internal(format!("failed to list all space records: {e}")))?;
 
@@ -1649,7 +1699,7 @@ pub async fn list_all_space_records(
 }
 
 pub async fn insert_space_record(
-    executor: impl sqlx::Executor<'_, Database = sqlx::Any>,
+    conn: &mut sqlx::AnyConnection,
     backend: DatabaseBackend,
     record: &SpaceRecord,
 ) -> Result<(), AppError> {
@@ -1671,7 +1721,7 @@ pub async fn insert_space_record(
         .bind(&record_json)
         .bind(&record.cid)
         .bind(&now)
-        .execute(executor)
+        .execute(&mut *conn)
         .await
         .map_err(|e| {
             let msg = e.to_string();
@@ -1682,7 +1732,14 @@ pub async fn insert_space_record(
             }
         })?;
 
-    Ok(())
+    crate::spaces::blob_store::index_refs(
+        conn,
+        backend,
+        &record.uri,
+        &record.author_did,
+        &record.record,
+    )
+    .await
 }
 
 pub async fn upsert_space_record_with_swap(
@@ -1718,7 +1775,63 @@ pub async fn upsert_space_record_with_swap(
         return Err(AppError::NotFound("Record not found".into()));
     }
 
-    Ok(())
+    crate::spaces::blob_store::index_refs(
+        conn,
+        backend,
+        &record.uri,
+        &record.author_did,
+        &record.record,
+    )
+    .await
+}
+
+/// One repo's records as `(uri, collection, rkey, cid)`, read on `conn` so a
+/// write transaction sees the records it holds the space's lock over.
+pub async fn list_space_record_keys(
+    conn: &mut sqlx::AnyConnection,
+    backend: DatabaseBackend,
+    space_id: &str,
+    author_did: &str,
+) -> Result<Vec<(String, String, String, String)>, AppError> {
+    let sql = adapt_sql(
+        "SELECT uri, collection, rkey, cid FROM happyview_space_records WHERE space_id = ? AND author_did = ? ORDER BY collection, rkey",
+        backend,
+    );
+    crate::db::query_as(&sql)
+        .bind(space_id)
+        .bind(author_did)
+        .fetch_all(&mut *conn)
+        .await
+        .map_err(|e| AppError::Internal(format!("failed to list space records: {e}")))
+}
+
+/// Delete every record `author_did` holds in a space except those in `keep`,
+/// in one statement.
+pub async fn delete_space_records_except(
+    conn: &mut sqlx::AnyConnection,
+    backend: DatabaseBackend,
+    space_id: &str,
+    author_did: &str,
+    keep: &[&str],
+) -> Result<u64, AppError> {
+    let mut sql =
+        "DELETE FROM happyview_space_records WHERE space_id = ? AND author_did = ?".to_string();
+    if !keep.is_empty() {
+        sql.push_str(&format!(
+            " AND collection NOT IN ({})",
+            vec!["?"; keep.len()].join(", ")
+        ));
+    }
+    let sql = adapt_sql(&sql, backend);
+    let mut query = crate::db::query(&sql).bind(space_id).bind(author_did);
+    for collection in keep {
+        query = query.bind(*collection);
+    }
+    query
+        .execute(&mut *conn)
+        .await
+        .map(|r| r.rows_affected())
+        .map_err(|e| AppError::Internal(format!("failed to clear space records: {e}")))
 }
 
 pub async fn delete_space_record(
@@ -1823,6 +1936,28 @@ pub async fn get_or_create_repo_state(
     read_repo_state(conn, backend, space_id, author_did)
         .await?
         .ok_or_else(|| AppError::Internal("repo state missing after insert".into()))
+}
+
+/// Whether this instance holds `did`'s repo in the space `space_id`: in
+/// `polyfill` mode, or `migrating` to the author's PDS.
+pub async fn holds_repo_in(
+    pool: &sqlx::AnyPool,
+    backend: DatabaseBackend,
+    space_id: &str,
+    did: &str,
+) -> Result<bool, AppError> {
+    let row: Option<(String,)> = crate::db::query_as(&adapt_sql(
+        "SELECT author_did FROM happyview_space_repo_state WHERE space_id = ? AND author_did = ? AND host_mode IN (?, ?)",
+        backend,
+    ))
+    .bind(space_id)
+    .bind(did)
+    .bind(crate::spaces::host_mode::HostMode::Polyfill.as_str())
+    .bind(crate::spaces::host_mode::HostMode::Migrating.as_str())
+    .fetch_optional(pool)
+    .await
+    .map_err(|e| AppError::Internal(format!("failed to look up a held repo: {e}")))?;
+    Ok(row.is_some())
 }
 
 /// An author's repo state, or `None` when they have never written here.
@@ -2366,4 +2501,116 @@ fn parse_invite_row(r: InviteRow) -> Result<SpaceInvite, AppError> {
         revoked: r.10 != 0,
         created_at: r.11,
     })
+}
+
+#[cfg(test)]
+mod remote_host_tests {
+    use super::*;
+    use crate::spaces::host_mode::HostMode;
+
+    /// Native and migrating repos are held on their author's PDS; a polyfill
+    /// one isn't.
+    #[tokio::test]
+    async fn repos_on_remote_hosts_are_native_and_migrating_ones() {
+        for (pool, backend) in crate::test_support::test_pools().await {
+            let n = uuid::Uuid::new_v4().simple().to_string();
+            let space = Space {
+                id: format!("sp-{n}"),
+                did: format!("did:plc:{}", &n[..24]),
+                authority_did: format!("did:plc:{}", &n[..24]),
+                creator_did: format!("did:plc:{}", &n[..24]),
+                type_nsid: "com.example.forum".into(),
+                skey: n.clone(),
+                display_name: None,
+                description: None,
+                read_policy: crate::spaces::types::Policy::MemberList,
+                write_policy: crate::spaces::types::Policy::MemberList,
+                app_access: crate::spaces::types::AppAccess::Open,
+                config: Default::default(),
+                revision: None,
+                created_at: now_rfc3339(),
+                updated_at: now_rfc3339(),
+            };
+            create_space(&pool, backend, &space).await.unwrap();
+            let mut conn = pool.acquire().await.unwrap();
+            for (author, mode) in [
+                ("did:plc:anative", HostMode::Native),
+                ("did:plc:bmigrating", HostMode::Migrating),
+                ("did:plc:cpolyfill", HostMode::Polyfill),
+            ] {
+                let mut repo = get_or_create_repo_state(&mut conn, backend, &space.id, author)
+                    .await
+                    .unwrap();
+                repo.host_mode = mode;
+                update_repo_state(&mut *conn, backend, &repo).await.unwrap();
+            }
+            drop(conn);
+
+            assert_eq!(
+                list_repo_authors_on_remote_hosts(&pool, backend, &space.id)
+                    .await
+                    .unwrap(),
+                vec!["did:plc:anative", "did:plc:bmigrating"],
+                "{backend:?}"
+            );
+        }
+    }
+}
+
+#[cfg(test)]
+mod credential_jti_tests {
+    use super::*;
+
+    /// Revoked and in-force credentials are listed apart, and expired ones
+    /// not at all.
+    #[tokio::test]
+    async fn unexpired_jtis_are_listed_by_whether_they_are_revoked() {
+        for (pool, backend) in crate::test_support::test_pools().await {
+            let n = uuid::Uuid::new_v4().simple().to_string();
+            let space = Space {
+                id: format!("sp-{n}"),
+                did: format!("did:plc:{}", &n[..24]),
+                authority_did: format!("did:plc:{}", &n[..24]),
+                creator_did: format!("did:plc:{}", &n[..24]),
+                type_nsid: "com.example.forum".into(),
+                skey: n.clone(),
+                display_name: None,
+                description: None,
+                read_policy: crate::spaces::types::Policy::MemberList,
+                write_policy: crate::spaces::types::Policy::MemberList,
+                app_access: crate::spaces::types::AppAccess::Open,
+                config: Default::default(),
+                revision: None,
+                created_at: now_rfc3339(),
+                updated_at: now_rfc3339(),
+            };
+            create_space(&pool, backend, &space).await.unwrap();
+            let later = (chrono::Utc::now() + chrono::Duration::minutes(10)).to_rfc3339();
+            let earlier = "2020-01-01T00:00:00+00:00".to_string();
+            for (jti, expires_at, revoked) in [
+                ("live", &later, false),
+                ("revoked", &later, true),
+                ("expired", &earlier, false),
+                ("expired-revoked", &earlier, true),
+            ] {
+                crate::db::query(&adapt_sql(
+                    "INSERT INTO happyview_space_credentials (id, space_id, issued_to, token_hash, jti, expires_at, created_at, revoked_at) VALUES (?, ?, 'did:plc:m', 'h', ?, ?, ?, ?)",
+                    backend,
+                ))
+                .bind(format!("{n}-{jti}"))
+                .bind(&space.id)
+                .bind(jti)
+                .bind(expires_at)
+                .bind(now_rfc3339())
+                .bind(revoked.then(now_rfc3339))
+                .execute(&pool)
+                .await
+                .unwrap();
+            }
+
+            let list = |revoked| list_unexpired_credential_jtis(&pool, backend, &space.id, revoked);
+            assert_eq!(list(false).await.unwrap(), vec!["live"], "{backend:?}");
+            assert_eq!(list(true).await.unwrap(), vec!["revoked"], "{backend:?}");
+        }
+    }
 }

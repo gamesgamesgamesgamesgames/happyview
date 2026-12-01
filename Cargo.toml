@@ -25,6 +25,7 @@ happyview-provider = { path = "crates/happyview-provider" }
 happyview-source-jetstream = { path = "crates/happyview-source-jetstream" }
 happyview-plugin-sdk = { path = "crates/happyview-plugin-sdk" }
 happyview-scopes = { path = "crates/happyview-scopes" }
+happyview-star = { path = "crates/happyview-star" }
 
 [package]
 name = "happyview"
@@ -71,6 +72,7 @@ happyview-provider = { workspace = true }
 happyview-source-jetstream = { workspace = true }
 happyview-plugin-sdk = { workspace = true }
 happyview-scopes = { workspace = true }
+happyview-star = { workspace = true }
 hex = "0.4"
 full_moon = { version = "2", features = ["lua54"] }
 futures-util = "0.3"
@@ -108,6 +110,7 @@ tokio-rustls = "0.26"
 tokio-tungstenite = "0.29"
 thiserror = "2"
 toml = { version = "1", default-features = false, features = ["std", "serde", "parse"] }
+toml_edit = { version = "0.25", default-features = false, features = ["parse", "display"] }
 tower = { version = "0.5", features = ["util"] }
 tower-http = { version = "0.7", features = ["catch-panic", "cors", "fs", "trace"] }
 http-body-util = "0.1"

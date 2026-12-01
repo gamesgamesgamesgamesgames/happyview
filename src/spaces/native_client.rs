@@ -3,14 +3,14 @@
 //! Used to verify a migration and to sync a repo once it is
 //! [`native`](crate::spaces::host_mode::HostMode::Native).
 //!
-//! Everything here goes through the user's OAuth session (`repo::get_oauth_session`),
-//! which is HappyView acting as an OAuth *client* against their PDS.
+//! A read goes through one of the author's sessions, HappyView acting as an
+//! OAuth *client* against their PDS, or a space credential HappyView issues
+//! itself as the space's host (`spaces::repo_access`).
 
 use crate::AppState;
 use crate::error::AppError;
 use crate::spaces::commit::{SignedCommit, SpaceVerifyingKey, decode_lex_bytes};
 use crate::spaces::space_mac;
-use atrium_xrpc::http::{HeaderName, HeaderValue};
 
 /// What an oplog entry did to its record.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -264,40 +264,91 @@ pub async fn get_verified_commit(
     space_uri: &str,
     author_did: &str,
 ) -> Result<VerifiedCommit, AppError> {
+    verified_commit_via(state, space_uri, author_did, |space, want| async move {
+        let params = [
+            ("space", space),
+            // `repo`, not `did`: ZDS answers InvalidRequest "Missing
+            // repo" without it.
+            ("repo", author_did.to_string()),
+        ];
+        let request = crate::repo::pds::pds_get_json(
+            state,
+            session,
+            "com.atproto.space.getLatestCommit",
+            &params,
+        );
+        let (body, received) = crate::http_retry::with_headers(want, request).await;
+        Ok((body?, received))
+    })
+    .await
+}
+
+/// [`get_verified_commit`], reaching the host with `access`.
+pub async fn get_verified_commit_with(
+    state: &AppState,
+    access: &crate::spaces::repo_access::RepoAccess,
+    space: &crate::spaces::types::Space,
+    space_uri: &str,
+    author_did: &str,
+) -> Result<VerifiedCommit, AppError> {
+    verified_commit_via(state, space_uri, author_did, |space_ref, want| async move {
+        let params = [("space", space_ref), ("repo", author_did.to_string())];
+        access
+            .get_json(
+                state,
+                space,
+                author_did,
+                "com.atproto.space.getLatestCommit",
+                &params,
+                want,
+            )
+            .await
+    })
+    .await
+}
+
+/// Ask for the commit with `fetch`, given the space in the form the author's
+/// host takes and the headers to send, and authenticate the answer.
+async fn verified_commit_via<F, Fut>(
+    state: &AppState,
+    space_uri: &str,
+    author_did: &str,
+    fetch: F,
+) -> Result<VerifiedCommit, AppError>
+where
+    F: Fn(
+        String,
+        Vec<(
+            atrium_xrpc::http::HeaderName,
+            atrium_xrpc::http::HeaderValue,
+        )>,
+    ) -> Fut,
+    Fut: std::future::Future<
+            Output = Result<(serde_json::Value, atrium_xrpc::http::HeaderMap), AppError>,
+        >,
+{
     let did_doc =
         crate::profile::resolve_did_document(&state.http, &state.config.plc_url, author_did)
             .await?;
     let exchange = space_mac::author_kem_key(&did_doc)?.map(|key| space_mac::encapsulate(&key));
+    let want = exchange
+        .as_ref()
+        .map(space_mac::commit_mac_request_headers)
+        .transpose()?;
+    let pds = crate::profile::find_service_endpoint(&did_doc, "atproto_pds");
 
-    let params = [
-        ("space", space_uri.to_string()),
-        // `repo`, not `did`: ZDS answers InvalidRequest "Missing repo"
-        // without it.
-        ("repo", author_did.to_string()),
-    ];
-    let request = crate::repo::pds::pds_get_json(
+    // The space named in the form the author's host takes.
+    let fetch = &fetch;
+    let (body, headers) = crate::spaces::pds_support::with_space_uri_form(
         state,
-        session,
-        "com.atproto.space.getLatestCommit",
-        &params,
-    );
-    let (body, mac_header) = match &exchange {
-        Some(exchange) => {
-            let want = space_mac::want_mac_header(&exchange.key_share)?;
-            let (body, received) = crate::http_retry::with_header_exchange(
-                (
-                    HeaderName::from_static(space_mac::WANT_MAC_HEADER),
-                    HeaderValue::from_str(&want)
-                        .map_err(|_| AppError::Internal("unsendable MAC request".into()))?,
-                ),
-                HeaderName::from_static(space_mac::MAC_HEADER),
-                request,
-            )
-            .await;
-            (body?, received)
-        }
-        None => (request.await?, None),
-    };
+        pds.as_deref(),
+        space_uri,
+        |space| {
+            let want = want.clone().unwrap_or_default();
+            async move { fetch(space, want).await }
+        },
+    )
+    .await?;
 
     let commit = body
         .get("commit")
@@ -308,7 +359,7 @@ pub async fn get_verified_commit(
         author_did,
         &did_doc,
         exchange.as_ref(),
-        mac_header.as_ref(),
+        &headers,
     )
 }
 
@@ -319,12 +370,24 @@ pub fn verify_remote_commit(
     author_did: &str,
     did_doc: &crate::profile::DidDocument,
     exchange: Option<&space_mac::Encapsulation>,
-    mac_header: Option<&HeaderValue>,
+    headers: &axum::http::HeaderMap,
 ) -> Result<VerifiedCommit, AppError> {
     if commit.get("data").is_none() {
         let commit = parse_signed_commit(commit)?;
         let key = signing_key_from_doc(did_doc, author_did)?;
-        crate::spaces::commit::verify_commit(&commit, space_uri, author_did, &key)?;
+        // Signed commits predate `at:space/`, so their signature covers the
+        // `at://…/space/…` form; a host that signs over `at:space/` is read
+        // too.
+        let legacy = crate::spaces::canonical_uri(space_uri);
+        crate::spaces::commit::verify_commit(&commit, &legacy, author_did, &key).or_else(|e| {
+            crate::spaces::commit::verify_commit(
+                &commit,
+                &crate::spaces::UriForm::AtSpace.write(&legacy),
+                author_did,
+                &key,
+            )
+            .map_err(|_| e)
+        })?;
         return Ok(VerifiedCommit::Signed(commit));
     }
 
@@ -335,39 +398,397 @@ pub fn verify_remote_commit(
              cannot be authenticated"
         ))
     })?;
-    let mac_header = mac_header.ok_or_else(|| {
-        AppError::Auth(format!(
-            "the repo host sent a commit without the {} header it was asked for",
-            space_mac::MAC_HEADER
-        ))
-    })?;
-    let mac =
-        space_mac::parse_mac_header(mac_header.to_str().map_err(|_| {
-            AppError::Auth(format!("{} header is not text", space_mac::MAC_HEADER))
-        })?)?;
-    space_mac::verify_commit(
-        &commit,
-        space_uri,
-        author_did,
-        &exchange.shared_secret,
-        &mac,
-    )?;
+    space_mac::verify_commit_response(&commit, space_uri, author_did, exchange, headers)?;
     Ok(VerifiedCommit::Mac(commit))
 }
 
-/// A repo's full operation log since `since`, inlining record values.
+/// A blob that a record in the author's repo in the space references, as
+/// their own PDS serves it through `com.atproto.space.getBlob`.
+///
+/// Proposal 0016 stores a space blob on the authoring repo's host, which
+/// serves it only through `space.getBlob`, authenticated as the repo's account
+/// or with a space credential. Public `sync.getBlob` won't serve a blob that
+/// only space records reference. Answers the bytes and their media type, after
+/// checking that the bytes hash to `cid`.
+pub async fn get_blob(
+    state: &AppState,
+    session: &(impl atrium_xrpc::XrpcClient + Sync),
+    space_uri: &str,
+    author_did: &str,
+    cid: &str,
+) -> Result<(axum::body::Bytes, String), AppError> {
+    let pds = atrium_xrpc::XrpcClient::base_uri(session);
+    let (bytes, content_type) =
+        crate::spaces::pds_support::with_space_uri_form(state, Some(&pds), space_uri, |space| {
+            let params = [
+                ("space", space),
+                ("repo", author_did.to_string()),
+                ("cid", cid.to_string()),
+            ];
+            async move {
+                crate::repo::pds::pds_get_bytes(session, "com.atproto.space.getBlob", &params).await
+            }
+        })
+        .await?;
+    check_blob_cid(&bytes, cid)?;
+    Ok((bytes, content_type))
+}
+
+/// A blob from the author's PDS through `com.atproto.space.getBlob`, read with
+/// a space credential HappyView issues itself as the space's host.
+///
+/// For when HappyView holds no OAuth session for the author, which is most
+/// authors: a space credential grants whole-space read, and HappyView, as the
+/// space's authority, is its issuer. The credential is bound to a key made for
+/// this one request, and the request is signed with it, addressed to the
+/// author's DID, as Proposal 0016's repo reads require.
+///
+/// Only a space HappyView holds an authority key for can be read this way: a
+/// space on a DID of its own (signed with its `#atproto` key), or one on the
+/// instance's DID (its `#atproto_space` key). A space anchored on its creator's
+/// DID has no key a PDS would accept.
+pub async fn get_blob_as_host(
+    state: &AppState,
+    space: &crate::spaces::types::Space,
+    author_did: &str,
+    cid: &str,
+) -> Result<(axum::body::Bytes, String), AppError> {
+    get_blob_as_host_via(state, space, author_did, cid, None).await
+}
+
+/// [`get_blob_as_host`], asking `pds` rather than the PDS the author's DID
+/// document names, when one is given. For interop tests, where the document
+/// names an address only reachable inside the PDS's own network.
+#[doc(hidden)]
+pub async fn get_blob_as_host_via(
+    state: &AppState,
+    space: &crate::spaces::types::Space,
+    author_did: &str,
+    cid: &str,
+    pds: Option<&str>,
+) -> Result<(axum::body::Bytes, String), AppError> {
+    // Settled before anything is resolved: a space with no key HappyView
+    // holds is never read this way.
+    let key = host_credential_key(state, space).await?;
+    let pds = match pds {
+        Some(pds) => pds.to_string(),
+        None => {
+            crate::profile::resolve_pds_endpoint(&state.http, &state.config.plc_url, author_did)
+                .await?
+        }
+    };
+    let space_uri = crate::spaces::lifecycle::space_uri(space);
+
+    let (bytes, content_type) = crate::spaces::pds_support::with_space_uri_form(
+        state,
+        Some(&pds),
+        &space_uri,
+        |space_ref| {
+            let (pds, key) = (&pds, &key);
+            async move {
+                let params = [
+                    ("space", space_ref),
+                    ("repo", author_did.to_string()),
+                    ("cid", cid.to_string()),
+                ];
+                let resp = host_get(
+                    state,
+                    space,
+                    key,
+                    author_did,
+                    pds,
+                    "com.atproto.space.getBlob",
+                    &params,
+                    axum::http::HeaderMap::new(),
+                )
+                .await?;
+                let content_type = resp
+                    .headers()
+                    .get(axum::http::header::CONTENT_TYPE)
+                    .and_then(|v| v.to_str().ok())
+                    .unwrap_or("application/octet-stream")
+                    .to_string();
+                let bytes = crate::http_retry::read_limited(
+                    resp,
+                    crate::spaces::blob_store::REMOTE_BLOB_MAX_BYTES,
+                )
+                .await
+                .map_err(|e| AppError::BadGateway(format!("failed to read blob body: {e}")))?;
+                Ok((bytes, content_type))
+            }
+        },
+    )
+    .await?;
+    check_blob_cid(&bytes, cid)?;
+    Ok((bytes, content_type))
+}
+
+/// A key HappyView issues space credentials with as a space's host, and the
+/// key id it names.
+#[derive(Clone)]
+pub struct HostKey {
+    key: p256::ecdsa::SigningKey,
+    kid: &'static str,
+}
+
+#[cfg(test)]
+impl HostKey {
+    pub(crate) fn for_test() -> Self {
+        Self {
+            key: p256::ecdsa::SigningKey::from_slice(&[0x31u8; 32]).unwrap(),
+            kid: crate::spaces::authority::SIGNING_KID,
+        }
+    }
+}
+
+/// The key HappyView issues a space credential for `space` with, as its
+/// host, and the key id to name it by. Only a space HappyView holds an
+/// authority key for has one: a space on a DID of its own, or one on the
+/// instance's DID. A space anchored on its creator's DID has no key a PDS
+/// would accept.
+pub(crate) async fn host_credential_key(
+    state: &AppState,
+    space: &crate::spaces::types::Space,
+) -> Result<HostKey, AppError> {
+    let keyring = state
+        .config
+        .keyring()
+        .ok_or_else(|| AppError::Internal("TOKEN_ENCRYPTION_KEY not configured".into()))?;
+    match crate::spaces::authority::signing_key(
+        &state.db,
+        state.db_backend,
+        &keyring,
+        &space.authority_did,
+    )
+    .await?
+    {
+        Some(key) => Ok(HostKey {
+            key,
+            kid: crate::spaces::authority::SIGNING_KID,
+        }),
+        None if crate::spaces::auth::is_instance_authority(
+            &state.db,
+            state.db_backend,
+            &state.config.public_url,
+            space,
+        )
+        .await =>
+        {
+            Ok(HostKey {
+                key: crate::spaces::service::load_signing_key(
+                    &state.db,
+                    state.db_backend,
+                    &keyring,
+                )
+                .await?,
+                kid: crate::spaces::authority::LEGACY_SIGNING_KID,
+            })
+        }
+        None => Err(AppError::Auth(format!(
+            "HappyView holds no authority key for {} to issue a credential with",
+            space.authority_did
+        ))),
+    }
+}
+
+/// A GET of a space query on `pds`, authenticated with a space credential
+/// HappyView issues itself as the space's host. `params` must carry `space`,
+/// in the form `pds` takes: the credential is issued for that value. The
+/// credential is bound to a key made for this one request, and the request is
+/// signed with it, addressed to `author_did`, as Proposal 0016's repo reads
+/// require. `extra` is added to the request.
+///
+/// Answers the response when it succeeded. A refusal is an error worded as
+/// [`crate::repo::pds::pds_get_json`] words one, so a refusal of the space
+/// URI's form is recognised.
+#[allow(clippy::too_many_arguments)]
+pub(crate) async fn host_get(
+    state: &AppState,
+    space: &crate::spaces::types::Space,
+    host_key: &HostKey,
+    author_did: &str,
+    pds: &str,
+    method: &str,
+    params: &[(&str, String)],
+    extra: axum::http::HeaderMap,
+) -> Result<reqwest::Response, AppError> {
+    crate::testing::identity::refuse_forged_pds(pds, "reading a space repo").map_err(
+        |message| AppError::XrpcError {
+            status: axum::http::StatusCode::NOT_IMPLEMENTED,
+            code: "MethodNotImplemented",
+            message,
+        },
+    )?;
+    let space_ref = params
+        .iter()
+        .find(|(k, _)| *k == "space")
+        .map(|(_, v)| v.clone())
+        .ok_or_else(|| AppError::Internal("a host read names no space".into()))?;
+    let url = format!("{}/xrpc/{method}", pds.trim_end_matches('/'));
+
+    let bound = crate::spaces::authority::random_key()?;
+    let now = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .unwrap_or_default()
+        .as_secs();
+    let claims = crate::spaces::credential::SpaceCredentialClaims {
+        iss: space.authority_did.clone(),
+        sub: space_ref,
+        iat: now,
+        exp: now + HOST_CREDENTIAL_TTL_SECS,
+        jti: crate::spaces::credential::make_jti(),
+        cnf: Some(crate::spaces::credential::Confirmation {
+            kid: crate::spaces::http_signature::did_key(bound.verifying_key()),
+        }),
+    };
+    let token =
+        crate::spaces::credential::sign_credential_with_kid(&claims, &host_key.key, host_key.kid)?;
+    // The Nov 12 scheme first. A host from before it names the credential
+    // `Atproto-Space`, signed as simplespace syncers sign, and refuses the
+    // newer scheme by name.
+    let send = |legacy: bool| {
+        let authorization = if legacy {
+            format!("Atproto-Space {token}")
+        } else {
+            format!("Atproto-Space-Credential {token}")
+        };
+        let mut headers = if legacy {
+            crate::spaces::http_signature::sign_legacy(&bound, &authorization, Some(author_did))
+        } else {
+            crate::spaces::http_signature::sign(&bound, &authorization, author_did)
+        };
+        for (name, value) in &extra {
+            headers.insert(name.clone(), value.clone());
+        }
+        state.http.get(&url).query(params).headers(headers).send()
+    };
+    let mut resp = send(false)
+        .await
+        .map_err(|e| AppError::BadGateway(format!("{method} failed: {e}")))?;
+    if resp.status().is_client_error() {
+        let status = resp.status();
+        let body = resp.text().await.unwrap_or_default();
+        if !body.contains("Unsupported authorization type") {
+            return Err(AppError::Internal(format!(
+                "PDS query failed: {status} {body}"
+            )));
+        }
+        resp = send(true)
+            .await
+            .map_err(|e| AppError::BadGateway(format!("{method} failed: {e}")))?;
+    }
+    let status = resp.status();
+    if !status.is_success() {
+        let body = resp.text().await.unwrap_or_default();
+        return Err(AppError::Internal(format!(
+            "PDS query failed: {status} {body}"
+        )));
+    }
+    Ok(resp)
+}
+
+/// How long a credential HappyView issues itself lasts: one request's worth.
+const HOST_CREDENTIAL_TTL_SECS: u64 = 60;
+
+/// Refuse bytes that don't hash to the CID they were asked for.
+///
+/// A blob is content-addressed, so this is the whole of what can be checked
+/// about the answer. It also catches a JSON blob that came back re-serialized
+/// rather than byte for byte.
+pub fn check_blob_cid(bytes: &[u8], cid: &str) -> Result<(), AppError> {
+    let wanted: cid::Cid = cid
+        .parse()
+        .map_err(|_| AppError::BadRequest(format!("not a CID: {cid}")))?;
+    let got = crate::cid_verify::raw_cid(bytes)
+        .ok_or_else(|| AppError::Internal("failed to compute a blob CID".into()))?;
+    // A blob CID is raw sha2-256, so the multihash is the content's identity
+    // whichever codec the caller's CID named.
+    if got.hash() != wanted.hash() {
+        return Err(AppError::BadGateway(format!(
+            "the repo host's bytes for blob {cid} don't match its CID"
+        )));
+    }
+    Ok(())
+}
+
+/// A repo's full operation log since `since`, inlining record values,
+/// reaching its host with `access`.
 pub async fn list_repo_ops(
     state: &AppState,
-    session: &crate::HappyViewOAuthSession,
+    access: &crate::spaces::repo_access::RepoAccess,
+    space: &crate::spaces::types::Space,
     space_uri: &str,
     author_did: &str,
     since: Option<&str>,
 ) -> Result<Vec<RepoOp>, AppError> {
-    collect_repo_ops(space_uri, author_did, since, |params| async move {
-        crate::repo::pds::pds_get_json(state, session, "com.atproto.space.listRepoOps", &params)
-            .await
+    // The host the access calls.
+    let pds = access.pds();
+    collect_repo_ops_in_host_form(
+        state,
+        Some(&pds),
+        space_uri,
+        author_did,
+        since,
+        |params| async move {
+            access
+                .get_json(
+                    state,
+                    space,
+                    author_did,
+                    "com.atproto.space.listRepoOps",
+                    &params,
+                    Vec::new(),
+                )
+                .await
+                .map(|(body, _)| body)
+        },
+    )
+    .await
+}
+
+/// [`collect_repo_ops`], naming the space in the form `pds` takes. The first
+/// page settles the form; later pages are sent in it, so a failure partway
+/// through neither restarts the listing nor changes what is remembered.
+pub(crate) async fn collect_repo_ops_in_host_form<F, Fut>(
+    state: &AppState,
+    pds: Option<&str>,
+    space_uri: &str,
+    author_did: &str,
+    since: Option<&str>,
+    fetch: F,
+) -> Result<Vec<RepoOp>, AppError>
+where
+    F: Fn(Vec<(&'static str, String)>) -> Fut,
+    Fut: std::future::Future<Output = Result<serde_json::Value, AppError>>,
+{
+    let chosen: std::sync::Mutex<Option<String>> = std::sync::Mutex::new(None);
+    let (chosen, fetch) = (&chosen, &fetch);
+    collect_repo_ops(space_uri, author_did, since, |mut params| async move {
+        let settled = chosen.lock().expect("not poisoned").clone();
+        if let Some(space) = settled {
+            set_param(&mut params, "space", space);
+            return fetch(params).await;
+        }
+        crate::spaces::pds_support::with_space_uri_form(state, pds, space_uri, |space| {
+            let mut params = params.clone();
+            set_param(&mut params, "space", space.clone());
+            async move {
+                let page = fetch(params).await?;
+                *chosen.lock().expect("not poisoned") = Some(space);
+                Ok(page)
+            }
+        })
+        .await
     })
     .await
+}
+
+fn set_param(params: &mut [(&'static str, String)], name: &str, value: String) {
+    for (k, v) in params.iter_mut() {
+        if *k == name {
+            *v = value.clone();
+        }
+    }
 }
 
 /// The last op for each record, in log order.
@@ -438,6 +859,193 @@ mod tests {
         );
         assert_eq!(ops.len(), 4, "no entry may be dropped");
         assert!(cursor.is_none());
+    }
+
+    /// Checks a self-issued `space.getBlob` request the way the reference PDS
+    /// does: a credential issued by the space's authority for the space, bound
+    /// to the key that signed the request, addressed to the author.
+    struct VerifiesHostCredential {
+        authority_key: crate::spaces::commit::SpaceVerifyingKey,
+        space: String,
+        author: String,
+        body: Vec<u8>,
+    }
+
+    impl wiremock::Respond for VerifiesHostCredential {
+        fn respond(&self, req: &wiremock::Request) -> wiremock::ResponseTemplate {
+            let refuse = |why: &str| {
+                wiremock::ResponseTemplate::new(401)
+                    .set_body_json(serde_json::json!({ "error": "AuthRequired", "message": why }))
+            };
+            let mut headers = axum::http::HeaderMap::new();
+            for (name, value) in req.headers.iter() {
+                if let (Ok(name), Ok(value)) = (
+                    axum::http::HeaderName::from_bytes(name.as_str().as_bytes()),
+                    axum::http::HeaderValue::from_bytes(value.as_bytes()),
+                ) {
+                    headers.append(name, value);
+                }
+            }
+            let Some(token) = headers
+                .get("authorization")
+                .and_then(|v| v.to_str().ok())
+                .and_then(|v| v.strip_prefix("Atproto-Space-Credential "))
+            else {
+                return refuse("no space credential");
+            };
+            let Ok(claims) =
+                crate::spaces::credential::verify_credential_with_key(token, &self.authority_key)
+            else {
+                return refuse("credential not signed by the authority");
+            };
+            if claims.sub != self.space {
+                return refuse("credential names another space");
+            }
+            let Some(cnf) = claims.cnf else {
+                return refuse("credential is not bound");
+            };
+            if crate::spaces::http_signature::verify(&headers, &cnf.kid).is_err() {
+                return refuse("request not signed by the bound key");
+            }
+            if headers
+                .get("atproto-space-audience")
+                .and_then(|v| v.to_str().ok())
+                != Some(self.author.as_str())
+            {
+                return refuse("not addressed to the author");
+            }
+            wiremock::ResponseTemplate::new(200)
+                .insert_header("content-type", "image/png")
+                .set_body_bytes(self.body.clone())
+        }
+    }
+
+    /// With no OAuth session for the author, HappyView reads the blob from
+    /// the author's PDS with a credential it issues itself as the space's
+    /// authority.
+    #[tokio::test]
+    async fn a_host_reads_a_blob_with_a_credential_it_issues_itself() {
+        use wiremock::matchers::{method, path};
+        let mut state = crate::test_support::test_state_with_pool(
+            crate::test_support::migrated_memory_pool().await,
+        );
+        state.test = Some(std::sync::Arc::new(crate::testing::TestHarness::new(
+            "src/a.test.lua",
+        )));
+        let creator = "did:plc:hostcredcreator";
+        let authority =
+            crate::spaces::authority::create(&state, creator, "com.example.forum", "main", None)
+                .await
+                .expect("a space DID");
+        let keyring = state.config.keyring().unwrap();
+        let signing = crate::spaces::authority::signing_key(
+            &state.db,
+            state.db_backend,
+            &keyring,
+            &authority,
+        )
+        .await
+        .unwrap()
+        .expect("the authority's key");
+        let space = crate::spaces::types::Space {
+            id: "sp-hostcred".into(),
+            did: authority.clone(),
+            authority_did: authority.clone(),
+            creator_did: creator.into(),
+            type_nsid: "com.example.forum".into(),
+            skey: "main".into(),
+            display_name: None,
+            description: None,
+            read_policy: crate::spaces::types::Policy::MemberList,
+            write_policy: crate::spaces::types::Policy::MemberList,
+            app_access: crate::spaces::types::AppAccess::Open,
+            config: Default::default(),
+            revision: None,
+            created_at: crate::db::now_rfc3339(),
+            updated_at: crate::db::now_rfc3339(),
+        };
+
+        let bytes = b"a blob only a space record references".to_vec();
+        let cid = crate::cid_verify::raw_cid(&bytes).unwrap().to_string();
+        let server = wiremock::MockServer::start().await;
+        wiremock::Mock::given(method("GET"))
+            .and(path(format!("/{AUTHOR}")))
+            .respond_with(
+                wiremock::ResponseTemplate::new(200).set_body_json(serde_json::json!({
+                    "id": AUTHOR,
+                    "service": [{
+                        "id": "#atproto_pds",
+                        "type": "AtprotoPersonalDataServer",
+                        "serviceEndpoint": server.uri(),
+                    }],
+                })),
+            )
+            .mount(&server)
+            .await;
+        wiremock::Mock::given(method("GET"))
+            .and(path("/xrpc/com.atproto.space.getBlob"))
+            .respond_with(VerifiesHostCredential {
+                authority_key: crate::spaces::commit::SpaceVerifyingKey::P256(
+                    *signing.verifying_key(),
+                ),
+                space: crate::spaces::UriForm::AtSpace
+                    .write(&crate::spaces::lifecycle::space_uri(&space)),
+                author: AUTHOR.into(),
+                body: bytes.clone(),
+            })
+            .expect(1)
+            .mount(&server)
+            .await;
+        state.config.plc_url = server.uri();
+
+        let (got, content_type) = get_blob_as_host(&state, &space, AUTHOR, &cid)
+            .await
+            .expect("the PDS accepts the credential");
+        assert_eq!(got.to_vec(), bytes);
+        assert_eq!(content_type, "image/png");
+    }
+
+    /// A space anchored on its creator's DID has no authority key a PDS would
+    /// accept, so HappyView doesn't try.
+    #[tokio::test]
+    async fn a_space_without_an_authority_key_is_not_read_as_host() {
+        let state = crate::test_support::test_state_with_pool(
+            crate::test_support::migrated_memory_pool().await,
+        );
+        let space = crate::spaces::types::Space {
+            id: "sp-nokey".into(),
+            did: "did:plc:creatoronly".into(),
+            authority_did: "did:plc:creatoronly".into(),
+            creator_did: "did:plc:creatoronly".into(),
+            type_nsid: "com.example.forum".into(),
+            skey: "main".into(),
+            display_name: None,
+            description: None,
+            read_policy: crate::spaces::types::Policy::MemberList,
+            write_policy: crate::spaces::types::Policy::MemberList,
+            app_access: crate::spaces::types::AppAccess::Open,
+            config: Default::default(),
+            revision: None,
+            created_at: crate::db::now_rfc3339(),
+            updated_at: crate::db::now_rfc3339(),
+        };
+        let err = get_blob_as_host(&state, &space, AUTHOR, "bafkreiblob")
+            .await
+            .expect_err("no key to issue with");
+        assert!(matches!(err, AppError::Auth(_)), "{err:?}");
+    }
+
+    #[test]
+    fn a_blob_is_accepted_only_when_its_bytes_hash_to_the_cid() {
+        let bytes = b"hello permissioned blob";
+        let cid = crate::cid_verify::raw_cid(bytes).unwrap().to_string();
+        check_blob_cid(bytes, &cid).expect("the bytes are the CID's");
+
+        let err = check_blob_cid(b"something else", &cid).expect_err("different bytes");
+        assert!(matches!(err, AppError::BadGateway(_)), "{err:?}");
+
+        let err = check_blob_cid(bytes, "not-a-cid").expect_err("no CID to check");
+        assert!(matches!(err, AppError::BadRequest(_)), "{err:?}");
     }
 
     #[test]
@@ -598,7 +1206,7 @@ mod tests {
     fn mac_commit(
         exchange: &space_mac::Encapsulation,
         data: [u8; 32],
-    ) -> (serde_json::Value, HeaderValue) {
+    ) -> (serde_json::Value, axum::http::HeaderMap) {
         use base64::Engine;
         let commit = space_mac::Commit {
             ver: 1,
@@ -619,7 +1227,12 @@ mod tests {
             "rev": "3krev",
             "data": encode_lex_bytes(&data),
         });
-        (json, HeaderValue::from_str(&header).unwrap())
+        let mut headers = axum::http::HeaderMap::new();
+        headers.insert(
+            space_mac::MAC_HEADER,
+            axum::http::HeaderValue::from_str(&header).unwrap(),
+        );
+        (json, headers)
     }
 
     #[test]
@@ -628,12 +1241,73 @@ mod tests {
         let exchange = space_mac::encapsulate(&space_mac::author_kem_key(&doc).unwrap().unwrap());
         let (json, header) = mac_commit(&exchange, [0xAA; 32]);
 
-        let commit =
-            verify_remote_commit(&json, SPACE, AUTHOR, &doc, Some(&exchange), Some(&header))
-                .expect("a MACed commit must verify");
+        let commit = verify_remote_commit(&json, SPACE, AUTHOR, &doc, Some(&exchange), &header)
+            .expect("a MACed commit must verify");
         assert!(matches!(commit, VerifiedCommit::Mac(_)));
         assert_eq!(commit.hash(), &[0xAA; 32]);
         assert_eq!(commit.rev(), "3krev");
+    }
+
+    /// A 0016 commit, and the headers a Nov 12 host would answer it with.
+    fn nov12_commit(
+        exchange: &space_mac::Encapsulation,
+        data: [u8; 32],
+    ) -> (serde_json::Value, axum::http::HeaderMap) {
+        use base64::Engine;
+        use hmac::{KeyInit, Mac};
+        let b64 = |b: &[u8]| base64::engine::general_purpose::STANDARD.encode(b);
+        let covered = format!(
+            r#"ver=1, repo="{AUTHOR}", space="{SPACE}", rev="3krev", data=:{}:"#,
+            b64(&data)
+        );
+        let params = format!(
+            r#"("atproto-space-commit";sf);keyid="{}";tag="atproto-space-commit""#,
+            exchange.key_share
+        );
+        let base =
+            format!("\"atproto-space-commit\";sf: {covered}\n\"@signature-params\": {params}");
+        let mut mac =
+            <hmac::Hmac<sha2::Sha256> as KeyInit>::new_from_slice(&exchange.export_secret).unwrap();
+        mac.update(base.as_bytes());
+        let mut headers = axum::http::HeaderMap::new();
+        for (name, value) in [
+            ("atproto-space-commit", covered),
+            ("signature-input", format!("mac={params}")),
+            (
+                "signature",
+                format!("mac=:{}:", b64(&mac.finalize().into_bytes())),
+            ),
+        ] {
+            headers.insert(name, axum::http::HeaderValue::from_str(&value).unwrap());
+        }
+        let json = serde_json::json!({
+            "ver": 1,
+            "repo": AUTHOR,
+            "space": SPACE,
+            "rev": "3krev",
+            "data": encode_lex_bytes(&data),
+        });
+        (json, headers)
+    }
+
+    #[test]
+    fn a_0016_commit_verifies_by_its_nov12_mac() {
+        let doc = did_doc(None, Some(&kem_key()));
+        let exchange = space_mac::encapsulate(&space_mac::author_kem_key(&doc).unwrap().unwrap());
+        let (json, headers) = nov12_commit(&exchange, [0xAA; 32]);
+        let commit = verify_remote_commit(&json, SPACE, AUTHOR, &doc, Some(&exchange), &headers)
+            .expect("a Nov 12 MAC must verify");
+        assert!(matches!(commit, VerifiedCommit::Mac(_)));
+        assert_eq!(commit.hash(), &[0xAA; 32]);
+
+        // Under another exchange, or for another body, it doesn't.
+        let other = space_mac::encapsulate(&space_mac::author_kem_key(&doc).unwrap().unwrap());
+        assert!(verify_remote_commit(&json, SPACE, AUTHOR, &doc, Some(&other), &headers).is_err());
+        let (tampered, _) = nov12_commit(&exchange, [0xAB; 32]);
+        assert!(
+            verify_remote_commit(&tampered, SPACE, AUTHOR, &doc, Some(&exchange), &headers)
+                .is_err()
+        );
     }
 
     #[test]
@@ -643,24 +1317,25 @@ mod tests {
         let (json, header) = mac_commit(&exchange, [0xAA; 32]);
 
         // The host ignored the request for a MAC.
-        assert!(verify_remote_commit(&json, SPACE, AUTHOR, &doc, Some(&exchange), None).is_err());
-        // The author publishes no KEM key, so no MAC could be asked for.
         assert!(
             verify_remote_commit(
                 &json,
                 SPACE,
                 AUTHOR,
-                &did_doc(None, None),
-                None,
-                Some(&header)
+                &doc,
+                Some(&exchange),
+                &axum::http::HeaderMap::new()
             )
             .is_err()
         );
+        // The author publishes no KEM key, so no MAC could be asked for.
+        assert!(
+            verify_remote_commit(&json, SPACE, AUTHOR, &did_doc(None, None), None, &header)
+                .is_err()
+        );
         // A MAC computed under another exchange is not this request's.
         let other = space_mac::encapsulate(&space_mac::author_kem_key(&doc).unwrap().unwrap());
-        assert!(
-            verify_remote_commit(&json, SPACE, AUTHOR, &doc, Some(&other), Some(&header)).is_err()
-        );
+        assert!(verify_remote_commit(&json, SPACE, AUTHOR, &doc, Some(&other), &header).is_err());
     }
 
     #[test]
@@ -678,11 +1353,111 @@ mod tests {
             AUTHOR,
             &doc,
             Some(&exchange),
-            None,
+            &axum::http::HeaderMap::new(),
         )
         .expect("a signed commit must verify");
         assert!(matches!(commit, VerifiedCommit::Signed(_)));
         assert_eq!(commit.hash(), &[0xAA; 32]);
+    }
+
+    /// A host's pages of one op each, `pages` long, naming the space as
+    /// asked; `answer` decides each request from its space and cursor.
+    async fn listed(
+        state: &AppState,
+        answer: impl Fn(&str, Option<&str>) -> Result<serde_json::Value, AppError>,
+    ) -> (Result<Vec<RepoOp>, AppError>, Vec<(String, Option<String>)>) {
+        let sent = std::sync::Mutex::new(Vec::new());
+        let result = collect_repo_ops_in_host_form(
+            state,
+            Some("https://pds.example"),
+            SPACE,
+            AUTHOR,
+            None,
+            |params| {
+                let get = |name: &str| {
+                    params
+                        .iter()
+                        .find(|(k, _)| *k == name)
+                        .map(|(_, v)| v.clone())
+                };
+                let (space, cursor) = (get("space").unwrap(), get("cursor"));
+                sent.lock().unwrap().push((space.clone(), cursor.clone()));
+                let answer = answer(&space, cursor.as_deref());
+                async move { answer }
+            },
+        )
+        .await;
+        (result, sent.into_inner().unwrap())
+    }
+
+    fn page(rev: &str, cursor: Option<&str>) -> serde_json::Value {
+        serde_json::json!({
+            "ops": [{
+                "rev": rev, "collection": "com.example.note", "rkey": rev,
+                "cid": "bafyreidefdycgbfy3oglcb6ism3eqhyp5llsrpzxjsuac2gsy4mtrtx244",
+                "prev": null, "value": { "text": rev },
+            }],
+            "cursor": cursor,
+        })
+    }
+
+    fn form_refusal() -> AppError {
+        AppError::Internal(
+            "PDS query failed: InvalidRequest: Invalid space-ref format: space".into(),
+        )
+    }
+
+    #[tokio::test]
+    async fn a_listing_settles_its_form_on_the_first_page() {
+        let state = crate::test_support::test_state_with_pool(
+            crate::test_support::migrated_memory_pool().await,
+        );
+        let new = crate::spaces::UriForm::AtSpace.write(SPACE);
+        // A host taking only the earlier form: page 1 falls back, page 2 is
+        // sent in the form page 1 settled.
+        let (result, sent) = listed(&state, |space, cursor| {
+            if space.starts_with("at:space/") {
+                return Err(form_refusal());
+            }
+            Ok(match cursor {
+                None => page("3a", Some("c1")),
+                Some(_) => page("3b", None),
+            })
+        })
+        .await;
+        assert_eq!(result.unwrap().len(), 2);
+        assert_eq!(
+            sent,
+            [
+                (new.clone(), None),
+                (SPACE.to_string(), None),
+                (SPACE.to_string(), Some("c1".into()))
+            ]
+        );
+
+        // A host that took page 1 in at:space/ and fails page 2 on something
+        // naming the space: the listing fails, without starting over in the
+        // earlier form or remembering it.
+        let state = crate::test_support::test_state_with_pool(
+            crate::test_support::migrated_memory_pool().await,
+        );
+        let (result, sent) = listed(&state, |_, cursor| match cursor {
+            None => Ok(page("3a", Some("c1"))),
+            Some(_) => Err(form_refusal()),
+        })
+        .await;
+        assert!(result.is_err());
+        assert_eq!(sent, [(new.clone(), None), (new, Some("c1".into()))]);
+        assert_eq!(
+            crate::spaces::pds_support::space_uri_form(
+                &state.db,
+                state.db_backend,
+                "https://pds.example"
+            )
+            .await
+            .unwrap(),
+            crate::spaces::UriForm::AtSpace
+        );
     }
 
     #[test]

@@ -19,11 +19,14 @@
 # published-at is the GitHub release's publishedAt, which the action turns
 # into the manifest's record key.
 #
-# Reads with `gh` (GH_TOKEN); writes nothing. REGISTRY_LATEST_MAJOR as for
+# Reads with `gh` (GH_TOKEN), each read tried up to four times
+# (scripts/release/gh-read.sh); writes nothing. REGISTRY_LATEST_MAJOR as for
 # channels.sh.
 set -euo pipefail
 
 here="$(cd "$(dirname "$0")" && pwd)"
+# shellcheck source=scripts/release/gh-read.sh
+. "$here/../release/gh-read.sh"
 repo="${HAPPYVIEW_REPO:-gamesgamesgamesgamesgames/happyview}"
 legacy=false
 for arg in "$@"; do
@@ -64,7 +67,7 @@ semver_sort() {
 }
 
 versions="$(
-    gh release list -R "$repo" -L 1000 --exclude-drafts --json tagName --jq '.[].tagName' \
+    gh_read release list -R "$repo" -L 1000 --exclude-drafts --json tagName --jq '.[].tagName' \
         | sed -n 's/^v\([0-9].*\)$/\1/p' \
         | while IFS= read -r v; do if in_scope "$v"; then echo "$v"; fi; done \
         | semver_sort

@@ -863,6 +863,36 @@ async fn platform_key_can_read_script_and_ingest_metrics() {
             .any(|s| s["trigger"].as_str() == Some(METRICS_TRIGGER)),
         "{body}"
     );
+
+    // The usage meter's read.
+    let resp = app
+        .router
+        .clone()
+        .oneshot(bearer(
+            Method::GET,
+            "/admin/metrics/delivered?from=2026-11-01T00:00:00Z&to=2026-11-02T00:00:00Z&step=1h",
+            PLATFORM_KEY,
+            None,
+        ))
+        .await
+        .unwrap();
+    assert_eq!(resp.status(), StatusCode::OK);
+
+    // And the XRPC requests, the platform's own call above among them.
+    let now = chrono::Utc::now();
+    let uri = format!(
+        "/admin/metrics/xrpc?from={}&step=1h",
+        (now - chrono::Duration::hours(1)).format("%Y-%m-%dT%H:%M:%SZ")
+    );
+    let resp = app
+        .router
+        .clone()
+        .oneshot(bearer(Method::GET, &uri, PLATFORM_KEY, None))
+        .await
+        .unwrap();
+    assert_eq!(resp.status(), StatusCode::OK);
+    let body = json_body(resp).await;
+    assert!(body["points"].is_array(), "{body}");
 }
 
 /// `metrics:read` opens only the routes that opt in with `AllowPlatform`: the

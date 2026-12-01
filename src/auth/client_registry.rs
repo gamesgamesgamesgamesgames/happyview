@@ -109,6 +109,150 @@ pub fn is_loopback_url(url: &str) -> bool {
     }
 }
 
+/// An atproto loopback `client_id`, read the way the reference authorization
+/// server reads one: `http://localhost`, an optional `/`, and an optional
+/// query holding only `redirect_uri` (repeatable) and `scope` (at most once).
+///
+/// The authorization server derives the client's metadata from this string
+/// and binds every token to it, so the string itself is the client's identity:
+/// any other spelling, even one meaning the same thing, names a different
+/// client.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct LoopbackClientId {
+    pub redirect_uris: Vec<String>,
+    pub scope: Option<String>,
+}
+
+const LOOPBACK_CLIENT_ID_ORIGIN: &str = "http://localhost";
+
+/// Parse `client_id` as an atproto loopback `client_id`, or `None` when it is
+/// not one (another host, a port, a path, a fragment, or an unknown or
+/// repeated `scope` parameter).
+pub fn parse_loopback_client_id(client_id: &str) -> Option<LoopbackClientId> {
+    let rest = client_id.strip_prefix(LOOPBACK_CLIENT_ID_ORIGIN)?;
+    if rest.contains('#') {
+        return None;
+    }
+    let rest = rest.strip_prefix('/').unwrap_or(rest);
+    let query = if rest.is_empty() {
+        ""
+    } else {
+        rest.strip_prefix('?')?
+    };
+
+    let mut parsed = LoopbackClientId {
+        redirect_uris: Vec::new(),
+        scope: None,
+    };
+    for (key, value) in url::form_urlencoded::parse(query.as_bytes()) {
+        match key.as_ref() {
+            "scope" if parsed.scope.is_none() => parsed.scope = Some(value.into_owned()),
+            "redirect_uri" => parsed.redirect_uris.push(value.into_owned()),
+            _ => return None,
+        }
+    }
+    Some(parsed)
+}
+
+/// Whether `uri` is a redirect URI atrium accepts for a loopback client:
+/// `http` on `127.0.0.1` or `[::1]`.
+fn is_loopback_redirect_uri(uri: &str) -> bool {
+    reqwest::Url::parse(uri)
+        .is_ok_and(|u| u.scheme() == "http" && matches!(u.host_str(), Some("127.0.0.1" | "[::1]")))
+}
+
+/// The atrium metadata for a loopback API client registered as
+/// `client_id_url`.
+///
+/// HappyView's own token requests (refresh, revocation, the grant check)
+/// send the registered `client_id_url` verbatim; see
+/// [`OAuthClientRegistry::get_resolved_client_id`]. Atrium, which runs
+/// HappyView-driven logins, always serializes the `client_id` itself from
+/// these fields, so they are read from the registered string: atrium then
+/// sends that same string whenever it is in atrium's own spelling
+/// (`redirect_uri`s first, then `scope`, form-encoded). Otherwise the two
+/// differ, and a warning is logged.
+///
+/// A loopback address that is not an atproto loopback `client_id` (such as
+/// `http://127.0.0.1:3000/metadata.json`) keeps the metadata HappyView has
+/// always built for it, from the registered scopes.
+fn loopback_client_metadata(
+    client_id_url: &str,
+    registered_scopes: Vec<Scope>,
+) -> AtprotoLocalhostClientMetadata {
+    let Some(parsed) = parse_loopback_client_id(client_id_url) else {
+        return AtprotoLocalhostClientMetadata {
+            redirect_uris: None,
+            scopes: Some(registered_scopes),
+        };
+    };
+
+    // Atrium refuses to build a client with a redirect URI it does not accept
+    // for a loopback client; such a client keeps atrium's default redirect
+    // URIs for HappyView-driven logins rather than failing to register.
+    let redirect_uris = if parsed.redirect_uris.is_empty() {
+        None
+    } else if parsed
+        .redirect_uris
+        .iter()
+        .all(|u| is_loopback_redirect_uri(u))
+    {
+        Some(parsed.redirect_uris)
+    } else {
+        tracing::warn!(
+            client_id = %client_id_url,
+            "loopback client_id names a redirect_uri atrium does not accept; HappyView-driven logins use the default loopback redirect URIs"
+        );
+        None
+    };
+    // Split on single spaces, not whitespace runs, so the join atrium does
+    // gives back the registered scope string unchanged.
+    let scopes = parsed.scope.map(|s| {
+        s.split(' ')
+            .map(|t| Scope::Unknown(t.to_string()))
+            .collect()
+    });
+
+    AtprotoLocalhostClientMetadata {
+        redirect_uris,
+        scopes,
+    }
+}
+
+/// Build the atrium client for a loopback API client, warning when atrium's
+/// own spelling of its `client_id` differs from the registered one.
+fn build_loopback_api_client(
+    client_id_url: &str,
+    registered_scopes: Vec<Scope>,
+    state_store: DbStateStore,
+    session_store: DbSessionStore,
+    resolver: OAuthResolverConfig<
+        CommonDidResolver<crate::http_retry::HappyViewHttpClient>,
+        AtprotoHandleResolver<NativeDnsResolver, crate::http_retry::HappyViewHttpClient>,
+    >,
+) -> Result<HappyViewOAuthClient, atrium_oauth::Error> {
+    let client = atrium_oauth::OAuthClient::new(OAuthClientConfig {
+        client_metadata: loopback_client_metadata(client_id_url, registered_scopes),
+        keys: None,
+        state_store,
+        session_store,
+        resolver,
+        http_client: crate::http_retry::HappyViewHttpClient::new(
+            crate::http_retry::shared_client().clone(),
+        ),
+    })?;
+    if parse_loopback_client_id(client_id_url).is_some()
+        && client.client_metadata.client_id != client_id_url
+    {
+        tracing::warn!(
+            client_id = %client_id_url,
+            atrium_client_id = %client.client_metadata.client_id,
+            "loopback client_id is not in atrium's spelling; HappyView's token refreshes and revocations use the registered client_id, but HappyView-driven logins for this client send atrium's"
+        );
+    }
+    Ok(client)
+}
+
 /// Parameters needed to build an OAuth client for an API client registration.
 pub struct ApiClientOAuthParams {
     pub plc_url: String,
@@ -249,14 +393,21 @@ impl OAuthClientRegistry {
             .map(|r| (r.value().client.clone(), r.value().kid.clone()))
     }
 
-    /// Get the resolved OAuth `client_id` for a registered client.
+    /// The OAuth `client_id` HappyView sends to an authorization server for a
+    /// registered client.
     ///
-    /// For loopback clients this returns `http://localhost?scope=...` (the format
-    /// auth servers expect), not the original `client_id_url` key.
+    /// An atproto loopback `client_id` is returned exactly as registered: the
+    /// server bound the session's tokens to that string, and refuses (and
+    /// deletes) a token presented under any other spelling. Any other client
+    /// sends the `client_id` its atrium metadata holds.
     pub fn get_resolved_client_id(&self, client_id_url: &str) -> Option<String> {
-        self.clients
-            .get(client_id_url)
-            .map(|r| r.value().client.client_metadata.client_id.clone())
+        self.clients.get(client_id_url).map(|r| {
+            if parse_loopback_client_id(client_id_url).is_some() {
+                client_id_url.to_string()
+            } else {
+                r.value().client.client_metadata.client_id.clone()
+            }
+        })
     }
 
     /// Look up a client by `client_id_url`, falling back to the primary client.
@@ -425,23 +576,13 @@ impl OAuthClientRegistry {
         };
 
         let client = if is_loopback_url(client_id_url) {
-            atrium_oauth::OAuthClient::new(OAuthClientConfig {
-                client_metadata: AtprotoLocalhostClientMetadata {
-                    redirect_uris: None,
-                    scopes: Some(scopes),
-                },
-                keys: None,
-                state_store: state_store.clone(),
-                session_store: DbSessionStore::new(
-                    session_store_pool.clone(),
-                    *db_backend,
-                    self.encryption_key,
-                ),
+            build_loopback_api_client(
+                client_id_url,
+                scopes,
+                state_store.clone(),
+                DbSessionStore::new(session_store_pool.clone(), *db_backend, self.encryption_key),
                 resolver,
-                http_client: crate::http_retry::HappyViewHttpClient::new(
-                    crate::http_retry::shared_client().clone(),
-                ),
-            })
+            )
         } else {
             atrium_oauth::OAuthClient::new(OAuthClientConfig {
                 client_metadata: AtprotoClientMetadata {
@@ -641,23 +782,17 @@ impl OAuthClientRegistry {
             };
 
             let client = if is_loopback_url(&client_id_url) {
-                atrium_oauth::OAuthClient::new(OAuthClientConfig {
-                    client_metadata: AtprotoLocalhostClientMetadata {
-                        redirect_uris: None,
-                        scopes: Some(scopes),
-                    },
-                    keys: None,
-                    state_store: state_store.clone(),
-                    session_store: DbSessionStore::new(
+                build_loopback_api_client(
+                    &client_id_url,
+                    scopes,
+                    state_store.clone(),
+                    DbSessionStore::new(
                         session_store_pool.clone(),
                         db_backend,
                         self.encryption_key,
                     ),
                     resolver,
-                    http_client: crate::http_retry::HappyViewHttpClient::new(
-                        crate::http_retry::shared_client().clone(),
-                    ),
-                })
+                )
             } else {
                 atrium_oauth::OAuthClient::new(OAuthClientConfig {
                     client_metadata: AtprotoClientMetadata {
@@ -1399,6 +1534,177 @@ mod tests {
         assert!(
             registry.get_linked_repos_for_kid(&key_y.kid).is_some(),
             "kid y's linked-repos entry must survive evicting kid x"
+        );
+    }
+
+    /// An empty registry over an in-memory database, with the params for
+    /// registering API clients into it.
+    async fn loopback_test_registry() -> (OAuthClientRegistry, ApiClientOAuthParams) {
+        let pool = crate::test_support::memory_pool().await;
+        let backend = DatabaseBackend::Sqlite;
+        let http = Arc::new(crate::http_retry::HappyViewHttpClient::default());
+        let primary = atrium_oauth::OAuthClient::new(OAuthClientConfig {
+            client_metadata: AtprotoLocalhostClientMetadata {
+                redirect_uris: None,
+                scopes: None,
+            },
+            keys: None,
+            state_store: DbStateStore::new(pool.clone(), backend, None),
+            session_store: DbSessionStore::new(pool.clone(), backend, None),
+            resolver: OAuthResolverConfig {
+                did_resolver: CommonDidResolver::new(CommonDidResolverConfig {
+                    plc_directory_url: "https://plc.directory".into(),
+                    http_client: Arc::clone(&http),
+                }),
+                handle_resolver: AtprotoHandleResolver::new(AtprotoHandleResolverConfig {
+                    dns_txt_resolver: NativeDnsResolver::new(),
+                    http_client: Arc::clone(&http),
+                }),
+                authorization_server_metadata: Default::default(),
+                protected_resource_metadata: Default::default(),
+            },
+            http_client: crate::http_retry::HappyViewHttpClient::default(),
+        })
+        .expect("primary loopback client");
+        let params = ApiClientOAuthParams {
+            plc_url: "https://plc.directory".into(),
+            state_store: DbStateStore::new(pool.clone(), backend, None),
+            session_store_pool: pool,
+            db_backend: backend,
+            client_keys: None,
+            signing_kid: None,
+        };
+        (OAuthClientRegistry::new(Arc::new(primary), None), params)
+    }
+
+    #[test]
+    fn parse_loopback_client_id_reads_what_the_server_reads() {
+        assert_eq!(
+            parse_loopback_client_id("http://localhost"),
+            Some(LoopbackClientId {
+                redirect_uris: vec![],
+                scope: None
+            })
+        );
+        assert_eq!(
+            parse_loopback_client_id("http://localhost/"),
+            Some(LoopbackClientId {
+                redirect_uris: vec![],
+                scope: None
+            })
+        );
+        assert_eq!(
+            parse_loopback_client_id(
+                "http://localhost/?scope=atproto%20transition:generic&redirect_uri=http://127.0.0.1:8080/cb&redirect_uri=http%3A%2F%2F%5B%3A%3A1%5D%2Fcb"
+            ),
+            Some(LoopbackClientId {
+                redirect_uris: vec![
+                    "http://127.0.0.1:8080/cb".to_string(),
+                    "http://[::1]/cb".to_string()
+                ],
+                scope: Some("atproto transition:generic".to_string()),
+            })
+        );
+        assert_eq!(
+            parse_loopback_client_id("http://localhost?scope=atproto+repo%3A*"),
+            Some(LoopbackClientId {
+                redirect_uris: vec![],
+                scope: Some("atproto repo:*".to_string()),
+            })
+        );
+
+        for not_loopback in [
+            "http://localhost:3000",
+            "http://localhost/callback",
+            "http://localhost?scope=atproto#frag",
+            "http://localhost?scope=atproto&scope=atproto",
+            "http://localhost?client_name=x",
+            "http://localhostx",
+            "https://localhost",
+            "http://127.0.0.1",
+            "http://127.0.0.1:3000/oauth-client-metadata.json",
+            "https://example.com/oauth-client-metadata.json",
+        ] {
+            assert_eq!(
+                parse_loopback_client_id(not_loopback),
+                None,
+                "{not_loopback} is not an atproto loopback client_id"
+            );
+        }
+    }
+
+    /// Every loopback API client sends its registered `client_id` verbatim on
+    /// HappyView's own token requests, however it is spelled.
+    #[tokio::test]
+    async fn loopback_api_clients_resolve_to_their_registered_client_id() {
+        let (registry, params) = loopback_test_registry().await;
+        for client_id in [
+            "http://localhost",
+            "http://localhost/",
+            "http://localhost?scope=atproto",
+            "http://localhost?redirect_uri=http%3A%2F%2F127.0.0.1%3A3000%2Fcallback&scope=atproto+transition%3Ageneric",
+            "http://localhost?redirect_uri=http%3A%2F%2F127.0.0.1%2Fa&redirect_uri=http%3A%2F%2F%5B%3A%3A1%5D%2Fb",
+            "http://localhost?scope=atproto%20transition:generic&redirect_uri=http://127.0.0.1:8080/cb",
+            // A redirect URI atrium refuses still registers.
+            "http://localhost?redirect_uri=http%3A%2F%2Flocalhost%3A3000%2Fcb",
+        ] {
+            registry
+                .register_api_client(client_id, "http://localhost", vec![], "atproto", &params)
+                .unwrap_or_else(|e| panic!("register {client_id}: {e}"));
+            assert_eq!(
+                registry.get_resolved_client_id(client_id).as_deref(),
+                Some(client_id),
+                "{client_id} must resolve to itself"
+            );
+        }
+    }
+
+    /// When the registered string is in atrium's own spelling, HappyView-driven
+    /// logins (which atrium runs) send it too, with the registered redirect
+    /// URIs. HappyView used to drop the `redirect_uri`s and substitute the
+    /// registered scopes column, so atrium sent `http://localhost?scope=atproto`
+    /// for all of these.
+    #[tokio::test]
+    async fn atrium_sends_a_canonically_spelled_loopback_client_id_unchanged() {
+        let (registry, params) = loopback_test_registry().await;
+        let cases: &[(&str, &[&str])] = &[
+            ("http://localhost", &["http://127.0.0.1/", "http://[::1]/"]),
+            (
+                "http://localhost?scope=atproto+transition%3Ageneric",
+                &["http://127.0.0.1/", "http://[::1]/"],
+            ),
+            (
+                "http://localhost?redirect_uri=http%3A%2F%2F127.0.0.1%3A3000%2Fcallback&scope=atproto+transition%3Ageneric",
+                &["http://127.0.0.1:3000/callback"],
+            ),
+            (
+                "http://localhost?redirect_uri=http%3A%2F%2F127.0.0.1%2Fa&redirect_uri=http%3A%2F%2F%5B%3A%3A1%5D%2Fb",
+                &["http://127.0.0.1/a", "http://[::1]/b"],
+            ),
+        ];
+        for (client_id, redirect_uris) in cases {
+            registry
+                .register_api_client(client_id, "http://localhost", vec![], "atproto", &params)
+                .unwrap_or_else(|e| panic!("register {client_id}: {e}"));
+            let client = registry.get(client_id).expect("registered");
+            assert_eq!(client.client_metadata.client_id, *client_id);
+            assert_eq!(client.client_metadata.redirect_uris, *redirect_uris);
+        }
+    }
+
+    /// A loopback address that is not an atproto loopback `client_id` keeps
+    /// the `client_id` HappyView has always built for it from the registered
+    /// scopes, so sessions issued under that keep refreshing.
+    #[tokio::test]
+    async fn a_non_atproto_loopback_address_keeps_its_built_client_id() {
+        let (registry, params) = loopback_test_registry().await;
+        let url = "http://127.0.0.1:3000/oauth-client-metadata.json";
+        registry
+            .register_api_client(url, "http://127.0.0.1:3000", vec![], "", &params)
+            .expect("register");
+        assert_eq!(
+            registry.get_resolved_client_id(url).as_deref(),
+            Some("http://localhost?scope=atproto")
         );
     }
 }

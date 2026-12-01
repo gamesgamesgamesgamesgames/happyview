@@ -72,6 +72,9 @@ pub struct ApiClientView {
     pub allowed_origins: Vec<String>,
     pub is_active: bool,
     pub created_at: String,
+    /// Whether users must consent before this client reaches the spaces
+    /// HappyView holds for them. Clients created here always must.
+    pub require_space_consent: bool,
 }
 
 #[derive(Debug, Serialize)]
@@ -130,6 +133,7 @@ pub fn row_to_view(row: &sqlx::any::AnyRow) -> Result<ApiClientView, sqlx::Error
     // is_active is stored as i32 (0/1) for SQLite/Postgres compatibility,
     // matching the pattern used throughout admin/api_clients.rs.
     let is_active_raw: i32 = row.try_get("is_active")?;
+    let require_space_consent_raw: i32 = row.try_get("require_space_consent")?;
 
     Ok(ApiClientView {
         id: row.try_get("id")?,
@@ -143,5 +147,6 @@ pub fn row_to_view(row: &sqlx::any::AnyRow) -> Result<ApiClientView, sqlx::Error
         allowed_origins,
         is_active: is_active_raw != 0,
         created_at: row.try_get("created_at")?,
+        require_space_consent: require_space_consent_raw != 0,
     })
 }

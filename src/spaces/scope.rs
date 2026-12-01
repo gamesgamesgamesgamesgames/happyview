@@ -142,6 +142,37 @@ mod tests {
 // OAuth `space:` scope enforcement
 // ---------------------------------------------------------------------------
 
+/// The repo a `clearRecords` would empty, as its grant check needs to know it.
+pub enum ClearedRepo<'a> {
+    /// Held here: these are the collections it holds.
+    Here(&'a [String]),
+    /// Held on the author's PDS. HappyView's copy may not list every
+    /// collection the PDS holds, so the grant must cover them all.
+    OnPds,
+}
+
+/// The grants `clearRecords` needs: `delete` on every collection it removes.
+pub async fn require_clear_scope(
+    state: &AppState,
+    claims: &Claims,
+    space: &Space,
+    repo: ClearedRepo<'_>,
+) -> Result<(), AppError> {
+    let delete = |collection| SpaceTarget::Write {
+        action: happyview_scopes::SpaceAction::Delete,
+        collection,
+    };
+    match repo {
+        ClearedRepo::OnPds => require_space_scope(state, claims, space, delete("*")).await,
+        ClearedRepo::Here(collections) => {
+            for collection in collections {
+                require_space_scope(state, claims, space, delete(collection)).await?;
+            }
+            Ok(())
+        }
+    }
+}
+
 /// Refuse the request unless the caller's session holds a covering `space:` grant.
 ///
 /// Two independent gates guard a space, and both must pass: the member list says
@@ -161,9 +192,11 @@ pub async fn require_space_scope(
     space: &Space,
     target: SpaceTarget<'_>,
 ) -> Result<(), AppError> {
-    require_space_scope_at(
+    check_space_scope(
         state,
         claims,
+        Some(space),
+        false,
         &space.type_nsid,
         &space.authority_did,
         &space.skey,
@@ -183,6 +216,48 @@ pub async fn require_space_scope(
 pub async fn require_space_scope_at(
     state: &AppState,
     claims: &Claims,
+    space_type: &str,
+    authority: &str,
+    skey: &str,
+    target: SpaceTarget<'_>,
+) -> Result<(), AppError> {
+    check_space_scope(
+        state, claims, None, false, space_type, authority, skey, target,
+    )
+    .await
+}
+
+/// The grant `listSpaces` needs: `read_self` over the filter it was given,
+/// where a filter left out is `*`. An unfiltered listing therefore needs
+/// `space:*?authority=*`, as Proposal 0016 says.
+pub async fn require_space_listing_scope(
+    state: &AppState,
+    claims: &Claims,
+    space_type: Option<&str>,
+    authority: Option<&str>,
+) -> Result<(), AppError> {
+    check_space_scope(
+        state,
+        claims,
+        None,
+        true,
+        space_type.unwrap_or("*"),
+        authority.unwrap_or("*"),
+        "*",
+        SpaceTarget::ReadSelf,
+    )
+    .await
+}
+
+/// The check behind all three: `space` is the space the request resolved, or
+/// `None` for one not created yet or for a listing (`listing`), which names
+/// no one space.
+#[allow(clippy::too_many_arguments)]
+async fn check_space_scope(
+    state: &AppState,
+    claims: &Claims,
+    space: Option<&Space>,
+    listing: bool,
     space_type: &str,
     authority: &str,
     skey: &str,
@@ -224,48 +299,122 @@ pub async fn require_space_scope_at(
             target,
         )
     };
-    if covered_by(&scopes) {
-        // The registered scopes are the app's word; the session also needs
-        // what its authorization server granted to cover the target. A grant
-        // that cannot be read refuses rather than falling back.
-        let encryption_key = state
-            .config
-            .keyring()
-            .ok_or_else(|| AppError::Internal("TOKEN_ENCRYPTION_KEY not configured".into()))?;
-        let granted = crate::oauth::pds_write::verified_granted_scope(
-            &state.http,
-            &state.db,
-            state.db_backend,
-            &encryption_key,
-            &state.oauth,
-            &state.config.plc_url,
-            &api_client_id,
-            claims.did(),
-            dpop_key_id,
+    if !covered_by(&scopes) {
+        return Err(not_authorized(space_type, authority, skey, target));
+    }
+    // The registered scopes are the app's word; the session also needs
+    // what its authorization server granted to cover the target. A grant
+    // that cannot be read refuses rather than falling back.
+    let encryption_key = state
+        .config
+        .keyring()
+        .ok_or_else(|| AppError::Internal("TOKEN_ENCRYPTION_KEY not configured".into()))?;
+    let granted = crate::oauth::pds_write::verified_granted_scope(
+        &state.http,
+        &state.db,
+        state.db_backend,
+        &encryption_key,
+        &state.oauth,
+        &state.config.plc_url,
+        &api_client_id,
+        claims.did(),
+        dpop_key_id,
+    )
+    .await
+    .map_err(|e| {
+        tracing::warn!(error = %e, "could not confirm a session's grant for a space request");
+        AppError::Forbidden(
+            "HappyView could not confirm this session's grant with its authorization \
+             server, so it is not authorized for this space. Sign in again."
+                .into(),
         )
-        .await
-        .map_err(|e| {
-            tracing::warn!(error = %e, "could not confirm a session's grant for a space request");
-            AppError::Forbidden(
-                "HappyView could not confirm this session's grant with its authorization \
-                 server, so it is not authorized for this space. Sign in again."
-                    .into(),
-            )
-        })?;
-        if covered_by(&granted) {
-            return Ok(());
-        }
+    })?;
+    if covered_by(&granted) {
+        return Ok(());
     }
 
+    // The polyfill path: a repo HappyView holds, for a user whose PDS can't
+    // grant `space:`, within the scopes the session registered.
+    // Only creating a space and listing spaces have none resolved: anything
+    // else without one fails closed.
+    let creating = space.is_none()
+        && authority == "*"
+        && matches!(
+            target,
+            SpaceTarget::Manage(happyview_scopes::ManageOp::Create)
+        );
+    // A listing on the polyfill path lists the spaces HappyView holds for the
+    // user, so it is anchored the way creating one is.
+    let unanchored = creating || (space.is_none() && listing);
+    if polyfill_path_applies(
+        state,
+        claims,
+        &api_client_id,
+        dpop_key_id,
+        space,
+        unanchored,
+    )
+    .await?
+    {
+        use crate::spaces::polyfill_consent as consent;
+        if !consent::client_requires_consent(state, &api_client_id).await? {
+            return Ok(());
+        }
+        if let Some(did) = consent::instance_did(state).await
+            && consent::grants_polyfill(&granted, &did)
+        {
+            return Ok(());
+        }
+        return Err(consent::consent_needed(state).await);
+    }
+
+    Err(not_authorized(space_type, authority, skey, target))
+}
+
+/// Whether the caller's repo in the space is held by HappyView and their PDS
+/// is known not to serve spaces: the case the polyfill path is for. The
+/// verdict is served from cache and refreshed in the background; one that
+/// isn't conclusive keeps the path shut.
+async fn polyfill_path_applies(
+    state: &AppState,
+    claims: &Claims,
+    api_client_id: &str,
+    dpop_key_id: &str,
+    space: Option<&Space>,
+    unanchored: bool,
+) -> Result<bool, AppError> {
+    use crate::spaces::polyfill_consent as consent;
+    if !consent::repo_is_held_here(state, claims.did(), space, unanchored).await? {
+        return Ok(false);
+    }
+    // The PDS registration verified for the session; without one, the path
+    // isn't known to apply.
+    let Some(pds) = consent::session_pds(state, api_client_id, dpop_key_id).await? else {
+        return Ok(false);
+    };
+    let session = consent::ProbeSession {
+        did: claims.did().to_string(),
+        api_client_id: api_client_id.to_string(),
+        dpop_key_id: dpop_key_id.to_string(),
+    };
+    Ok(consent::cached_verdict(state, &pds, Some(session)).await == consent::Verdict::Absent)
+}
+
+fn not_authorized(
+    space_type: &str,
+    authority: &str,
+    skey: &str,
+    target: SpaceTarget<'_>,
+) -> AppError {
     let needed = match target {
         SpaceTarget::Manage(op) => format!("&manage={}", op.as_str()),
         _ => String::new(),
     };
-    Err(AppError::Forbidden(format!(
+    AppError::Forbidden(format!(
         "this session is not authorized for this space: it needs a space: grant covering \
          {space_type}?authority={authority}&skey={skey}{needed}. Scopes are fixed when a \
          session is created, so this needs a new authorization."
-    )))
+    ))
 }
 
 /// Whether the session's `scopes` cover `target` in the space at
@@ -302,6 +451,49 @@ pub(crate) fn grants_cover(
                 .with_default_collections(defaults)
         })
         .any(|p| p.matches(space_type, authority, skey, target))
+}
+
+/// Whether the session's `scopes` let `user_did` take `action` on some
+/// collection in the space, with a bare grant taking `declared` as
+/// [`grants_cover`] does: for a write that names no one collection.
+pub(crate) fn grants_action_somewhere(
+    scopes: &str,
+    user_did: &str,
+    declared: &[String],
+    space_type: &str,
+    authority: &str,
+    skey: &str,
+    action: happyview_scopes::SpaceAction,
+) -> bool {
+    let declared: Vec<String> = declared
+        .iter()
+        .filter(|c| happyview_nsid::validate_nsid(c).is_ok())
+        .cloned()
+        .collect();
+    scopes
+        .split_whitespace()
+        .filter_map(happyview_scopes::SpacePermission::parse)
+        .map(|p| {
+            let defaults: &[String] = if p.space_type == space_type {
+                &declared
+            } else {
+                &[]
+            };
+            p.with_resolved_authority(user_did)
+                .with_default_collections(defaults)
+        })
+        .any(|p| p.allows_action_somewhere(space_type, authority, skey, action))
+}
+
+/// The collections a space type declares, which a bare `space:` grant for it
+/// takes as its own.
+pub(crate) async fn declared_collections(state: &crate::AppState, space_type: &str) -> Vec<String> {
+    state
+        .lexicons
+        .get_space_declaration(space_type)
+        .await
+        .and_then(|d| d.space_collections)
+        .unwrap_or_default()
 }
 
 #[cfg(test)]
@@ -666,5 +858,79 @@ pub(crate) mod space_scope_gate_tests {
         require_space_scope(&state, &claims, &a_space(), SpaceTarget::Read)
             .await
             .expect("a cookie session has no scope to check");
+    }
+
+    #[tokio::test]
+    async fn clearing_a_repo_here_needs_a_delete_on_each_collection_it_holds() {
+        let state = test_state().await;
+        let space = a_space();
+        let held = [
+            "com.example.post".to_string(),
+            "com.example.like".to_string(),
+        ];
+        let both = session_with_scopes(
+            &state,
+            &format!(
+                "space:com.example.forum?authority={USER}&collection=com.example.post&collection=com.example.like&action=delete"
+            ),
+        )
+        .await;
+        require_clear_scope(&state, &both, &space, ClearedRepo::Here(&held))
+            .await
+            .expect("a delete on every collection held clears the repo");
+
+        let one = session_with_scopes(
+            &state,
+            &format!(
+                "space:com.example.forum?authority={USER}&collection=com.example.post&action=delete"
+            ),
+        )
+        .await;
+        assert!(
+            require_clear_scope(&state, &one, &space, ClearedRepo::Here(&held))
+                .await
+                .is_err(),
+            "a collection without a delete grant blocks the clear"
+        );
+
+        let create_only = session_with_scopes(
+            &state,
+            &format!("space:com.example.forum?authority={USER}&collection=*&action=create"),
+        )
+        .await;
+        assert!(
+            require_clear_scope(&state, &create_only, &space, ClearedRepo::Here(&held))
+                .await
+                .is_err(),
+            "a grant without delete clears nothing"
+        );
+    }
+
+    #[tokio::test]
+    async fn clearing_a_repo_on_its_pds_needs_a_delete_on_every_collection() {
+        let state = test_state().await;
+        let space = a_space();
+        let named = session_with_scopes(
+            &state,
+            &format!(
+                "space:com.example.forum?authority={USER}&collection=com.example.post&action=delete"
+            ),
+        )
+        .await;
+        assert!(
+            require_clear_scope(&state, &named, &space, ClearedRepo::OnPds)
+                .await
+                .is_err(),
+            "HappyView can't see every collection on the PDS, so named ones aren't enough"
+        );
+
+        let every = session_with_scopes(
+            &state,
+            &format!("space:com.example.forum?authority={USER}&collection=*&action=delete"),
+        )
+        .await;
+        require_clear_scope(&state, &every, &space, ClearedRepo::OnPds)
+            .await
+            .expect("a delete on every collection clears a repo on its PDS");
     }
 }

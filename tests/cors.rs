@@ -149,3 +149,72 @@ async fn request_without_origin_gets_no_cors_headers() {
     assert_eq!(header(&resp, "access-control-allow-origin"), None);
     assert_eq!(header(&resp, "access-control-allow-credentials"), None);
 }
+
+#[tokio::test]
+#[serial]
+async fn preflight_allows_the_admin_api_update_methods() {
+    common::require_db!();
+    let app = common::app::TestApp::new().await;
+
+    for method in ["PUT", "PATCH"] {
+        let resp = app
+            .router
+            .clone()
+            .oneshot(preflight(TRUSTED_ORIGIN, method))
+            .await
+            .unwrap();
+        let allowed = header(&resp, "access-control-allow-methods").unwrap_or_default();
+        assert!(
+            allowed.split(", ").any(|m| m == method),
+            "a browser client must be able to send {method} to the admin API, got {allowed:?}"
+        );
+    }
+}
+
+/// The request headers a spaces reader sends: a space credential's signed
+/// audience, and a MAC request.
+const SPACE_READ_HEADERS: [&str; 4] = [
+    "atproto-space-audience",
+    "signature-input",
+    "signature",
+    "accept-signature",
+];
+
+#[tokio::test]
+#[serial]
+async fn preflight_allows_the_headers_a_spaces_reader_sends() {
+    common::require_db!();
+    let app = common::app::TestApp::new().await;
+
+    for origin in [TRUSTED_ORIGIN, UNTRUSTED_ORIGIN] {
+        let resp = app
+            .router
+            .clone()
+            .oneshot(preflight(origin, "GET"))
+            .await
+            .unwrap();
+        let allowed = header(&resp, "access-control-allow-headers").unwrap_or_default();
+        for name in SPACE_READ_HEADERS {
+            assert!(
+                allowed.split(", ").any(|h| h == name),
+                "{origin}: a browser spaces reader must be able to send {name}, got {allowed:?}"
+            );
+        }
+    }
+}
+
+#[tokio::test]
+#[serial]
+async fn a_cross_origin_response_varies_with_origin() {
+    common::require_db!();
+    let app = common::app::TestApp::new().await;
+
+    let resp = app
+        .router
+        .clone()
+        .oneshot(get_with_origin("/health", UNTRUSTED_ORIGIN))
+        .await
+        .unwrap();
+    let vary: Vec<_> = resp.headers().get_all("vary").iter().collect();
+    assert_eq!(vary, ["origin"]);
+}

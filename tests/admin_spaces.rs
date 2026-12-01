@@ -84,7 +84,7 @@ async fn seed_space_with_skey(app: &TestApp, skey: &str) -> String {
     .await
     .unwrap();
     spaces_db::upsert_space_record(
-        &app.state.db,
+        &mut app.state.db.acquire().await.unwrap(),
         app.state.db_backend,
         &SpaceRecord {
             uri: format!(
@@ -522,7 +522,7 @@ async fn seed_blob_record(
     cid: &str,
 ) {
     spaces_db::upsert_space_record(
-        &app.state.db,
+        &mut app.state.db.acquire().await.unwrap(),
         app.state.db_backend,
         &SpaceRecord {
             uri: format!("at://{CREATOR}/space/com.example.adminspaces/{skey}/{author}/{COLLECTION}/{rkey}"),

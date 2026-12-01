@@ -1,3 +1,5 @@
+import type { EditedMark } from "./project";
+
 /**
  * Scripting language a script is written for. The set is whatever the
  * installed interpreter plugins declare, which is a runtime fact about one
@@ -33,11 +35,15 @@ export interface Script {
   /** `null` for a project script, which has no stored row. */
   created_at: string | null;
   updated_at: string | null;
-  /**
-   * `"project"` when a file in the instance's project defines this script.
-   * Such a script is read-only here: it changes by editing the file.
-   */
+  /** `"project"` when a file in the instance's project defines this script. */
   layer: "project" | "manual";
+  /**
+   * Defined by a project file on the instance's own disk, or a compiled
+   * module's handler, so it can't be changed here.
+   */
+  locked: boolean;
+  /** For a project script changed here since the last deploy. */
+  edited_since_deploy: EditedMark | null;
   /** Project-relative file path, for a project script only. */
   path: string | null;
   /**
@@ -175,7 +181,10 @@ export type TriggerKind =
   | "xrpc.query"
   | "xrpc.procedure"
   | "labeler.apply"
-  | "job.run";
+  | "job.run"
+  | "identity"
+  | "account"
+  | "repo";
 
 /** Display labels for each trigger kind. */
 export const TRIGGER_KIND_LABELS: Record<TriggerKind, string> = {
@@ -187,16 +196,20 @@ export const TRIGGER_KIND_LABELS: Record<TriggerKind, string> = {
   "xrpc.procedure": "XRPC procedure",
   "labeler.apply": "Label arrival",
   "job.run": "Job runner",
+  identity: "Identity event",
+  account: "Account event",
+  repo: "Repo sync",
 };
 
 /** Top-level grouping for the Scripts list page. */
-export type TriggerFamily = "record" | "xrpc" | "labeler" | "job";
+export type TriggerFamily = "record" | "xrpc" | "labeler" | "job" | "account";
 
 export const TRIGGER_FAMILY_LABELS: Record<TriggerFamily, string> = {
   record: "Record events",
   xrpc: "XRPC handlers",
   labeler: "Label arrivals",
   job: "Job runners",
+  account: "Identity and account events",
 };
 
 /** Map a trigger kind to its top-level family. */
@@ -204,6 +217,8 @@ export function familyOf(kind: TriggerKind): TriggerFamily {
   if (kind.startsWith("record.")) return "record";
   if (kind.startsWith("xrpc.")) return "xrpc";
   if (kind.startsWith("job.")) return "job";
+  if (kind === "identity" || kind === "account" || kind === "repo")
+    return "account";
   return "labeler";
 }
 
@@ -229,6 +244,9 @@ export function parseTriggerId(
       "xrpc.procedure",
       "labeler.apply",
       "job.run",
+      "identity",
+      "account",
+      "repo",
     ] as const
   ).find((k) => k === prefix);
   if (!kind) return null;

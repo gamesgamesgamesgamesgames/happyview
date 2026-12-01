@@ -268,6 +268,40 @@ async fn lists_a_spaces_repos_with_a_credential_addressed_to_its_authority() {
 
 #[tokio::test]
 #[serial]
+async fn lists_a_spaces_writers_with_a_credential_addressed_to_its_authority() {
+    common::require_db!();
+    let mut app = TestApp::new_with_encryption().await;
+    let key = key();
+    let (space, credential) = setup(&mut app, &key).await;
+    let authority = space
+        .strip_prefix("at://")
+        .unwrap()
+        .split('/')
+        .next()
+        .unwrap()
+        .to_string();
+
+    let path = format!(
+        "/xrpc/com.atproto.space.listWriters?space={}",
+        urlencoding::encode(&space)
+    );
+    let resp = call(&app, read(&path, &credential, &key, &authority)).await;
+    assert_eq!(resp.status(), StatusCode::OK);
+    let body = json_of(resp).await;
+    let writers = body["repos"].as_array().unwrap();
+    assert!(
+        writers
+            .iter()
+            .any(|w| w["repo"] == MEMBER && w["$type"] == "com.atproto.space.defs#repoWrite"),
+        "{body}"
+    );
+    let resp = call(&app, read(&path, &credential, &key, MEMBER)).await;
+    assert_eq!(resp.status(), StatusCode::UNAUTHORIZED);
+    assert_eq!(json_of(resp).await["error"], json!("BadSpaceAudience"));
+}
+
+#[tokio::test]
+#[serial]
 async fn gets_a_space_with_a_credential_addressed_to_its_authority() {
     common::require_db!();
     let mut app = TestApp::new_with_encryption().await;
@@ -465,23 +499,529 @@ async fn removing_a_member_notifies_the_hosts_of_native_repos() {
     .await;
 }
 
+/// A repo being moved to its author's PDS has its host told too.
+#[tokio::test]
+#[serial]
+async fn removing_a_member_notifies_the_host_of_a_migrating_repo() {
+    revocation_reaches_the_repo_host(happyview::spaces::host_mode::HostMode::Migrating, |space| {
+        (
+            "com.atproto.memberspace.removeMembers",
+            json!({ "space": space, "dids": [MEMBER] }),
+        )
+    })
+    .await;
+}
+
 /// Revoke `MEMBER`'s credential with the request `revoke` builds, and check
 /// that the host of `MEMBER`'s native repo hears about it once, as the space.
 async fn revocation_reaches_the_native_host(revoke: impl Fn(&str) -> (&'static str, Value)) {
-    use wiremock::matchers::{method, path};
+    revocation_reaches_the_repo_host(happyview::spaces::host_mode::HostMode::Native, revoke).await;
+}
+
+/// Deleting a space tells the hosts of its native repos that its
+/// credentials still in force no longer hold.
+#[tokio::test]
+#[serial]
+async fn deleting_a_space_notifies_the_hosts_of_native_repos() {
+    revocation_reaches_the_native_host(|space| {
+        ("com.atproto.space.deleteSpace", json!({ "space": space }))
+    })
+    .await;
+}
+
+/// So does a host receiving a repo being moved there.
+#[tokio::test]
+#[serial]
+async fn deleting_a_space_notifies_the_host_of_a_migrating_repo() {
+    revocation_reaches_the_repo_host(happyview::spaces::host_mode::HostMode::Migrating, |space| {
+        ("com.atproto.space.deleteSpace", json!({ "space": space }))
+    })
+    .await;
+}
+
+/// With nothing revoked, a host about to receive a repo is sent nothing.
+#[tokio::test]
+#[serial]
+async fn a_host_is_sent_nothing_when_nothing_was_revoked() {
+    use wiremock::matchers::method;
     use wiremock::{Mock, MockServer, ResponseTemplate};
 
     common::require_db!();
+    let mut app = TestApp::new_with_encryption().await;
+    let key = key();
+    let (space, _credential) = setup(&mut app, &key).await;
+    let pds = MockServer::start().await;
+    Mock::given(method("POST"))
+        .respond_with(ResponseTemplate::new(200))
+        .mount(&pds)
+        .await;
+    let plc_store = common::plc::setup_mock_plc(&app.mock_server).await;
+    plc_store.write().await.insert(
+        MEMBER.to_string(),
+        json!({
+            "id": MEMBER,
+            "verificationMethod": [],
+            "service": [{ "id": "#atproto_pds", "type": "AtprotoPersonalDataServer", "serviceEndpoint": pds.uri() }],
+        }),
+    );
+    let mut parts = space.strip_prefix("at://").unwrap().split('/');
+    let (authority, _, space_type, skey) = (
+        parts.next().unwrap(),
+        parts.next().unwrap(),
+        parts.next().unwrap(),
+        parts.next().unwrap(),
+    );
+    let space_row = happyview::spaces::db::get_space_by_address(
+        &app.state.db,
+        app.state.db_backend,
+        authority,
+        space_type,
+        skey,
+    )
+    .await
+    .unwrap()
+    .unwrap();
+
+    assert!(
+        happyview::spaces::notifications::announce_revoked_to_host(&app.state, &space_row, MEMBER)
+            .await
+            .unwrap(),
+        "nothing to send counts as heard"
+    );
+    assert!(pds.received_requests().await.unwrap_or_default().is_empty());
+}
+
+/// A host that held nothing when a credential was revoked hears of it when
+/// it is about to receive the repo.
+#[tokio::test]
+#[serial]
+async fn a_host_about_to_receive_a_repo_hears_of_earlier_revocations() {
+    revocation_reaches_the_repo_host_then(
+        happyview::spaces::host_mode::HostMode::Polyfill,
+        |space| {
+            (
+                "com.atproto.memberspace.removeMembers",
+                json!({ "space": space, "dids": [MEMBER] }),
+            )
+        },
+        true,
+    )
+    .await;
+}
+
+/// [`revocation_reaches_the_native_host`], with `MEMBER`'s repo in `mode`.
+async fn revocation_reaches_the_repo_host(
+    mode: happyview::spaces::host_mode::HostMode,
+    revoke: impl Fn(&str) -> (&'static str, Value),
+) {
+    revocation_reaches_the_repo_host_then(mode, revoke, false).await;
+}
+
+/// [`revocation_reaches_the_repo_host`]; with `announce`, the revocation
+/// reaches no host itself, and `MEMBER`'s host is then told with
+/// `announce_revoked_to_host`.
+/// A space whose `MEMBER` holds a credential, with `MEMBER`'s repo in `mode`
+/// and their PDS a mock that accepts revocations.
+struct HostFixture {
+    app: TestApp,
+    space: String,
+    credential: String,
+    space_row: happyview::spaces::types::Space,
+    pds: wiremock::MockServer,
+    authority: String,
+}
+
+async fn host_fixture(mode: happyview::spaces::host_mode::HostMode) -> HostFixture {
+    use wiremock::matchers::{method, path};
+    use wiremock::{Mock, MockServer, ResponseTemplate};
+
     let mut app = TestApp::new_with_encryption().await;
     let key = key();
     let (space, credential) = setup(&mut app, &key).await;
 
     let pds = MockServer::start().await;
     Mock::given(method("POST"))
-        .and(path("/xrpc/com.atproto.space.notifyCredentialRevoked"))
+        .and(path("/xrpc/com.atproto.space.notifyCredentialsRevoked"))
         .respond_with(ResponseTemplate::new(200))
         .mount(&pds)
         .await;
+    let plc_store = common::plc::setup_mock_plc(&app.mock_server).await;
+    plc_store.write().await.insert(
+        MEMBER.to_string(),
+        json!({
+            "id": MEMBER,
+            "verificationMethod": [],
+            "service": [{ "id": "#atproto_pds", "type": "AtprotoPersonalDataServer", "serviceEndpoint": pds.uri() }],
+        }),
+    );
+
+    let mut parts = space.strip_prefix("at://").unwrap().split('/');
+    let (authority, _, space_type, skey) = (
+        parts.next().unwrap().to_string(),
+        parts.next().unwrap(),
+        parts.next().unwrap(),
+        parts.next().unwrap(),
+    );
+    let space_row = happyview::spaces::db::get_space_by_address(
+        &app.state.db,
+        app.state.db_backend,
+        &authority,
+        space_type,
+        skey,
+    )
+    .await
+    .unwrap()
+    .unwrap();
+    set_mode(&app, &space_row.id, mode).await;
+    HostFixture {
+        app,
+        space,
+        credential,
+        space_row,
+        pds,
+        authority,
+    }
+}
+
+async fn set_mode(app: &TestApp, space_id: &str, mode: happyview::spaces::host_mode::HostMode) {
+    let mut conn = app.state.db.acquire().await.unwrap();
+    let mut repo_state = happyview::spaces::db::get_or_create_repo_state(
+        &mut conn,
+        app.state.db_backend,
+        space_id,
+        MEMBER,
+    )
+    .await
+    .unwrap();
+    repo_state.host_mode = mode;
+    happyview::spaces::db::update_repo_state(&mut *conn, app.state.db_backend, &repo_state)
+        .await
+        .unwrap();
+}
+
+/// Store a credential of the space for `MEMBER`, revoked or not, expiring at
+/// `expires_at`.
+async fn seed_credential(
+    app: &TestApp,
+    space_id: &str,
+    jti: &str,
+    expires_at: &str,
+    revoked: bool,
+) {
+    happyview::db::query(&happyview::db::adapt_sql(
+        "INSERT INTO happyview_space_credentials (id, space_id, issued_to, token_hash, jti, expires_at, created_at, revoked_at) VALUES (?, ?, ?, ?, ?, ?, ?, ?)",
+        app.state.db_backend,
+    ))
+    .bind(Uuid::new_v4().to_string())
+    .bind(space_id)
+    .bind(MEMBER)
+    .bind(Uuid::new_v4().to_string())
+    .bind(jti)
+    .bind(expires_at)
+    .bind(happyview::db::now_rfc3339())
+    .bind(revoked.then(happyview::db::now_rfc3339))
+    .execute(&app.state.db)
+    .await
+    .unwrap();
+}
+
+fn in_ten_minutes() -> String {
+    (chrono::Utc::now() + chrono::Duration::minutes(10)).to_rfc3339()
+}
+
+/// Deleting a space tells hosts only of its credentials still in force: not
+/// ones already revoked, nor expired ones.
+#[tokio::test]
+#[serial]
+async fn deleting_a_space_announces_only_credentials_in_force() {
+    common::require_db!();
+    let host = host_fixture(happyview::spaces::host_mode::HostMode::Native).await;
+    seed_credential(
+        &host.app,
+        &host.space_row.id,
+        "already-revoked",
+        &in_ten_minutes(),
+        true,
+    )
+    .await;
+    seed_credential(
+        &host.app,
+        &host.space_row.id,
+        "expired",
+        "2020-01-01T00:00:00+00:00",
+        false,
+    )
+    .await;
+
+    space_admin(
+        &host.app,
+        "com.atproto.space.deleteSpace",
+        json!({ "space": host.space }),
+    )
+    .await;
+    for _ in 0..50 {
+        if !host
+            .pds
+            .received_requests()
+            .await
+            .unwrap_or_default()
+            .is_empty()
+        {
+            break;
+        }
+        tokio::time::sleep(std::time::Duration::from_millis(100)).await;
+    }
+    tokio::time::sleep(std::time::Duration::from_millis(300)).await;
+    let received = host.pds.received_requests().await.unwrap_or_default();
+    assert_eq!(received.len(), 1);
+    let body: Value = serde_json::from_slice(&received[0].body).unwrap();
+    let sent = body["credentials"].as_array().unwrap();
+    assert_eq!(sent.len(), 1, "only the credential in force: {body}");
+    assert!(!sent.contains(&json!("already-revoked")) && !sent.contains(&json!("expired")));
+}
+
+/// More revocations than one call carries go out in several, and the host
+/// hears every one.
+#[tokio::test]
+#[serial]
+async fn a_host_hears_every_earlier_revocation_in_batches() {
+    common::require_db!();
+    let host = host_fixture(happyview::spaces::host_mode::HostMode::Polyfill).await;
+    for i in 0..150 {
+        seed_credential(
+            &host.app,
+            &host.space_row.id,
+            &format!("r{i:03}"),
+            &in_ten_minutes(),
+            true,
+        )
+        .await;
+    }
+
+    assert!(
+        happyview::spaces::notifications::announce_revoked_to_host(
+            &host.app.state,
+            &host.space_row,
+            MEMBER
+        )
+        .await
+        .unwrap()
+    );
+    let received = host.pds.received_requests().await.unwrap_or_default();
+    assert_eq!(received.len(), 2, "100 to a call");
+    let mut sent: Vec<String> = received
+        .iter()
+        .flat_map(|r| {
+            let body: Value = serde_json::from_slice(&r.body).unwrap();
+            body["credentials"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .map(|j| j.as_str().unwrap().to_string())
+                .collect::<Vec<_>>()
+        })
+        .collect();
+    sent.sort();
+    sent.dedup();
+    assert_eq!(sent.len(), 150);
+}
+
+/// A host that refuses is reported as not having heard.
+#[tokio::test]
+#[serial]
+async fn a_host_that_refuses_has_not_heard() {
+    use wiremock::{Mock, ResponseTemplate};
+    common::require_db!();
+    let host = host_fixture(happyview::spaces::host_mode::HostMode::Polyfill).await;
+    host.pds.reset().await;
+    Mock::given(wiremock::matchers::method("POST"))
+        .respond_with(ResponseTemplate::new(500))
+        .mount(&host.pds)
+        .await;
+    seed_credential(
+        &host.app,
+        &host.space_row.id,
+        "revoked",
+        &in_ten_minutes(),
+        true,
+    )
+    .await;
+
+    assert!(
+        !happyview::spaces::notifications::announce_revoked_to_host(
+            &host.app.state,
+            &host.space_row,
+            MEMBER
+        )
+        .await
+        .unwrap()
+    );
+}
+
+/// A space from before space DIDs, on this instance's DID, revokes as the
+/// instance.
+#[tokio::test]
+#[serial]
+async fn a_space_on_the_instances_did_revokes_as_the_instance() {
+    common::require_db!();
+    let host = host_fixture(happyview::spaces::host_mode::HostMode::Polyfill).await;
+    let instance = happyview::auth::service_auth::instance_did(
+        &host.app.state.db,
+        host.app.state.db_backend,
+        &host.app.state.config.public_url,
+    )
+    .await
+    .unwrap();
+    let now = happyview::db::now_rfc3339();
+    let legacy = happyview::spaces::types::Space {
+        id: Uuid::new_v4().to_string(),
+        did: instance.clone(),
+        authority_did: instance.clone(),
+        creator_did: CREATOR.into(),
+        type_nsid: "com.example.creduse".into(),
+        skey: format!("legacy{}", Uuid::new_v4().simple()),
+        display_name: None,
+        description: None,
+        read_policy: happyview::spaces::types::Policy::MemberList,
+        write_policy: happyview::spaces::types::Policy::MemberList,
+        app_access: happyview::spaces::types::AppAccess::Open,
+        config: Default::default(),
+        revision: None,
+        created_at: now.clone(),
+        updated_at: now,
+    };
+    happyview::spaces::db::create_space(&host.app.state.db, host.app.state.db_backend, &legacy)
+        .await
+        .unwrap();
+    seed_credential(
+        &host.app,
+        &legacy.id,
+        "legacy-revoked",
+        &in_ten_minutes(),
+        true,
+    )
+    .await;
+
+    assert!(
+        happyview::spaces::notifications::announce_revoked_to_host(
+            &host.app.state,
+            &legacy,
+            MEMBER
+        )
+        .await
+        .unwrap()
+    );
+    let received = host.pds.received_requests().await.unwrap_or_default();
+    assert_eq!(received.len(), 1);
+    let body: Value = serde_json::from_slice(&received[0].body).unwrap();
+    assert_eq!(body["credentials"], json!(["legacy-revoked"]));
+    assert!(
+        received[0]
+            .headers
+            .get("authorization")
+            .and_then(|v| v.to_str().ok())
+            .is_some_and(|v| v.starts_with("Bearer ")),
+        "revocations carry service auth"
+    );
+}
+
+async fn revocation_reaches_the_repo_host_then(
+    mode: happyview::spaces::host_mode::HostMode,
+    revoke: impl Fn(&str) -> (&'static str, Value),
+    announce: bool,
+) {
+    common::require_db!();
+    let host = host_fixture(mode).await;
+    let HostFixture {
+        app,
+        space,
+        credential,
+        space_row,
+        pds,
+        authority,
+    } = &host;
+    let (app, space, credential, space_row, pds, authority) = (
+        app,
+        space.as_str(),
+        credential.as_str(),
+        space_row,
+        pds,
+        authority.as_str(),
+    );
+
+    let (nsid, body) = revoke(space);
+    space_admin(app, nsid, body).await;
+    if announce {
+        tokio::time::sleep(std::time::Duration::from_millis(500)).await;
+        assert!(
+            pds.received_requests().await.unwrap_or_default().is_empty(),
+            "a {mode} repo's host isn't told at revocation"
+        );
+        assert!(
+            happyview::spaces::notifications::announce_revoked_to_host(
+                &app.state, space_row, MEMBER
+            )
+            .await
+            .unwrap(),
+            "the host accepts"
+        );
+    }
+
+    for _ in 0..50 {
+        if !pds.received_requests().await.unwrap_or_default().is_empty() {
+            break;
+        }
+        tokio::time::sleep(std::time::Duration::from_millis(100)).await;
+    }
+    // Long enough for a second, duplicate delivery to show.
+    tokio::time::sleep(std::time::Duration::from_millis(300)).await;
+    let received = pds.received_requests().await.unwrap_or_default();
+    assert_eq!(received.len(), 1, "the {mode} repo's host should hear once");
+    let body: Value = serde_json::from_slice(&received[0].body).unwrap();
+    let jti = {
+        use base64::Engine;
+        let payload = credential.split('.').nth(1).unwrap();
+        let claims: Value = serde_json::from_slice(
+            &base64::engine::general_purpose::URL_SAFE_NO_PAD
+                .decode(payload)
+                .unwrap(),
+        )
+        .unwrap();
+        claims["jti"].clone()
+    };
+    // Sent in the current form, `at:space/`.
+    assert_eq!(
+        body["space"],
+        json!(happyview::spaces::UriForm::AtSpace.write(space))
+    );
+    assert_eq!(body["credentials"], json!([jti]));
+    // The space has a DID of its own, and revokes as it.
+    assert!(authority.starts_with("did:plc:"), "{authority}");
+    let authorization = received[0]
+        .headers
+        .get("authorization")
+        .expect("revocations carry service auth from the authority")
+        .to_str()
+        .unwrap();
+    app.assert_signed_as_space(authorization, authority).await;
+}
+
+/// The bodies `MEMBER`'s native repo host is sent when `MEMBER` is removed,
+/// with the host answering as `host` says, and the space's `at://` URI.
+async fn revocations_sent_to(
+    host: Vec<wiremock::Mock>,
+    expected: usize,
+) -> (String, Vec<Value>, TestApp, String) {
+    use wiremock::MockServer;
+
+    let mut app = TestApp::new_with_encryption().await;
+    let key = key();
+    let (space, _) = setup(&mut app, &key).await;
+
+    let pds = MockServer::start().await;
+    for mock in host {
+        mock.mount(&pds).await;
+    }
     let plc_store = common::plc::setup_mock_plc(&app.mock_server).await;
     plc_store.write().await.insert(
         MEMBER.to_string(),
@@ -524,41 +1064,89 @@ async fn revocation_reaches_the_native_host(revoke: impl Fn(&str) -> (&'static s
         .unwrap();
     drop(conn);
 
-    let (nsid, body) = revoke(&space);
-    space_admin(&app, nsid, body).await;
-
-    let mut received = Vec::new();
+    space_admin(
+        &app,
+        "com.atproto.memberspace.removeMembers",
+        json!({ "space": space, "dids": [MEMBER] }),
+    )
+    .await;
     for _ in 0..50 {
-        received = pds.received_requests().await.unwrap_or_default();
-        if !received.is_empty() {
+        let received = pds.received_requests().await.unwrap_or_default();
+        if received.len() >= expected {
             break;
         }
         tokio::time::sleep(std::time::Duration::from_millis(100)).await;
     }
-    assert_eq!(received.len(), 1, "the native repo's host should hear once");
-    let body: Value = serde_json::from_slice(&received[0].body).unwrap();
-    let jti = {
-        use base64::Engine;
-        let payload = credential.split('.').nth(1).unwrap();
-        let claims: Value = serde_json::from_slice(
-            &base64::engine::general_purpose::URL_SAFE_NO_PAD
-                .decode(payload)
-                .unwrap(),
-        )
-        .unwrap();
-        claims["jti"].clone()
-    };
-    assert_eq!(body["space"], json!(space));
-    assert_eq!(body["credentials"], json!([jti]));
-    // The space has a DID of its own, and revokes as it.
-    assert!(authority.starts_with("did:plc:"), "{authority}");
-    let authorization = received[0]
-        .headers
-        .get("authorization")
-        .expect("revocations carry service auth from the authority")
-        .to_str()
-        .unwrap();
-    app.assert_signed_as_space(authorization, authority).await;
+    // Anything further would have arrived with the rest.
+    tokio::time::sleep(std::time::Duration::from_millis(200)).await;
+    let received = pds.received_requests().await.unwrap_or_default();
+    let bodies = received
+        .iter()
+        .map(|r| serde_json::from_slice(&r.body).unwrap())
+        .collect();
+    (space, bodies, app, pds.uri())
+}
+
+/// A host that takes only the `at://…/space/…` form is sent a revocation once
+/// more in it, and remembered; an unrelated refusal is neither retried nor
+/// remembered.
+#[tokio::test]
+#[serial]
+async fn a_revocation_falls_back_to_the_earlier_form_only_when_the_form_is_refused() {
+    use wiremock::matchers::{body_string_contains, method, path};
+    use wiremock::{Mock, ResponseTemplate};
+    common::require_db!();
+    let lxm = "/xrpc/com.atproto.space.notifyCredentialsRevoked";
+    let (space, bodies, app, pds) = revocations_sent_to(
+        vec![
+            Mock::given(method("POST"))
+                .and(path(lxm))
+                .and(body_string_contains("at:space/"))
+                .respond_with(ResponseTemplate::new(400).set_body_json(
+                    json!({ "error": "InvalidRequest", "message": "Invalid space-ref format: space" }),
+                ))
+                .with_priority(1),
+            Mock::given(method("POST"))
+                .and(path(lxm))
+                .respond_with(ResponseTemplate::new(200))
+                .with_priority(2),
+        ],
+        2,
+    )
+    .await;
+    let spaces: Vec<_> = bodies.iter().map(|b| b["space"].clone()).collect();
+    assert_eq!(
+        spaces,
+        [
+            json!(happyview::spaces::UriForm::AtSpace.write(&space)),
+            json!(space)
+        ]
+    );
+    assert_eq!(
+        happyview::spaces::pds_support::space_uri_form(&app.state.db, app.state.db_backend, &pds)
+            .await
+            .unwrap(),
+        happyview::spaces::UriForm::Legacy
+    );
+    // One app holds the test database at a time.
+    drop(app);
+
+    let (_, bodies, app, pds) = revocations_sent_to(
+        vec![Mock::given(method("POST")).and(path(lxm)).respond_with(
+            ResponseTemplate::new(400).set_body_json(
+                json!({ "error": "InvalidRequest", "message": "too many credentials" }),
+            ),
+        )],
+        1,
+    )
+    .await;
+    assert_eq!(bodies.len(), 1, "{bodies:?}");
+    assert_eq!(
+        happyview::spaces::pds_support::space_uri_form(&app.state.db, app.state.db_backend, &pds)
+            .await
+            .unwrap(),
+        happyview::spaces::UriForm::AtSpace
+    );
 }
 
 fn get_as(app: &TestApp, did: &str, path: &str) -> Request<Body> {
@@ -636,7 +1224,7 @@ async fn list_spaces_gives_the_space_revision_to_its_owner_only() {
                 .as_array()
                 .unwrap()
                 .iter()
-                .find(|v| v["space"] == json!(space))
+                .find(|v| v["uri"] == json!(space))
                 .cloned()
                 .expect("listed")
         }
@@ -1331,7 +1919,7 @@ async fn a_revocation_through_a_delegation_entry_notifies_the_hosts_of_native_re
 
     let pds = MockServer::start().await;
     Mock::given(method("POST"))
-        .and(path("/xrpc/com.atproto.space.notifyCredentialRevoked"))
+        .and(path("/xrpc/com.atproto.space.notifyCredentialsRevoked"))
         .respond_with(ResponseTemplate::new(200))
         .mount(&pds)
         .await;
@@ -1404,7 +1992,10 @@ async fn a_revocation_through_a_delegation_entry_notifies_the_hosts_of_native_re
         .unwrap();
         claims["jti"].clone()
     };
-    assert_eq!(body["space"], json!(outer));
+    assert_eq!(
+        body["space"],
+        json!(happyview::spaces::UriForm::AtSpace.write(&outer))
+    );
     assert_eq!(body["credentials"], json!([jti]));
     let authorization = received[0]
         .headers
@@ -1566,4 +2157,86 @@ async fn a_removal_below_waits_for_a_member_change_committing_above() {
 
     let (status, body) = get_space_with(&app, &outer, &credential, &key).await;
     assert_eq!(status, StatusCode::OK, "{body}");
+}
+
+/// A host that implements only the earlier, singular name is sent the
+/// revocation once more under it.
+#[tokio::test]
+#[serial]
+async fn a_revocation_falls_back_to_the_singular_name() {
+    use wiremock::matchers::{method, path};
+    use wiremock::{Mock, ResponseTemplate};
+    common::require_db!();
+    let (space, bodies, _app, _pds) = revocations_sent_to(
+        vec![
+            Mock::given(method("POST"))
+                .and(path("/xrpc/com.atproto.space.notifyCredentialRevoked"))
+                .respond_with(ResponseTemplate::new(200)),
+            Mock::given(method("POST"))
+                .and(path("/xrpc/com.atproto.space.notifyCredentialsRevoked"))
+                .respond_with(ResponseTemplate::new(501).set_body_json(
+                    json!({ "error": "MethodNotImplemented", "message": "Method Not Implemented" }),
+                )),
+        ],
+        2,
+    )
+    .await;
+    assert_eq!(bodies.len(), 2, "{bodies:?}");
+    assert_eq!(bodies[0], bodies[1], "the same revocation under each name");
+    assert_eq!(
+        bodies[1]["space"],
+        json!(happyview::spaces::UriForm::AtSpace.write(&space))
+    );
+}
+
+/// A refusal that only mentions a 404 in its text isn't taken for a method
+/// the host lacks.
+#[tokio::test]
+#[serial]
+async fn a_revocation_is_resent_under_the_singular_only_for_a_missing_method() {
+    use wiremock::matchers::{method, path};
+    use wiremock::{Mock, ResponseTemplate};
+    common::require_db!();
+    let (_, bodies, _app, _pds) = revocations_sent_to(
+        vec![
+            Mock::given(method("POST"))
+                .and(path("/xrpc/com.atproto.space.notifyCredentialsRevoked"))
+                .respond_with(ResponseTemplate::new(400).set_body_json(
+                    json!({ "error": "InvalidRequest", "message": "credential list 404 entries long" }),
+                )),
+        ],
+        1,
+    )
+    .await;
+    assert_eq!(bodies.len(), 1, "{bodies:?}");
+}
+
+/// A 404, and an error named `XRPCNotSupported`, also mean the plural name
+/// is missing.
+#[tokio::test]
+#[serial]
+async fn a_revocation_falls_back_to_the_singular_name_on_any_missing_method_answer() {
+    use wiremock::matchers::{method, path};
+    use wiremock::{Mock, ResponseTemplate};
+    common::require_db!();
+    for missing in [
+        ResponseTemplate::new(404),
+        ResponseTemplate::new(400)
+            .set_body_json(json!({ "error": "XRPCNotSupported", "message": "not supported" })),
+    ] {
+        let (_, bodies, app, _pds) = revocations_sent_to(
+            vec![
+                Mock::given(method("POST"))
+                    .and(path("/xrpc/com.atproto.space.notifyCredentialRevoked"))
+                    .respond_with(ResponseTemplate::new(200)),
+                Mock::given(method("POST"))
+                    .and(path("/xrpc/com.atproto.space.notifyCredentialsRevoked"))
+                    .respond_with(missing),
+            ],
+            2,
+        )
+        .await;
+        assert_eq!(bodies.len(), 2, "{bodies:?}");
+        drop(app);
+    }
 }

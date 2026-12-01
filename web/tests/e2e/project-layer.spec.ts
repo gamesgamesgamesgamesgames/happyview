@@ -3,7 +3,8 @@ import { loginAsTestAdmin } from "./auth-helper";
 
 // The e2e stack runs no project, so the API's answer for a project-owned entry
 // is supplied here. What this pins is how the dashboard renders an entry the
-// API says a file owns.
+// API says a file owns: locked when that file is on the instance's own disk,
+// editable when it came in a deploy.
 
 const SCRIPT_ID = "xrpc.query:test.e2e.project.thing";
 const SCRIPT_PATH = "src/lexicons/test/e2e/project/thing.lua";
@@ -24,6 +25,8 @@ const projectScript = {
   layer: "project",
   path: SCRIPT_PATH,
   shadows_stored: true,
+  locked: true,
+  edited_since_deploy: null,
 };
 
 const projectLexicon = {
@@ -40,6 +43,8 @@ const projectLexicon = {
   created_at: null,
   updated_at: null,
   token_cost: null,
+  locked: true,
+  edited_since_deploy: null,
   lexicon_json: {
     lexicon: 1,
     id: LEXICON_ID,
@@ -52,7 +57,7 @@ test.describe("Project-owned entries", () => {
     await loginAsTestAdmin(page);
   });
 
-  test("a project script renders read-only with its file path", async ({
+  test("a project script on disk renders read-only with its file path", async ({
     page,
   }) => {
     await page.route(
@@ -82,7 +87,7 @@ test.describe("Project-owned entries", () => {
     ).toBeVisible();
   });
 
-  test("the scripts list offers no delete for a project script", async ({
+  test("the scripts list offers no delete for a project script on disk", async ({
     page,
   }) => {
     await page.route(
@@ -107,7 +112,7 @@ test.describe("Project-owned entries", () => {
     ).toHaveCount(0);
   });
 
-  test("a project lexicon renders read-only with its file path", async ({
+  test("a project lexicon on disk renders read-only with its file path", async ({
     page,
   }) => {
     await page.route(
@@ -146,7 +151,7 @@ test.describe("Project-owned entries", () => {
     await expect(lines).not.toContainText("zzz");
   });
 
-  test("the lexicons list offers no delete for a project lexicon", async ({
+  test("the lexicons list offers no delete for a project lexicon on disk", async ({
     page,
   }) => {
     await page.route(
@@ -197,5 +202,69 @@ test.describe("Project-owned entries", () => {
 
     await expect(projectRow).toBeVisible();
     await expect(manualRow).toHaveCount(0);
+  });
+
+  test("a deployed project lexicon is editable and marked when edited", async ({
+    page,
+  }) => {
+    const deployed = {
+      ...projectLexicon,
+      locked: false,
+      edited_since_deploy: {
+        at: "2026-11-29T12:00:00Z",
+        by: "did:plc:editor",
+      },
+    };
+    await page.route(
+      (url) => url.pathname.endsWith(`/admin/lexicons/${LEXICON_ID}`),
+      async (route) => {
+        if (route.request().method() !== "GET") return route.continue();
+        await route.fulfill({ json: deployed });
+      },
+    );
+    await page.route(
+      (url) =>
+        url.pathname.endsWith("/admin/scripts") &&
+        url.searchParams.has("suffix"),
+      (route) => route.fulfill({ json: [] }),
+    );
+
+    await page.goto(`/dashboard/lexicons/${LEXICON_ID}`);
+
+    await expect(page.getByText(LEXICON_PATH)).toBeVisible({ timeout: 5000 });
+    await expect(page.getByText("Edited since deploy")).toBeVisible();
+    const footer = page.locator("footer");
+    await expect(footer.getByRole("button", { name: /^save/i })).toBeVisible();
+    await expect(
+      footer.getByRole("button", { name: /delete lexicon/i }),
+    ).toBeVisible();
+    await expect(page.locator("#token-cost")).toBeEnabled();
+  });
+
+  test("a deployed project script is editable", async ({ page }) => {
+    const deployed = { ...projectScript, locked: false };
+    await page.route(
+      (url) =>
+        url.pathname.endsWith(
+          `/admin/scripts/${encodeURIComponent(SCRIPT_ID)}`,
+        ),
+      async (route) => {
+        if (route.request().method() !== "GET") return route.continue();
+        await route.fulfill({ json: deployed });
+      },
+    );
+
+    await page.goto(
+      `/dashboard/settings/scripts/${encodeURIComponent(SCRIPT_ID)}`,
+    );
+
+    await expect(page.getByText(SCRIPT_PATH)).toBeVisible({ timeout: 5000 });
+    await expect(
+      page.locator("footer").getByRole("button", { name: /delete script/i }),
+    ).toBeVisible();
+    await expect(page.locator("#description")).not.toHaveAttribute(
+      "readonly",
+      "",
+    );
   });
 });

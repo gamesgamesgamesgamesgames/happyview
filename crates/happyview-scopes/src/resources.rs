@@ -623,6 +623,12 @@ pub struct SpacePermission {
     pub manage: Vec<ManageOp>,
 }
 
+/// Whether a scope token is a `space` scope, in any of its forms:
+/// `space:<type>…` or `space?spaceType=…`.
+pub fn is_space_scope(token: &str) -> bool {
+    token == "space" || token.starts_with("space:") || token.starts_with("space?")
+}
+
 impl SpacePermission {
     pub fn parse(scope: &str) -> Option<Self> {
         let syntax = ScopeSyntax::parse(scope);
@@ -631,15 +637,29 @@ impl SpacePermission {
         }
         if !has_only_known_keys(
             &syntax,
-            &["authority", "skey", "collection", "action", "manage"],
+            &[
+                "spaceType",
+                "type",
+                "authority",
+                "skey",
+                "collection",
+                "action",
+                "manage",
+            ],
         ) {
             return None;
         }
-        if positional_conflicts(&syntax, "type") {
-            return None;
-        }
-
-        let space_type = syntax.positional.clone()?;
+        // The space type is positional (`space:<type>`) or named: `spaceType`
+        // since the Nov 12 text, `type` before it. Naming it twice is refused.
+        let named_type = |key| syntax.get_single(key).ok().map(|v| v.map(str::to_string));
+        let space_type = match (
+            syntax.positional.clone(),
+            named_type("spaceType")?,
+            named_type("type")?,
+        ) {
+            (Some(t), None, None) | (None, Some(t), None) | (None, None, Some(t)) => t,
+            _ => return None,
+        };
         let multi = |key: &str| {
             syntax
                 .get_multi(key)
@@ -757,13 +777,7 @@ impl SpacePermission {
         skey: &str,
         target: SpaceTarget<'_>,
     ) -> bool {
-        if self.space_type != "*" && self.space_type != space_type {
-            return false;
-        }
-        if self.authority != "*" && self.authority != authority {
-            return false;
-        }
-        if self.skey != "*" && self.skey != skey {
+        if !self.names_space(space_type, authority, skey) {
             return false;
         }
 
@@ -780,6 +794,28 @@ impl SpacePermission {
                 self.action.contains(&action) && self.collection_allows(collection)
             }
         }
+    }
+
+    /// Whether this grant reaches the named space at all.
+    fn names_space(&self, space_type: &str, authority: &str, skey: &str) -> bool {
+        (self.space_type == "*" || self.space_type == space_type)
+            && (self.authority == "*" || self.authority == authority)
+            && (self.skey == "*" || self.skey == skey)
+    }
+
+    /// Whether this grant authorizes `action` on at least one collection in
+    /// the named space, whichever it is: for a write whose collection isn't
+    /// known in advance. A grant with no write targets authorizes none.
+    pub fn allows_action_somewhere(
+        &self,
+        space_type: &str,
+        authority: &str,
+        skey: &str,
+        action: SpaceAction,
+    ) -> bool {
+        self.names_space(space_type, authority, skey)
+            && self.action.contains(&action)
+            && self.has_collections()
     }
 
     fn collection_allows(&self, collection: &str) -> bool {
@@ -821,6 +857,40 @@ impl SpacePermission {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn an_action_somewhere_needs_a_write_target() {
+        let some =
+            SpacePermission::parse("space:com.example.forum?authority=*&collection=*").unwrap();
+        assert!(some.allows_action_somewhere(
+            "com.example.forum",
+            "*",
+            "main",
+            SpaceAction::Create
+        ));
+        let bare = SpacePermission::parse("space:com.example.forum?authority=*").unwrap();
+        assert!(!bare.allows_action_somewhere(
+            "com.example.forum",
+            "*",
+            "main",
+            SpaceAction::Create
+        ));
+        let read =
+            SpacePermission::parse("space:com.example.forum?authority=*&collection=*&action=read")
+                .unwrap();
+        assert!(!read.allows_action_somewhere(
+            "com.example.forum",
+            "*",
+            "main",
+            SpaceAction::Create
+        ));
+        assert!(!some.allows_action_somewhere(
+            "com.example.chat",
+            "*",
+            "main",
+            SpaceAction::Create
+        ));
+    }
 
     #[test]
     fn repo_positional_defaults_to_all_actions() {
@@ -998,6 +1068,38 @@ mod space_tests {
         assert!(p.collection.is_empty());
         // An ordinary record grant confers nothing administrative.
         assert!(p.manage.is_empty());
+    }
+
+    #[test]
+    fn the_space_type_may_be_named() {
+        let positional = SpacePermission::parse("space:com.example.forum?authority=*").unwrap();
+        for named in [
+            "space?spaceType=com.example.forum&authority=*",
+            "space?type=com.example.forum&authority=*",
+        ] {
+            assert_eq!(
+                SpacePermission::parse(named),
+                Some(positional.clone()),
+                "{named}"
+            );
+        }
+        for twice in [
+            "space:com.example.forum?spaceType=com.example.forum",
+            "space:com.example.forum?type=com.example.forum",
+            "space?spaceType=com.example.forum&type=com.example.forum",
+            "space?spaceType=com.example.forum&spaceType=com.example.other",
+        ] {
+            assert!(SpacePermission::parse(twice).is_none(), "{twice}");
+        }
+        assert!(SpacePermission::parse("space?authority=*").is_none());
+    }
+
+    #[test]
+    fn a_space_scope_is_recognised_in_either_form() {
+        assert!(is_space_scope("space:com.example.forum"));
+        assert!(is_space_scope("space?spaceType=com.example.forum"));
+        assert!(!is_space_scope("spaces:read"));
+        assert!(!is_space_scope("repo:com.example.post"));
     }
 
     #[test]

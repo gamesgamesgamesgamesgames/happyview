@@ -671,6 +671,203 @@ pub async fn dpop_pds_get(
     .await
 }
 
+/// A GET to a PDS XRPC endpoint with a DPoP session's current access token,
+/// never refreshing it: for reads that must not rotate the session's tokens,
+/// such as a probe. Negotiates a DPoP nonce as any request does. Answers the
+/// status and body, or `None` when the PDS refused the token as invalid or
+/// expired. `timeout` bounds each request.
+#[allow(clippy::too_many_arguments)]
+pub(crate) async fn dpop_pds_get_once(
+    http: &reqwest::Client,
+    pool: &sqlx::AnyPool,
+    backend: DatabaseBackend,
+    encryption_key: &crate::plugin::encryption::Keyring,
+    plc_url: &str,
+    api_client_id: &str,
+    user_did: &str,
+    dpop_key_id: &str,
+    xrpc_method: &str,
+    timeout: std::time::Duration,
+) -> Result<Option<(u16, bytes::Bytes)>, AppError> {
+    let creds = resolve_credentials(
+        http,
+        pool,
+        backend,
+        encryption_key,
+        plc_url,
+        api_client_id,
+        user_did,
+        dpop_key_id,
+    )
+    .await?;
+    let url = format!(
+        "{}/xrpc/{}",
+        creds.pds_url.trim_end_matches('/'),
+        xrpc_method
+    );
+    let access_token = creds.session.access_token.clone();
+    let (buffered, _) =
+        send_with_nonce_retry(NoncePolicy::Resource, None, "PDS request", |nonce| {
+            let proof = generate_dpop_proof(&creds.private_jwk, "GET", &url, &access_token, nonce)?;
+            Ok(http
+                .get(&url)
+                .timeout(timeout)
+                .header("Authorization", format!("DPoP {access_token}"))
+                .header("DPoP", proof))
+        })
+        .await?;
+    if buffered.indicates_invalid_token() {
+        return Ok(None);
+    }
+    Ok(Some((buffered.status.as_u16(), buffered.body)))
+}
+
+/// Refresh the session's access token first when it has expired, or its
+/// expiry isn't known, under the session's refresh lock: a request already
+/// refreshing it is waited for, and its token used. A token still current is
+/// left as it is, without taking the lock.
+///
+/// A refresh the authorization server refuses (`invalid_grant`) is checked
+/// against the stored session once more, as [`retry_after_refresh`] does: if
+/// another instance refreshed it meanwhile, its token is used. Otherwise the
+/// session is left intact and the caller is told to re-authenticate. With an
+/// unknown expiry and an unreachable authorization server, this fails where
+/// the token might still have worked.
+#[allow(clippy::too_many_arguments)]
+pub async fn refresh_if_expired(
+    http: &reqwest::Client,
+    pool: &sqlx::AnyPool,
+    backend: DatabaseBackend,
+    encryption_key: &crate::plugin::encryption::Keyring,
+    oauth_registry: &Arc<OAuthClientRegistry>,
+    plc_url: &str,
+    api_client_id: &str,
+    user_did: &str,
+    dpop_key_id: &str,
+) -> Result<(), AppError> {
+    let expiry = || async {
+        Ok::<_, AppError>(
+            super::sessions::get_granted_scope_and_expiry(
+                pool,
+                backend,
+                api_client_id,
+                user_did,
+                dpop_key_id,
+            )
+            .await?
+            .and_then(|(_, expires_at)| expires_at),
+        )
+    };
+    // The common case, a current token, takes no lock and decrypts nothing.
+    if !token_expired(expiry().await?.as_deref()) {
+        return Ok(());
+    }
+
+    let slot = refresh_lock(api_client_id, user_did, dpop_key_id);
+    let _guard = slot.lock().await;
+    // Read again under the lock, so a refresh that just finished is seen.
+    let seen = expiry().await?;
+    if !token_expired(seen.as_deref()) {
+        return Ok(());
+    }
+    let mut creds = resolve_credentials(
+        http,
+        pool,
+        backend,
+        encryption_key,
+        plc_url,
+        api_client_id,
+        user_did,
+        dpop_key_id,
+    )
+    .await?;
+    match refresh_and_record_grant(
+        http,
+        pool,
+        backend,
+        encryption_key,
+        oauth_registry,
+        &mut creds,
+    )
+    .await
+    {
+        Ok(()) => Ok(()),
+        Err(e) if is_invalid_grant_error(&e) => {
+            // Another instance may have refreshed it with the same refresh
+            // token; its result is as good as ours.
+            if expiry().await? != seen {
+                return Ok(());
+            }
+            tracing::warn!(
+                %user_did,
+                %api_client_id,
+                "refresh token rejected and no concurrent refresh found; session left intact for re-authentication"
+            );
+            Err(AppError::Auth(
+                "session expired, please re-authenticate".into(),
+            ))
+        }
+        Err(e) => Err(e),
+    }
+}
+
+/// [`dpop_pds_get`] with the session's current access token, never
+/// refreshing it: for background reads that must not rotate an app's tokens.
+/// An expired or refused token comes back as the PDS's answer.
+#[allow(clippy::too_many_arguments)]
+pub async fn dpop_pds_get_unrefreshed(
+    http: &reqwest::Client,
+    pool: &sqlx::AnyPool,
+    backend: DatabaseBackend,
+    encryption_key: &crate::plugin::encryption::Keyring,
+    plc_url: &str,
+    api_client_id: &str,
+    user_did: &str,
+    dpop_key_id: &str,
+    xrpc_method: &str,
+    query: &str,
+    extra_headers: &[(String, String)],
+) -> Result<reqwest::Response, AppError> {
+    let creds = resolve_credentials(
+        http,
+        pool,
+        backend,
+        encryption_key,
+        plc_url,
+        api_client_id,
+        user_did,
+        dpop_key_id,
+    )
+    .await?;
+    // The proof's `htu` carries no query (RFC 9449 §4.2).
+    let proof_url = format!(
+        "{}/xrpc/{}",
+        creds.pds_url.trim_end_matches('/'),
+        xrpc_method
+    );
+    let mut request_url = proof_url.clone();
+    if !query.is_empty() {
+        request_url.push('?');
+        request_url.push_str(query);
+    }
+    let access_token = creds.session.access_token.clone();
+    let (buffered, _) =
+        send_with_nonce_retry(NoncePolicy::Resource, None, "PDS request", |nonce| {
+            let proof =
+                generate_dpop_proof(&creds.private_jwk, "GET", &proof_url, &access_token, nonce)?;
+            let mut request = http
+                .get(&request_url)
+                .header("Authorization", format!("DPoP {access_token}"))
+                .header("DPoP", proof);
+            for (name, value) in extra_headers {
+                request = request.header(name, value);
+            }
+            Ok(request)
+        })
+        .await?;
+    buffered.into_response()
+}
+
 /// Make an authenticated blob upload to a PDS using a DPoP session.
 #[allow(clippy::too_many_arguments)]
 pub async fn dpop_pds_post_blob(
@@ -784,9 +981,10 @@ async fn refresh_access_token(
 
     let token_endpoint = discover_token_endpoint(http, issuer).await?;
 
-    // Get the resolved client_id from the OAuth registry. For loopback clients
-    // this returns `http://localhost?scope=...` which auth servers handle inline,
-    // rather than the `client_id_url` from the DB which they'd try to fetch.
+    // The client_id the session's tokens were issued to. A loopback client's
+    // is its registered `client_id_url`, byte for byte: the authorization
+    // server refuses, and deletes, a refresh token presented under any other
+    // spelling.
     let client_id_url = lookup_client_id_url(pool, backend, &creds.session.api_client_id).await?;
     let client_id = oauth_registry
         .get_resolved_client_id(&client_id_url)

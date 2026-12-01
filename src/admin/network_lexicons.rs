@@ -80,13 +80,10 @@ pub(crate) async fn track_network_lexicon(
     // Ahead of resolution: a file the project owns is never the network's.
     lexicons.check_writable(nsid)?;
 
-    let indexed = match indexed {
-        Some(v) => v,
-        None => lexicons
-            .get_listing(db, backend, nsid)
-            .await?
-            .is_none_or(|l| l.indexed),
-    };
+    let existing = lexicons.get_listing(db, backend, nsid).await?;
+    let indexed = indexed.unwrap_or_else(|| existing.as_ref().is_none_or(|l| l.indexed));
+    // Not a network setting: a refetch keeps what an operator chose.
+    let rate_limited = existing.as_ref().is_none_or(|l| l.rate_limited);
 
     let (authority_did, pds_endpoint) = resolve_nsid_authority(http, plc_url, nsid).await?;
     let lexicon_json = fetch_lexicon_from_pds(http, &pds_endpoint, &authority_did, nsid).await?;
@@ -101,6 +98,7 @@ pub(crate) async fn track_network_lexicon(
                 token_cost: None,
                 authority_did: Some(authority_did.clone()),
                 indexed,
+                rate_limited,
             },
         )
         .await?;
@@ -183,7 +181,14 @@ pub(super) async fn list(
 ) -> Result<Json<Vec<NetworkLexiconSummary>>, AppError> {
     auth.require(Permission::LexiconsRead).await?;
 
-    let declared = crate::project::deploy::declared_network_lexicons(&state);
+    // Only the boot file's declarations refuse a delete; the deployed
+    // project's are taken out of its happyview.toml.
+    let declared: Vec<String> = state
+        .config
+        .project
+        .as_deref()
+        .map(|p| p.network_lexicons.include.clone())
+        .unwrap_or_default();
     let summaries: Vec<NetworkLexiconSummary> = state
         .lexicons
         .list_network(&state.db, state.db_backend)
@@ -229,12 +234,8 @@ pub(super) async fn remove(
     auth.require(Permission::LexiconsDelete).await?;
 
     // The dashboard's error toast rewrites any message containing "network"
-    // into a connection failure, so this one names the file instead.
-    if crate::project::deploy::declares_network_lexicon(&state, &nsid) {
-        return Err(AppError::Conflict(format!(
-            "'{nsid}' is declared in happyview.toml; remove it from the file instead"
-        )));
-    }
+    // into a connection failure, so the refusal names the file instead.
+    let declared = super::project_edits::network_lexicon_declared(&state, &nsid)?;
 
     state.lexicons.check_writable(&nsid)?;
 
@@ -260,10 +261,19 @@ pub(super) async fn remove(
         counted = state.records.count_collection(&nsid).await.ok();
     }
 
+    if declared {
+        super::project_edits::edit(
+            &state,
+            crate::project::deploy::edit::ProjectEdit::RemoveNetworkLexicon { nsid: nsid.clone() },
+            &auth,
+        )
+        .await?;
+    }
     if !state
         .lexicons
         .remove_network(&state.db, state.db_backend, &nsid)
         .await?
+        && !declared
     {
         return Err(AppError::NotFound(format!(
             "network lexicon '{nsid}' not found"
@@ -431,6 +441,7 @@ mod tests {
                     lexicon_json: serde_json::json!({"lexicon":1,"id":"at.example.mine","defs":{"main":{"type":"record","key":"tid","record":{"type":"object","properties":{}}}}}),
                     backfill: false,
                     token_cost: None,
+                    rate_limited: true,
                     authority_did: None,
                     indexed: true,
                 },
@@ -467,6 +478,7 @@ mod tests {
                     lexicon_json: serde_json::json!({"lexicon":1,"id":"at.example.mine","defs":{"main":{"type":"record","key":"tid","record":{"type":"object","properties":{}}}}}),
                     backfill: false,
                     token_cost: None,
+                    rate_limited: true,
                     authority_did: None,
                     indexed: true,
                 },

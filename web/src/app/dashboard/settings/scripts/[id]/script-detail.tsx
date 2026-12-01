@@ -1,5 +1,6 @@
 "use client";
 
+import { EditedSinceDeploy } from "@/components/project/edited-since-deploy";
 import { useCallback, useEffect, useMemo, useState } from "react";
 import Link from "next/link";
 import { usePathname, useRouter, useSearchParams } from "next/navigation";
@@ -99,7 +100,7 @@ export default function ScriptDetail() {
 
   const handleSave = useCallback(async () => {
     if (!state || !script || !original || !isDirty || saving) return;
-    if (script.layer === "project") return;
+    if (script.locked) return;
     setSaving(true);
     setError(null);
     setRefused(false);
@@ -169,15 +170,18 @@ export default function ScriptDetail() {
   const metrics = hasPermission("metrics:read") ? (
     <ScriptMetricsSummary trigger={id} />
   ) : null;
-  // A project file owns this script: it changes by editing the file, so the
-  // page offers nothing that would write.
   const projectPath = script?.layer === "project" ? script.path : null;
+  // A file on the instance's own disk owns this script, or it is a compiled
+  // module's handler: it changes in the project, so the page offers nothing
+  // that would write. A deployed project's scripts are edited here.
+  const locked = script?.locked ?? false;
   const parsed = parseTriggerId(id);
   const familyLabel: Record<TriggerFamily, string> = {
     record: "Record event",
     xrpc: "XRPC handler",
     labeler: "Label arrival",
     job: "Job runner",
+    account: "Account event",
   };
 
   if (script?.module) {
@@ -279,6 +283,13 @@ export default function ScriptDetail() {
 
           {metrics}
 
+          {projectPath && (
+            <div className="flex flex-wrap items-center gap-2 text-sm">
+              <span className="font-mono break-all">{projectPath}</span>
+              <EditedSinceDeploy mark={script?.edited_since_deploy ?? null} />
+            </div>
+          )}
+
           {projectPath && script?.shadows_stored && (
             <p className="text-muted-foreground text-xs">
               A dashboard version of this script is kept and runs again if the
@@ -290,11 +301,11 @@ export default function ScriptDetail() {
             state={state}
             onChange={setState}
             idLocked
-            readOnly={projectPath !== null}
+            readOnly={locked}
           />
         </div>
 
-        {projectPath ? (
+        {locked ? (
           <footer className="bg-sidebar-accent flex gap-2 ps-4 pt-2 pb-1 md:px-6 md:py-4 rounded-b-md">
             <p className="text-muted-foreground text-sm">
               Defined by <span className="font-mono">{projectPath}</span>. Edit

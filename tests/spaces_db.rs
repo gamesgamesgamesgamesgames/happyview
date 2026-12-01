@@ -970,7 +970,7 @@ async fn upsert_and_get_space_record() {
         indexed_at: now_rfc3339(),
     };
 
-    spaces_db::upsert_space_record(&pool, backend, &record)
+    spaces_db::upsert_space_record(&mut pool.acquire().await.unwrap(), backend, &record)
         .await
         .expect("upsert_space_record failed");
 
@@ -1014,7 +1014,7 @@ async fn upsert_space_record_overwrites_existing() {
         cid: "cid-v1".to_string(),
         indexed_at: now_rfc3339(),
     };
-    spaces_db::upsert_space_record(&pool, backend, &first)
+    spaces_db::upsert_space_record(&mut pool.acquire().await.unwrap(), backend, &first)
         .await
         .expect("first upsert failed");
 
@@ -1023,7 +1023,7 @@ async fn upsert_space_record_overwrites_existing() {
         cid: "cid-v2".to_string(),
         ..first
     };
-    spaces_db::upsert_space_record(&pool, backend, &second)
+    spaces_db::upsert_space_record(&mut pool.acquire().await.unwrap(), backend, &second)
         .await
         .expect("second upsert failed");
 
@@ -1066,7 +1066,7 @@ async fn find_blob_author_did_treats_cid_wildcards_literally() {
         cid: "bafyrecordcid".to_string(),
         indexed_at: now_rfc3339(),
     };
-    spaces_db::insert_space_record(&pool, backend, &record)
+    spaces_db::insert_space_record(&mut pool.acquire().await.unwrap(), backend, &record)
         .await
         .expect("insert_space_record failed");
 

@@ -12,32 +12,40 @@ use crate::error::AppError;
 use crate::spaces::scope::{check_delegation_token_access, check_read_access};
 use crate::spaces::service;
 use crate::spaces::types::*;
-use crate::spaces::{db, notifications, oplog};
+use crate::spaces::{db, host_mac, notifications, oplog};
 use crate::tid::generate_tid;
 
 // ---------------------------------------------------------------------------
 // Request / response types
 // ---------------------------------------------------------------------------
 
+/// The repo a sync read is about. The lexicons name it `repo`; HappyView's
+/// earliest routes named it `did`, and both are accepted. Which one a request
+/// used decides the response's shape (see [`RepoParam`]).
 #[derive(Deserialize)]
 #[serde(rename_all = "camelCase")]
 struct LatestCommitQuery {
     space: String,
-    did: String,
+    repo: Option<String>,
+    did: Option<String>,
 }
 
 #[derive(Deserialize)]
 #[serde(rename_all = "camelCase")]
 struct GetRepoQuery {
     space: String,
-    did: String,
+    repo: Option<String>,
+    did: Option<String>,
 }
 
 #[derive(Deserialize)]
 #[serde(rename_all = "camelCase")]
 struct ListRepoOpsQuery {
     space: String,
-    did: String,
+    repo: Option<String>,
+    did: Option<String>,
+    /// A rev: list only the ops after it.
+    since: Option<String>,
     limit: Option<i64>,
     cursor: Option<String>,
     exclude_values: Option<bool>,
@@ -92,6 +100,15 @@ struct NotifyWriteInput {
     collection: Option<String>,
     rkey: Option<String>,
     cid: Option<String>,
+    /// zds 0.9's `notifyRepoUpdate` carried the repo's state as `latest`,
+    /// before the Nov 12 text flattened it into `repoRev` and `data`.
+    latest: Option<LatestRepoState>,
+}
+
+#[derive(Deserialize)]
+struct LatestRepoState {
+    rev: String,
+    data: LexBytes,
 }
 
 /// A lexicon `bytes` value, encoded in JSON as `{"$bytes": "<base64>"}`.
@@ -191,7 +208,9 @@ struct ListRecordsQuery {
     limit: Option<i64>,
     cursor: Option<String>,
     reverse: Option<bool>,
+    /// HappyView's own earlier flag; `excludeValues` is the lexicon's.
     include_values: Option<bool>,
+    exclude_values: Option<bool>,
 }
 
 #[derive(Deserialize)]
@@ -243,7 +262,11 @@ struct GetSpaceCredentialInput {
 #[serde(rename_all = "camelCase")]
 struct CreateRecordInput {
     space: String,
+    /// The lexicons' repo, which must be the caller's.
+    repo: Option<String>,
     collection: String,
+    /// A key the caller chose; a TID when omitted.
+    rkey: Option<String>,
     record: serde_json::Value,
 }
 
@@ -251,15 +274,183 @@ struct CreateRecordInput {
 #[serde(rename_all = "camelCase")]
 struct GetSpaceBlobQuery {
     space: String,
+    /// The repo whose records reference the blob. Optional, as HappyView's
+    /// earlier routes took none; when named, the blob must be that repo's.
+    repo: Option<String>,
     cid: String,
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct ClearRecordsInput {
+    space: String,
+    repo: String,
 }
 
 #[derive(Deserialize)]
 #[serde(rename_all = "camelCase")]
 struct ApplyWritesInput {
     space: String,
+    /// The lexicons' repo, which must be the caller's. Optional, as HappyView's
+    /// earlier routes took none.
+    repo: Option<String>,
+    swap_commit: Option<String>,
+    /// Read by [`parse_writes`]: each tagged by `action` (HappyView's earlier
+    /// shape) or by the lexicons' `$type` union.
+    writes: Vec<serde_json::Value>,
+}
+
+/// `applyWrites`'s body in HappyView's earlier shape, read as it always was.
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct ActionApplyWritesInput {
+    space: String,
     swap_commit: Option<String>,
     writes: Vec<WriteOp>,
+}
+
+/// An `applyWrites` batch, read in the shape its writes are tagged in.
+struct ApplyWritesBatch {
+    space: String,
+    repo: Option<String>,
+    swap_commit: Option<String>,
+    writes: Vec<WriteOp>,
+    shape: WritesShape,
+}
+
+/// Whether a write is tagged by the lexicons' `$type` union. A write with an
+/// `action` is HappyView's earlier shape, whatever its `$type` says, as it
+/// always was.
+fn is_lexicon_write(write: &serde_json::Value) -> bool {
+    write.get("action").is_none()
+        && write
+            .get("$type")
+            .and_then(|t| t.as_str())
+            .is_some_and(|t| t.starts_with(LEXICON_WRITE_PREFIX))
+}
+
+/// Read an `applyWrites` body. A batch none of whose writes names a lexicon
+/// write type is HappyView's earlier shape, and is read exactly as before:
+/// through axum's JSON extractor, so its refusals are the ones it always gave.
+/// Otherwise every write must be the lexicons'. The `Ok(Err(_))` case is the
+/// earlier shape's own refusal, answered as it is.
+fn read_apply_writes(
+    body: serde_json::Value,
+) -> Result<Result<ApplyWritesBatch, Response>, AppError> {
+    let invalid = |message: String| bad_request("InvalidRequest", message);
+    let writes = body.get("writes").and_then(|w| w.as_array());
+    if writes.is_some_and(|w| w.len() > MAX_WRITES) {
+        return Err(invalid(format!("too many writes: at most {MAX_WRITES}")));
+    }
+    if !writes.is_some_and(|w| w.iter().any(is_lexicon_write)) {
+        let bytes = serde_json::to_vec(&body)
+            .map_err(|e| AppError::Internal(format!("failed to re-encode a body: {e}")))?;
+        return Ok(match Json::<ActionApplyWritesInput>::from_bytes(&bytes) {
+            Ok(Json(input)) => Ok(ApplyWritesBatch {
+                space: input.space,
+                repo: None,
+                swap_commit: input.swap_commit,
+                writes: input.writes,
+                shape: WritesShape::Action,
+            }),
+            Err(rejection) => Err(rejection.into_response()),
+        });
+    }
+    let input: ApplyWritesInput =
+        serde_json::from_value(body).map_err(|e| invalid(format!("invalid applyWrites: {e}")))?;
+    Ok(Ok(ApplyWritesBatch {
+        space: input.space,
+        repo: input.repo,
+        swap_commit: input.swap_commit,
+        writes: parse_writes(input.writes)?,
+        shape: WritesShape::Lexicon,
+    }))
+}
+
+/// How an `applyWrites` request tags its writes.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum WritesShape {
+    /// `action: create | update | delete`, HappyView's earlier shape. An update
+    /// of a missing record creates it, and deleting one is a 404.
+    Action,
+    /// The lexicons' `$type` union (`com.atproto.space.applyWrites#create`,
+    /// …). Updating or deleting a missing record is `RecordNotFound`, as the
+    /// lexicons have it.
+    Lexicon,
+}
+
+const LEXICON_WRITE_PREFIX: &str = "com.atproto.space.applyWrites#";
+
+/// The most writes one `applyWrites` takes, in either shape, as the reference.
+const MAX_WRITES: usize = 200;
+
+/// Read a lexicon-shaped batch's writes: each tagged by `$type` as one of
+/// `com.atproto.space.applyWrites`'s write types. The lexicons' writes take
+/// no `swapRecord`, so one sent is ignored.
+fn parse_writes(writes: Vec<serde_json::Value>) -> Result<Vec<WriteOp>, AppError> {
+    let invalid = |message: String| bad_request("InvalidRequest", message);
+    let mut ops = Vec::with_capacity(writes.len());
+    for (i, mut write) in writes.into_iter().enumerate() {
+        if !is_lexicon_write(&write) {
+            return Err(invalid(
+                "writes are tagged two ways; tag them all by $type, or all by action".into(),
+            ));
+        }
+        let action = write["$type"]
+            .as_str()
+            .and_then(|t| t.strip_prefix(LEXICON_WRITE_PREFIX))
+            .unwrap_or_default()
+            .to_string();
+        if !matches!(action.as_str(), "create" | "update" | "delete") {
+            return Err(invalid(format!(
+                "writes[{i}]: unknown write type {LEXICON_WRITE_PREFIX}{action}"
+            )));
+        }
+        if let Some(obj) = write.as_object_mut() {
+            obj.remove("$type");
+            obj.remove("swapRecord");
+            obj.insert("action".into(), action.into());
+        }
+        ops.push(
+            serde_json::from_value::<WriteOp>(write)
+                .map_err(|e| invalid(format!("writes[{i}]: {e}")))?,
+        );
+    }
+    Ok(ops)
+}
+
+/// A record key the caller chose, checked as the lexicons' `record-key`.
+fn check_rkey(rkey: &str) -> Result<(), AppError> {
+    if crate::xrpc::validate::is_record_key(rkey) {
+        Ok(())
+    } else {
+        Err(bad_request(
+            "InvalidRequest",
+            format!("{rkey:?} is not a valid record key"),
+        ))
+    }
+}
+
+fn record_already_exists(collection: &str, rkey: &str) -> AppError {
+    bad_request(
+        "RecordAlreadyExists",
+        format!("Record already exists: {collection}/{rkey}"),
+    )
+}
+
+fn record_not_found(collection: &str, rkey: &str) -> AppError {
+    bad_request(
+        "RecordNotFound",
+        format!("Record not found: {collection}/{rkey}"),
+    )
+}
+
+fn bad_request(code: &'static str, message: String) -> AppError {
+    AppError::XrpcError {
+        status: StatusCode::BAD_REQUEST,
+        code,
+        message,
+    }
 }
 
 #[derive(Deserialize)]
@@ -382,6 +573,8 @@ pub(crate) fn protocol_method_table() -> Vec<(String, MethodRouter<AppState>)> {
         ),
         (format!("{PROTO_NS}.space.getRepo"), get(get_repo)),
         (format!("{PROTO_NS}.space.listRepoOps"), get(list_repo_ops)),
+        (format!("{PROTO_NS}.space.listWriters"), get(list_writers)),
+        // The Oct 29 name of the writer listing, in its own shape.
         (format!("{PROTO_NS}.space.listRepos"), get(list_repos)),
         (
             format!("{PROTO_NS}.space.getDelegationToken"),
@@ -407,6 +600,10 @@ pub(crate) fn protocol_method_table() -> Vec<(String, MethodRouter<AppState>)> {
         ),
         (format!("{PROTO_NS}.space.applyWrites"), post(apply_writes)),
         (
+            format!("{PROTO_NS}.space.clearRecords"),
+            post(clear_records),
+        ),
+        (
             format!("{PROTO_NS}.space.registerNotify"),
             post(register_notify),
         ),
@@ -417,6 +614,10 @@ pub(crate) fn protocol_method_table() -> Vec<(String, MethodRouter<AppState>)> {
         (format!("{PROTO_NS}.space.listBlobs"), get(list_blobs)),
         (format!("{PROTO_NS}.space.notifyWrite"), post(notify_write)),
         (
+            format!("{PROTO_NS}.space.notifyRepoUpdate"),
+            post(notify_repo_update),
+        ),
+        (
             format!("{PROTO_NS}.space.notifySpaceDeleted"),
             post(notify_space_deleted),
         ),
@@ -424,15 +625,42 @@ pub(crate) fn protocol_method_table() -> Vec<(String, MethodRouter<AppState>)> {
             format!("{PROTO_NS}.space.notifyCredentialRevoked"),
             post(notify_credential_revoked),
         ),
+        // The Nov 12 name; the singular is the earlier one.
+        (
+            format!("{PROTO_NS}.space.notifyCredentialsRevoked"),
+            post(notify_credential_revoked),
+        ),
         (format!("{PROTO_NS}.space.getBlob"), get(get_space_blob)),
     ]);
     table
+}
+
+/// A method this build routes only so unhosted spaces' calls are forwarded.
+async fn not_implemented(uri: axum::http::Uri) -> AppError {
+    let method = uri.path().strip_prefix("/xrpc/").unwrap_or_default();
+    AppError::XrpcError {
+        status: StatusCode::NOT_IMPLEMENTED,
+        code: "MethodNotImplemented",
+        message: format!("{method} is not implemented by this host"),
+    }
 }
 
 pub fn space_routes() -> Router<AppState> {
     let mut router = Router::new();
     for (nsid, handler) in protocol_method_table() {
         router = router.route(&format!("/xrpc/{nsid}"), handler);
+    }
+    // Methods HappyView doesn't implement but forwards, for a space it doesn't
+    // host, to the caller's PDS (`forward::forwarded_method`). Routed here so
+    // that forwarding runs; anything else is answered `MethodNotImplemented`.
+    // Not advertised.
+    for (name, handler) in [
+        ("removeWriter", post(not_implemented)),
+        ("exportSpaceMeta", get(not_implemented)),
+        ("importSpaceMeta", post(not_implemented)),
+        ("importRepo", post(not_implemented)),
+    ] {
+        router = router.route(&format!("/xrpc/{PROTO_NS}.space.{name}"), handler);
     }
     // Nested spaces: a HappyView extension, served but not advertised.
     for (nsid, handler) in crate::spaces::nested::nested_method_table() {
@@ -501,6 +729,106 @@ pub fn space_routes() -> Router<AppState> {
 // ---------------------------------------------------------------------------
 // Helpers
 // ---------------------------------------------------------------------------
+
+/// How a sync read named its repo.
+///
+/// The lexicons have named it `repo` since the Oct 29 text; HappyView's routes
+/// before that took `did`. A request's choice says which shape it expects
+/// back, so a `did` request keeps getting what it always did: a commit in the
+/// model the repo's state holds, `null` for a repo never written, and a CAR
+/// from `getRepo`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum RepoParam {
+    Repo,
+    Did,
+}
+
+/// The repo a sync read names, and how it named it.
+fn named_repo(repo: Option<&str>, did: Option<&str>) -> Result<(String, RepoParam), AppError> {
+    match (repo, did) {
+        (Some(repo), Some(did)) if repo != did => Err(bad_request(
+            "InvalidRequest",
+            "repo and did name different repos; send repo".into(),
+        )),
+        (Some(repo), _) => Ok((repo.to_string(), RepoParam::Repo)),
+        (None, Some(did)) => Ok((did.to_string(), RepoParam::Did)),
+        (None, None) => Err(bad_request(
+            "InvalidRequest",
+            "missing required parameter: repo".into(),
+        )),
+    }
+}
+
+fn repo_not_found(repo: &str) -> AppError {
+    bad_request(
+        "RepoNotFound",
+        format!("this host holds no repo for {repo} in the space"),
+    )
+}
+
+fn invalid_cursor() -> AppError {
+    bad_request("InvalidCursor", "malformed cursor".into())
+}
+
+/// A repo's commit in the lexicons' shape (`com.atproto.space.defs#commit`),
+/// whichever model its state holds: a repo with a signed commit has the same
+/// `rev` and set hash, and `data` is that hash. `None` for a repo never
+/// written.
+fn lexicon_commit(
+    repo_state: Option<&RepoState>,
+    repo: &str,
+    space: &str,
+) -> Result<Option<crate::spaces::space_mac::Commit>, AppError> {
+    let Some(state) = repo_state else {
+        return Ok(None);
+    };
+    let (Some(hash), Some(rev)) = (state.hash.as_deref(), state.rev.as_ref()) else {
+        return Ok(None);
+    };
+    let data: [u8; 32] = hash
+        .try_into()
+        .map_err(|_| AppError::Internal("corrupt repo state: hash is not 32 bytes".into()))?;
+    Ok(Some(crate::spaces::space_mac::Commit {
+        ver: 1,
+        repo: repo.to_string(),
+        space: space.to_string(),
+        rev: rev.clone(),
+        data,
+    }))
+}
+
+/// A space's ref in the lexicons' form, `at://{did}/space/{type}/{skey}`,
+/// whichever form the request named it in.
+fn space_ref(space: &Space) -> String {
+    format!(
+        "at://{}/space/{}/{}",
+        space.did, space.type_nsid, space.skey
+    )
+}
+
+/// Op log entries in the lexicons' shape (`listRepoOps#opEntry`): `rev`,
+/// `collection`, `rkey`, `cid`, `prev` and, where inlined, `value`. A `did`
+/// request keeps HappyView's fuller entries.
+fn lexicon_op_entries(ops: &mut serde_json::Value) {
+    const FIELDS: [&str; 6] = ["rev", "collection", "rkey", "cid", "prev", "value"];
+    if let Some(ops) = ops.as_array_mut() {
+        for op in ops {
+            if let Some(op) = op.as_object_mut() {
+                op.retain(|k, _| FIELDS.contains(&k.as_str()));
+            }
+        }
+    }
+}
+
+fn lexicon_commit_json(commit: &crate::spaces::space_mac::Commit) -> serde_json::Value {
+    serde_json::json!({
+        "ver": commit.ver,
+        "repo": commit.repo,
+        "space": commit.space,
+        "rev": commit.rev,
+        "data": crate::spaces::commit::encode_lex_bytes(&commit.data),
+    })
+}
 
 /// Both gates on a space read: the member list, then the app's `space:` grant.
 ///
@@ -625,11 +953,21 @@ async fn list_spaces(
     Query(query): Query<ListSpacesQuery>,
 ) -> Result<Json<serde_json::Value>, AppError> {
     let claims = require_auth(&xrpc_claims)?;
+    crate::spaces::scope::require_space_listing_scope(
+        &state,
+        claims,
+        query.space_type.as_deref(),
+        query.space_did.as_deref(),
+    )
+    .await?;
     let caller = claims.did();
     let did = query.did.unwrap_or_else(|| caller.to_string());
     // Another account's memberships are its own business; only a super admin
-    // may ask for them, as with `getSpace`.
-    if did != caller && !service::is_super_admin(&state, caller).await? {
+    // may ask for them, as with `getSpace`, and only signed in to HappyView
+    // directly, not through an app's session or service auth.
+    if did != caller
+        && !(claims.is_first_party() && service::is_super_admin(&state, caller).await?)
+    {
         return Err(AppError::Forbidden(
             "listSpaces lists only the caller's own spaces".into(),
         ));
@@ -654,7 +992,7 @@ async fn list_spaces(
         .map(|v| {
             let mut view = serde_json::json!({
                 "uri": v.uri,
-                "space": v.uri,
+                "space": crate::spaces::NEW_SPACE_FORM.write(&v.uri),
                 "isOwner": v.is_owner,
             });
             if let Some(rev) = v.repo_rev {
@@ -712,7 +1050,15 @@ async fn create_record(
     xrpc_claims: XrpcClaims,
     Json(input): Json<CreateRecordInput>,
 ) -> Result<Response, AppError> {
+    if let Some(rkey) = input.rkey.as_deref() {
+        check_rkey(rkey)?;
+    }
     let did = require_auth_or_credential(&state, &xrpc_claims).await?;
+    if input.repo.as_deref().is_some_and(|repo| repo != did) {
+        return Err(AppError::Forbidden(
+            "repo must be the authenticated account".into(),
+        ));
+    }
     authorize_space_write(
         &state,
         &xrpc_claims,
@@ -721,15 +1067,20 @@ async fn create_record(
         happyview_scopes::SpaceAction::Create,
     )
     .await?;
-    let (uri, cid) = service::create_record(
-        &state,
-        &did,
-        xrpc_claims.space_credential.as_deref(),
-        &input.space,
-        &input.collection,
-        input.record,
+    let (uri, cid) = crate::spaces::repo_access::as_caller(
+        crate::spaces::repo_access::caller_of(&state, &xrpc_claims).await,
+        service::create_record_at(
+            &state,
+            &did,
+            xrpc_claims.space_credential.as_deref(),
+            &input.space,
+            &input.collection,
+            input.rkey.as_deref(),
+            input.record,
+        ),
     )
     .await?;
+    let uri = crate::spaces::UriForm::of(&input.space).write(&uri);
     let mut response = Json(serde_json::json!({ "uri": uri, "cid": cid })).into_response();
     *response.status_mut() = StatusCode::CREATED;
     Ok(response)
@@ -755,17 +1106,21 @@ async fn put_record(
         )
         .await?;
     }
-    let (uri, cid) = service::put_record(
-        &state,
-        &did,
-        xrpc_claims.space_credential.as_deref(),
-        &input.space,
-        &input.collection,
-        &input.rkey,
-        input.record,
-        input.swap_record,
+    let (uri, cid) = crate::spaces::repo_access::as_caller(
+        crate::spaces::repo_access::caller_of(&state, &xrpc_claims).await,
+        service::put_record(
+            &state,
+            &did,
+            xrpc_claims.space_credential.as_deref(),
+            &input.space,
+            &input.collection,
+            &input.rkey,
+            input.record,
+            input.swap_record,
+        ),
     )
     .await?;
+    let uri = crate::spaces::UriForm::of(&input.space).write(&uri);
     let mut response = Json(serde_json::json!({ "uri": uri, "cid": cid })).into_response();
     *response.status_mut() = StatusCode::CREATED;
     Ok(response)
@@ -786,13 +1141,16 @@ async fn delete_record(
         happyview_scopes::SpaceAction::Delete,
     )
     .await?;
-    service::delete_record(
-        &state,
-        &did,
-        &input.space,
-        &input.collection,
-        &input.rkey,
-        input.swap_record,
+    crate::spaces::repo_access::as_caller(
+        crate::spaces::repo_access::caller_of(&state, &xrpc_claims).await,
+        service::delete_record(
+            &state,
+            &did,
+            &input.space,
+            &input.collection,
+            &input.rkey,
+            input.swap_record,
+        ),
     )
     .await?;
     Ok(Json(serde_json::json!({ "success": true })))
@@ -801,10 +1159,34 @@ async fn delete_record(
 async fn apply_writes(
     State(state): State<AppState>,
     xrpc_claims: XrpcClaims,
-    Json(input): Json<ApplyWritesInput>,
-) -> Result<Json<serde_json::Value>, AppError> {
+    Json(body): Json<serde_json::Value>,
+) -> Result<Response, AppError> {
+    let input = match read_apply_writes(body)? {
+        Ok(input) => input,
+        Err(refusal) => return Ok(refusal),
+    };
+    let (writes, shape) = (input.writes, input.shape);
     let did = require_auth_or_credential(&state, &xrpc_claims).await?;
-    for write in &input.writes {
+    if input.repo.as_deref().is_some_and(|repo| repo != did) {
+        return Err(AppError::Forbidden(
+            "repo must be the authenticated account".into(),
+        ));
+    }
+    // The lexicons' writes name record keys; the earlier shape's are read as
+    // they always were.
+    if shape == WritesShape::Lexicon {
+        for write in &writes {
+            if let WriteOp::Create {
+                rkey: Some(rkey), ..
+            }
+            | WriteOp::Update { rkey, .. }
+            | WriteOp::Delete { rkey, .. } = write
+            {
+                check_rkey(rkey)?;
+            }
+        }
+    }
+    for write in &writes {
         let (WriteOp::Create { collection, .. }
         | WriteOp::Update { collection, .. }
         | WriteOp::Delete { collection, .. }) = write;
@@ -824,7 +1206,7 @@ async fn apply_writes(
     // collection must not carry a write to another just because they arrived
     // together.
     if let Some(identity) = xrpc_claims.identity.as_ref() {
-        for write in &input.writes {
+        for write in &writes {
             let (collection, action) = match write {
                 WriteOp::Create { collection, .. } => {
                     (collection, happyview_scopes::SpaceAction::Create)
@@ -853,21 +1235,19 @@ async fn apply_writes(
         "at://{}/space/{}/{}",
         space.did, space.type_nsid, space.skey
     );
-    if let Some(forwarded) = service::forward_write_if_native(
-        &state,
-        &space,
-        &did,
-        "com.atproto.space.applyWrites",
-        pds_apply_writes_body(
-            &space_uri,
+    if let Some(forwarded) = crate::spaces::repo_access::as_caller(
+        crate::spaces::repo_access::caller_of(&state, &xrpc_claims).await,
+        service::forward_write_if_native(
+            &state,
+            &space,
             &did,
-            input.swap_commit.as_deref(),
-            &input.writes,
+            "com.atproto.space.applyWrites",
+            pds_apply_writes_body(&space_uri, &did, input.swap_commit.as_deref(), &writes),
         ),
     )
     .await?
     {
-        return Ok(Json(forwarded));
+        return Ok(Json(forwarded).into_response());
     }
 
     if let Some(ref expected_rev) = input.swap_commit {
@@ -882,9 +1262,16 @@ async fn apply_writes(
         }
     }
 
-    let mut results = Vec::with_capacity(input.writes.len());
+    // Before the transaction opens: the checks read on their own connection.
+    for op in &writes {
+        if let WriteOp::Create { value, .. } | WriteOp::Update { value, .. } = op {
+            crate::spaces::blob_store::check_blobs(&state, &did, value).await?;
+        }
+    }
+
+    let mut results = Vec::with_capacity(writes.len());
     let rev = generate_tid();
-    let mut ops: Vec<service::AppliedOp> = Vec::with_capacity(input.writes.len());
+    let mut ops: Vec<service::AppliedOp> = Vec::with_capacity(writes.len());
 
     // Resolve the signing key before opening the transaction: provisioning the
     // `#atproto_space` key writes, and doing that on a second connection while a
@@ -892,8 +1279,9 @@ async fn apply_writes(
     let signing_key = service::service_signing_key(&state).await?;
 
     let mut tx = service::begin_space_write(&state, &space.id).await?;
+    service::ensure_still_hosted_here(&mut tx, state.db_backend, &space.id, &did).await?;
 
-    for op in input.writes {
+    for op in writes {
         match op {
             WriteOp::Create {
                 collection,
@@ -906,6 +1294,16 @@ async fn apply_writes(
                     "at://{}/space/{}/{}/{}/{}/{}",
                     space.did, space.type_nsid, space.skey, did, collection, rkey
                 );
+                // Read inside the batch, so a create after a create of the
+                // same key is refused too. The earlier shape keeps the 409 its
+                // insert gives.
+                if shape == WritesShape::Lexicon
+                    && db::get_space_record(&mut *tx, state.db_backend, &record_uri)
+                        .await?
+                        .is_some()
+                {
+                    return Err(record_already_exists(&collection, &rkey));
+                }
                 let record = SpaceRecord {
                     uri: record_uri.clone(),
                     space_id: space.id.clone(),
@@ -916,7 +1314,7 @@ async fn apply_writes(
                     cid: cid.clone(),
                     indexed_at: now_rfc3339(),
                 };
-                db::insert_space_record(&mut *tx, state.db_backend, &record).await?;
+                db::insert_space_record(&mut tx, state.db_backend, &record).await?;
                 ops.push(service::AppliedOp {
                     action: OplogAction::Create,
                     collection,
@@ -925,7 +1323,7 @@ async fn apply_writes(
                     old_cid: None,
                 });
                 results.push(serde_json::json!({
-                    "uri": record_uri,
+                    "uri": crate::spaces::UriForm::of(&input.space).write(&record_uri),
                     "cid": cid,
                 }));
             }
@@ -956,6 +1354,11 @@ async fn apply_writes(
                         .await?
                         .map(|r| r.cid),
                 };
+                // The lexicons' update needs the record to exist; HappyView's
+                // earlier one creates it.
+                if shape == WritesShape::Lexicon && old_cid.is_none() {
+                    return Err(record_not_found(&collection, &rkey));
+                }
                 if let Some(swap_cid) = swap_record {
                     db::upsert_space_record_with_swap(
                         &mut tx,
@@ -965,7 +1368,7 @@ async fn apply_writes(
                     )
                     .await?;
                 } else {
-                    db::upsert_space_record(&mut *tx, state.db_backend, &record).await?;
+                    db::upsert_space_record(&mut tx, state.db_backend, &record).await?;
                 }
                 ops.push(service::AppliedOp {
                     action: if old_cid.is_some() {
@@ -979,7 +1382,7 @@ async fn apply_writes(
                     old_cid,
                 });
                 results.push(serde_json::json!({
-                    "uri": record_uri,
+                    "uri": crate::spaces::UriForm::of(&input.space).write(&record_uri),
                     "cid": cid,
                 }));
             }
@@ -1011,6 +1414,9 @@ async fn apply_writes(
                             return Err(AppError::Forbidden(
                                 "You can only delete your own records".into(),
                             ));
+                        }
+                        None if shape == WritesShape::Lexicon => {
+                            return Err(record_not_found(&collection, &rkey));
                         }
                         None => return Err(AppError::NotFound("Record not found".into())),
                         Some(r) => r.cid,
@@ -1046,16 +1452,190 @@ async fn apply_writes(
 
     service::notify_ops(&state, &space, &did, &ops, &rev, committed).await;
 
+    // The lexicons' results name their type; HappyView's earlier ones don't.
+    if shape == WritesShape::Lexicon {
+        for (result, op) in results.iter_mut().zip(&ops) {
+            let kind = match op.action {
+                OplogAction::Create => "createResult",
+                OplogAction::Update => "updateResult",
+                OplogAction::Delete => "deleteResult",
+            };
+            result["$type"] = format!("{LEXICON_WRITE_PREFIX}{kind}").into();
+        }
+    }
+
     Ok(Json(serde_json::json!({
         "results": results,
-    })))
+    }))
+    .into_response())
 }
 
-async fn get_record(
+/// `clearRecords`: delete every record in the caller's own repo in a space, in
+/// one commit. In the space's own repo, the records published from its
+/// configuration stay, as the lexicon says.
+async fn clear_records(
     State(state): State<AppState>,
     xrpc_claims: XrpcClaims,
-    Query(query): Query<GetRecordQuery>,
+    Json(input): Json<ClearRecordsInput>,
 ) -> Result<Json<serde_json::Value>, AppError> {
+    let did = require_auth_or_credential(&state, &xrpc_claims).await?;
+    if input.repo != did {
+        return Err(AppError::Forbidden(
+            "repo must be the authenticated account".into(),
+        ));
+    }
+    let space = service::resolve_space(&state, &input.space).await?;
+    service::require_membership(
+        &state,
+        &space,
+        &did,
+        true,
+        xrpc_claims.space_credential.as_deref(),
+    )
+    .await?;
+
+    // Published configuration lives in the authority's repo.
+    let keep: &[&str] = if did == space.authority_did {
+        &[
+            crate::spaces::publish::POLICY_COLLECTION,
+            crate::spaces::publish::MEMBER_COLLECTION,
+        ]
+    } else {
+        &[]
+    };
+
+    // Where the repo is, and what it holds, read before the write begins: the
+    // grant check reads the session on another connection, which must not
+    // wait on a transaction holding the space.
+    let mut conn = state
+        .db
+        .acquire()
+        .await
+        .map_err(|e| AppError::Internal(format!("failed to acquire connection: {e}")))?;
+    let on_pds = db::read_repo_state(&mut conn, state.db_backend, &space.id, &did)
+        .await?
+        .is_some_and(|s| !s.host_mode.is_authoritative_here());
+    let held = held_collections(
+        db::list_space_record_keys(&mut conn, state.db_backend, &space.id, &did).await?,
+        keep,
+    );
+    drop(conn);
+
+    if let Some(identity) = xrpc_claims.identity.as_ref() {
+        let repo = if on_pds {
+            crate::spaces::scope::ClearedRepo::OnPds
+        } else {
+            crate::spaces::scope::ClearedRepo::Here(&held)
+        };
+        crate::spaces::scope::require_clear_scope(&state, identity, &space, repo).await?;
+    }
+
+    let space_uri = format!(
+        "at://{}/space/{}/{}",
+        space.did, space.type_nsid, space.skey
+    );
+    // Forwarded only when the check above was the one for a repo on the PDS.
+    if on_pds
+        && let Some(forwarded) = crate::spaces::repo_access::as_caller(
+            crate::spaces::repo_access::caller_of(&state, &xrpc_claims).await,
+            service::forward_write_if_native(
+                &state,
+                &space,
+                &did,
+                "com.atproto.space.clearRecords",
+                serde_json::json!({ "space": space_uri, "repo": did }),
+            ),
+        )
+        .await?
+    {
+        return Ok(Json(forwarded));
+    }
+
+    let signing_key = service::service_signing_key(&state).await?;
+    let mut tx = service::begin_space_write(&state, &space.id).await?;
+    // A repo that moved to its PDS since it was read above is cleared there,
+    // after the check for that; one whose writes a migration holds, once the
+    // hold is over.
+    if !on_pds {
+        service::ensure_still_hosted_here(&mut tx, state.db_backend, &space.id, &did).await?;
+    }
+    let records: Vec<_> = db::list_space_record_keys(&mut tx, state.db_backend, &space.id, &did)
+        .await?
+        .into_iter()
+        .filter(|(_, collection, _, _)| !keep.contains(&collection.as_str()))
+        .collect();
+    if records.is_empty() {
+        return Ok(Json(serde_json::json!({})));
+    }
+    // A write that landed since the grant check may have added a collection
+    // the check didn't cover.
+    if xrpc_claims.identity.is_some()
+        && let Some((_, collection, _, _)) = records.iter().find(|r| !held.contains(&r.1))
+    {
+        return Err(AppError::Conflict(format!(
+            "the repo gained a {collection} record while it was being cleared; try again"
+        )));
+    }
+
+    db::delete_space_records_except(&mut tx, state.db_backend, &space.id, &did, keep).await?;
+    let ops: Vec<_> = records
+        .into_iter()
+        .map(|(_, collection, rkey, cid)| service::AppliedOp {
+            action: OplogAction::Delete,
+            collection,
+            rkey,
+            new_cid: None,
+            old_cid: Some(cid),
+        })
+        .collect();
+    let rev = generate_tid();
+    let committed = service::commit_write(
+        &mut tx,
+        state.db_backend,
+        &space,
+        &did,
+        &rev,
+        &ops,
+        &signing_key,
+    )
+    .await?;
+    tx.commit()
+        .await
+        .map_err(|e| AppError::Internal(format!("failed to commit transaction: {e}")))?;
+
+    service::notify_ops(&state, &space, &did, &ops, &rev, committed).await;
+
+    Ok(Json(serde_json::json!({})))
+}
+
+/// The distinct collections among a repo's records, leaving out `keep`.
+fn held_collections(records: Vec<(String, String, String, String)>, keep: &[&str]) -> Vec<String> {
+    let mut collections: Vec<String> = records
+        .into_iter()
+        .map(|(_, collection, _, _)| collection)
+        .filter(|c| !keep.contains(&c.as_str()))
+        .collect();
+    collections.sort();
+    collections.dedup();
+    collections
+}
+
+/// Lists the MAC request headers in `Vary` on every answer, a refusal included.
+async fn get_record(
+    state: State<AppState>,
+    xrpc_claims: XrpcClaims,
+    headers: axum::http::HeaderMap,
+    query: Query<GetRecordQuery>,
+) -> Response {
+    host_mac::vary(get_record_inner(state, xrpc_claims, headers, query).await)
+}
+
+async fn get_record_inner(
+    State(state): State<AppState>,
+    xrpc_claims: XrpcClaims,
+    headers: axum::http::HeaderMap,
+    Query(query): Query<GetRecordQuery>,
+) -> Result<Response, AppError> {
     let did = require_auth_or_credential(&state, &xrpc_claims).await?;
     let space = service::resolve_space(&state, &query.space).await?;
     let has_credential = xrpc_claims.space_credential.is_some();
@@ -1097,12 +1677,24 @@ async fn get_record(
         has_credential,
     )
     .await?;
+    // Checked after the auth checks, so a refused read is refused for that.
+    let mac_requests = host_mac::parse_requests(&headers, host_mac::Profile::Record)?;
+    let mac = host_mac::answer(&state, mac_requests, &record.author_did, has_credential).await?;
 
-    Ok(Json(serde_json::json!({
-        "uri": record.uri,
-        "cid": record.cid,
-        "value": record.record,
-    })))
+    let uri = crate::spaces::UriForm::of(&query.space).write(&record.uri);
+    let mac_headers = match &mac {
+        Some(mac) => mac.record_headers(&uri, &record.cid)?,
+        None => Vec::new(),
+    };
+    Ok(host_mac::finish(
+        Json(serde_json::json!({
+            "uri": uri,
+            "cid": record.cid,
+            "value": record.record,
+        }))
+        .into_response(),
+        mac_headers,
+    ))
 }
 
 async fn list_records(
@@ -1110,6 +1702,15 @@ async fn list_records(
     xrpc_claims: XrpcClaims,
     Query(query): Query<ListRecordsQuery>,
 ) -> Result<Json<serde_json::Value>, AppError> {
+    // A cursor this host could not have issued would otherwise read as none,
+    // and the listing would silently start over.
+    // An empty cursor is no cursor, as it always was.
+    let cursor = query.cursor.as_deref().filter(|c| !c.is_empty());
+    if let Some(cursor) = cursor
+        && crate::db::decode_cursor(cursor).is_none()
+    {
+        return Err(invalid_cursor());
+    }
     let did = require_auth_or_credential(&state, &xrpc_claims).await?;
     let space = service::resolve_space(&state, &query.space).await?;
     let has_credential = xrpc_claims.space_credential.is_some();
@@ -1157,12 +1758,16 @@ async fn list_records(
         repo,
         query.collection.as_deref(),
         limit,
-        query.cursor.as_deref(),
+        cursor,
         reverse,
     )
     .await?;
 
-    let include_values = query.include_values.unwrap_or(false);
+    // Values are inlined unless the caller opts out, as the lexicons have it
+    // (`excludeValues`). HappyView's earlier `includeValues=false` still opts
+    // out; a caller that sent neither now gets values it can ignore.
+    let include_values =
+        !(query.exclude_values == Some(true) || query.include_values == Some(false));
     let records_json: Vec<serde_json::Value> = records
         .into_iter()
         .map(|r| {
@@ -1334,7 +1939,9 @@ async fn get_delegation_token(
     let space_host = format!("{}#atproto_pds", space.did);
     let delegation_claims = crate::spaces::credential::DelegationTokenClaims {
         iss: did,
-        sub: space_uri,
+        // In the form the request named the space in; any form is accepted
+        // back (`same_space_uri`).
+        sub: crate::spaces::UriForm::of(&params.space).write(&space_uri),
         aud: space_host,
         iat: now,
         exp,
@@ -1403,11 +2010,78 @@ fn repo_state_commit_json(
     }
 }
 
+/// The 0016 commit `repo_state_commit_json` serves for a repo that holds only
+/// its hash, which a MAC covers. `None` for a signed commit, which carries its
+/// own authentication, or for a repo never written.
+fn hash_only_commit(
+    repo_state: &RepoState,
+    space: &str,
+) -> Result<Option<crate::spaces::space_mac::Commit>, AppError> {
+    if repo_state.ikm.is_some() || repo_state.sig.is_some() || repo_state.mac.is_some() {
+        return Ok(None);
+    }
+    lexicon_commit(Some(repo_state), &repo_state.author_did, space)
+}
+
+/// The commit a `did` request's body carries, and the 0016 commit a MAC
+/// covers, built from the same values so the two can't differ.
+fn did_commit(
+    repo_state: &RepoState,
+    space: &str,
+    mac: Option<&host_mac::Answer>,
+) -> Result<
+    (
+        Option<serde_json::Value>,
+        Option<crate::spaces::space_mac::Commit>,
+    ),
+    AppError,
+> {
+    match hash_only_commit(repo_state, space)? {
+        Some(commit) => Ok((Some(lexicon_commit_json(&commit)), Some(commit))),
+        // A hash-only state without its rev has no whole commit to MAC; a
+        // reader that asked for one is told so rather than sent none.
+        None if mac.is_some()
+            && repo_state.hash.is_some()
+            && repo_state.ikm.is_none()
+            && repo_state.sig.is_none()
+            && repo_state.mac.is_none() =>
+        {
+            Err(host_mac::invalid_mac(
+                "this repo has no complete commit to MAC",
+            ))
+        }
+        None => Ok((repo_state_commit_json(repo_state, space)?, None)),
+    }
+}
+
+/// The MAC headers for a commit a read returns, when a MAC was asked for.
+fn commit_mac_headers(
+    mac: Option<&host_mac::Answer>,
+    commit: Option<&crate::spaces::space_mac::Commit>,
+) -> Result<Vec<(axum::http::HeaderName, axum::http::HeaderValue)>, AppError> {
+    match (mac, commit) {
+        (Some(mac), Some(commit)) => mac.commit_headers(commit),
+        _ => Ok(Vec::new()),
+    }
+}
+
+/// Lists the MAC request headers in `Vary` on every answer, a refusal included.
 async fn get_latest_commit(
+    state: State<AppState>,
+    claims: XrpcClaims,
+    headers: axum::http::HeaderMap,
+    query: Query<LatestCommitQuery>,
+) -> Response {
+    host_mac::vary(get_latest_commit_inner(state, claims, headers, query).await)
+}
+
+async fn get_latest_commit_inner(
     State(state): State<AppState>,
     claims: XrpcClaims,
+    headers: axum::http::HeaderMap,
     Query(params): Query<LatestCommitQuery>,
-) -> Result<impl IntoResponse, AppError> {
+) -> Result<Response, AppError> {
+    let (repo, named) = named_repo(params.repo.as_deref(), params.did.as_deref())?;
     let did = require_auth_or_credential(&state, &claims).await?;
     let space = service::resolve_space(&state, &params.space).await?;
     let has_credential = claims.space_credential.is_some();
@@ -1424,12 +2098,13 @@ async fn get_latest_commit(
         &state,
         &claims,
         &did,
-        &params.did,
+        &repo,
         &space,
         membership,
         has_credential,
     )
     .await?;
+    let mac_requests = host_mac::parse_requests(&headers, host_mac::Profile::Commit)?;
 
     let mut conn = state
         .db
@@ -1437,25 +2112,63 @@ async fn get_latest_commit(
         .await
         .map_err(|e| AppError::Internal(format!("failed to acquire connection: {e}")))?;
     // An author who has never written here has no state, so no rev and no
-    // commit: what an unwritten state would hold.
-    let repo_state =
-        db::read_repo_state(&mut conn, state.db_backend, &space.id, &params.did).await?;
-    let commit = match &repo_state {
-        Some(repo_state) => repo_state_commit_json(repo_state, &params.space)?,
-        None => None,
+    // commit: what an unwritten state would hold. The lexicons call that
+    // RepoNotFound, since their commit is required.
+    let repo_state = db::read_repo_state(&mut conn, state.db_backend, &space.id, &repo).await?;
+    drop(conn);
+    if named == RepoParam::Repo {
+        let commit = lexicon_commit(
+            repo_state.as_ref(),
+            &repo,
+            &crate::spaces::UriForm::of(&params.space).write(&space_ref(&space)),
+        )?
+        .ok_or_else(|| repo_not_found(&repo))?;
+        let mac = host_mac::answer(&state, mac_requests, &repo, has_credential).await?;
+        let mac_headers = commit_mac_headers(mac.as_ref(), Some(&commit))?;
+        return Ok(host_mac::finish(
+            Json(serde_json::json!({
+                "commit": lexicon_commit_json(&commit),
+                // HappyView's earlier field, the same as commit.rev.
+                "rev": commit.rev,
+            }))
+            .into_response(),
+            mac_headers,
+        ));
+    }
+    let mac = host_mac::answer(&state, mac_requests, &repo, has_credential).await?;
+    let (commit, mac_commit) = match &repo_state {
+        Some(repo_state) => did_commit(repo_state, &params.space, mac.as_ref())?,
+        None => (None, None),
     };
+    let mac_headers = commit_mac_headers(mac.as_ref(), mac_commit.as_ref())?;
 
-    Ok(Json(serde_json::json!({
-        "rev": repo_state.and_then(|s| s.rev),
-        "commit": commit,
-    })))
+    Ok(host_mac::finish(
+        Json(serde_json::json!({
+            "rev": repo_state.and_then(|s| s.rev),
+            "commit": commit,
+        }))
+        .into_response(),
+        mac_headers,
+    ))
 }
 
+/// Lists the MAC request headers in `Vary` on every answer, a refusal included.
 async fn get_repo(
+    state: State<AppState>,
+    claims: XrpcClaims,
+    headers: axum::http::HeaderMap,
+    query: Query<GetRepoQuery>,
+) -> Response {
+    host_mac::vary(get_repo_inner(state, claims, headers, query).await)
+}
+
+async fn get_repo_inner(
     State(state): State<AppState>,
     claims: XrpcClaims,
+    headers: axum::http::HeaderMap,
     Query(params): Query<GetRepoQuery>,
 ) -> Result<Response, AppError> {
+    let (repo, named) = named_repo(params.repo.as_deref(), params.did.as_deref())?;
     let did = require_auth_or_credential(&state, &claims).await?;
     let space = service::resolve_space(&state, &params.space).await?;
     let has_credential = claims.space_credential.is_some();
@@ -1472,25 +2185,55 @@ async fn get_repo(
         &state,
         &claims,
         &did,
-        &params.did,
+        &repo,
         &space,
         membership,
         has_credential,
     )
     .await?;
+    let mac_requests = host_mac::parse_requests(&headers, host_mac::Profile::Commit)?;
 
     let mut conn = state
         .db
         .acquire()
         .await
         .map_err(|e| AppError::Internal(format!("failed to acquire connection: {e}")))?;
+    if named == RepoParam::Repo {
+        // The lexicons' archive: STAR, with the commit as its metadata.
+        let repo_state = db::read_repo_state(&mut conn, state.db_backend, &space.id, &repo).await?;
+        drop(conn);
+        let commit = lexicon_commit(
+            repo_state.as_ref(),
+            &repo,
+            &crate::spaces::UriForm::of(&params.space).write(&space_ref(&space)),
+        )?
+        .ok_or_else(|| repo_not_found(&repo))?;
+        let mac = host_mac::answer(&state, mac_requests, &repo, has_credential).await?;
+        let records =
+            db::list_all_space_records(&state.db, state.db_backend, &space.id, &repo).await?;
+        let star = crate::spaces::star_repo::serialize_repo(&commit, &records)?;
+        let mac_headers = commit_mac_headers(mac.as_ref(), Some(&commit))?;
+        return Ok(host_mac::finish(
+            (
+                StatusCode::OK,
+                [(
+                    axum::http::header::CONTENT_TYPE,
+                    crate::spaces::star_repo::MEDIA_TYPE,
+                )],
+                star,
+            )
+                .into_response(),
+            mac_headers,
+        ));
+    }
+
     let no_commit = || AppError::NotFound("no commit exists for this repo".into());
-    let repo_state = db::read_repo_state(&mut conn, state.db_backend, &space.id, &params.did)
+    let repo_state = db::read_repo_state(&mut conn, state.db_backend, &space.id, &repo)
         .await?
         .ok_or_else(no_commit)?;
     drop(conn);
-    let records =
-        db::list_all_space_records(&state.db, state.db_backend, &space.id, &params.did).await?;
+    let mac = host_mac::answer(&state, mac_requests, &repo, has_credential).await?;
+    let records = db::list_all_space_records(&state.db, state.db_backend, &space.id, &repo).await?;
 
     let hash = repo_state.hash.as_deref().ok_or_else(no_commit)?;
     let hash: [u8; 32] = hash
@@ -1508,15 +2251,17 @@ async fn get_repo(
             .map_err(|_| AppError::Internal(format!("corrupt repo state: {field} is not 32 bytes")))
     };
     // See `repo_state_commit_json` for why a repo may hold only its hash.
+    let mut mac_headers = Vec::new();
     let car_bytes =
         if repo_state.ikm.is_none() && repo_state.sig.is_none() && repo_state.mac.is_none() {
             let commit = crate::spaces::space_mac::Commit {
                 ver: 1,
-                repo: params.did.clone(),
+                repo: repo.clone(),
                 space: params.space.clone(),
                 rev,
                 data: hash,
             };
+            mac_headers = commit_mac_headers(mac.as_ref(), Some(&commit))?;
             serialize_repo(CarCommit::Mac(&commit), &records)?
         } else {
             let commit = crate::spaces::commit::SignedCommit {
@@ -1532,19 +2277,53 @@ async fn get_repo(
             serialize_repo(CarCommit::Signed(&commit), &records)?
         };
 
-    Ok((
-        StatusCode::OK,
-        [(axum::http::header::CONTENT_TYPE, "application/vnd.ipld.car")],
-        car_bytes,
-    )
-        .into_response())
+    Ok(host_mac::finish(
+        (
+            StatusCode::OK,
+            [(axum::http::header::CONTENT_TYPE, "application/vnd.ipld.car")],
+            car_bytes,
+        )
+            .into_response(),
+        mac_headers,
+    ))
 }
 
+/// Lists the MAC request headers in `Vary` on every answer, a refusal included.
 async fn list_repo_ops(
+    state: State<AppState>,
+    claims: XrpcClaims,
+    headers: axum::http::HeaderMap,
+    query: Query<ListRepoOpsQuery>,
+) -> Response {
+    host_mac::vary(list_repo_ops_inner(state, claims, headers, query).await)
+}
+
+async fn list_repo_ops_inner(
     State(state): State<AppState>,
     claims: XrpcClaims,
+    headers: axum::http::HeaderMap,
     Query(params): Query<ListRepoOpsQuery>,
-) -> Result<impl IntoResponse, AppError> {
+) -> Result<Response, AppError> {
+    let (repo, named) = named_repo(params.repo.as_deref(), params.did.as_deref())?;
+    if let Some(since) = params.since.as_deref()
+        && !oplog::is_tid(since)
+    {
+        return Err(bad_request(
+            "InvalidRequest",
+            "since must be a rev (TID)".into(),
+        ));
+    }
+    // A `did` request reads any cursor as it always has; the lexicons' shape
+    // refuses one this host could not have issued.
+    // An empty cursor is no cursor, as it always was.
+    let cursor = params.cursor.as_deref().filter(|c| !c.is_empty());
+    if named == RepoParam::Repo
+        && let Some(cursor) = cursor
+        && !oplog::is_valid_cursor(cursor)
+    {
+        return Err(invalid_cursor());
+    }
+
     let did = require_auth_or_credential(&state, &claims).await?;
     let space = service::resolve_space(&state, &params.space).await?;
     let has_credential = claims.space_credential.is_some();
@@ -1561,23 +2340,40 @@ async fn list_repo_ops(
         &state,
         &claims,
         &did,
-        &params.did,
+        &repo,
         &space,
         membership,
         has_credential,
     )
     .await?;
+    let mac_requests = host_mac::parse_requests(&headers, host_mac::Profile::Commit)?;
 
     let limit = params.limit.unwrap_or(100).clamp(1, 1000);
     let exclude_values = params.exclude_values.unwrap_or(false);
+    // The lexicons' commit is required, so a repo never written is not found.
+    // Checked before listing: there is nothing to list.
+    let canonical = crate::spaces::UriForm::of(&params.space).write(&space_ref(&space));
+    if named == RepoParam::Repo {
+        let mut conn = state
+            .db
+            .acquire()
+            .await
+            .map_err(|e| AppError::Internal(format!("failed to acquire connection: {e}")))?;
+        let state_now = db::read_repo_state(&mut conn, state.db_backend, &space.id, &repo).await?;
+        if lexicon_commit(state_now.as_ref(), &repo, &canonical)?.is_none() {
+            return Err(repo_not_found(&repo));
+        }
+    }
+    let mac = host_mac::answer(&state, mac_requests, &repo, has_credential).await?;
+    let start = oplog::start_after(cursor, params.since.as_deref());
 
     let (ops, cursor) = if exclude_values {
         oplog::list_ops(
             &state.db,
             state.db_backend,
             &space.id,
-            &params.did,
-            params.cursor.as_deref(),
+            &repo,
+            start.as_deref(),
             limit,
         )
         .await?
@@ -1586,43 +2382,81 @@ async fn list_repo_ops(
             &state.db,
             state.db_backend,
             &space.id,
-            &params.did,
-            params.cursor.as_deref(),
+            &repo,
+            start.as_deref(),
             limit,
         )
         .await?
     };
 
+    // Read after the ops, as before: the commit is at least as new as them.
     let mut conn = state
         .db
         .acquire()
         .await
         .map_err(|e| AppError::Internal(format!("failed to acquire connection: {e}")))?;
-    let commit =
-        match db::read_repo_state(&mut conn, state.db_backend, &space.id, &params.did).await? {
-            Some(repo_state) => repo_state_commit_json(&repo_state, &params.space)?,
-            None => None,
-        };
+    let repo_state = db::read_repo_state(&mut conn, state.db_backend, &space.id, &repo).await?;
+    drop(conn);
+    let (commit, mac_commit) = match named {
+        // The lexicons require the commit, so a repo never written is not found.
+        RepoParam::Repo => {
+            let commit = lexicon_commit(repo_state.as_ref(), &repo, &canonical)?
+                .ok_or_else(|| repo_not_found(&repo))?;
+            (Some(lexicon_commit_json(&commit)), Some(commit))
+        }
+        RepoParam::Did => match &repo_state {
+            Some(repo_state) => did_commit(repo_state, &params.space, mac.as_ref())?,
+            None => (None, None),
+        },
+    };
+    // Every page carries the commit, and so its MAC.
+    let mac_headers = commit_mac_headers(mac.as_ref(), mac_commit.as_ref())?;
 
-    Ok(Json(serde_json::json!({
-        "ops": ops,
-        "cursor": cursor,
-        "commit": commit,
-    })))
+    let mut ops = serde_json::to_value(&ops)
+        .map_err(|e| AppError::Internal(format!("failed to encode ops: {e}")))?;
+    if named == RepoParam::Repo {
+        lexicon_op_entries(&mut ops);
+    }
+
+    Ok(host_mac::finish(
+        Json(serde_json::json!({
+            "ops": ops,
+            "cursor": cursor,
+            "commit": commit,
+        }))
+        .into_response(),
+        mac_headers,
+    ))
 }
 
-async fn list_repos(
-    State(state): State<AppState>,
-    claims: XrpcClaims,
-    Query(params): Query<ListReposQuery>,
-) -> Result<impl IntoResponse, AppError> {
-    let space = service::resolve_space(&state, &params.space).await?;
-    require_audience(&claims, &space.authority_did)?;
+/// One page of a space's writer set, for a caller allowed to read the whole
+/// space. Shared by `listWriters` and the G1 `listRepos`.
+///
+/// The caller is authenticated before the space is looked up. `space_not_found`
+/// names an unknown space `SpaceNotFound`, as the `listWriters` lexicon does;
+/// `listRepos` keeps its earlier answer.
+async fn authorized_writer_page(
+    state: &AppState,
+    claims: &XrpcClaims,
+    params: &ListReposQuery,
+    space_not_found: bool,
+) -> Result<Vec<crate::spaces::writers::Writer>, AppError> {
+    let did = require_auth_or_credential(state, claims).await?;
+    let space = service::resolve_space(state, &params.space)
+        .await
+        .map_err(|e| match e {
+            AppError::NotFound(_) if space_not_found => AppError::XrpcError {
+                status: StatusCode::BAD_REQUEST,
+                code: "SpaceNotFound",
+                message: "space not found".into(),
+            },
+            e => e,
+        })?;
+    require_audience(claims, &space.authority_did)?;
 
-    let did = require_auth_or_credential(&state, &claims).await?;
     let has_credential = claims.space_credential.is_some();
     let membership = service::require_membership(
-        &state,
+        state,
         &space,
         &did,
         false,
@@ -1631,8 +2465,8 @@ async fn list_repos(
     .await?;
     // Every writer's DID is a whole-space read, which read_self does not grant.
     authorize_space_read(
-        &state,
-        &claims,
+        state,
+        claims,
         &did,
         &space.authority_did,
         &space,
@@ -1642,41 +2476,77 @@ async fn list_repos(
     .await?;
 
     let limit = params.limit.unwrap_or(100).clamp(1, 1000);
-    let writers = crate::spaces::writers::list(
+    crate::spaces::writers::list(
         &state.db,
         state.db_backend,
         &space.id,
         params.cursor.as_deref(),
         limit,
     )
-    .await?;
+    .await
+}
 
-    // The cursor is the last space revision returned, so a syncer can also
-    // resume from any space revision it has already processed.
-    let next_cursor = writers.last().map(|w| w.space_rev.clone());
-    let repos: Vec<serde_json::Value> = writers
-        .iter()
-        .map(|w| {
-            use base64::Engine;
-            serde_json::json!({
-                "did": w.repo_did,
-                "repoRev": w.rev,
-                // The alpha lexicon's name for `repoRev`. Sent until v3.
-                "rev": w.rev,
-                "data": { "$bytes": base64::engine::general_purpose::STANDARD_NO_PAD.encode(&w.hash) },
-                // The name for `data` before proposal 0016. Sent until every
-                // syncer reads `data`.
-                "hash": { "$bytes": base64::engine::general_purpose::STANDARD_NO_PAD.encode(&w.hash) },
-                "spaceRev": w.space_rev,
-            })
-        })
-        .collect();
-
+/// The page body: the repos, and the last space revision returned as the
+/// cursor, so a syncer can also resume from any space revision it has
+/// already processed.
+fn writer_page_body(
+    writers: &[crate::spaces::writers::Writer],
+    repo: impl Fn(&crate::spaces::writers::Writer) -> serde_json::Value,
+) -> serde_json::Value {
+    let repos: Vec<serde_json::Value> = writers.iter().map(repo).collect();
     let mut body = serde_json::json!({ "repos": repos });
-    if let Some(cursor) = next_cursor {
-        body["cursor"] = cursor.into();
+    if let Some(last) = writers.last() {
+        body["cursor"] = last.space_rev.clone().into();
     }
-    Ok(Json(body))
+    body
+}
+
+fn writer_data(w: &crate::spaces::writers::Writer) -> serde_json::Value {
+    use base64::Engine;
+    serde_json::json!({ "$bytes": base64::engine::general_purpose::STANDARD_NO_PAD.encode(&w.hash) })
+}
+
+/// `com.atproto.space.listWriters`: the writer set, each entry a
+/// `com.atproto.space.defs#repoWrite`.
+async fn list_writers(
+    State(state): State<AppState>,
+    claims: XrpcClaims,
+    Query(params): Query<ListReposQuery>,
+) -> Result<impl IntoResponse, AppError> {
+    // `RepoTakendown` and `RepoDeactivated` are never answered: HappyView keeps
+    // no takedown or deactivation state for a space authority.
+    let writers = authorized_writer_page(&state, &claims, &params, true).await?;
+    Ok(Json(writer_page_body(&writers, |w| {
+        serde_json::json!({
+            "$type": "com.atproto.space.defs#repoWrite",
+            "repo": w.repo_did,
+            "repoRev": w.rev,
+            "data": writer_data(w),
+            "spaceRev": w.space_rev,
+        })
+    })))
+}
+
+/// The G1 name for the writer set, in its G1 shape.
+async fn list_repos(
+    State(state): State<AppState>,
+    claims: XrpcClaims,
+    Query(params): Query<ListReposQuery>,
+) -> Result<impl IntoResponse, AppError> {
+    let writers = authorized_writer_page(&state, &claims, &params, false).await?;
+    Ok(Json(writer_page_body(&writers, |w| {
+        serde_json::json!({
+            "did": w.repo_did,
+            "repoRev": w.rev,
+            // The alpha lexicon's name for `repoRev`. Sent until v3.
+            "rev": w.rev,
+            "data": writer_data(w),
+            // The name for `data` before proposal 0016. Sent until every
+            // syncer reads `data`.
+            "hash": writer_data(w),
+            "spaceRev": w.space_rev,
+        })
+    })))
 }
 
 async fn get_space_blob(
@@ -1696,22 +2566,51 @@ async fn get_space_blob(
     )
     .await?;
 
-    let author_did = db::find_blob_author_did(&state.db, state.db_backend, &space.id, &params.cid)
-        .await?
-        .ok_or_else(|| AppError::NotFound("Blob not found in this space".into()))?;
+    let author_did = match params.repo.as_deref() {
+        // The lexicons name the repo: the caller must be able to read it, and
+        // then the blob must be one its records reference.
+        Some(repo) => {
+            authorize_space_read(
+                &state,
+                &claims,
+                &did,
+                repo,
+                &space,
+                membership,
+                has_credential,
+            )
+            .await?;
+            let authors =
+                db::find_blob_authors(&state.db, state.db_backend, &space.id, &params.cid).await?;
+            if !authors.iter().any(|a| a == repo) {
+                return Err(AppError::XrpcError {
+                    status: StatusCode::BAD_REQUEST,
+                    code: "BlobNotFound",
+                    message: "no record in this repo references the blob".into(),
+                });
+            }
+            repo.to_string()
+        }
+        None => {
+            let author_did =
+                db::find_blob_author_did(&state.db, state.db_backend, &space.id, &params.cid)
+                    .await?
+                    .ok_or_else(|| AppError::NotFound("Blob not found in this space".into()))?;
+            authorize_space_read(
+                &state,
+                &claims,
+                &did,
+                &author_did,
+                &space,
+                membership,
+                has_credential,
+            )
+            .await?;
+            author_did
+        }
+    };
 
-    authorize_space_read(
-        &state,
-        &claims,
-        &did,
-        &author_did,
-        &space,
-        membership,
-        has_credential,
-    )
-    .await?;
-
-    service::fetch_space_blob(&state, &author_did, &params.cid).await
+    service::fetch_space_blob_in(&state, &space, &author_did, &params.cid).await
 }
 
 async fn register_notify(
@@ -1880,6 +2779,94 @@ async fn list_blobs(
     Ok(Json(body))
 }
 
+/// `notifyRepoUpdate`: a repo host's report that a repo advanced, in the
+/// shape the Nov 12 text gives `notifyWrite`'s spec form. Handled as that
+/// form is (including `FutureRev`), with the checks the method adds: every
+/// field is required, and each sender is limited.
+async fn notify_repo_update(
+    State(state): State<AppState>,
+    claims: XrpcClaims,
+    Json(mut input): Json<NotifyWriteInput>,
+) -> Result<axum::response::Response, AppError> {
+    // Sent by repo hosts, as service auth signed as the repo that advanced:
+    // no session or other account reports a repo's state.
+    let sender = claims
+        .service_auth
+        .as_ref()
+        .map(|sa| sa.did.clone())
+        .ok_or_else(|| AppError::Auth("service auth from the repo is required".into()))?;
+    state.repo_update_senders.charge(&sender)?;
+    let invalid = |message: &str| AppError::XrpcError {
+        status: StatusCode::BAD_REQUEST,
+        code: "InvalidRequest",
+        message: message.into(),
+    };
+    // zds 0.9's state, taken whole, and only when the flat fields are absent.
+    if let Some(latest) = input.latest.take()
+        && input.repo_rev.is_none()
+        && input.data.is_none()
+    {
+        input.repo_rev = Some(latest.rev);
+        input.data = Some(latest.data);
+    }
+    // A report names the repo's state, not a record, so nothing is announced
+    // from it.
+    input.did = None;
+    input.collection = None;
+    input.rkey = None;
+    input.cid = None;
+    let (Some(repo), Some(rev), Some(_)) = (&input.repo, &input.repo_rev, &input.data) else {
+        return Err(invalid("repo, repoRev and data are required"));
+    };
+    if *repo != sender {
+        return Err(AppError::Forbidden(
+            "a repo update is reported by the repo it names".into(),
+        ));
+    }
+    crate::spaces::writers::check_rev_not_future(rev)?;
+    // Addressed to the space's authority (or its space host). A token
+    // addressed to this instance stands for that only when the instance is
+    // the authority.
+    let audience = claims
+        .service_auth
+        .as_ref()
+        .and_then(|sa| sa.space_audience.clone());
+    let instance_fragment = claims
+        .service_auth
+        .as_ref()
+        .map(|sa| sa.aud_fragment.as_str())
+        .unwrap_or_default();
+    if audience.is_none()
+        && !matches!(
+            instance_fragment,
+            "" | "#atproto_pds" | "#atproto_space_host"
+        )
+    {
+        return Err(AppError::Forbidden(
+            "service auth must be addressed to the space's host".into(),
+        ));
+    }
+    if audience.is_none()
+        && let Ok(space) = service::resolve_space(&state, &input.space).await
+    {
+        let instance = crate::auth::service_auth::instance_did(
+            &state.db,
+            state.db_backend,
+            &state.config.public_url,
+        )
+        .await
+        .ok();
+        if instance.as_deref() != Some(space.authority_did.as_str()) {
+            return Err(AppError::Forbidden(
+                "service auth must be addressed to the space's authority".into(),
+            ));
+        }
+    }
+    notify_write(State(state), claims, Json(input))
+        .await
+        .map(IntoResponse::into_response)
+}
+
 async fn notify_write(
     State(state): State<AppState>,
     claims: XrpcClaims,
@@ -1977,7 +2964,8 @@ async fn notify_write(
                 &state,
                 &space.id,
                 notifications::RepoUpdate {
-                    space_uri: input.space.clone(),
+                    // Named as HappyView names the space in its own notices.
+                    space_uri: space_ref(&space),
                     repo: writer.clone(),
                     rev: rev.clone(),
                     hash,
@@ -2072,11 +3060,31 @@ async fn notify_credential_revoked(
             },
             e => e,
         })?;
-    require_service_audience(&claims, &space)?;
+    // Addressed to this instance, to the space's DID, or to an account whose
+    // repo in the space this instance holds. The caller is checked first, so
+    // only the space's authority learns which accounts those are.
+    let repo_audience = claims
+        .service_auth
+        .as_ref()
+        .and_then(|sa| sa.repo_audience.as_deref());
+    if repo_audience.is_none() {
+        require_service_audience(&claims, &space)?;
+    }
     if caller != space.authority_did {
         return Err(AppError::Forbidden(
             "only the space's authority may revoke its credentials".into(),
         ));
+    }
+    if let Some(account) = repo_audience
+        && !db::holds_repo_in(&state.db, state.db_backend, &space.id, account).await?
+    {
+        return Err(AppError::XrpcError {
+            status: StatusCode::UNAUTHORIZED,
+            code: "BadServiceAudience",
+            message: format!(
+                "service auth is addressed to {account}, whose repo in this space is not held here"
+            ),
+        });
     }
     db::revoke_space_credentials_by_jti(&state.db, state.db_backend, &space.id, &input.credentials)
         .await?;
@@ -2201,12 +3209,29 @@ async fn get_space_credential(
         None => None,
     };
 
-    let space = service::resolve_space(&state, &space_uri)
-        .await
-        .map_err(|e| match e {
-            AppError::NotFound(_) => refused("SpaceNotFound", "space not found".into()),
-            e => e,
-        })?;
+    let space = match service::resolve_space(&state, &space_uri).await {
+        Ok(space) => space,
+        Err(AppError::NotFound(_)) => {
+            // A deleted space is named as such only to a request whose
+            // assertions verified; any other request is answered as for a
+            // space that never existed. Simplespace's error set has no
+            // `SpaceDeleted`, but a G0 request is told the same.
+            let verified = subject.is_some() || client_id.is_some();
+            if verified
+                && crate::spaces::authority::deleted_here(
+                    &state,
+                    &address.did,
+                    &address.type_nsid,
+                    &address.skey,
+                )
+                .await?
+            {
+                return Err(refused("SpaceDeleted", "space has been deleted".into()));
+            }
+            return Err(refused("SpaceNotFound", "space not found".into()));
+        }
+        Err(e) => return Err(e),
+    };
 
     // The account is settled before the app: an account the space does not
     // admit is answered `SpaceNotFound` (`refused_user`), whichever app it
@@ -2245,6 +3270,7 @@ async fn get_space_credential(
         &space.authority_did,
         Some(credential_key),
         generation.signing_kid(),
+        crate::spaces::UriForm::of(&input.space),
     )
     .await
     .map_err(|e| match e {
@@ -2401,7 +3427,7 @@ async fn verify_delegation(
         .await
         .map_err(|e| invalid(e.to_string()))?,
     };
-    if claims.sub != space_uri {
+    if !crate::spaces::same_space_uri(&claims.sub, space_uri) {
         return Err(invalid("delegation token is for a different space".into()));
     }
     if !db::consume_delegation_token(

@@ -22,6 +22,7 @@ import type { LexiconDetail, LexiconSummary } from "@/types/lexicons";
 import type { Script, TriggerKind } from "@/types/scripts";
 import { BackfillHint } from "@/components/backfill-hint";
 import { SiteHeader } from "@/components/site-header";
+import { EditedSinceDeploy } from "@/components/project/edited-since-deploy";
 import { Badge } from "@/components/ui/badge";
 import { Button } from "@/components/ui/button";
 import { Input } from "@/components/ui/input";
@@ -171,9 +172,11 @@ export default function LexiconDetailPage() {
 
   const isNetwork = lexicon.source === "network";
   const isRecord = lexicon.lexicon_type === "record";
-  // A project file owns this lexicon: it changes by editing the file.
   const projectPath = lexicon.layer === "project" ? lexicon.path : null;
-  const readOnly = isNetwork || projectPath !== null;
+  // A file on the instance's own disk owns this lexicon: it changes by
+  // editing that file. A deployed project's lexicons are edited here.
+  const locked = lexicon.locked;
+  const readOnly = isNetwork || locked;
 
   // Triggers that target this lexicon's id, given its type.
   //
@@ -229,7 +232,7 @@ export default function LexiconDetailPage() {
             </div>
             {lexicon.lexicon_type === "record" && (
               <div>
-                {projectPath === null && hasPermission("lexicons:create") ? (
+                {!locked && hasPermission("lexicons:create") ? (
                   <>
                     <Label htmlFor="indexed" className="text-muted-foreground">
                       Indexed
@@ -254,6 +257,17 @@ export default function LexiconDetailPage() {
               <div>
                 <Label className="text-muted-foreground">Backfill</Label>
                 <p className="mt-1">{lexicon.backfill ? "Yes" : "No"}</p>
+              </div>
+            )}
+            {projectPath && (
+              <div className="col-span-2">
+                <Label className="text-muted-foreground">File</Label>
+                <div className="mt-1 flex flex-wrap items-center gap-2">
+                  <span className="font-mono text-sm break-all">
+                    {projectPath}
+                  </span>
+                  <EditedSinceDeploy mark={lexicon.edited_since_deploy} />
+                </div>
               </div>
             )}
             {lexicon.authority_did && (
@@ -308,9 +322,7 @@ export default function LexiconDetailPage() {
                   placeholder="default"
                   value={tokenCost}
                   onChange={(e) => setTokenCost(e.target.value)}
-                  disabled={
-                    projectPath !== null || !hasPermission("lexicons:create")
-                  }
+                  disabled={locked || !hasPermission("lexicons:create")}
                 />
               </div>
             )}
@@ -354,7 +366,7 @@ export default function LexiconDetailPage() {
 
         {/* Actions */}
         <footer className="bg-sidebar-accent flex justify-between gap-2 ps-4 py-2 md:px-6 md:py-4 rounded-b-md">
-          {projectPath ? (
+          {locked ? (
             <p className="text-muted-foreground text-sm self-center">
               Defined by <span className="font-mono">{projectPath}</span>. Edit
               that file to change this lexicon.
@@ -390,7 +402,7 @@ export default function LexiconDetailPage() {
                 Services
               </Button>
             )}
-            {projectPath === null && hasPermission("lexicons:create") && (
+            {!locked && hasPermission("lexicons:create") && (
               <Button onClick={handleSave} disabled={!isDirty || saving}>
                 {saving ? "Saving..." : "Save"}
               </Button>

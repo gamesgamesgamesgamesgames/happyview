@@ -16,10 +16,13 @@
 # leaves them empty, for the backfill, which moves each channel once at the
 # end.
 #
-# Reads with `gh` (GH_TOKEN); writes nothing.
+# Reads with `gh` (GH_TOKEN), each read tried up to four times
+# (scripts/release/gh-read.sh); writes nothing.
 set -euo pipefail
 
 here="$(cd "$(dirname "$0")" && pwd)"
+# shellcheck source=scripts/release/gh-read.sh
+. "$here/../release/gh-read.sh"
 tag=""
 channels=true
 for arg in "$@"; do
@@ -36,7 +39,7 @@ version="${tag#v}"
 semver='^[0-9]+\.[0-9]+\.[0-9]+(-[0-9A-Za-z.-]+)?$'
 [[ "$version" =~ $semver ]] || { echo "not a release tag: $tag" >&2; exit 1; }
 
-release="$(gh release view "$tag" -R "$repo" --json publishedAt,url,isDraft)"
+release="$(gh_read release view "$tag" -R "$repo" --json publishedAt,url,isDraft)"
 if [ "$(jq -r .isDraft <<<"$release")" = true ]; then
     echo "$tag is a draft release; publish it on GitHub first" >&2
     exit 1
@@ -46,7 +49,7 @@ release_url="$(jq -r '.url // empty' <<<"$release")"
 [ -n "$published_at" ] && [[ "$release_url" == https://* ]] \
     || { echo "$tag: GitHub gave no publishedAt or https url" >&2; exit 1; }
 
-commit="$(gh api "repos/$repo/commits/$tag" --jq .sha)"
+commit="$(gh_read api "repos/$repo/commits/$tag" --jq .sha)"
 [[ "$commit" =~ ^[0-9a-f]{40}$ ]] || { echo "$tag: not a commit: $commit" >&2; exit 1; }
 
 list="[]"

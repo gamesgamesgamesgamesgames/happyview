@@ -58,6 +58,7 @@ pub async fn issue_credential(
         authority_did,
         bound_key,
         crate::spaces::authority::SIGNING_KID,
+        crate::spaces::UriForm::Legacy,
     )
     .await
 }
@@ -79,6 +80,9 @@ pub async fn issue_credential_as(
     authority_did: &str,
     bound_key: Option<&str>,
     kid: &str,
+    // The form the credential names its space in (`sub`): the form the
+    // request did, so the repo hosts it is shown to read it as they write it.
+    uri_form: crate::spaces::UriForm,
 ) -> Result<IssuedCredential, AppError> {
     let auth_ctx = ServiceAuthCtx {
         pool,
@@ -105,10 +109,10 @@ pub async fn issue_credential_as(
 
     let claims = SpaceCredentialClaims {
         iss: space.authority_did.clone(),
-        sub: format!(
+        sub: uri_form.write(&format!(
             "at://{}/space/{}/{}",
             space.did, space.type_nsid, space.skey
-        ),
+        )),
         iat: now,
         exp,
         jti: make_jti(),
@@ -211,14 +215,22 @@ impl CheckMethod {
         Some(params)
     }
 
-    /// The app's decision, from its answer: `{read, write}` from
-    /// `checkAccess`, `{authorized}` from the older methods.
-    fn decision(self, answer: &serde_json::Value, access: AccessKind) -> bool {
-        let field = match self {
-            Self::Nov12 => access.as_str(),
-            Self::Oct29 | Self::Simplespace => "authorized",
-        };
-        answer.get(field).and_then(|v| v.as_bool()).unwrap_or(false)
+    /// The decision an answer gives, or `None` for an answer not in the
+    /// method's shape: `checkAccess` answers both `read` and `write` as
+    /// booleans, the older methods `authorized`.
+    fn decision(self, answer: &serde_json::Value, access: AccessKind) -> Option<bool> {
+        let flag = |field: &str| answer.get(field).and_then(|v| v.as_bool());
+        match self {
+            Self::Nov12 => {
+                let (read, write) = (flag("read")?, flag("write")?);
+                Some(if access.as_str() == "read" {
+                    read
+                } else {
+                    write
+                })
+            }
+            Self::Oct29 | Self::Simplespace => flag("authorized"),
+        }
     }
 }
 
@@ -384,7 +396,7 @@ async fn check_user_access_with_managing_app(
     let endpoint = resolve_service_identifier(http, auth_ctx.plc_url, managing_app)
         .await
         .ok_or_else(|| {
-            AppError::BadGateway(format!(
+            upstream_failure(format!(
                 "could not resolve the managing app {managing_app} to an endpoint"
             ))
         })?;
@@ -393,29 +405,96 @@ async fn check_user_access_with_managing_app(
     // so an app that upgrades is asked its new way at once. An app on an
     // earlier revision costs one unanswered request per method it lacks.
     for method in &CheckMethod::NEWEST_FIRST {
-        let Some(params) = method.params(space_uri, user_did, client_id, access) else {
-            return Ok(false);
+        // `checkAccess` names the space as `at:space/`, as Proposal 0016 has
+        // since Nov 24, 2026, and once more as `at://…/space/…` if the app
+        // refuses that request as malformed or denies it: an app written
+        // before the change may not recognise the space in the new form. The
+        // older methods predate `at:space/`.
+        let forms: &[crate::spaces::UriForm] = match method {
+            CheckMethod::Nov12 => &[
+                crate::spaces::UriForm::AtSpace,
+                crate::spaces::UriForm::Legacy,
+            ],
+            CheckMethod::Oct29 | CheckMethod::Simplespace => &[crate::spaces::UriForm::Legacy],
         };
-        match ask_managing_app(
-            http,
-            auth_ctx,
-            &endpoint,
-            managing_app,
-            authority_did,
-            *method,
-            &params,
-        )
-        .await?
-        {
-            Answer::Decided(answer) => return Ok(method.decision(&answer, access)),
+        let mut answer = None;
+        for (i, form) in forms.iter().enumerate() {
+            let space = form.write(space_uri);
+            let Some(params) = method.params(&space, user_did, client_id, access) else {
+                return Ok(false);
+            };
+            match ask_managing_app(
+                http,
+                auth_ctx,
+                &endpoint,
+                managing_app,
+                authority_did,
+                *method,
+                &params,
+            )
+            .await
+            {
+                Err(AppError::XrpcError { message, .. })
+                    if i + 1 < forms.len() && message.ends_with(" with 400 Bad Request") =>
+                {
+                    continue;
+                }
+                // The earlier form was refused or denied; this form's failure
+                // leaves that answer standing.
+                Err(_) if answer.is_some() => break,
+                other => {
+                    let this = other?;
+                    // Only a decision replaces the earlier form's denial: an
+                    // app that doesn't implement the method in this form, or
+                    // refuses it, leaves that denial final, rather than
+                    // sending the check on to an older method.
+                    if answer.is_some() && !matches!(this, Answer::Decided(_)) {
+                        break;
+                    }
+                    let denied = matches!(&this, Answer::Decided(a)
+                        if method.decision(a, access) == Some(false));
+                    answer = Some(this);
+                    if denied && i + 1 < forms.len() {
+                        continue;
+                    }
+                    break;
+                }
+            }
+        }
+        let Some(answer) = answer else {
+            unreachable!("the last form's answer always breaks the loop")
+        };
+        match answer {
+            Answer::Decided(answer) => {
+                return method.decision(&answer, access).ok_or_else(|| {
+                    upstream_failure(format!(
+                        "the managing app {managing_app} sent a {} answer without its decision",
+                        method.nsid()
+                    ))
+                });
+            }
             Answer::Refused => return Ok(false),
             Answer::NotImplemented => continue,
         }
     }
-    Err(AppError::BadGateway(format!(
+    Err(upstream_failure(format!(
         "the managing app {managing_app} implements none of {}",
         CheckMethod::NEWEST_FIRST.map(CheckMethod::nsid).join(", ")
     )))
+}
+
+/// How long a managing app has to answer, as the reference space host allows.
+const MANAGING_APP_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(10);
+
+/// A managing app that couldn't be reached, timed out, failed, or answered
+/// outside its method's shape. The check fails as an upstream failure rather
+/// than a denial, so nothing is decided on it.
+fn upstream_failure(message: String) -> AppError {
+    AppError::XrpcError {
+        status: axum::http::StatusCode::BAD_GATEWAY,
+        code: "UpstreamFailure",
+        message,
+    }
 }
 
 /// A managing app's answer to one method.
@@ -487,13 +566,14 @@ async fn ask_managing_app(
         .get(&url)
         .query(params)
         .bearer_auth(&token)
+        .timeout(MANAGING_APP_TIMEOUT)
         .send()
         .await
         .map_err(|e| {
             // The transport error can name the app's endpoint; it goes to the
             // log, not to the caller.
             tracing::warn!(managing_app, error = %e, "could not reach the managing app");
-            AppError::BadGateway(format!(
+            upstream_failure(format!(
                 "the managing app {managing_app} could not be reached"
             ))
         })?;
@@ -520,13 +600,13 @@ async fn ask_managing_app(
     // Anything else is the managing app failing to answer, not a decision:
     // an upstream error, never one of ours.
     if !status.is_success() {
-        return Err(AppError::BadGateway(format!(
+        return Err(upstream_failure(format!(
             "the managing app {managing_app} answered {nsid} with {status}"
         )));
     }
     json.map(Answer::Decided).ok_or_else(|| {
         tracing::warn!(managing_app, "the managing app's answer is unreadable");
-        AppError::BadGateway(format!(
+        upstream_failure(format!(
             "the managing app {managing_app} sent an unreadable {nsid} answer"
         ))
     })
@@ -738,7 +818,7 @@ pub(crate) async fn space_verifying_key(
     ))
 }
 
-async fn is_instance_authority(
+pub(crate) async fn is_instance_authority(
     pool: &sqlx::AnyPool,
     backend: DatabaseBackend,
     public_url: &str,
@@ -1364,13 +1444,33 @@ mod managing_app_tests {
     #[test]
     fn each_method_is_decided_by_its_own_answer() {
         let both = serde_json::json!({ "read": true, "write": false });
-        assert!(CheckMethod::Nov12.decision(&both, AccessKind::Read));
-        assert!(!CheckMethod::Nov12.decision(&both, AccessKind::Write));
+        assert_eq!(
+            CheckMethod::Nov12.decision(&both, AccessKind::Read),
+            Some(true)
+        );
+        assert_eq!(
+            CheckMethod::Nov12.decision(&both, AccessKind::Write),
+            Some(false)
+        );
         let authorized = serde_json::json!({ "authorized": true });
-        assert!(!CheckMethod::Nov12.decision(&authorized, AccessKind::Read));
+        // An answer outside the method's shape decides nothing.
+        assert_eq!(
+            CheckMethod::Nov12.decision(&authorized, AccessKind::Read),
+            None
+        );
+        let read_only = serde_json::json!({ "read": true });
+        assert_eq!(
+            CheckMethod::Nov12.decision(&read_only, AccessKind::Read),
+            None
+        );
+        let not_bools = serde_json::json!({ "read": "yes", "write": false });
+        assert_eq!(
+            CheckMethod::Nov12.decision(&not_bools, AccessKind::Write),
+            None
+        );
         for method in [CheckMethod::Oct29, CheckMethod::Simplespace] {
-            assert!(method.decision(&authorized, AccessKind::Read));
-            assert!(!method.decision(&both, AccessKind::Read));
+            assert_eq!(method.decision(&authorized, AccessKind::Read), Some(true));
+            assert_eq!(method.decision(&both, AccessKind::Read), None);
         }
     }
 

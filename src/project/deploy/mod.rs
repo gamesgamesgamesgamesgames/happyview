@@ -9,6 +9,8 @@
 
 pub mod bundle;
 pub mod changes;
+pub mod drift;
+pub mod edit;
 pub mod store;
 
 use std::path::{Path, PathBuf};
@@ -22,9 +24,11 @@ use crate::AppState;
 use crate::config::Config;
 use crate::config::project::{PROJECT_FILE, ProjectConfig, load_project_config};
 use crate::project::boot::{self, Installed};
-use crate::project::{BuildOptions, Diagnostic, build_snapshot, install};
+use crate::project::{BuildOptions, BuildReport, Diagnostic, build_snapshot, install};
 
 use changes::Changes;
+use drift::{Drifted, Files, PluginDrift};
+use store::{Deployment, NewDeployment, Origin, SaveError};
 
 /// How a deployed project's directory is named, which is also how one is
 /// told apart from a `HAPPYVIEW_PROJECT` root when it is replaced.
@@ -33,6 +37,14 @@ const DIR_PREFIX: &str = "happyview-deploy-";
 /// What the last boot could not build of the stored project. Empty once a
 /// deploy succeeds. Process-wide because a boot is.
 static BOOT_PROBLEMS: Mutex<Vec<Diagnostic>> = Mutex::new(Vec::new());
+
+/// The hash of the stored bundle this process serves. Another process on
+/// the same database may have stored a newer one since.
+static SERVED: Mutex<Option<String>> = Mutex::new(None);
+
+fn served_sha() -> Option<String> {
+    SERVED.lock().unwrap().clone()
+}
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize)]
 pub struct Problem {
@@ -66,6 +78,13 @@ pub struct DeployReport {
     /// Backfills started, or on a dry run, the ones that would start.
     pub backfills: Vec<String>,
     pub warnings: Vec<Problem>,
+    /// Dashboard edits since the last deploy that this bundle does not
+    /// carry. A deploy that is not forced is refused while any remain.
+    pub drift: Vec<Drifted>,
+    /// Interpreters and libraries installed at other versions than the last
+    /// deploy recorded. Reported, never refused here: the deploying client
+    /// changes plugins before it sends the project, so only it can tell.
+    pub plugin_drift: Vec<PluginDrift>,
 }
 
 #[derive(Debug)]
@@ -74,8 +93,14 @@ pub enum DeployError {
     FromFile(PathBuf),
     TooLarge,
     /// `If-Match` named a deployment other than the current one, which is
-    /// carried here (`None` when nothing is deployed).
+    /// carried here (`None` when nothing is deployed). Also answered when
+    /// another deploy or edit landed while this one was being stored.
     PreconditionFailed(Option<String>),
+    /// The dashboard edited the project since the last deploy, and this
+    /// bundle would undo those edits.
+    Drift(Vec<Drifted>),
+    /// Another deploy or edit landed while this one was being stored.
+    Raced,
     /// Nothing was applied.
     Invalid(Vec<Diagnostic>),
     Internal(String),
@@ -86,6 +111,150 @@ pub struct DeployRequest<'a> {
     pub dry_run: bool,
     pub if_match: Option<&'a str>,
     pub deployed_by: &'a str,
+    /// Deploy over any dashboard edits the bundle does not carry.
+    pub force: bool,
+}
+
+fn internal(what: &str) -> impl FnOnce(sqlx::Error) -> DeployError + '_ {
+    move |e| DeployError::Internal(format!("could not read {what}: {e}"))
+}
+
+/// A bundle unpacked and built, not yet served.
+struct Staged {
+    dir: tempfile::TempDir,
+    report: BuildReport,
+    config: ProjectConfig,
+    changes: Changes,
+    warnings: Vec<Diagnostic>,
+}
+
+async fn stage(state: &AppState, archive: Bytes) -> Result<Staged, DeployError> {
+    let dir = unpack(archive).await?;
+    let report = build_snapshot(state, dir.path(), BuildOptions::default())
+        .await
+        .map_err(DeployError::Invalid)?;
+    // The build has just read it, so it parses.
+    let config = load_project_config(dir.path())
+        .ok()
+        .flatten()
+        .unwrap_or_default();
+    let previous = state.project.load_full();
+    let previous_config = previous
+        .root
+        .as_deref()
+        .filter(|root| is_deploy_dir(root))
+        .and_then(|root| load_project_config(root).ok().flatten());
+    let changes = changes::between(
+        &previous,
+        previous_config.as_ref(),
+        &report.snapshot,
+        &config,
+    );
+    let mut warnings = report.warnings.clone();
+    warnings.extend(ignored_sections(&config, &state.config));
+    Ok(Staged {
+        dir,
+        report,
+        config,
+        changes,
+        warnings,
+    })
+}
+
+/// What a served bundle answers with once it is installed.
+struct Served {
+    backfills: Vec<String>,
+    warnings: Vec<Diagnostic>,
+}
+
+/// Install a staged bundle that has been stored. The caller holds the
+/// install turn and passes it in so it is released at the right moment.
+async fn serve(
+    state: &AppState,
+    staged: Staged,
+    sha256: &str,
+    turn: tokio::sync::MutexGuard<'static, ()>,
+) -> Served {
+    let previous = state.project.load_full();
+    let Staged {
+        dir,
+        report,
+        config,
+        changes,
+        mut warnings,
+    } = staged;
+    let root = dir.keep();
+    install(state, report.snapshot).await;
+    *SERVED.lock().unwrap() = Some(sha256.to_string());
+    // Under the lock: an interpreter rebuild that read the old root before
+    // this deploy took it would otherwise build that directory and install
+    // the old project over this one. Gone, it fails and changes nothing.
+    retire(previous.root.as_deref(), &root);
+    drop(turn);
+    BOOT_PROBLEMS.lock().unwrap().clear();
+
+    apply_declarations(state, &config).await;
+    // A deployed lexicon is publishable, so an auto-publish rule may now
+    // cover one nothing has published yet.
+    crate::lexicon_publishing::spawn_reconcile(state);
+    if !changes.labelers.added.is_empty() {
+        let _ = state.labeler_subscriptions_tx.send(());
+    }
+    let backfills = boot::start_declared_backfills(state).await;
+    warnings.extend(boot::shadow_warnings(state).await);
+    Served {
+        backfills,
+        warnings,
+    }
+}
+
+/// The files of a stored row, or none when it is gone or unreadable. A
+/// drift check that cannot read one compares against nothing, which only
+/// ever reports more.
+async fn stored_files(state: &AppState, row: &Deployment) -> Result<Files, DeployError> {
+    let archive = store::archive(&state.db, state.db_backend, row.id)
+        .await
+        .map_err(internal("a deployed project"))?;
+    Ok(archive
+        .and_then(|a| bundle::files(&a).ok())
+        .unwrap_or_default())
+}
+
+/// The dashboard edits since the base that `uploaded` does not carry.
+async fn drift_against(
+    state: &AppState,
+    current: &Deployment,
+    uploaded: &Files,
+) -> Result<Vec<Drifted>, DeployError> {
+    if current.edited.is_empty() {
+        return Ok(Vec::new());
+    }
+    let base_files = match store::base(&state.db, state.db_backend)
+        .await
+        .map_err(internal("the last deploy"))?
+    {
+        Some(base) => stored_files(state, &base).await?,
+        None => Files::new(),
+    };
+    let current_files = stored_files(state, current).await?;
+    Ok(drift::classify(
+        &current.edited,
+        &base_files,
+        &current_files,
+        uploaded,
+    ))
+}
+
+/// The plugins installed now against the ones the base recorded.
+pub async fn plugin_drift(state: &AppState) -> Result<Vec<PluginDrift>, sqlx::Error> {
+    let Some(base) = store::base(&state.db, state.db_backend).await? else {
+        return Ok(Vec::new());
+    };
+    let Some(deployed) = base.plugins else {
+        return Ok(Vec::new());
+    };
+    let installed = drift::installed_plugins(&state.plugin_registry).await;
+    Ok(drift::plugin_drift(&deployed, &installed))
 }
 
 /// Validate `request.bundle` with the boot loader and, unless it is a dry
@@ -106,89 +275,85 @@ pub async fn deploy(
     let turn = boot::install_turn().await;
     let current = store::current(&state.db, state.db_backend)
         .await
-        .map_err(|e| DeployError::Internal(format!("could not read the deployed project: {e}")))?;
+        .map_err(internal("the deployed project"))?;
     if let Some(expected) = request.if_match.map(etag_value) {
         let current_sha = current.as_ref().map(|d| d.sha256.as_str());
         if current_sha != Some(expected) {
             return Err(DeployError::PreconditionFailed(current.map(|d| d.sha256)));
         }
     }
-    let staged = unpack(request.bundle.clone()).await?;
+    let staged = stage(state, request.bundle.clone()).await?;
 
-    let report = build_snapshot(state, staged.path(), BuildOptions::default())
+    let drift = match &current {
+        Some(current) => {
+            let uploaded = bundle::files_under(staged.dir.path()).map_err(|e| {
+                DeployError::Internal(format!("could not read the unpacked project: {e}"))
+            })?;
+            drift_against(state, current, &uploaded).await?
+        }
+        None => Vec::new(),
+    };
+    let plugin_drift = plugin_drift(state)
         .await
-        .map_err(DeployError::Invalid)?;
-    // The build has just read it, so it parses.
-    let config = load_project_config(staged.path())
-        .ok()
-        .flatten()
-        .unwrap_or_default();
-    let previous = state.project.load_full();
-    let previous_config = previous
-        .root
-        .as_deref()
-        .filter(|root| is_deploy_dir(root))
-        .and_then(|root| load_project_config(root).ok().flatten());
-    let changes = changes::between(
-        &previous,
-        previous_config.as_ref(),
-        &report.snapshot,
-        &config,
-    );
-    let mut warnings = report.warnings;
-    warnings.extend(ignored_sections(&config, &state.config));
+        .map_err(internal("the last deploy"))?;
 
     if request.dry_run {
-        let backfills = boot::declared_backfills(state, &report.snapshot).await;
+        let backfills = boot::declared_backfills(state, &staged.report.snapshot).await;
         return Ok(DeployReport {
             sha256,
             dry_run: true,
             deployed_at: None,
-            changes,
+            changes: staged.changes,
             backfills,
-            warnings: problems(&warnings),
+            warnings: problems(&staged.warnings),
+            drift,
+            plugin_drift,
         });
     }
+    if !drift.is_empty() && !request.force {
+        return Err(DeployError::Drift(drift));
+    }
 
+    let installed = drift::installed_plugins(&state.plugin_registry).await;
     // Unchanged bytes are already stored; only the install is repeated, so a
     // redeploy still recovers an instance whose boot build failed.
-    let deployed_at = match current.filter(|d| d.sha256 == sha256) {
-        Some(same) => same.deployed_at,
-        None => store::save(
+    let deployed_at = match current.as_ref() {
+        Some(same) if same.sha256 == sha256 && same.origin == Origin::Hpy => {
+            store::set_plugins(&state.db, state.db_backend, same.id, &installed)
+                .await
+                .map_err(|e| DeployError::Internal(format!("could not store the project: {e}")))?;
+            same.deployed_at.clone()
+        }
+        _ => store::save(
             &state.db,
             state.db_backend,
-            &sha256,
-            &request.bundle,
-            request.deployed_by,
+            NewDeployment {
+                sha256: &sha256,
+                bundle: &request.bundle,
+                deployed_by: request.deployed_by,
+                origin: Origin::Hpy,
+                edited: &[],
+                plugins: Some(&installed),
+                parent: current.as_ref().map(|d| d.id),
+            },
         )
         .await
-        .map_err(|e| DeployError::Internal(format!("could not store the project: {e}")))?,
+        .map_err(|e| match e {
+            SaveError::Raced => DeployError::Raced,
+            SaveError::Db(e) => DeployError::Internal(format!("could not store the project: {e}")),
+        })?,
     };
-    let root = staged.keep();
-    install(state, report.snapshot).await;
-    // Under the lock: an interpreter rebuild that read the old root before
-    // this deploy took it would otherwise build that directory and install
-    // the old project over this one. Gone, it fails and changes nothing.
-    retire(previous.root.as_deref(), &root);
-    drop(turn);
-    BOOT_PROBLEMS.lock().unwrap().clear();
-
-    apply_declarations(state, &config).await;
-    // A deployed lexicon is publishable, so an auto-publish rule may now
-    // cover one nothing has published yet.
-    crate::lexicon_publishing::spawn_reconcile(state);
-    if !changes.labelers.added.is_empty() {
-        let _ = state.labeler_subscriptions_tx.send(());
-    }
-    let backfills = boot::start_declared_backfills(state).await;
-    warnings.extend(boot::shadow_warnings(state).await);
+    let changes = staged.changes.clone();
+    let served = serve(state, staged, &sha256, turn).await;
     Ok(DeployReport {
         sha256,
         dry_run: false,
         deployed_at: Some(deployed_at),
         changes,
-        backfills,
-        warnings: problems(&warnings),
+        backfills: served.backfills,
+        warnings: problems(&served.warnings),
+        drift,
+        plugin_drift,
     })
 }
 
@@ -219,6 +384,7 @@ pub async fn serve_stored(state: &AppState) -> Option<Installed> {
     match boot::build_and_install(state, staged.path()).await {
         Ok(installed) => {
             let root = staged.keep();
+            *SERVED.lock().unwrap() = Some(deployment.sha256.clone());
             tracing::info!(
                 sha256 = %deployment.sha256,
                 root = %root.display(),
@@ -245,30 +411,66 @@ fn failed_boot(sha256: &str, found: Vec<Diagnostic>) -> Option<Installed> {
     None
 }
 
-/// Every NSID a `happyview.toml` declares under `[network_lexicons]`: the
-/// boot file's and the deployed project's. Either would restore a row the
-/// dashboard deleted, so deleting one is refused and listings say so.
-pub fn declared_network_lexicons(state: &AppState) -> Vec<String> {
-    let mut declared = state
-        .config
-        .project
-        .as_deref()
-        .map(|p| p.network_lexicons.include.clone())
-        .unwrap_or_default();
+/// Whether the project being served came from a deploy, so the dashboard
+/// can change it. One read from disk (`HAPPYVIEW_PROJECT`) is changed by
+/// editing its files.
+pub fn serves_deployed_project(state: &AppState) -> bool {
+    state.config.project_root.is_none()
+        && state
+            .project
+            .load()
+            .root
+            .as_deref()
+            .is_some_and(is_deploy_dir)
+}
+
+/// The deployed project's `happyview.toml`, when one is served.
+pub fn deployed_config(state: &AppState) -> Option<ProjectConfig> {
     let snapshot = state.project.load();
-    if let Some(config) = snapshot
+    snapshot
         .root
         .as_deref()
         .filter(|root| is_deploy_dir(root))
         .and_then(|root| load_project_config(root).ok().flatten())
-    {
-        declared.extend(config.network_lexicons.include);
-    }
-    declared
 }
 
-pub fn declares_network_lexicon(state: &AppState, nsid: &str) -> bool {
-    declared_network_lexicons(state).iter().any(|n| n == nsid)
+/// The NSIDs only the boot file declares can't be deleted from the
+/// dashboard: that file is on disk and restores them at the next boot. The
+/// deployed project's are taken out of its `happyview.toml` instead.
+pub fn boot_file_declares_network_lexicon(state: &AppState, nsid: &str) -> bool {
+    state.config.declares_network_lexicon(nsid)
+}
+
+/// Who last edited each project resource since the last deploy, by kind and
+/// id: what the dashboard marks as changed there.
+pub async fn edited_marks(
+    state: &AppState,
+) -> std::collections::BTreeMap<(drift::Kind, String), EditedMark> {
+    let mut out = std::collections::BTreeMap::new();
+    let Ok(Some(current)) = store::current(&state.db, state.db_backend).await else {
+        return out;
+    };
+    for e in current.edited {
+        let mark = EditedMark {
+            at: e.at.clone(),
+            by: e.by.clone(),
+        };
+        out.entry((e.kind, e.id))
+            .and_modify(|m: &mut EditedMark| {
+                if mark.at > m.at {
+                    *m = mark.clone();
+                }
+            })
+            .or_insert(mark);
+    }
+    out
+}
+
+/// When and by whom a project resource was last edited in the dashboard.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+pub struct EditedMark {
+    pub at: String,
+    pub by: String,
 }
 
 /// What the last boot could not build, for `GET /admin/project`.

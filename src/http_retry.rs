@@ -133,34 +133,90 @@ impl HttpClient for HappyViewHttpClient {
         Box<dyn std::error::Error + Send + Sync + 'static>,
     > {
         let _ = HEADER_EXCHANGE.try_with(|exchange| {
-            request
-                .headers_mut()
-                .insert(exchange.send.0.clone(), exchange.send.1.clone());
+            for (name, value) in &exchange.send {
+                request.headers_mut().insert(name.clone(), value.clone());
+            }
         });
         let response = self.0.execute(request.try_into()?).await?;
         let _ = HEADER_EXCHANGE.try_with(|exchange| {
-            // Every response overwrites the last, so the value kept is the
+            // Every response overwrites the last, so the headers kept are the
             // final response's: the request's own, after any token refresh or
             // nonce retry the session made on the way.
-            *exchange.received.lock().expect("not poisoned") =
-                response.headers().get(&exchange.receive).cloned();
+            *exchange.received.lock().expect("not poisoned") = response.headers().clone();
         });
         let mut builder = atrium_xrpc::http::Response::builder().status(response.status());
         for (k, v) in response.headers() {
             builder = builder.header(k, v);
         }
-        builder
-            .body(response.bytes().await?.to_vec())
-            .map_err(Into::into)
+        let limit = BODY_LIMIT.try_with(|limit| *limit).ok();
+        let body = match limit {
+            Some(limit) => read_limited(response, limit).await?.to_vec(),
+            None => response.bytes().await?.to_vec(),
+        };
+        builder.body(body).map_err(Into::into)
     }
 }
+
+tokio::task_local! {
+    static BODY_LIMIT: usize;
+}
+
+/// Run `fut` with every response body read through [`HappyViewHttpClient`]
+/// limited to `limit` bytes: a larger one fails the request rather than being
+/// read into memory. For reads of content a remote host chooses the size of,
+/// such as a blob.
+pub async fn with_body_limit<F: std::future::Future>(limit: usize, fut: F) -> F::Output {
+    BODY_LIMIT.scope(limit, fut).await
+}
+
+/// A response's body, refused once it passes `limit` bytes: by its declared
+/// length before reading any of it, or as it arrives.
+pub async fn read_limited(
+    mut response: reqwest::Response,
+    limit: usize,
+) -> Result<bytes::Bytes, BodyReadError> {
+    if response.content_length().is_some_and(|n| n > limit as u64) {
+        return Err(BodyReadError::TooLarge(limit));
+    }
+    let mut body = bytes::BytesMut::new();
+    while let Some(chunk) = response
+        .chunk()
+        .await
+        .map_err(|e| BodyReadError::Failed(e.to_string()))?
+    {
+        if body.len() + chunk.len() > limit {
+            return Err(BodyReadError::TooLarge(limit));
+        }
+        body.extend_from_slice(&chunk);
+    }
+    Ok(body.freeze())
+}
+
+/// Why [`read_limited`] read no body.
+#[derive(Debug)]
+pub enum BodyReadError {
+    /// The body is over this many bytes.
+    TooLarge(usize),
+    /// The body failed to arrive.
+    Failed(String),
+}
+
+impl std::fmt::Display for BodyReadError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::TooLarge(limit) => write!(f, "the response body is over {limit} bytes"),
+            Self::Failed(e) => write!(f, "the response body failed to arrive: {e}"),
+        }
+    }
+}
+
+impl std::error::Error for BodyReadError {}
 
 use atrium_xrpc::http::{HeaderName, HeaderValue};
 
 struct HeaderExchange {
-    send: (HeaderName, HeaderValue),
-    receive: HeaderName,
-    received: std::sync::Mutex<Option<HeaderValue>>,
+    send: Vec<(HeaderName, HeaderValue)>,
+    received: std::sync::Mutex<atrium_xrpc::http::HeaderMap>,
 }
 
 tokio::task_local! {
@@ -179,16 +235,27 @@ pub async fn with_header_exchange<F: std::future::Future>(
     receive: HeaderName,
     fut: F,
 ) -> (F::Output, Option<HeaderValue>) {
+    let (output, mut received) = with_headers(vec![send], fut).await;
+    (output, received.remove(&receive))
+}
+
+/// Run `fut` with headers added to every request it makes through
+/// [`HappyViewHttpClient`], returning the last response's headers (empty when
+/// no request was made).
+pub async fn with_headers<F: std::future::Future>(
+    send: Vec<(HeaderName, HeaderValue)>,
+    fut: F,
+) -> (F::Output, atrium_xrpc::http::HeaderMap) {
     let exchange = HeaderExchange {
         send,
-        receive,
-        received: std::sync::Mutex::new(None),
+        received: std::sync::Mutex::new(atrium_xrpc::http::HeaderMap::new()),
     };
     HEADER_EXCHANGE
         .scope(exchange, async {
             let output = fut.await;
-            let received = HEADER_EXCHANGE
-                .with(|exchange| exchange.received.lock().expect("not poisoned").take());
+            let received = HEADER_EXCHANGE.with(|exchange| {
+                std::mem::take(&mut *exchange.received.lock().expect("not poisoned"))
+            });
             (output, received)
         })
         .await
@@ -198,11 +265,127 @@ pub use happyview_provider::http::parse_retry_after;
 
 #[cfg(test)]
 mod tests {
+    async fn serving(len: usize) -> wiremock::MockServer {
+        let server = wiremock::MockServer::start().await;
+        wiremock::Mock::given(wiremock::matchers::any())
+            .respond_with(wiremock::ResponseTemplate::new(200).set_body_bytes(vec![7u8; len]))
+            .mount(&server)
+            .await;
+        server
+    }
+
+    #[tokio::test]
+    async fn a_body_within_the_limit_is_read() {
+        let server = serving(10).await;
+        let resp = reqwest::get(server.uri()).await.unwrap();
+        assert_eq!(super::read_limited(resp, 10).await.unwrap().len(), 10);
+    }
+
+    #[tokio::test]
+    async fn a_body_over_the_limit_is_refused() {
+        let server = serving(11).await;
+        let resp = reqwest::get(server.uri()).await.unwrap();
+        assert!(matches!(
+            super::read_limited(resp, 10).await,
+            Err(super::BodyReadError::TooLarge(10))
+        ));
+    }
+
+    #[tokio::test]
+    async fn an_atrium_read_honours_the_body_limit() {
+        use atrium_xrpc::HttpClient;
+        let server = serving(11).await;
+        let client = HappyViewHttpClient::default();
+        let request = || {
+            atrium_xrpc::http::Request::get(server.uri())
+                .body(Vec::new())
+                .unwrap()
+        };
+        assert!(
+            super::with_body_limit(10, client.send_http(request()))
+                .await
+                .is_err()
+        );
+        assert_eq!(client.send_http(request()).await.unwrap().body().len(), 11);
+    }
+
     use super::*;
 
     #[test]
     fn build_http_client_succeeds() {
         let _ = build_http_client("HappyView/test");
+    }
+
+    /// A server answering each of `answers` in turn, one connection each,
+    /// keeping what each request carried.
+    async fn answering(
+        answers: Vec<&'static str>,
+    ) -> (String, std::sync::Arc<tokio::sync::Mutex<Vec<String>>>) {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let received = std::sync::Arc::new(tokio::sync::Mutex::new(Vec::new()));
+        let sink = std::sync::Arc::clone(&received);
+        tokio::spawn(async move {
+            use tokio::io::{AsyncReadExt, AsyncWriteExt};
+            for answer in answers {
+                if let Ok((mut sock, _)) = listener.accept().await {
+                    let mut buf = vec![0u8; 4096];
+                    let n = sock.read(&mut buf).await.unwrap_or(0);
+                    sink.lock()
+                        .await
+                        .push(String::from_utf8_lossy(&buf[..n]).to_lowercase());
+                    let _ = sock.write_all(answer.as_bytes()).await;
+                }
+            }
+        });
+        (format!("http://{addr}/"), received)
+    }
+
+    #[tokio::test]
+    async fn headers_are_sent_on_every_request_and_the_last_answer_kept() {
+        let (url, received) = answering(vec![
+            "HTTP/1.1 401 Unauthorized\r\nx-answer: first\r\nConnection: close\r\nContent-Length: 0\r\n\r\n",
+            "HTTP/1.1 200 OK\r\nx-answer: a\r\nx-answer: b\r\nx-other: c\r\nConnection: close\r\nContent-Length: 0\r\n\r\n",
+        ])
+        .await;
+        let client = HappyViewHttpClient::default();
+        let send = || {
+            client.send_http(
+                atrium_xrpc::http::Request::get(url.clone())
+                    .body(Vec::new())
+                    .unwrap(),
+            )
+        };
+        // Two requests in one exchange, as a session's retry makes.
+        let (_, headers) = with_headers(
+            vec![
+                (
+                    HeaderName::from_static("x-one"),
+                    HeaderValue::from_static("1"),
+                ),
+                (
+                    HeaderName::from_static("x-two"),
+                    HeaderValue::from_static("2"),
+                ),
+            ],
+            async {
+                let _ = send().await;
+                send().await
+            },
+        )
+        .await;
+
+        let received = received.lock().await;
+        assert_eq!(received.len(), 2);
+        for request in received.iter() {
+            assert!(
+                request.contains("x-one: 1") && request.contains("x-two: 2"),
+                "{request}"
+            );
+        }
+        let answers: Vec<_> = headers.get_all("x-answer").iter().collect();
+        assert_eq!(answers, ["a", "b"], "the last response's, every line");
+        assert_eq!(headers.get("x-other").unwrap(), "c");
     }
 
     #[tokio::test]

@@ -28,66 +28,61 @@ pub struct LoginQuery {
     client_id: Option<String>,
 }
 
-/// Enqueue a migration for every repo this account still keeps on HappyView.
-///
-/// Granting `space:` scope on the OAuth consent screen authorizes HappyView to
-/// write the user's permissioned repos, which is what migration does, so there
-/// is no separate in-app prompt.
-///
-/// Failures are logged and never fail the login. A session without `space:`
-/// scope, such as one from before those scopes existed, cannot migrate until the
-/// user re-authorizes. That is not an error, so it is not shown to the user.
-async fn enqueue_space_migrations(state: &AppState, did: &str) {
-    if !crate::feature_flags::is_enabled(
+/// Whether the account's stored session still works: it is pinned to a key
+/// this instance still holds (or to none), and its PDS still accepts it,
+/// refreshing it if its access token has expired. A refresh token that
+/// expired or was revoked fails here.
+async fn kept_session_usable(state: &AppState, did: &str) -> bool {
+    let key_held = match crate::auth::oauth_store::lookup_signing_kid(
         &state.db,
-        crate::feature_flags::FeatureFlag::SPACES_PDS_MIGRATION,
         state.db_backend,
+        crate::auth::oauth_store::SESSIONS_TABLE,
+        did,
     )
     .await
     {
-        return;
-    }
-
-    let scope = match crate::jobs::native::migrate_space_repo::granted_scope(state, did).await {
-        Ok(Some(scope)) => scope,
-        Ok(None) => return,
-        Err(e) => {
-            tracing::warn!(did, error = %e, "could not read granted scope; skipping migration");
-            return;
-        }
+        Ok(Some(kid)) => state
+            .oauth
+            .get_for_kid(&state.config.instance_client_id_url(), &kid)
+            .is_some(),
+        Ok(None) => true,
+        Err(_) => false,
     };
-    if !scope.split_whitespace().any(|s| s.starts_with("space:")) {
-        return;
+    if !key_held {
+        return false;
     }
-
-    let repos =
-        match crate::spaces::db::list_polyfill_repos_for_author(&state.db, state.db_backend, did)
+    // Only a definite refusal of the session's tokens counts against it. A
+    // timeout, a server error or an unreachable PDS says nothing about them,
+    // and losing the session over one is what keeping it avoids.
+    let check = async {
+        let session = crate::repo::get_oauth_session(state, did).await?;
+        crate::repo::pds::pds_get_json(state, &session, "com.atproto.server.getSession", &[])
             .await
-        {
-            Ok(repos) => repos,
-            Err(e) => {
-                tracing::warn!(did, error = %e, "could not list polyfill repos");
-                return;
-            }
-        };
-
-    for (space_id, author_did) in repos {
-        let input = serde_json::json!({ "space_id": space_id, "author_did": author_did });
-        match crate::jobs::db::create_job(
-            state,
-            crate::jobs::native::migrate_space_repo::JOB_TYPE,
-            &input,
-            did,
-            false,
-            None,
-            None,
-        )
-        .await
-        {
-            Ok(job_id) => tracing::info!(did, space_id, job_id, "enqueued space repo migration"),
-            Err(e) => tracing::warn!(did, space_id, error = %e, "failed to enqueue migration"),
-        }
+            .map(|_| ())
+    };
+    match tokio::time::timeout(KEPT_SESSION_CHECK_TIMEOUT, check).await {
+        Ok(Ok(())) | Err(_) => true,
+        Ok(Err(e)) => !refuses_the_session(&e),
     }
+}
+
+/// How long a sign-in waits to learn whether a kept session still works.
+const KEPT_SESSION_CHECK_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(3);
+
+/// Whether an error resuming or using a session says its tokens are refused:
+/// a refresh the authorization server turned down, or a token the PDS
+/// rejects.
+fn refuses_the_session(e: &AppError) -> bool {
+    let text = e.to_string();
+    [
+        "invalid_grant",
+        "invalid_token",
+        "InvalidToken",
+        "ExpiredToken",
+        "401",
+    ]
+    .iter()
+    .any(|marker| text.contains(marker))
 }
 
 /// Remove `space:` scopes when the user's PDS cannot serve spaces.
@@ -119,7 +114,7 @@ async fn drop_space_scopes_if_unsupported(
 
 fn is_space_scope(scope: &Scope) -> bool {
     match scope {
-        Scope::Unknown(value) => value == "space" || value.starts_with("space:"),
+        Scope::Unknown(value) => happyview_scopes::is_space_scope(value),
         _ => false,
     }
 }
@@ -385,8 +380,13 @@ async fn callback(
         iss: query.iss,
     };
 
-    let (session, _app_state) = crate::auth::atrium_panic::catch(oauth_client.callback(params))
-        .await
+    // A sign-in that grants fewer space scopes than the stored session keeps
+    // that session (`keep_wider_session`), and with it the key it is pinned to.
+    let (exchanged, kept_wider) = crate::auth::oauth_store::keep_wider_session(
+        crate::auth::atrium_panic::catch(oauth_client.callback(params)),
+    )
+    .await;
+    let (session, _app_state) = exchanged
         .map_err(|panic| {
             tracing::warn!(panic = %panic, "OAuth token exchange failed");
             AppError::BadGateway(crate::auth::atrium_panic::EXCHANGE_REFUSED.into())
@@ -399,15 +399,33 @@ async fn callback(
         .await
         .ok_or_else(|| AppError::Internal("no DID in OAuth session".into()))?;
 
-    if let Err(e) = crate::auth::oauth_store::repin_signing_kid(
-        &state.db,
-        state.db_backend,
-        "happyview_oauth_sessions",
-        "did",
-        did.as_ref(),
-        exchange_kid.as_deref(),
-    )
-    .await
+    // The kept session must still be usable: one pinned to a key no longer
+    // held can't be resumed, so the new sign-in's session is stored after all.
+    let kept_wider = match kept_wider {
+        Some(new_json) if !kept_session_usable(&state, did.as_ref()).await => {
+            let store = crate::auth::oauth_store::DbSessionStore::new(
+                state.db.clone(),
+                state.db_backend,
+                state.config.keyring(),
+            );
+            if let Err(e) = store.set_json(did.as_ref(), &new_json).await {
+                tracing::error!(did = %did.as_ref(), error = %e, "failed to store the new session");
+            }
+            false
+        }
+        kept => kept.is_some(),
+    };
+
+    if !kept_wider
+        && let Err(e) = crate::auth::oauth_store::repin_signing_kid(
+            &state.db,
+            state.db_backend,
+            "happyview_oauth_sessions",
+            "did",
+            did.as_ref(),
+            exchange_kid.as_deref(),
+        )
+        .await
     {
         tracing::error!(
             did = %did.as_ref(),
@@ -415,8 +433,6 @@ async fn callback(
             "failed to re-pin OAuth session signing_kid after re-authorization"
         );
     }
-
-    enqueue_space_migrations(&state, did.as_ref()).await;
 
     // Check if the user is authorized to access the dashboard.
     // Allow login when no users exist yet (first user will be bootstrapped as admin).
@@ -809,6 +825,10 @@ mod space_scope_gate_tests {
         assert!(is_space_scope(&Scope::Unknown(
             "space:com.example.forum?action=read".into()
         )));
+        // The named form, by the Nov 12 parameter name.
+        assert!(is_space_scope(&Scope::Unknown(
+            "space?spaceType=com.example.forum&authority=*".into()
+        )));
         // `spaces:` is HappyView's internal admin permission prefix, not an
         // OAuth scope.
         assert!(!is_space_scope(&Scope::Unknown("spaces:manage".into())));
@@ -838,6 +858,7 @@ mod space_scope_gate_tests {
         let input = scopes(&[
             "atproto",
             "space:com.example.forum",
+            "space?spaceType=com.example.forum&authority=*",
             "repo:com.example.post",
         ]);
         let out = drop_space_scopes_if_unsupported(&state, "not a handle", input).await;
@@ -845,162 +866,46 @@ mod space_scope_gate_tests {
         assert_eq!(names(&out), vec!["atproto", "repo:com.example.post"]);
     }
 
-    async fn migration_state() -> AppState {
-        crate::test_support::test_state_with_pool(crate::test_support::migrated_memory_pool().await)
-    }
-
-    async fn seed_session(state: &AppState, did: &str, scope: Option<&str>) {
-        let token_set = match scope {
-            Some(s) => serde_json::json!({ "scope": s }),
-            None => serde_json::json!({ "scope": serde_json::Value::Null }),
-        };
-        let data = serde_json::json!({ "token_set": token_set }).to_string();
-        let sql = crate::db::adapt_sql(
-            "INSERT INTO happyview_oauth_sessions (did, session_data) VALUES (?, ?)",
-            state.db_backend,
-        );
-        crate::db::query(&sql)
-            .bind(did)
-            .bind(&data)
-            .execute(&state.db)
-            .await
-            .expect("seed session");
-    }
-
-    async fn seed_polyfill_repo(state: &AppState, space_id: &str, did: &str) {
-        // repo_state has an FK to happyview_spaces.
-        let sql = crate::db::adapt_sql(
-            "INSERT INTO happyview_spaces (id, did, authority_did, creator_did, type_nsid, skey, read_policy, write_policy, app_access, config, created_at, updated_at) \
-             VALUES (?, ?, ?, ?, 'com.example.forum', ?, '{}', '{}', '{}', '{}', ?, ?)",
-            state.db_backend,
-        );
-        let now = crate::db::now_rfc3339();
-        crate::db::query(&sql)
-            .bind(space_id)
-            .bind(did)
-            .bind(did)
-            .bind(did)
-            .bind(space_id)
-            .bind(&now)
-            .bind(&now)
-            .execute(&state.db)
-            .await
-            .expect("seed space");
-
-        let sql = crate::db::adapt_sql(
-            "INSERT INTO happyview_space_repo_state (id, space_id, author_did, lthash_state, host_mode, updated_at) VALUES (?, ?, ?, ?, 'polyfill', ?)",
-            state.db_backend,
-        );
-        crate::db::query(&sql)
-            .bind(uuid::Uuid::new_v4().to_string())
-            .bind(space_id)
-            .bind(did)
-            .bind(vec![0u8; 2048])
-            .bind(crate::db::now_rfc3339())
-            .execute(&state.db)
-            .await
-            .expect("seed repo");
-    }
-
-    async fn enable_migration(state: &AppState) {
-        let sql = crate::db::adapt_sql(
-            "INSERT INTO happyview_instance_settings (key, value) VALUES (?, 'true')",
-            state.db_backend,
-        );
-        crate::db::query(&sql)
-            .bind(crate::feature_flags::FeatureFlag::SPACES_PDS_MIGRATION)
-            .execute(&state.db)
-            .await
-            .expect("enable flag");
-    }
-
-    async fn pending_jobs(state: &AppState) -> i64 {
-        let sql = crate::db::adapt_sql(
-            "SELECT COUNT(*) FROM happyview_jobs WHERE job_type = ?",
-            state.db_backend,
-        );
-        let (count,): (i64,) = crate::db::query_as(&sql)
-            .bind(crate::jobs::native::migrate_space_repo::JOB_TYPE)
-            .fetch_one(&state.db)
-            .await
-            .expect("count jobs");
-        count
-    }
-
-    const MIGRATING_USER: &str = "did:plc:aaaaaaaaaaaaaaaaaaaaaaaa";
-
     #[tokio::test]
-    async fn a_granted_space_scope_enqueues_one_job_per_polyfill_repo() {
-        let state = migration_state().await;
-        enable_migration(&state).await;
-        seed_session(
-            &state,
-            MIGRATING_USER,
-            Some("atproto space:com.example.forum"),
-        )
-        .await;
-        seed_polyfill_repo(&state, "space-a", MIGRATING_USER).await;
-        seed_polyfill_repo(&state, "space-b", MIGRATING_USER).await;
-
-        enqueue_space_migrations(&state, MIGRATING_USER).await;
-        assert_eq!(pending_jobs(&state).await, 2);
-    }
-
-    #[tokio::test]
-    async fn a_session_without_space_scope_enqueues_nothing() {
-        let state = migration_state().await;
-        enable_migration(&state).await;
-        seed_session(
-            &state,
-            MIGRATING_USER,
-            Some("atproto repo:com.example.post"),
-        )
-        .await;
-        seed_polyfill_repo(&state, "space-a", MIGRATING_USER).await;
-
-        enqueue_space_migrations(&state, MIGRATING_USER).await;
-        assert_eq!(pending_jobs(&state).await, 0);
-    }
-
-    #[tokio::test]
-    async fn nothing_is_enqueued_when_the_migration_flag_is_off() {
-        let state = migration_state().await;
-        seed_session(&state, MIGRATING_USER, Some("space:com.example.forum")).await;
-        seed_polyfill_repo(&state, "space-a", MIGRATING_USER).await;
-
-        enqueue_space_migrations(&state, MIGRATING_USER).await;
-        assert_eq!(pending_jobs(&state).await, 0);
-    }
-
-    #[tokio::test]
-    async fn native_repos_are_not_re_enqueued() {
-        let state = migration_state().await;
-        enable_migration(&state).await;
-        seed_session(&state, MIGRATING_USER, Some("space:com.example.forum")).await;
-        seed_polyfill_repo(&state, "space-a", MIGRATING_USER).await;
-
-        let sql = crate::db::adapt_sql(
-            "UPDATE happyview_space_repo_state SET host_mode = 'native' WHERE space_id = ?",
-            state.db_backend,
+    async fn a_kept_session_must_be_pinned_to_a_held_key() {
+        let state = crate::test_support::test_state_with_pool(
+            crate::test_support::migrated_memory_pool().await,
         );
-        crate::db::query(&sql)
-            .bind("space-a")
+        for (did, kid) in [
+            ("did:plc:keptgonekid", Some("a-key-no-longer-held")),
+            ("did:plc:keptnokid", None),
+        ] {
+            crate::db::query(
+                "INSERT INTO happyview_oauth_sessions (did, session_data, signing_kid) VALUES (?, '{}', ?)",
+            )
+            .bind(did)
+            .bind(kid)
             .execute(&state.db)
             .await
             .unwrap();
-
-        enqueue_space_migrations(&state, MIGRATING_USER).await;
-        assert_eq!(pending_jobs(&state).await, 0);
+        }
+        assert!(!kept_session_usable(&state, "did:plc:keptgonekid").await);
     }
 
-    #[tokio::test]
-    async fn a_missing_session_is_not_an_error() {
-        let state = migration_state().await;
-        enable_migration(&state).await;
-        seed_polyfill_repo(&state, "space-a", MIGRATING_USER).await;
-
-        enqueue_space_migrations(&state, MIGRATING_USER).await;
-        assert_eq!(pending_jobs(&state).await, 0);
+    /// Only a refusal of the session's tokens makes it unusable; a PDS that
+    /// can't be reached or fails says nothing about them.
+    #[test]
+    fn only_a_refusal_of_its_tokens_makes_a_session_unusable() {
+        for refused in [
+            AppError::Auth("no OAuth session for did:plc:a: invalid_grant".into()),
+            AppError::Internal("PDS query failed: 401 InvalidToken".into()),
+            AppError::Internal("PDS query failed: ExpiredToken".into()),
+        ] {
+            assert!(refuses_the_session(&refused), "{refused}");
+        }
+        for transient in [
+            AppError::Internal(
+                "PDS query failed: error sending request: connection refused".into(),
+            ),
+            AppError::Internal("PDS query failed: 502 Bad Gateway".into()),
+        ] {
+            assert!(!refuses_the_session(&transient), "{transient}");
+        }
     }
 
     #[tokio::test]

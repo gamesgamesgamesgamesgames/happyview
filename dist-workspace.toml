@@ -16,15 +16,17 @@ targets = [
   "x86_64-unknown-linux-musl",
   "aarch64-unknown-linux-musl",
 ]
-# semantic-release (ci.yml) tags the release, creates it on GitHub, and then
-# dispatches release.yml with the tag; dist uploads into that release.
+# semantic-release (ci.yml) tags the release and creates it on GitHub as a
+# draft; release-artifacts.yml then calls release.yml with the tag, dist
+# uploads into that release, and release-artifacts.yml publishes it.
 dispatch-releases = true
 create-release = false
 # Builds the dashboard and stamps the tag's version before each local build.
 github-build-setup = "../build-setup.yml"
 # release.yml carries hand-added version-stamp steps in the plan, global and
 # host jobs; `dist generate` would drop them, so it is told not to own the file.
-# After regenerating, re-add the three "Stamp the release version" steps.
+# After regenerating, re-add the three "Stamp the release version" steps
+# and the retries in the plan job's "Install dist" step.
 allow-dirty = ["ci"]
 
 [dist.github-custom-runners]

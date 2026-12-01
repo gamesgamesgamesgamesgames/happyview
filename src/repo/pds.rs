@@ -192,22 +192,92 @@ async fn pds_get_raw(
         encoding: None,
     };
 
-    let result: Result<OutputDataOrBytes<Value>, atrium_xrpc::Error<Value>> =
-        session.send_xrpc(&request).await;
+    // The response headers are read back so a non-JSON answer, such as a blob
+    // from `com.atproto.space.getBlob`, keeps the media type the PDS gave it.
+    let (result, received): (
+        Result<OutputDataOrBytes<Value>, atrium_xrpc::Error<Value>>,
+        _,
+    ) = crate::http_retry::with_headers(Vec::new(), session.send_xrpc(&request)).await;
 
-    let bytes = match result {
-        Ok(OutputDataOrBytes::Data(data)) => serde_json::to_vec(&data)
-            .map_err(|e| AppError::Internal(format!("failed to serialize response: {e}")))?,
-        Ok(OutputDataOrBytes::Bytes(bytes)) => bytes,
+    let (bytes, content_type) = match result {
+        Ok(OutputDataOrBytes::Data(data)) => (
+            serde_json::to_vec(&data)
+                .map_err(|e| AppError::Internal(format!("failed to serialize response: {e}")))?,
+            "application/json".to_string(),
+        ),
+        Ok(OutputDataOrBytes::Bytes(bytes)) => (bytes, received_content_type(&received)),
         Err(e) => return Err(AppError::Internal(format!("PDS request failed: {e}"))),
     };
 
     let http_resp = atrium_xrpc::http::Response::builder()
         .status(200)
-        .header("content-type", "application/json")
+        .header("content-type", content_type)
         .body(bytes)
         .map_err(|e| AppError::Internal(format!("failed to build response: {e}")))?;
     Ok(reqwest::Response::from(http_resp))
+}
+
+/// The media type a response declared, or `application/octet-stream` when it
+/// declared none a header can carry.
+fn received_content_type(headers: &atrium_xrpc::http::HeaderMap) -> String {
+    headers
+        .get(atrium_xrpc::http::header::CONTENT_TYPE)
+        .and_then(|v| v.to_str().ok())
+        .unwrap_or("application/octet-stream")
+        .to_string()
+}
+
+/// GET a query that answers with raw bytes, such as `com.atproto.space.getBlob`,
+/// on the user's PDS with their OAuth session.
+///
+/// Answers the bytes and the media type the PDS reported. A host labels a blob
+/// with the type it was uploaded as, which may itself be JSON. atrium parses a
+/// JSON answer, so that one is serialized again; the caller checks the bytes
+/// against the CID it asked for, which catches the rare case where that does
+/// not reproduce them exactly.
+pub async fn pds_get_bytes(
+    session: &(impl XrpcClient + Sync),
+    xrpc_method: &str,
+    params: &[(&str, String)],
+) -> Result<(Bytes, String), AppError> {
+    let request = XrpcRequest {
+        method: Method::GET,
+        nsid: xrpc_method.to_string(),
+        parameters: Some(
+            params
+                .iter()
+                .map(|(k, v)| ((*k).to_string(), v.clone()))
+                .collect::<Vec<(String, String)>>(),
+        ),
+        input: None::<InputDataOrBytes<()>>,
+        encoding: None,
+    };
+
+    let (result, received): (
+        Result<OutputDataOrBytes<Value>, atrium_xrpc::Error<Value>>,
+        _,
+    ) = crate::http_retry::with_headers(
+        Vec::new(),
+        crate::http_retry::with_body_limit(
+            crate::spaces::blob_store::REMOTE_BLOB_MAX_BYTES,
+            session.send_xrpc(&request),
+        ),
+    )
+    .await;
+
+    match result {
+        Ok(OutputDataOrBytes::Bytes(bytes)) => {
+            Ok((Bytes::from(bytes), received_content_type(&received)))
+        }
+        Ok(OutputDataOrBytes::Data(data)) => {
+            let bytes = serde_json::to_vec(&data)
+                .map_err(|e| AppError::Internal(format!("failed to serialize response: {e}")))?;
+            Ok((Bytes::from(bytes), received_content_type(&received)))
+        }
+        // Worded as `pds_get_json` words it, so a refusal of the space URI's
+        // form is recognised the same way.
+        Err(e) => Err(AppError::Internal(format!("PDS query failed: {e}"))),
+    }
 }
 
 fn decode(value: &str) -> String {
@@ -354,7 +424,26 @@ pub(crate) async fn pds_auth_for_claims(
 
 /// Forward a PDS response back to the client, preserving status and body.
 pub(crate) async fn forward_pds_response(resp: reqwest::Response) -> Result<Response, AppError> {
+    use axum::http::{HeaderValue, header};
+
     let status = resp.status();
+    // The type the PDS gave its answer, so a forwarded query that answers with
+    // bytes, such as `space.getBlob`, isn't relabelled as JSON. The guards a PDS
+    // puts on a blob travel with it, since dropping them here would let the
+    // uploader's content type be sniffed or rendered.
+    let content_type = resp
+        .headers()
+        .get(header::CONTENT_TYPE)
+        .cloned()
+        .unwrap_or_else(|| HeaderValue::from_static("application/json"));
+    let guards: Vec<(header::HeaderName, HeaderValue)> = [
+        header::X_CONTENT_TYPE_OPTIONS,
+        header::CONTENT_DISPOSITION,
+        header::CONTENT_SECURITY_POLICY,
+    ]
+    .into_iter()
+    .filter_map(|name| resp.headers().get(&name).cloned().map(|v| (name, v)))
+    .collect();
     let body = resp
         .bytes()
         .await
@@ -363,12 +452,32 @@ pub(crate) async fn forward_pds_response(resp: reqwest::Response) -> Result<Resp
     let axum_status = StatusCode::from_u16(status.as_u16()).unwrap();
 
     if status.is_success() {
-        Ok((
-            axum_status,
-            [(axum::http::header::CONTENT_TYPE, "application/json")],
-            body,
-        )
-            .into_response())
+        let is_json = content_type
+            .to_str()
+            .ok()
+            .and_then(|v| v.split(';').next())
+            .is_some_and(|mime| {
+                let mime = mime.trim().to_ascii_lowercase();
+                mime == "application/json" || mime.ends_with("+json")
+            });
+        let mut response =
+            (axum_status, [(header::CONTENT_TYPE, content_type)], body).into_response();
+        response.headers_mut().extend(guards);
+        // Anything else is content its uploader chose the type of, served
+        // from HappyView's origin: whatever the PDS sent, it is never sniffed
+        // or run.
+        if !is_json {
+            let h = response.headers_mut();
+            h.insert(
+                header::X_CONTENT_TYPE_OPTIONS,
+                HeaderValue::from_static("nosniff"),
+            );
+            h.insert(
+                header::CONTENT_SECURITY_POLICY,
+                HeaderValue::from_static("default-src 'none'; sandbox"),
+            );
+        }
+        Ok(response)
     } else {
         let body_str = String::from_utf8_lossy(&body);
         tracing::warn!(status = %axum_status, body = %body_str, "PDS returned error");
@@ -472,7 +581,7 @@ pub(crate) async fn request_plc_operation_signature(
 }
 
 /// POST a binary blob to the PDS with OAuth session auth.
-pub(super) async fn pds_post_blob(
+pub(crate) async fn pds_post_blob(
     _state: &AppState,
     session: &HappyViewOAuthSession,
     content_type: &str,
@@ -665,5 +774,91 @@ mod tests {
             panic!("a caller with no session found credentials");
         };
         assert!(matches!(err, AppError::Auth(_)), "{err}");
+    }
+
+    async fn blob_host(content_type: &str, body: &[u8]) -> wiremock::MockServer {
+        use wiremock::matchers::{method, path, query_param};
+        let server = wiremock::MockServer::start().await;
+        wiremock::Mock::given(method("GET"))
+            .and(path("/xrpc/com.atproto.space.getBlob"))
+            .and(query_param("repo", "did:plc:alice"))
+            .and(query_param("cid", "bafkreiblob"))
+            .respond_with(
+                wiremock::ResponseTemplate::new(200)
+                    .insert_header("content-type", content_type)
+                    .set_body_bytes(body.to_vec()),
+            )
+            .expect(1)
+            .mount(&server)
+            .await;
+        server
+    }
+
+    fn blob_params() -> [(&'static str, String); 3] {
+        [
+            (
+                "space",
+                "at:space/did:plc:alice/com.example.forum/main".into(),
+            ),
+            ("repo", "did:plc:alice".into()),
+            ("cid", "bafkreiblob".into()),
+        ]
+    }
+
+    /// The bytes come back as sent, under the type the host gave them, not
+    /// relabelled as JSON the way a JSON query's answer is.
+    #[tokio::test]
+    async fn a_blob_keeps_its_bytes_and_media_type() {
+        let png: &[u8] = &[0x89, b'P', b'N', b'G', 0x00, 0xff];
+        let server = blob_host("image/png", png).await;
+        let (bytes, content_type) = pds_get_bytes(
+            &MockPds(server.uri()),
+            "com.atproto.space.getBlob",
+            &blob_params(),
+        )
+        .await
+        .expect("the host answered");
+        assert_eq!(&bytes[..], png);
+        assert_eq!(content_type, "image/png");
+    }
+
+    /// atrium parses a JSON answer; a JSON blob still arrives as JSON.
+    #[tokio::test]
+    async fn a_json_blob_is_answered_as_json() {
+        let server = blob_host("application/json", br#"{"a":1}"#).await;
+        let (bytes, content_type) = pds_get_bytes(
+            &MockPds(server.uri()),
+            "com.atproto.space.getBlob",
+            &blob_params(),
+        )
+        .await
+        .expect("the host answered");
+        assert_eq!(&bytes[..], br#"{"a":1}"#);
+        assert_eq!(content_type, "application/json");
+    }
+
+    /// A refusal is worded as `pds_get_json` words one, so the space URI form
+    /// fallback recognises it.
+    #[tokio::test]
+    async fn a_refused_blob_is_an_error_naming_the_host_answer() {
+        use wiremock::matchers::{method, path};
+        let server = wiremock::MockServer::start().await;
+        wiremock::Mock::given(method("GET"))
+            .and(path("/xrpc/com.atproto.space.getBlob"))
+            .respond_with(wiremock::ResponseTemplate::new(400).set_body_json(
+                serde_json::json!({"error": "BlobNotFound", "message": "Blob not found"}),
+            ))
+            .mount(&server)
+            .await;
+        let err = pds_get_bytes(
+            &MockPds(server.uri()),
+            "com.atproto.space.getBlob",
+            &blob_params(),
+        )
+        .await
+        .expect_err("the host refused");
+        let text = err.to_string();
+        assert!(text.contains("PDS query failed"), "{text}");
+        assert!(text.contains("BlobNotFound"), "{text}");
     }
 }

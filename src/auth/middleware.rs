@@ -22,6 +22,9 @@ pub struct Claims {
     /// Set when the request authenticated with a service-auth JWT, to the
     /// method the token is bound to (`None` inside when it names none).
     service_auth_lxm: Option<Option<String>>,
+    /// Signed in to HappyView directly, with its own session cookie, rather
+    /// than through an app's session, service auth or an internal call.
+    first_party: bool,
 }
 
 /// Separator used to encode `did` and `client_key` in a single cookie value.
@@ -38,6 +41,7 @@ impl Claims {
             client_key: client_key.map(str::to_string),
             dpop_key_id: dpop_key_id.map(str::to_string),
             service_auth_lxm: None,
+            first_party: false,
         }
     }
 
@@ -56,6 +60,13 @@ impl Claims {
         self.dpop_key_id.as_deref()
     }
 
+    /// Whether the caller signed in to HappyView directly, with its session
+    /// cookie: not through an app's session, service auth, an API key or an
+    /// internal call.
+    pub fn is_first_party(&self) -> bool {
+        self.first_party
+    }
+
     /// For a request authenticated with a service-auth JWT, the method the
     /// token is bound to (`Some(None)` when it names none); `None` otherwise.
     pub fn service_auth_lxm(&self) -> Option<Option<&str>> {
@@ -69,6 +80,7 @@ impl Claims {
             client_key: None,
             dpop_key_id: None,
             service_auth_lxm: None,
+            first_party: false,
         }
     }
 
@@ -85,6 +97,7 @@ impl Claims {
             client_key: Some(client_key),
             dpop_key_id: None,
             service_auth_lxm: None,
+            first_party: false,
         }
     }
 
@@ -96,6 +109,7 @@ impl Claims {
             client_key: None,
             dpop_key_id: None,
             service_auth_lxm: Some(lxm),
+            first_party: false,
         }
     }
 }
@@ -162,6 +176,7 @@ async fn claims_from_parts(
             client_key,
             dpop_key_id: None,
             service_auth_lxm: None,
+            first_party: true,
         });
     }
 
@@ -184,6 +199,7 @@ async fn claims_from_parts(
                 client_key: None,
                 dpop_key_id: None,
                 service_auth_lxm: None,
+                first_party: false,
             });
         }
 
@@ -202,6 +218,7 @@ async fn claims_from_parts(
             client_key: None,
             dpop_key_id: None,
             service_auth_lxm: Some(service_claims.lxm),
+            first_party: false,
         });
     }
 
@@ -315,11 +332,21 @@ pub async fn resolve_dpop_claims(
         &thumbprint,
     )?;
 
+    crate::spaces::migration_trigger::on_used(
+        state,
+        crate::spaces::migration_trigger::ApiSession {
+            api_client_id: client.id.clone(),
+            did: session.user_did.clone(),
+            dpop_key_id: dpop_key_id.clone(),
+        },
+    );
+
     Ok(Claims {
         did: session.user_did,
         client_key: Some(client_key.to_string()),
         dpop_key_id: Some(dpop_key_id),
         service_auth_lxm: None,
+        first_party: false,
     })
 }
 
@@ -346,6 +373,17 @@ pub struct XrpcClaims {
     pub service_auth: Option<ServiceAuthClaims>,
 }
 
+/// The credential revocation methods, under both names.
+fn is_revocation_route(path: &str) -> bool {
+    matches!(
+        path.strip_prefix("/xrpc/"),
+        Some(
+            "com.atproto.space.notifyCredentialsRevoked"
+                | "com.atproto.space.notifyCredentialRevoked"
+        )
+    )
+}
+
 /// Whether a path serves space data, the only routes a space credential opens:
 /// an XRPC method in one of the space namespaces.
 fn is_space_route(path: &str) -> bool {
@@ -367,6 +405,11 @@ pub struct ServiceAuthClaims {
     /// The space DID the token is addressed to, when it is addressed to one
     /// this instance holds rather than to the instance itself.
     pub space_audience: Option<String>,
+    /// The account DID a credential revocation is addressed to, when it is
+    /// addressed neither to the instance nor to a space DID this instance
+    /// holds. The handler accepts it only from the space's authority, and
+    /// only for an account whose repo in that space this instance holds.
+    pub repo_audience: Option<String>,
     pub aud_fragment: String,
     /// The method the token is bound to, if it names one.
     pub lxm: Option<String>,
@@ -386,8 +429,12 @@ impl FromRequestParts<AppState> for XrpcClaims {
         if state.test.is_some()
             && let Some(forged) = parts.extensions.get::<crate::testing::ForgedCaller>()
         {
+            // A forged caller stands in for a signed-in user, as the browser
+            // suite's forged session cookie does.
+            let mut identity = Claims::internal(forged.did().to_string());
+            identity.first_party = true;
             return Ok(XrpcClaims {
-                identity: Some(Claims::internal(forged.did().to_string())),
+                identity: Some(identity),
                 space_credential: None,
                 space_audience: None,
                 service_auth: None,
@@ -522,6 +569,7 @@ impl FromRequestParts<AppState> for XrpcClaims {
                             client_key,
                             dpop_key_id: None,
                             service_auth_lxm: None,
+                            first_party: true,
                         }),
                         space_credential: None,
                         space_audience: None,
@@ -625,7 +673,14 @@ async fn verify_service_auth(
     };
     let space_did_audience = is_space_route(path)
         && crate::spaces::authority::holds(&state.db, state.db_backend, aud_did).await?;
-    let instance_did = if space_did_audience {
+    // Proposal 0016 addresses a credential revocation to the DID of an
+    // account whose repo the receiving host serves. Which accounts those are
+    // is the handler's to check, once it knows the space and the caller.
+    let repo_did_audience = !space_did_audience
+        && is_revocation_route(path)
+        && aud_did.starts_with("did:")
+        && instance_did.as_deref().ok() != Some(aud_did);
+    let instance_did = if space_did_audience || repo_did_audience {
         None
     } else {
         Some(instance_did?)
@@ -641,12 +696,22 @@ async fn verify_service_auth(
     let Some(instance_did) = instance_did else {
         if !aud_fragment.is_empty() && aud_fragment != "#atproto_pds" {
             return Err(AppError::Auth(format!(
-                "JWT aud '{aud}' names a space DID's service other than #atproto_pds"
+                "JWT aud '{aud}' names a service other than #atproto_pds"
             )));
+        }
+        if repo_did_audience {
+            return Ok(ServiceAuthClaims {
+                did: service_auth.did,
+                space_audience: None,
+                repo_audience: Some(aud_did.to_string()),
+                aud_fragment,
+                lxm: payload.lxm,
+            });
         }
         return Ok(ServiceAuthClaims {
             did: service_auth.did,
             space_audience: Some(aud_did.to_string()),
+            repo_audience: None,
             aud_fragment,
             lxm: payload.lxm,
         });
@@ -673,6 +738,7 @@ async fn verify_service_auth(
     Ok(ServiceAuthClaims {
         did: service_auth.did,
         space_audience: None,
+        repo_audience: None,
         aud_fragment: fragment,
         lxm: payload.lxm,
     })

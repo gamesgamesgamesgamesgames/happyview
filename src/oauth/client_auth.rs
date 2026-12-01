@@ -10,7 +10,13 @@ pub struct ResolvedClient {
     pub client_type: String,
     pub scopes: String,
     pub allowed_origins: Option<Vec<String>>,
+    /// Whether the client's users must consent before it reaches the spaces
+    /// HappyView holds for them (`spaces::polyfill_consent`).
+    pub require_space_consent: bool,
 }
+
+/// An API client row as the lookups read it.
+type ClientRow = (String, String, String, String, Option<String>, i32);
 
 /// Authenticate a confidential client using client_key + client_secret.
 /// The secret may be any of the client's that has not been revoked; they are
@@ -23,17 +29,17 @@ pub async fn authenticate_confidential(
     client_secret: &str,
 ) -> Result<ResolvedClient, AppError> {
     let sql = adapt_sql(
-        "SELECT id, client_key, client_type, scopes, allowed_origins FROM happyview_api_clients WHERE client_key = ? AND is_active = 1",
+        "SELECT id, client_key, client_type, scopes, allowed_origins, require_space_consent FROM happyview_api_clients WHERE client_key = ? AND is_active = 1",
         backend,
     );
 
-    let row: Option<(String, String, String, String, Option<String>)> = crate::db::query_as(&sql)
+    let row: Option<ClientRow> = crate::db::query_as(&sql)
         .bind(client_key)
         .fetch_optional(pool)
         .await
         .map_err(|e| AppError::Internal(format!("client lookup failed: {e}")))?;
 
-    let (id, key, client_type, scopes, origins_json) =
+    let (id, key, client_type, scopes, origins_json, require_space_consent) =
         row.ok_or_else(|| AppError::Auth("invalid client credentials".into()))?;
 
     let secrets = super::client_secrets::active_hashes(pool, backend, &id).await?;
@@ -57,6 +63,7 @@ pub async fn authenticate_confidential(
         client_type,
         scopes,
         allowed_origins,
+        require_space_consent: require_space_consent != 0,
     })
 }
 
@@ -69,17 +76,17 @@ pub async fn authenticate_public(
     origin: Option<&str>,
 ) -> Result<ResolvedClient, AppError> {
     let sql = adapt_sql(
-        "SELECT id, client_key, client_type, scopes, allowed_origins FROM happyview_api_clients WHERE client_key = ? AND is_active = 1",
+        "SELECT id, client_key, client_type, scopes, allowed_origins, require_space_consent FROM happyview_api_clients WHERE client_key = ? AND is_active = 1",
         backend,
     );
 
-    let row: Option<(String, String, String, String, Option<String>)> = crate::db::query_as(&sql)
+    let row: Option<ClientRow> = crate::db::query_as(&sql)
         .bind(client_key)
         .fetch_optional(pool)
         .await
         .map_err(|e| AppError::Internal(format!("client lookup failed: {e}")))?;
 
-    let (id, key, client_type, scopes, origins_json) =
+    let (id, key, client_type, scopes, origins_json, require_space_consent) =
         row.ok_or_else(|| AppError::Auth("unknown client".into()))?;
 
     if client_type != "public" {
@@ -117,6 +124,7 @@ pub async fn authenticate_public(
         client_type,
         scopes,
         allowed_origins,
+        require_space_consent: require_space_consent != 0,
     })
 }
 
@@ -128,17 +136,17 @@ pub async fn resolve_client_by_key(
     client_key: &str,
 ) -> Result<ResolvedClient, AppError> {
     let sql = adapt_sql(
-        "SELECT id, client_key, client_type, scopes, allowed_origins FROM happyview_api_clients WHERE client_key = ? AND is_active = 1",
+        "SELECT id, client_key, client_type, scopes, allowed_origins, require_space_consent FROM happyview_api_clients WHERE client_key = ? AND is_active = 1",
         backend,
     );
 
-    let row: Option<(String, String, String, String, Option<String>)> = crate::db::query_as(&sql)
+    let row: Option<ClientRow> = crate::db::query_as(&sql)
         .bind(client_key)
         .fetch_optional(pool)
         .await
         .map_err(|e| AppError::Internal(format!("client lookup failed: {e}")))?;
 
-    let (id, key, client_type, scopes, origins_json) =
+    let (id, key, client_type, scopes, origins_json, require_space_consent) =
         row.ok_or_else(|| AppError::Auth("unknown client".into()))?;
 
     let allowed_origins =
@@ -150,6 +158,7 @@ pub async fn resolve_client_by_key(
         client_type,
         scopes,
         allowed_origins,
+        require_space_consent: require_space_consent != 0,
     })
 }
 
@@ -262,7 +271,9 @@ async fn expand_permission_set(
 
     // HappyView's own set is built in, so every instance can expand it
     // without holding the lexicon, and no stored copy can widen it.
-    let raw = match crate::auth::admin_scope::builtin_permission_set(&include.nsid) {
+    let builtin = crate::auth::admin_scope::builtin_permission_set(&include.nsid)
+        .or_else(|| crate::spaces::polyfill_consent::builtin_permission_set(&include.nsid));
+    let raw = match builtin {
         Some(raw) => raw,
         None => match lexicons.get(&include.nsid).await {
             Some(lexicon) => lexicon.raw.clone(),

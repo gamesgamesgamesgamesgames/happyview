@@ -1,3 +1,5 @@
+import type { EditedMark } from "./project";
+
 export interface LexiconSummary {
   id: string;
   revision: number;
@@ -17,9 +19,15 @@ export interface LexiconSummary {
   path: string | null;
   /** A stored lexicon sits under this project file and answers again if it is removed. */
   shadows_stored: boolean;
-  /** Listed in happyview.toml, which would restore it after a delete. */
+  /** Listed in the happyview.toml the instance boots from, which would restore it after a delete. */
   declared: boolean;
+  /** Defined by a project file on the instance's own disk, so it can't be changed here. */
+  locked: boolean;
+  /** For a project lexicon changed here since the last deploy. */
+  edited_since_deploy: EditedMark | null;
   token_cost: number | null;
+  /** Whether a call to this query or procedure pays its token cost. */
+  rate_limited: boolean;
 }
 
 export interface LexiconDetail extends LexiconSummary {

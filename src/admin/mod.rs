@@ -22,6 +22,7 @@ pub(crate) mod permissions;
 mod platform;
 mod plugins;
 mod project;
+mod project_edits;
 mod proxy_config;
 mod records;
 mod script_variables;
@@ -111,6 +112,7 @@ pub fn admin_routes(state: AppState) -> Router<AppState> {
                 ),
             ),
         )
+        .route("/project/bundles/{sha256}", get(project::get_bundle))
         .route("/stats", get(stats::stats))
         .route("/stats/counts", get(stats::counts))
         .route(
@@ -188,6 +190,8 @@ pub fn admin_routes(state: AppState) -> Router<AppState> {
         .route("/metrics/scripts", get(metrics::scripts))
         .route("/metrics/scripts/{trigger}", get(metrics::script))
         .route("/metrics/ingest", get(metrics::ingest))
+        .route("/metrics/delivered", get(metrics::delivered))
+        .route("/metrics/xrpc", get(metrics::xrpc))
         .route("/metrics/live", get(metrics::live))
         .route("/events/count", get(events::count_events))
         .route("/events/purge", post(events::purge_events))

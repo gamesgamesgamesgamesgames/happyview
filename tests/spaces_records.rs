@@ -819,9 +819,13 @@ async fn delete_record_forbidden_when_uri_and_stored_author_diverge() {
         cid: "bafyreiseedforownershiptest0000000000000000".to_string(),
         indexed_at: now_rfc3339(),
     };
-    spaces_db::insert_space_record(&app.state.db, app.state.db_backend, &record)
-        .await
-        .expect("failed to seed mismatched-author record");
+    spaces_db::insert_space_record(
+        &mut app.state.db.acquire().await.unwrap(),
+        app.state.db_backend,
+        &record,
+    )
+    .await
+    .expect("failed to seed mismatched-author record");
 
     let resp = app
         .router
@@ -1270,9 +1274,13 @@ async fn apply_writes_delete_rejects_author_mismatch() {
         cid: "bafyreiseedforapplywritesownership0000000000".to_string(),
         indexed_at: now_rfc3339(),
     };
-    spaces_db::insert_space_record(&app.state.db, app.state.db_backend, &record)
-        .await
-        .expect("failed to seed mismatched-author record");
+    spaces_db::insert_space_record(
+        &mut app.state.db.acquire().await.unwrap(),
+        app.state.db_backend,
+        &record,
+    )
+    .await
+    .expect("failed to seed mismatched-author record");
 
     let writes = json!([write_op_delete(collection, rkey, None)]);
     let resp = app
@@ -1414,7 +1422,7 @@ async fn apply_writes_delete_op_ignores_disallowed_collection() {
         format!("at://{authority}/space/com.example.records/{skey}/{writer}/{collection}/{rkey}");
     let content = json!({ "text": "grandfathered in" });
     spaces_db::insert_space_record(
-        &app.state.db,
+        &mut app.state.db.acquire().await.unwrap(),
         app.state.db_backend,
         &SpaceRecord {
             uri: record_uri.clone(),

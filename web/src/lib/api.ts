@@ -1,5 +1,6 @@
 import type { LimitReached } from "@/types/limits";
 import { parseLimitReached } from "@/lib/limits";
+import { sendsJson } from "@/lib/json-request";
 import type { ApiKeySummary, CreateApiKeyResponse } from "@/types/api-keys";
 import type { StatsResponse } from "@/types/stats";
 import type { LexiconSummary, LexiconDetail } from "@/types/lexicons";
@@ -225,11 +226,7 @@ async function apiFetch<T = unknown>(
   options?: RequestInit,
 ): Promise<T> {
   const headers: Record<string, string> = {};
-  if (
-    options?.method === "POST" ||
-    options?.method === "PUT" ||
-    options?.method === "PATCH"
-  ) {
+  if (sendsJson(options)) {
     headers["Content-Type"] = "application/json";
   }
 
@@ -248,6 +245,23 @@ async function apiFetch<T = unknown>(
     try {
       const parsed = JSON.parse(text);
       if (typeof parsed.error === "string") message = parsed.error;
+      // A refused project change names each file it would break.
+      if (
+        parsed.error === "InvalidProject" &&
+        typeof parsed.message === "string"
+      ) {
+        const problems: { path?: string; line?: number; message?: string }[] =
+          Array.isArray(parsed.problems) ? parsed.problems : [];
+        message = [
+          parsed.message,
+          ...problems.map(
+            (p) =>
+              [p.path, p.line]
+                .filter((x) => x !== undefined && x !== "")
+                .join(":") + `: ${p.message ?? ""}`,
+          ),
+        ].join("\n");
+      }
       if (Array.isArray(parsed.removed_globals)) {
         removedGlobals = parsed.removed_globals;
       }
@@ -296,6 +310,7 @@ export function uploadLexicon(body: {
   backfill?: boolean;
   indexed?: boolean;
   token_cost?: number | null;
+  rate_limited?: boolean;
 }) {
   return apiFetch<{
     id: string;
@@ -1305,6 +1320,7 @@ export function createApiClient(body: {
   allowed_origins?: string[];
   rate_limit_capacity: number | null;
   rate_limit_refill_rate: number | null;
+  require_space_consent?: boolean;
 }) {
   return apiFetch<CreateApiClientResponse>("/admin/api-clients", {
     method: "POST",
@@ -1323,6 +1339,7 @@ export function updateApiClient(
     rate_limit_capacity?: number | null;
     rate_limit_refill_rate?: number | null;
     is_active?: boolean;
+    require_space_consent?: boolean;
   },
 ) {
   return apiFetch(`/admin/api-clients/${encodeURIComponent(id)}`, {

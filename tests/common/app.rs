@@ -138,6 +138,7 @@ impl TestApp {
             database_url: std::env::var("TEST_DATABASE_URL").unwrap_or_default(),
             database_backend: backend,
             sqlite_journal_size_limit: happyview::db::DEFAULT_JOURNAL_SIZE_LIMIT,
+            space_blob_max_bytes: happyview::spaces::blob_store::DEFAULT_MAX_BYTES,
             public_url: "http://127.0.0.1:0".into(),
             user_agent: String::new(),
             session_secret: "test-session-secret-0123456789abcdef".into(),

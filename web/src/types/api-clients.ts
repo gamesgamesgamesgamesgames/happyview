@@ -16,6 +16,8 @@ export interface ApiClientSummary {
   updated_at: string;
   parent_client_id: string | null;
   owner_did: string | null;
+  /** Whether users must consent before this app reaches the spaces HappyView holds for them. */
+  require_space_consent: boolean;
 }
 
 export interface CreateApiClientResponse {

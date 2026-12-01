@@ -138,6 +138,12 @@ pub enum AppError {
     /// at each of them. Warnings travel with the errors so the caller sees
     /// everything in one answer.
     InvalidLexicon(Vec<crate::lexicon::validate::Issue>),
+    /// A change to the deployed project that it would not build with. The
+    /// problems travel as they do on a refused deploy, each with its file.
+    InvalidProject {
+        message: String,
+        problems: serde_json::Value,
+    },
     /// An XRPC error carrying a lexicon-defined code, e.g. `UnsupportedPolicy`.
     ///
     /// Clients switch on `error`, so a generic BadRequest is not
@@ -156,6 +162,13 @@ pub enum AppError {
         retry_after: u64,
         limit: u32,
         reset: u64,
+    },
+    /// `503`, with `Retry-After`: the request can succeed if sent again
+    /// after `retry_after` seconds. `code` is the XRPC error name.
+    Unavailable {
+        code: &'static str,
+        message: String,
+        retry_after: u64,
     },
     ScriptError {
         error_type: ScriptErrorType,
@@ -244,9 +257,15 @@ impl std::fmt::Display for AppError {
             AppError::InvalidLexicon(issues) => {
                 write!(f, "bad request: {}", invalid_lexicon_message(issues))
             }
+            AppError::InvalidProject { message, .. } => write!(f, "invalid project: {message}"),
             AppError::RateLimited { retry_after, .. } => {
                 write!(f, "rate limited: retry after {retry_after}s")
             }
+            AppError::Unavailable {
+                code,
+                message,
+                retry_after,
+            } => write!(f, "{code}: {message} (retry after {retry_after}s)"),
             AppError::ScriptError {
                 error_type,
                 message,
@@ -363,6 +382,14 @@ impl IntoResponse for AppError {
                 });
                 (StatusCode::BAD_REQUEST, axum::Json(body)).into_response()
             }
+            AppError::InvalidProject { message, problems } => {
+                let body = serde_json::json!({
+                    "error": "InvalidProject",
+                    "message": message,
+                    "problems": problems,
+                });
+                (StatusCode::UNPROCESSABLE_ENTITY, axum::Json(body)).into_response()
+            }
             AppError::XrpcError {
                 status,
                 code,
@@ -373,6 +400,22 @@ impl IntoResponse for AppError {
                     "message": message,
                 });
                 (status, axum::Json(body)).into_response()
+            }
+            AppError::Unavailable {
+                code,
+                message,
+                retry_after,
+            } => {
+                let body = serde_json::json!({
+                    "error": code,
+                    "message": message,
+                });
+                let mut response =
+                    (StatusCode::SERVICE_UNAVAILABLE, axum::Json(body)).into_response();
+                response
+                    .headers_mut()
+                    .insert("Retry-After", retry_after.into());
+                response
             }
             AppError::Internal(msg) => {
                 // Never leak internal details (SQL/driver errors, decryption
@@ -422,8 +465,10 @@ impl IntoResponse for AppError {
                     | AppError::ServerMisconfigured(..)
                     | AppError::UnmigratedScript(..)
                     | AppError::InvalidLexicon(..)
+                    | AppError::InvalidProject { .. }
                     | AppError::RateLimited { .. }
                     | AppError::XrpcError { .. }
+                    | AppError::Unavailable { .. }
                     | AppError::ScriptError { .. } => unreachable!(),
                 };
 

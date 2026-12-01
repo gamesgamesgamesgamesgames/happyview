@@ -146,6 +146,79 @@ pub async fn create_job(
     Ok(id)
 }
 
+/// What [`create_job_once`] did.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum CreatedOnce {
+    /// A new pending job, with its id.
+    Created(String),
+    /// A job with the same type and key was already pending, running,
+    /// pausing, paused or cancelling, so none was created. Carries its id.
+    AlreadyActive(String),
+}
+
+/// Create a job unless one with the same `job_type` and `dedupe_key` is
+/// active (pending, running, pausing, paused or cancelling).
+///
+/// The guard is a unique partial index, so two instances enqueueing at once
+/// still create one job. The insert is `ON CONFLICT DO NOTHING`; when it
+/// inserts nothing, the active job's id is read back. If that job finished
+/// in between, the insert is tried again.
+pub async fn create_job_once(
+    state: &AppState,
+    job_type: &str,
+    dedupe_key: &str,
+    input: &Value,
+    created_by: &str,
+    api_client_id: Option<&str>,
+    dpop_key_id: Option<&str>,
+) -> Result<CreatedOnce, AppError> {
+    let input_str = serde_json::to_string(input)
+        .map_err(|e| AppError::Internal(format!("failed to serialize job input: {e}")))?;
+    let insert = adapt_sql(
+        "INSERT INTO happyview_jobs (id, job_type, status, input, created_by, created_at, inherit_auth, api_client_id, dpop_key_id, dedupe_key) \
+         VALUES (?, ?, 'pending', ?, ?, ?, ?, ?, ?, ?) ON CONFLICT DO NOTHING",
+        state.db_backend,
+    );
+    let active = adapt_sql(
+        "SELECT id FROM happyview_jobs WHERE job_type = ? AND dedupe_key = ? \
+         AND status IN ('pending', 'running', 'pausing', 'paused', 'cancelling')",
+        state.db_backend,
+    );
+
+    for _ in 0..3 {
+        let id = Uuid::new_v4().to_string();
+        let inserted = crate::db::query(&insert)
+            .bind(&id)
+            .bind(job_type)
+            .bind(&input_str)
+            .bind(created_by)
+            .bind(now_rfc3339())
+            .bind(false)
+            .bind(api_client_id)
+            .bind(dpop_key_id)
+            .bind(dedupe_key)
+            .execute(&state.db)
+            .await
+            .map_err(|e| AppError::Internal(format!("failed to create job: {e}")))?
+            .rows_affected();
+        if inserted == 1 {
+            return Ok(CreatedOnce::Created(id));
+        }
+        let existing: Option<(String,)> = crate::db::query_as(&active)
+            .bind(job_type)
+            .bind(dedupe_key)
+            .fetch_optional(&state.db)
+            .await
+            .map_err(|e| AppError::Internal(format!("failed to read active job: {e}")))?;
+        if let Some((id,)) = existing {
+            return Ok(CreatedOnce::AlreadyActive(id));
+        }
+    }
+    Err(AppError::Internal(format!(
+        "could not create or find an active {job_type} job for {dedupe_key}"
+    )))
+}
+
 pub async fn get_job(state: &AppState, id: &str) -> Result<Option<Job>, AppError> {
     let sql = adapt_sql(
         &format!("SELECT {JOB_COLUMNS} FROM happyview_jobs WHERE id = ?"),
@@ -440,13 +513,13 @@ pub async fn claim_next_job(state: &AppState, owner: &str) -> Result<Option<Job>
     let sql = match state.db_backend {
         DatabaseBackend::Postgres => adapt_sql(
             &format!(
-                "UPDATE happyview_jobs SET {set} WHERE id = (SELECT id FROM happyview_jobs WHERE status = 'pending' ORDER BY created_at ASC LIMIT 1 FOR UPDATE SKIP LOCKED) RETURNING {JOB_COLUMNS}"
+                "UPDATE happyview_jobs SET {set} WHERE id = (SELECT id FROM happyview_jobs WHERE status = 'pending' AND (not_before IS NULL OR not_before <= ?) ORDER BY created_at ASC LIMIT 1 FOR UPDATE SKIP LOCKED) RETURNING {JOB_COLUMNS}"
             ),
             state.db_backend,
         ),
         DatabaseBackend::Sqlite => adapt_sql(
             &format!(
-                "UPDATE happyview_jobs SET {set} WHERE id = (SELECT id FROM happyview_jobs WHERE status = 'pending' ORDER BY created_at ASC LIMIT 1) AND status = 'pending' RETURNING {JOB_COLUMNS}"
+                "UPDATE happyview_jobs SET {set} WHERE id = (SELECT id FROM happyview_jobs WHERE status = 'pending' AND (not_before IS NULL OR not_before <= ?) ORDER BY created_at ASC LIMIT 1) AND status = 'pending' RETURNING {JOB_COLUMNS}"
             ),
             state.db_backend,
         ),
@@ -456,6 +529,7 @@ pub async fn claim_next_job(state: &AppState, owner: &str) -> Result<Option<Job>
         .bind(&now)
         .bind(owner)
         .bind(lease_until())
+        .bind(now_millis())
         .fetch_optional(&state.db)
         .await
         .map_err(|e| AppError::Internal(format!("failed to claim job: {e}")))?;
@@ -511,6 +585,13 @@ pub enum Finish<'a> {
     Failed(&'a str),
     Paused,
     Cancelled,
+    /// Back to pending, not to be claimed before `not_before_ms` (epoch
+    /// milliseconds), with `progress` recorded. Not a lost lease, so it does
+    /// not count toward [`MAX_LOST_LEASES`].
+    RetryAt {
+        not_before_ms: i64,
+        progress: &'a Value,
+    },
 }
 
 /// Record how job `id` ended and release its lease, only while `lease` is
@@ -523,35 +604,53 @@ pub async fn finish(
     finish: Finish<'_>,
 ) -> Result<bool, AppError> {
     let now = now_rfc3339();
-    let (set, value): (&str, Option<String>) = match finish {
+    let to_json = |v: &Value| {
+        serde_json::to_string(v)
+            .map_err(|e| AppError::Internal(format!("failed to serialize result: {e}")))
+    };
+    let (set, binds): (&str, Vec<Bind>) = match finish {
         Finish::Completed(result) => (
             "status = 'completed', result = ?, completed_at = ?",
-            Some(
-                serde_json::to_string(result)
-                    .map_err(|e| AppError::Internal(format!("failed to serialize result: {e}")))?,
-            ),
+            vec![Bind::Text(to_json(result)?), Bind::Text(now)],
         ),
         Finish::Failed(error) => (
             "status = 'failed', error = ?, completed_at = ?",
-            Some(error.to_string()),
+            vec![Bind::Text(error.to_string()), Bind::Text(now)],
         ),
-        Finish::Cancelled => ("status = 'cancelled', completed_at = ?", None),
-        Finish::Paused => ("status = 'paused'", None),
+        Finish::Cancelled => (
+            "status = 'cancelled', completed_at = ?",
+            vec![Bind::Text(now)],
+        ),
+        Finish::Paused => ("status = 'paused'", vec![]),
+        Finish::RetryAt {
+            not_before_ms,
+            progress,
+        } => (
+            "status = 'pending', not_before = ?, progress = ?, claimed_by = NULL",
+            vec![Bind::Int(not_before_ms), Bind::Text(to_json(progress)?)],
+        ),
+    };
+    // A deferral lands only on a job still running: a pause or cancel asked
+    // since the run last looked is left for recovery to settle as asked,
+    // rather than overwritten with pending.
+    let still = if matches!(finish, Finish::RetryAt { .. }) {
+        "status = 'running'"
+    } else {
+        "status IN ('running', 'cancelling', 'pausing')"
     };
     let sql = adapt_sql(
         &format!(
             "UPDATE happyview_jobs SET {set}, lease_until = NULL \
-              WHERE id = ? AND claimed_by = ? AND attempt = ? \
-                AND status IN ('running', 'cancelling', 'pausing')"
+              WHERE id = ? AND claimed_by = ? AND attempt = ? AND {still}"
         ),
         state.db_backend,
     );
     let mut query = crate::db::query(&sql);
-    if let Some(value) = value {
-        query = query.bind(value);
-    }
-    if !matches!(finish, Finish::Paused) {
-        query = query.bind(now);
+    for bind in binds {
+        query = match bind {
+            Bind::Text(v) => query.bind(v),
+            Bind::Int(v) => query.bind(v),
+        };
     }
     query = query.bind(id).bind(lease.owner.clone()).bind(lease.attempt);
     let finished = query
@@ -1195,6 +1294,99 @@ mod lease_tests {
         assert_eq!(claimed.len(), 1);
         assert_eq!(claimed[0].id, id);
         assert_eq!(claimed[0].attempt, 1);
+    }
+
+    /// A run finished as `RetryAt` goes back to pending with its progress,
+    /// and no worker claims it before its time; once due, it is claimed as
+    /// any other, and that does not count as a lost lease.
+    #[tokio::test]
+    async fn a_deferred_job_waits_for_its_time() {
+        let dbs = Databases::open().await;
+        for (state, _) in dbs.instances() {
+            let backend = state.db_backend;
+            let id = new_job(&state).await;
+            let claimed = claim_next_job(&state, "w").await.unwrap().expect("a job");
+
+            let later = now_millis() + 60_000;
+            let progress = serde_json::json!({ "status": "rate_limited" });
+            assert!(
+                finish(
+                    &state,
+                    &id,
+                    &lease("w", &claimed),
+                    Finish::RetryAt {
+                        not_before_ms: later,
+                        progress: &progress,
+                    }
+                )
+                .await
+                .unwrap()
+            );
+            let waiting = job(&state, &id).await;
+            assert_eq!(waiting.status, "pending", "{backend:?}");
+            assert_eq!(waiting.progress, progress);
+            assert!(waiting.completed_at.is_none());
+            assert!(
+                claim_next_job(&state, "w").await.unwrap().is_none(),
+                "{backend:?}: claimed before its time"
+            );
+
+            let sql = adapt_sql(
+                "UPDATE happyview_jobs SET not_before = ? WHERE id = ?",
+                backend,
+            );
+            crate::db::query(&sql)
+                .bind(now_millis() - 1)
+                .bind(&id)
+                .execute(&state.db)
+                .await
+                .unwrap();
+            let again = claim_next_job(&state, "w").await.unwrap().expect("due now");
+            assert_eq!(again.id, id);
+            assert_eq!(again.attempt, 2);
+            let (lost,): (i64,) = crate::db::query_as(&adapt_sql(
+                "SELECT CAST(lost_leases AS BIGINT) FROM happyview_jobs WHERE id = ?",
+                backend,
+            ))
+            .bind(&id)
+            .fetch_one(&state.db)
+            .await
+            .unwrap();
+            assert_eq!(lost, 0);
+        }
+        dbs.finish().await;
+    }
+
+    /// A pause asked after the run last looked is not overwritten by its
+    /// deferral.
+    #[tokio::test]
+    async fn a_deferral_does_not_undo_a_pause() {
+        let dbs = Databases::open().await;
+        for (state, _) in dbs.instances() {
+            let id = new_job(&state).await;
+            let claimed = claim_next_job(&state, "w").await.unwrap().expect("a job");
+            assert!(
+                change_status(&state, &id, "running", "pausing")
+                    .await
+                    .unwrap()
+            );
+            let progress = serde_json::json!({});
+            assert!(
+                !finish(
+                    &state,
+                    &id,
+                    &lease("w", &claimed),
+                    Finish::RetryAt {
+                        not_before_ms: now_millis() + 60_000,
+                        progress: &progress,
+                    }
+                )
+                .await
+                .unwrap()
+            );
+            assert_eq!(job(&state, &id).await.status, "pausing");
+        }
+        dbs.finish().await;
     }
 
     /// One instance, as before leases: the worker's claim runs the job and

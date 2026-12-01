@@ -463,6 +463,19 @@ async fn create_api_client_via_xrpc() {
         resp_body["client"]["clientType"].as_str().unwrap_or(""),
         "confidential"
     );
+    // A client an app registers isn't the operator's own: its users consent
+    // before it reaches the spaces HappyView holds for them (HAP-547).
+    assert_eq!(resp_body["client"]["requireSpaceConsent"], true);
+    let id = resp_body["client"]["id"].as_str().unwrap();
+    let (stored,): (i32,) = happyview::db::query_as(&happyview::db::adapt_sql(
+        "SELECT require_space_consent FROM happyview_api_clients WHERE id = ?",
+        app.state.db_backend,
+    ))
+    .bind(id)
+    .fetch_one(&app.state.db)
+    .await
+    .unwrap();
+    assert_eq!(stored, 1);
 }
 
 /// Creating a public client returns no clientSecret in the response.

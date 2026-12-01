@@ -18,16 +18,18 @@ import {
   getPluginAllowedHosts,
   getPluginSecrets,
   getPlugins,
-  reloadPlugin,
   removePlugin,
   updatePluginAllowedHosts,
   updatePluginSecrets,
+  type PluginPreview,
 } from "@/lib/api";
-import type { PluginSummary } from "@/types/plugins";
+import type { CapabilityEntry, PluginSummary } from "@/types/plugins";
+import { reloadInstalledPlugin } from "@/lib/plugin-reload";
 import { visibleCapabilities } from "@/components/plugin-capabilities";
 import { PluginDetail, type PluginView } from "@/components/plugin-detail";
 import { PluginUpdateDialog } from "@/components/plugin-update-dialog";
 import { PluginChannelDialog } from "@/components/plugin-channel-dialog";
+import { PluginReloadConsentDialog } from "@/components/plugin-reload-consent-dialog";
 import {
   LifecycleNotice,
   channelsFor,
@@ -154,6 +156,10 @@ export default function InstalledPlugin() {
   const [saving, setSaving] = useState(false);
   const [updateOpen, setUpdateOpen] = useState(false);
   const [channelOpen, setChannelOpen] = useState(false);
+  const [reloadConsent, setReloadConsent] = useState<{
+    preview: PluginPreview;
+    added: CapabilityEntry[];
+  } | null>(null);
 
   // The permissions the admin API checks: every change but removal is
   // `plugins:create`.
@@ -362,7 +368,14 @@ export default function InstalledPlugin() {
                         <Button
                           variant="outline"
                           onClick={() =>
-                            void run("reload", () => reloadPlugin(id))
+                            void run("reload", async () => {
+                              if (!plugin) return;
+                              const outcome =
+                                await reloadInstalledPlugin(plugin);
+                              if (outcome.kind === "consent") {
+                                setReloadConsent(outcome);
+                              }
+                            })
                           }
                           disabled={busy !== null}
                         >
@@ -490,6 +503,16 @@ export default function InstalledPlugin() {
           onSwitched={() => void load()}
         />
       ) : null}
+
+      <PluginReloadConsentDialog
+        plugin={plugin}
+        consent={reloadConsent}
+        onClose={() => setReloadConsent(null)}
+        onReloaded={() => {
+          setReloadConsent(null);
+          void load();
+        }}
+      />
 
       <PluginUpdateDialog
         plugin={plugin}

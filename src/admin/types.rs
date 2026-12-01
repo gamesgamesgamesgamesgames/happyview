@@ -34,6 +34,15 @@ pub(super) struct LexiconSummary {
     pub(super) token_cost: Option<i32>,
     /// Whether the ingest watches this record lexicon's collection.
     pub(super) indexed: bool,
+    /// Whether a call to this query or procedure pays its token cost. True
+    /// for every other type, where it means nothing.
+    pub(super) rate_limited: bool,
+    /// For a project lexicon edited in the dashboard since the last deploy:
+    /// when, and by whom.
+    pub(super) edited_since_deploy: Option<crate::project::deploy::EditedMark>,
+    /// Defined by a file on this instance's disk (`HAPPYVIEW_PROJECT`), so the
+    /// dashboard can't change it. A deployed project's lexicons are editable.
+    pub(super) locked: bool,
 }
 
 impl From<crate::catalog::LexiconListing> for LexiconSummary {
@@ -65,6 +74,9 @@ impl From<crate::catalog::LexiconListing> for LexiconSummary {
             record_schema,
             token_cost: l.token_cost,
             indexed: l.indexed,
+            rate_limited: l.rate_limited,
+            edited_since_deploy: None,
+            locked: false,
         }
     }
 }
@@ -72,16 +84,28 @@ impl From<crate::catalog::LexiconListing> for LexiconSummary {
 #[derive(Deserialize)]
 pub(super) struct UploadLexiconBody {
     pub(super) lexicon_json: Value,
-    #[serde(default = "default_backfill")]
-    pub(super) backfill: bool,
-    pub(super) token_cost: Option<i32>,
+    /// Left out, a dashboard lexicon backfills and a project lexicon keeps
+    /// its setting.
+    pub(super) backfill: Option<bool>,
+    /// Left out: a dashboard lexicon has none and a project lexicon keeps
+    /// its own. `null` removes a project lexicon's.
+    #[serde(default, deserialize_with = "present")]
+    pub(super) token_cost: Option<Option<i32>>,
     /// Left out, an update keeps the stored setting and a new lexicon is
     /// indexed, so a client that predates the field never flips it.
     pub(super) indexed: Option<bool>,
+    /// Left out, an update keeps the stored setting and a new lexicon is
+    /// rate limited, as with `indexed`.
+    pub(super) rate_limited: Option<bool>,
 }
 
-fn default_backfill() -> bool {
-    true
+/// A field that may be left out (`None`) or sent as `null` (`Some(None)`).
+fn present<'de, D, T>(d: D) -> Result<Option<Option<T>>, D::Error>
+where
+    D: serde::Deserializer<'de>,
+    T: Deserialize<'de>,
+{
+    Option::<T>::deserialize(d).map(Some)
 }
 
 // ---------------------------------------------------------------------------
@@ -557,6 +581,10 @@ pub(super) struct CreateApiClientBody {
     #[serde(default = "default_client_type")]
     pub(super) client_type: String,
     pub(super) allowed_origins: Option<Vec<String>>,
+    /// Whether users must consent before this app reaches the spaces
+    /// HappyView holds for them. Omitted, the app is the operator's own.
+    #[serde(default)]
+    pub(super) require_space_consent: bool,
 }
 
 fn default_scopes() -> String {
@@ -580,6 +608,7 @@ pub(super) struct UpdateApiClientBody {
     #[serde(default, deserialize_with = "double_option")]
     pub(super) rate_limit_refill_rate: Option<Option<f64>>,
     pub(super) is_active: Option<bool>,
+    pub(super) require_space_consent: Option<bool>,
 }
 
 /// A field that may be cleared: absent is `None` (leave it), `null` is
@@ -612,6 +641,9 @@ pub(super) struct ApiClientSummary {
     pub(super) updated_at: String,
     pub(super) parent_client_id: Option<String>,
     pub(super) owner_did: Option<String>,
+    /// Whether users must consent before this app reaches the spaces
+    /// HappyView holds for them (`false`: the operator's own app).
+    pub(super) require_space_consent: bool,
 }
 
 #[derive(Serialize)]

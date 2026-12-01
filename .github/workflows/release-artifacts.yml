@@ -1,0 +1,573 @@
+name: Release artifacts
+
+# Everything a HappyView release publishes, for one tag (HAP-552):
+#
+#   native      release.yml: the dist binaries, uploaded into the release
+#   images      the multi-arch ghcr.io image, tagged with the version and
+#               the commit only
+#   publish     the GitHub release, which semantic-release creates as a draft,
+#               made public once native and images have succeeded
+#   moving tags ghcr.io `<major>.<minor>`, `<major>` and `latest`, each moved
+#               only to the highest stable version of its line, after publish
+#   records     the software.release records (after publish: they read the
+#               public release)
+#
+# ci.yml calls this right after `release` cuts a version, in the same run. If
+# native or images fail, the run is red and the release stays a draft, so
+# `hpy` and users never see a release without its binaries. If a job after
+# publish fails, the release is public and the run is red.
+#
+# To rebuild an existing release, dispatch this from a release branch (beta
+# unless the tag needs another branch's workflows) and name the tag. The jobs
+# build the tag's code; the branch only supplies these workflow files, which
+# is what lets an older tag be rebuilt and keeps the release-records
+# environment, which only release branches may use, within reach:
+#
+#   gh workflow run release-artifacts.yml --ref beta -f tag=v3.0.0-beta.36
+#
+# Untick native or images to skip them; publish then goes ahead without them.
+# Only v3 and later: a 2.x release is rebuilt by re-running its own CI run
+# on release/v2, whose workflows built it.
+
+run-name: Release artifacts for ${{ inputs.tag }}
+
+on:
+  workflow_call:
+    inputs:
+      tag:
+        description: Release tag, e.g. v3.0.0-beta.36
+        required: true
+        type: string
+      native:
+        type: boolean
+        default: true
+      images:
+        type: boolean
+        default: true
+      records:
+        type: boolean
+        default: true
+    # Only what the jobs read. The two RELEASE_RECORDS_* live only in the
+    # release-records environment, which publish-release-records sets, yet a
+    # called workflow sees an environment secret only when the caller passes
+    # it by name; otherwise it is an empty string. So ci.yml passes all
+    # three. A dispatch of this workflow is not a call, and reads them
+    # straight from the environment.
+    secrets:
+      ATCR_NAMESPACE:
+        required: false
+      RELEASE_RECORDS_IDENTIFIER:
+        required: false
+      RELEASE_RECORDS_APP_PASSWORD:
+        required: false
+  workflow_dispatch:
+    inputs:
+      tag:
+        description: Release tag to build, e.g. v3.0.0-beta.36
+        required: true
+        type: string
+      native:
+        description: Native binaries
+        type: boolean
+        default: true
+      images:
+        description: Container images
+        type: boolean
+        default: true
+      records:
+        description: Release records
+        type: boolean
+        default: true
+
+permissions: {}
+
+# One build of a tag at a time: a rebuild started while the release's own
+# build runs waits for it. Named apart from release.yml's `native-` group, so
+# the call into it cannot wait on itself.
+concurrency:
+  group: release-artifacts-${{ inputs.tag }}
+  cancel-in-progress: false
+
+jobs:
+  resolve:
+    runs-on: depot-ubuntu-24.04
+    permissions:
+      contents: read
+    outputs:
+      version: ${{ steps.tag.outputs.version }}
+      prerelease: ${{ steps.tag.outputs.prerelease }}
+      major: ${{ steps.tag.outputs.major }}
+      major-minor: ${{ steps.tag.outputs.major-minor }}
+      move-minor: ${{ steps.tag.outputs.move-minor }}
+      move-major: ${{ steps.tag.outputs.move-major }}
+      move-latest: ${{ steps.tag.outputs.move-latest }}
+      native: ${{ steps.tag.outputs.native }}
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v7
+        with:
+          persist-credentials: false
+          ref: ${{ inputs.tag }}
+          # Every tag, to tell whether this one is the highest of its lines.
+          fetch-depth: 0
+
+      - name: Describe the tag
+        id: tag
+        env:
+          TAG: ${{ inputs.tag }}
+        run: |
+          set -euo pipefail
+          semver='^v([0-9]+)\.([0-9]+)\.[0-9]+(-[0-9A-Za-z.-]+)?$'
+          [[ "$TAG" =~ $semver ]] || { echo "::error::not a release tag: $TAG"; exit 1; }
+          git rev-parse -q --verify "refs/tags/$TAG" >/dev/null \
+            || { echo "::error::no tag $TAG"; exit 1; }
+          major="${BASH_REMATCH[1]}"
+          minor="${BASH_REMATCH[2]}"
+          if [ "$major" -lt 3 ]; then
+            echo "::error::$TAG is a 2.x release: rebuild it by re-running its CI run on release/v2."
+            exit 1
+          fi
+          version="${TAG#v}"
+          case "$version" in
+            *-*) prerelease=true ;;
+            *)   prerelease=false ;;
+          esac
+          # Each moving tag follows the highest stable version of its line:
+          # `latest` of all, `<major>` of the major, `<major>.<minor>` of the
+          # minor. So a rebuild of an older version never moves one back.
+          highest() { # <tag glob>
+            git tag -l "$1" | { grep -v -e '-' || true; } | sort -V | tail -n 1
+          }
+          top() { # <tag glob>: true if this tag is the highest stable one it matches
+            if [ "$prerelease" = false ] && [ "$(highest "$1")" = "$TAG" ]; then echo true; else echo false; fi
+          }
+          # Only tags whose code has a dist config ship native binaries.
+          if [ -f dist-workspace.toml ]; then native=true; else native=false; fi
+          {
+            echo "version=$version"
+            echo "prerelease=$prerelease"
+            echo "major=$major"
+            echo "major-minor=$major.$minor"
+            echo "move-minor=$(top "v$major.$minor.*")"
+            echo "move-major=$(top "v$major.*")"
+            echo "move-latest=$(top 'v[0-9]*')"
+            echo "native=$native"
+          } | tee -a "$GITHUB_OUTPUT"
+
+  native:
+    needs: resolve
+    if: inputs.native && needs.resolve.outputs.native == 'true'
+    permissions:
+      contents: write
+    uses: ./.github/workflows/release.yml
+    with:
+      tag: ${{ inputs.tag }}
+
+  # ---------------------------------------------------------------------------
+  # Images: compile per platform, push by digest, and join the digests under
+  # the version's own tags. The moving tags wait for publish (tag-moving).
+  # ---------------------------------------------------------------------------
+  images:
+    needs: resolve
+    if: inputs.images
+    runs-on: ${{ matrix.runs-on }}
+    permissions:
+      contents: read
+      packages: write
+      id-token: write
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - platform: linux/amd64
+            runs-on: depot-ubuntu-24.04
+            arch: amd64
+          - platform: linux/arm64
+            runs-on: depot-ubuntu-24.04-arm
+            arch: arm64
+    env:
+      GHCR_IMAGE: ghcr.io/${{ github.repository }}
+      ATCR_IMAGE: atcr.io/${{ secrets.ATCR_NAMESPACE }}/happyview
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v7
+        with:
+          ref: ${{ inputs.tag }}
+
+      - name: Set up Docker Buildx
+        uses: docker/setup-buildx-action@v4
+
+      - name: Build release binary
+        uses: docker/build-push-action@v7
+        with:
+          context: .
+          target: binary
+          platforms: ${{ matrix.platform }}
+          build-args: |
+            HAPPYVIEW_VERSION=${{ inputs.tag }}
+          cache-from: type=gha,scope=builder-${{ matrix.platform }}
+          cache-to: type=gha,scope=builder-${{ matrix.platform }},mode=max,ignore-error=true
+          outputs: type=local,dest=.
+
+      - name: Prepare binary override
+        run: |
+          mkdir -p .builder-override/app/target/release
+          cp target/release/happyview target/release/happyview-codemod .builder-override/app/target/release/
+
+      - name: Log in to GitHub Container Registry
+        uses: docker/login-action@v4
+        with:
+          registry: ghcr.io
+          username: ${{ github.actor }}
+          password: ${{ secrets.GITHUB_TOKEN }}
+
+      # TODO: Re-enable once ATCR rate limit issue is resolved
+      # - name: Log in to ATCR
+      #   uses: docker/login-action@v4
+      #   with:
+      #     registry: atcr.io
+      #     username: ${{ secrets.ATCR_USERNAME }}
+      #     password: ${{ secrets.ATCR_PASSWORD }}
+
+      # Only tags that name this build. `context: git` takes the commit (the
+      # `sha-` tag and the revision label)
+      # from the checked-out tag, not from the run, whose commit is the
+      # branch head when a rebuild is started from a branch.
+      - name: Extract GHCR metadata
+        id: meta-ghcr
+        uses: docker/metadata-action@v6
+        with:
+          context: git
+          images: ${{ env.GHCR_IMAGE }}
+          tags: |
+            type=raw,value=${{ needs.resolve.outputs.version }}
+            type=sha
+
+      # TODO: Re-enable once ATCR rate limit issue is resolved
+      # - name: Extract ATCR metadata
+      #   id: meta-atcr
+      #   uses: docker/metadata-action@v6
+      #   with:
+      #     context: git
+      #     images: ${{ env.ATCR_IMAGE }}
+      #     tags: |
+      #       type=semver,pattern={{version}}
+      #       type=semver,pattern={{major}}.{{minor}}
+      #       type=semver,pattern={{major}}
+      #       type=sha
+
+      - name: Build and push to GHCR by digest
+        id: build
+        uses: docker/build-push-action@v7
+        with:
+          context: .
+          platforms: ${{ matrix.platform }}
+          labels: ${{ steps.meta-ghcr.outputs.labels }}
+          build-contexts: |
+            builder=.builder-override
+          cache-from: type=gha,scope=build-${{ matrix.platform }}
+          cache-to: type=gha,scope=build-${{ matrix.platform }},mode=max,ignore-error=true
+          outputs: type=image,"name=${{ env.GHCR_IMAGE }}",push-by-digest=true,name-canonical=true,push=true
+
+      # TODO: Re-enable once ATCR rate limit issue is resolved
+      # - name: Push to ATCR by digest
+      #   id: build-atcr
+      #   continue-on-error: true
+      #   uses: docker/build-push-action@v7
+      #   with:
+      #     context: .
+      #     platforms: ${{ matrix.platform }}
+      #     labels: ${{ steps.meta-atcr.outputs.labels }}
+      #     build-contexts: |
+      #       builder=.builder-override
+      #     cache-from: type=gha,scope=build-${{ matrix.platform }}
+      #     outputs: type=image,"name=${{ env.ATCR_IMAGE }}",push-by-digest=true,name-canonical=true,push=true
+
+      - name: Create GHCR manifest
+        env:
+          META: ${{ steps.meta-ghcr.outputs.json }}
+          DIGEST: ${{ steps.build.outputs.digest }}
+        run: |
+          GHCR_TAGS=$(jq -cr '.tags | map("-t " + .) | join(" ")' <<< "$META")
+          # shellcheck disable=SC2086 # GHCR_TAGS is a list of -t flags
+          docker buildx imagetools create --append $GHCR_TAGS \
+            "${GHCR_IMAGE}@${DIGEST}" 2>/dev/null || \
+          docker buildx imagetools create $GHCR_TAGS \
+            "${GHCR_IMAGE}@${DIGEST}"
+
+      # TODO: Re-enable once ATCR rate limit issue is resolved
+      # - name: Create ATCR manifest
+      #   if: steps.build-atcr.outcome == 'success'
+      #   continue-on-error: true
+      #   run: |
+      #     ATCR_TAGS=$(jq -cr '.tags | map("-t " + .) | join(" ")' <<< '${{ steps.meta-atcr.outputs.json }}')
+      #     if [ -n "$ATCR_TAGS" ]; then
+      #       docker buildx imagetools create --append $ATCR_TAGS \
+      #         ${{ env.ATCR_IMAGE }}@${{ steps.build-atcr.outputs.digest }} 2>/dev/null || \
+      #       docker buildx imagetools create $ATCR_TAGS \
+      #         ${{ env.ATCR_IMAGE }}@${{ steps.build-atcr.outputs.digest }}
+      #     fi
+
+  # ---------------------------------------------------------------------------
+  # Publish: the release semantic-release created as a draft becomes public
+  # once every artifact asked for exists. A rebuild of a release that is
+  # already public leaves it as it is.
+  #
+  # `always()` and explicit results: a skipped job (unticked, or no native
+  # binaries for this tag) lets publish go ahead; a failed or cancelled one
+  # stops it.
+  # ---------------------------------------------------------------------------
+  publish:
+    needs: [resolve, native, images]
+    if: >-
+      always()
+      && needs.resolve.result == 'success'
+      && (needs.native.result == 'success' || needs.native.result == 'skipped')
+      && (needs.images.result == 'success' || needs.images.result == 'skipped')
+    runs-on: depot-ubuntu-24.04
+    permissions:
+      contents: write
+    env:
+      GH_TOKEN: ${{ github.token }}
+      TAG: ${{ inputs.tag }}
+      LATEST: ${{ needs.resolve.outputs.move-latest }}
+    steps:
+      - name: Publish the release
+        run: |
+          set -euo pipefail
+          # Four tries, as scripts/release/gh-read.sh does: one dropped
+          # stream or 502 should not leave a built release unpublished.
+          for try in 1 2 3 4; do
+            draft="$(gh release view "$TAG" -R "$GITHUB_REPOSITORY" --json isDraft --jq .isDraft)" && break
+            [ "$try" -lt 4 ] || { echo "could not read $TAG's draft state after 4 tries" >&2; exit 1; }
+            sleep $(( try * 3 ))
+          done
+          if [ "$draft" != true ]; then
+            echo "$TAG is already published."
+            exit 0
+          fi
+          gh release edit "$TAG" -R "$GITHUB_REPOSITORY" --draft=false --latest="$LATEST"
+          echo "Published $TAG." >> "$GITHUB_STEP_SUMMARY"
+
+  # ---------------------------------------------------------------------------
+  # Moving tags — retag the finished multi-arch manifest, once it is public.
+  #
+  # Deliberately not part of `images`' tag set: those tags are applied per-arch
+  # with `imagetools create --append`, which would append this release's digests
+  # onto whatever index a moving tag already points at. Once `images` completes,
+  # the versioned manifest exists and each of these is a single atomic retag.
+  #
+  # Each follows the highest stable version of its line only, never a
+  # prerelease and never an older version being rebuilt, and moves only after
+  # `publish`, so nothing points at a release that is still a draft.
+  # ---------------------------------------------------------------------------
+  tag-moving:
+    needs: [resolve, images, publish]
+    if: >-
+      always()
+      && needs.images.result == 'success'
+      && needs.publish.result == 'success'
+      && (needs.resolve.outputs.move-minor == 'true'
+          || needs.resolve.outputs.move-major == 'true'
+          || needs.resolve.outputs.move-latest == 'true')
+    runs-on: depot-ubuntu-24.04
+    permissions:
+      packages: write
+    env:
+      GHCR_IMAGE: ghcr.io/${{ github.repository }}
+      VERSION: ${{ needs.resolve.outputs.version }}
+      MOVE_MINOR: ${{ needs.resolve.outputs.move-minor }}
+      MOVE_MAJOR: ${{ needs.resolve.outputs.move-major }}
+      MOVE_LATEST: ${{ needs.resolve.outputs.move-latest }}
+      MINOR: ${{ needs.resolve.outputs.major-minor }}
+      MAJOR: ${{ needs.resolve.outputs.major }}
+    steps:
+      - name: Set up Docker Buildx
+        uses: docker/setup-buildx-action@v4
+
+      - name: Log in to GitHub Container Registry
+        uses: docker/login-action@v4
+        with:
+          registry: ghcr.io
+          username: ${{ github.actor }}
+          password: ${{ secrets.GITHUB_TOKEN }}
+
+      - name: Point the moving tags at the released version
+        run: |
+          set -euo pipefail
+          tags=()
+          if [ "$MOVE_MINOR" = true ]; then tags+=(-t "${GHCR_IMAGE}:${MINOR}"); fi
+          if [ "$MOVE_MAJOR" = true ]; then tags+=(-t "${GHCR_IMAGE}:${MAJOR}"); fi
+          if [ "$MOVE_LATEST" = true ]; then tags+=(-t "${GHCR_IMAGE}:latest"); fi
+          docker buildx imagetools create "${tags[@]}" "${GHCR_IMAGE}:${VERSION}"
+          printf 'Moved %s to %s.\n' "${tags[*]}" "$VERSION" >> "$GITHUB_STEP_SUMMARY"
+
+  # ---------------------------------------------------------------------------
+  # Release records — the release as software.release records in
+  # happyview.dev's repo, which running instances read to learn of a newer
+  # HappyView. Written straight to the publisher's PDS by
+  # happyproto/actions/release-publish; nothing goes through a registry.
+  #
+  # Every release runs one of two jobs. Until the repository variable
+  # PUBLISH_RELEASE_RECORDS is `true`, plan-release-records runs the action as
+  # a dry run, with public reads only and no credentials, so each release
+  # shows what it would write. Once it is `true`, publish-release-records
+  # writes, in the release-records environment that holds the app password
+  # and that only the release branches can use. Both follow `publish`, since
+  # a record points at the public release; neither is upstream of anything, so
+  # a PDS outage leaves a red job to re-run, never a release without images.
+  #
+  # REGISTRY_LATEST_MAJOR names the stable major `latest` follows (2 until
+  # 3.0.0 ships). release/v2 publishes 2.x releases with a job of its own.
+  # ---------------------------------------------------------------------------
+  plan-release-records:
+    needs: publish
+    if: >-
+      always()
+      && inputs.records
+      && vars.PUBLISH_RELEASE_RECORDS != 'true'
+      && needs.publish.result == 'success'
+    runs-on: depot-ubuntu-24.04
+    concurrency:
+      group: publish-release-records
+      cancel-in-progress: false
+    permissions:
+      contents: read
+    env:
+      TAG: ${{ inputs.tag }}
+      REGISTRY_LATEST_MAJOR: ${{ vars.REGISTRY_LATEST_MAJOR }}
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v7
+        with:
+          persist-credentials: false
+
+      - name: Describe the release
+        id: release
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          entry="$(bash scripts/registry/release-inputs.sh "$TAG")"
+          echo "$entry" | jq .
+          {
+            echo "version=$(jq -r .version <<<"$entry")"
+            echo "repository=$(jq -r .repository <<<"$entry")"
+            echo "commit=$(jq -r .commit <<<"$entry")"
+            echo "tag=$(jq -r .tag <<<"$entry")"
+            echo "changelog-url=$(jq -r '."changelog-url"' <<<"$entry")"
+            echo "published-at=$(jq -r '."published-at"' <<<"$entry")"
+            echo "channels=$(jq -r '.channels | join(",")' <<<"$entry")"
+          } >> "$GITHUB_OUTPUT"
+
+      - name: Plan the release records (dry run)
+        uses: happyproto/actions/release-publish@v1
+        with:
+          identifier: did:plc:qneu5uamqs6cug7sjobbaexm
+          publisher-did: did:plc:qneu5uamqs6cug7sjobbaexm
+          project: happyview
+          version: ${{ steps.release.outputs.version }}
+          repository: ${{ steps.release.outputs.repository }}
+          commit: ${{ steps.release.outputs.commit }}
+          tag: ${{ steps.release.outputs.tag }}
+          changelog-url: ${{ steps.release.outputs.changelog-url }}
+          published-at: ${{ steps.release.outputs.published-at }}
+          channels: ${{ steps.release.outputs.channels }}
+          dry-run: "true"
+
+  publish-release-records:
+    needs: publish
+    if: >-
+      always()
+      && inputs.records
+      && vars.PUBLISH_RELEASE_RECORDS == 'true'
+      && needs.publish.result == 'success'
+    runs-on: depot-ubuntu-24.04
+    environment: release-records
+    concurrency:
+      group: publish-release-records
+      cancel-in-progress: false
+    permissions:
+      contents: read
+    env:
+      TAG: ${{ inputs.tag }}
+      REGISTRY_LATEST_MAJOR: ${{ vars.REGISTRY_LATEST_MAJOR }}
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v7
+        with:
+          persist-credentials: false
+
+      - name: Describe the release
+        id: release
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          entry="$(bash scripts/registry/release-inputs.sh "$TAG")"
+          echo "$entry" | jq .
+          {
+            echo "version=$(jq -r .version <<<"$entry")"
+            echo "repository=$(jq -r .repository <<<"$entry")"
+            echo "commit=$(jq -r .commit <<<"$entry")"
+            echo "tag=$(jq -r .tag <<<"$entry")"
+            echo "changelog-url=$(jq -r '."changelog-url"' <<<"$entry")"
+            echo "published-at=$(jq -r '."published-at"' <<<"$entry")"
+            echo "channels=$(jq -r '.channels | join(",")' <<<"$entry")"
+          } >> "$GITHUB_OUTPUT"
+
+      # An empty secret here fails as the action's bare "the identifier input
+      # is required"; say why instead.
+      - name: Check the release-records credentials
+        env:
+          IDENTIFIER: ${{ secrets.RELEASE_RECORDS_IDENTIFIER }}
+          PASSWORD: ${{ secrets.RELEASE_RECORDS_APP_PASSWORD }}
+        run: |
+          if [ -z "$IDENTIFIER" ] || [ -z "$PASSWORD" ]; then
+            echo "::error title=Release-records credentials are empty::RELEASE_RECORDS_IDENTIFIER or RELEASE_RECORDS_APP_PASSWORD is empty, though PUBLISH_RELEASE_RECORDS is true. When this workflow is called, the caller must pass both by name (see the artifacts job in ci.yml); otherwise check that both are set in the release-records environment."
+            exit 1
+          fi
+
+      - name: Publish the release records
+        uses: happyproto/actions/release-publish@v1
+        with:
+          identifier: ${{ secrets.RELEASE_RECORDS_IDENTIFIER }}
+          password: ${{ secrets.RELEASE_RECORDS_APP_PASSWORD }}
+          publisher-did: did:plc:qneu5uamqs6cug7sjobbaexm
+          project: happyview
+          version: ${{ steps.release.outputs.version }}
+          repository: ${{ steps.release.outputs.repository }}
+          commit: ${{ steps.release.outputs.commit }}
+          tag: ${{ steps.release.outputs.tag }}
+          changelog-url: ${{ steps.release.outputs.changelog-url }}
+          published-at: ${{ steps.release.outputs.published-at }}
+          channels: ${{ steps.release.outputs.channels }}
+          dry-run: "false"
+
+  # On any failure, the summary says what state the release is in and how to
+  # finish it. The run is already red from the failed job.
+  rebuild-hint:
+    needs: [resolve, native, images, publish, tag-moving, plan-release-records, publish-release-records]
+    if: always() && (contains(needs.*.result, 'failure') || contains(needs.*.result, 'cancelled'))
+    runs-on: depot-ubuntu-24.04
+    permissions: {}
+    env:
+      TAG: ${{ inputs.tag }}
+      PUBLISHED: ${{ needs.publish.result == 'success' }}
+      REF: ${{ github.ref_name }}
+    steps:
+      - name: Say how to rebuild
+        run: |
+          {
+            echo "## $TAG did not finish publishing"
+            echo
+            if [ "$PUBLISHED" = true ]; then
+              echo "The GitHub release is public; a job after it (the moving image tags or the release records) failed."
+            else
+              echo "The GitHub release is still a **draft**: users and \`hpy\` do not see it yet."
+            fi
+            echo
+            echo "Re-run the failed jobs of this run, or rebuild the release from scratch:"
+            echo
+            echo '```'
+            echo "gh workflow run release-artifacts.yml --ref $REF -f tag=$TAG"
+            echo '```'
+          } >> "$GITHUB_STEP_SUMMARY"

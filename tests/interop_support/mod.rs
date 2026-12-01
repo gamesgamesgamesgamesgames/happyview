@@ -4,7 +4,9 @@
 // Each harness is its own crate and uses a different subset.
 #![allow(dead_code)]
 
-use happyview::jobs::native::migrate_space_repo::{expected_commit_hash, replay_batches};
+use happyview::jobs::native::migrate_space_repo::{
+    catch_up_batches, expected_commit_hash, replay_batches,
+};
 use happyview::spaces::types::SpaceRecord;
 use serde_json::{Value, json};
 
@@ -126,6 +128,70 @@ pub async fn replay_as_migration(
         .expect("getLatestCommit request");
     assert_eq!(resp.status().as_u16(), 200);
     resp.json::<Value>().await.expect("commit json")["commit"].clone()
+}
+
+/// `records` as a user changed them while they were being moved: every
+/// fifth updated, every seventh deleted, and a few new ones. The order the
+/// migration reads them in.
+pub fn changed_while_migrating(records: &[SpaceRecord]) -> Vec<SpaceRecord> {
+    let mut after: Vec<SpaceRecord> = records
+        .iter()
+        .enumerate()
+        .filter(|(i, _)| i % 7 != 3)
+        .map(|(i, r)| {
+            let mut r = r.clone();
+            if i % 5 == 1 {
+                r.record["text"] = json!(format!("changed while migrating {i}"));
+                r.cid = happyview::cid_verify::compute_record_cid(&r.record)
+                    .expect("sample records encode")
+                    .to_string();
+            }
+            r
+        })
+        .collect();
+    let template = records.first().expect("a sample").clone();
+    for i in 0..3 {
+        let mut r = template.clone();
+        r.rkey = format!("3late{i:09}");
+        r.uri = format!("{}/{}", r.uri.rsplit_once('/').unwrap().0, r.rkey);
+        r.record = json!({ "$type": r.collection, "text": format!("written while migrating {i}") });
+        r.cid = happyview::cid_verify::compute_record_cid(&r.record)
+            .expect("sample records encode")
+            .to_string();
+        after.push(r);
+    }
+    after.sort_by(|a, b| (&a.collection, &a.rkey).cmp(&(&b.collection, &b.rkey)));
+    after
+}
+
+/// Send the catch-up from `before` to `after` with the migration job's own
+/// request bodies, after `before` was replayed.
+pub async fn catch_up_as_migration(
+    base: &str,
+    token: &str,
+    space_uri: &str,
+    author_did: &str,
+    before: &[SpaceRecord],
+    after: &[SpaceRecord],
+) {
+    let http = reqwest::Client::new();
+    let batches = catch_up_batches(space_uri, author_did, before, after);
+    assert!(!batches.is_empty(), "the change must send something");
+    for body in &batches {
+        let resp = http
+            .post(format!("{base}/xrpc/com.atproto.space.applyWrites"))
+            .bearer_auth(token)
+            .json(body)
+            .send()
+            .await
+            .expect("applyWrites request");
+        let status = resp.status();
+        let text = resp.text().await.unwrap_or_default();
+        assert!(
+            status.is_success(),
+            "applyWrites rejected a catch-up batch ({status}): {text}"
+        );
+    }
 }
 
 /// Records whose CID on the host differs from HappyView's, as
@@ -294,7 +360,7 @@ pub async fn did_doc(plc_url: &str, did: &str) -> happyview::profile::DidDocumen
 /// A `getLatestCommit` answer, with what a syncer needs to authenticate it.
 pub struct FetchedCommit {
     pub json: Value,
-    pub mac_header: Option<reqwest::header::HeaderValue>,
+    pub headers: reqwest::header::HeaderMap,
     pub exchange: Option<happyview::spaces::space_mac::Encapsulation>,
 }
 
@@ -320,18 +386,17 @@ pub async fn fetch_latest_commit(
         .query(&[("space", space_uri), ("repo", repo)])
         .bearer_auth(token);
     if let Some(exchange) = &exchange {
-        req = req.header(
-            space_mac::WANT_MAC_HEADER,
-            space_mac::want_mac_header(&exchange.key_share).unwrap(),
-        );
+        for (name, value) in space_mac::commit_mac_request_headers(exchange).unwrap() {
+            req = req.header(name, value);
+        }
     }
     let resp = req.send().await.expect("getLatestCommit request");
     assert_eq!(resp.status().as_u16(), 200, "getLatestCommit failed");
-    let mac_header = resp.headers().get(space_mac::MAC_HEADER).cloned();
+    let headers = resp.headers().clone();
     let json = resp.json::<Value>().await.expect("commit json")["commit"].clone();
     FetchedCommit {
         json,
-        mac_header,
+        headers,
         exchange,
     }
 }
@@ -347,13 +412,34 @@ pub async fn verified_latest_commit(
 ) -> happyview::spaces::native_client::VerifiedCommit {
     let doc = did_doc(plc_url, repo).await;
     let fetched = fetch_latest_commit(base, token, space_uri, repo, &doc).await;
+    // A host that reads the Nov 12 request (its answer varies on
+    // Accept-Signature) answers in that revision, so the Nov 12 path is what
+    // passes here, not the Oct 29 one beside it.
+    let nov12 = fetched.headers.contains_key("atproto-space-commit");
+    let reads_nov12 = fetched.headers.get_all("vary").iter().any(|v| {
+        v.to_str()
+            .unwrap_or("")
+            .to_ascii_lowercase()
+            .contains("accept-signature")
+    });
+    if fetched.json.get("data").is_some() {
+        eprintln!(
+            "{base} answered a commit MAC in the {} revision",
+            if nov12 { "Nov 12" } else { "Oct 29" }
+        );
+        assert!(
+            !reads_nov12 || (nov12 && fetched.headers.contains_key("signature-input")),
+            "a host that reads Accept-Signature answered without a Nov 12 commit MAC: {:?}",
+            fetched.headers
+        );
+    }
     happyview::spaces::native_client::verify_remote_commit(
         &fetched.json,
         space_uri,
         repo,
         &doc,
         fetched.exchange.as_ref(),
-        fetched.mac_header.as_ref(),
+        &fetched.headers,
     )
     .unwrap_or_else(|e| panic!("the host's commit must verify with our own code: {e}"))
 }
