@@ -1283,6 +1283,9 @@ async fn native_delete_collection_stops_on_cancelling_without_failing() {
         happyview::jobs::native::NativeOutcome::Failed(e) => {
             panic!("a deliberate cancel must not be reported as a failure: {e}");
         }
+        happyview::jobs::native::NativeOutcome::RetryAt { .. } => {
+            panic!("a deliberate cancel must not be deferred");
+        }
     }
 
     assert_eq!(
@@ -1331,6 +1334,9 @@ async fn native_delete_collection_stops_on_pausing_without_failing() {
         }
         happyview::jobs::native::NativeOutcome::Failed(e) => {
             panic!("a deliberate pause must not be reported as a failure: {e}");
+        }
+        happyview::jobs::native::NativeOutcome::RetryAt { .. } => {
+            panic!("a deliberate pause must not be deferred");
         }
     }
 

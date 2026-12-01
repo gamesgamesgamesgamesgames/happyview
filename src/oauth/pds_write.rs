@@ -722,6 +722,95 @@ pub(crate) async fn dpop_pds_get_once(
     Ok(Some((buffered.status.as_u16(), buffered.body)))
 }
 
+/// Refresh the session's access token first when it has expired, or its
+/// expiry isn't known, under the session's refresh lock: a request already
+/// refreshing it is waited for, and its token used. A token still current is
+/// left as it is, without taking the lock.
+///
+/// A refresh the authorization server refuses (`invalid_grant`) is checked
+/// against the stored session once more, as [`retry_after_refresh`] does: if
+/// another instance refreshed it meanwhile, its token is used. Otherwise the
+/// session is left intact and the caller is told to re-authenticate. With an
+/// unknown expiry and an unreachable authorization server, this fails where
+/// the token might still have worked.
+#[allow(clippy::too_many_arguments)]
+pub async fn refresh_if_expired(
+    http: &reqwest::Client,
+    pool: &sqlx::AnyPool,
+    backend: DatabaseBackend,
+    encryption_key: &crate::plugin::encryption::Keyring,
+    oauth_registry: &Arc<OAuthClientRegistry>,
+    plc_url: &str,
+    api_client_id: &str,
+    user_did: &str,
+    dpop_key_id: &str,
+) -> Result<(), AppError> {
+    let expiry = || async {
+        Ok::<_, AppError>(
+            super::sessions::get_granted_scope_and_expiry(
+                pool,
+                backend,
+                api_client_id,
+                user_did,
+                dpop_key_id,
+            )
+            .await?
+            .and_then(|(_, expires_at)| expires_at),
+        )
+    };
+    // The common case, a current token, takes no lock and decrypts nothing.
+    if !token_expired(expiry().await?.as_deref()) {
+        return Ok(());
+    }
+
+    let slot = refresh_lock(api_client_id, user_did, dpop_key_id);
+    let _guard = slot.lock().await;
+    // Read again under the lock, so a refresh that just finished is seen.
+    let seen = expiry().await?;
+    if !token_expired(seen.as_deref()) {
+        return Ok(());
+    }
+    let mut creds = resolve_credentials(
+        http,
+        pool,
+        backend,
+        encryption_key,
+        plc_url,
+        api_client_id,
+        user_did,
+        dpop_key_id,
+    )
+    .await?;
+    match refresh_and_record_grant(
+        http,
+        pool,
+        backend,
+        encryption_key,
+        oauth_registry,
+        &mut creds,
+    )
+    .await
+    {
+        Ok(()) => Ok(()),
+        Err(e) if is_invalid_grant_error(&e) => {
+            // Another instance may have refreshed it with the same refresh
+            // token; its result is as good as ours.
+            if expiry().await? != seen {
+                return Ok(());
+            }
+            tracing::warn!(
+                %user_did,
+                %api_client_id,
+                "refresh token rejected and no concurrent refresh found; session left intact for re-authentication"
+            );
+            Err(AppError::Auth(
+                "session expired, please re-authenticate".into(),
+            ))
+        }
+        Err(e) => Err(e),
+    }
+}
+
 /// [`dpop_pds_get`] with the session's current access token, never
 /// refreshing it: for background reads that must not rotate an app's tokens.
 /// An expired or refused token comes back as the PDS's answer.
