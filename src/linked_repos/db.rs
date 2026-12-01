@@ -353,7 +353,9 @@ mod tests {
             bind_did(&state, &grant.id, "did:plc:linkedreauth", None)
                 .await
                 .unwrap();
-            mark_needs_reauth(&state, &grant.id, "revoked").await.unwrap();
+            mark_needs_reauth(&state, &grant.id, "revoked")
+                .await
+                .unwrap();
             assert_eq!(
                 needs_reauth_events(&state, &grant.id).await.len(),
                 2,
