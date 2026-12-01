@@ -87,6 +87,15 @@ pub const COOLDOWNS: [chrono::Duration; 4] = [
     chrono::Duration::hours(24),
 ];
 
+/// Skip reasons that wait on something outside HappyView, always given the
+/// shortest cooldown.
+pub const WAITING_ON_OTHERS: [&str; 4] = [
+    "awaiting_authorization",
+    "no_kem_key",
+    "did_unresolved",
+    "pds_mismatch",
+];
+
 /// The dedupe key of the migration of one repo: `space_id` and `author_did`,
 /// joined by the unit separator, which occurs in neither.
 fn dedupe_key(space_id: &str, author_did: &str) -> String {
@@ -155,10 +164,12 @@ async fn cooling_down(
         return Ok(None);
     };
     let reason = how_it_ended(status, result.as_deref());
-    // A run skipped for want of authorization wrote nothing, and what ends
-    // it is a new grant, which a caller can't wait a day to act on: it
-    // always waits the shortest time.
-    let tier = if reason == "awaiting_authorization" {
+    // A run skipped while waiting on something outside HappyView wrote
+    // nothing, and what ends the wait (a new grant, the PDS publishing the
+    // account's key, the DID document readable again, a session at the
+    // account's PDS) can't be waited on for a day: it always waits the
+    // shortest time.
+    let tier = if WAITING_ON_OTHERS.contains(&reason.as_str()) {
         1
     } else {
         in_a_row.min(COOLDOWNS.len())
@@ -200,8 +211,9 @@ async fn active_migration(state: &AppState, key: &str) -> Result<Option<String>,
 /// ([`Enqueued::Skipped`]), or while the repo's recent runs ended without
 /// moving it ([`Enqueued::CoolingDown`]): a run that failed, stopped, or was
 /// cancelled waits 10 minutes, then 1 hour, 6 hours and 24 hours as more come
-/// in a row. One skipped for want of authorization always waits 10 minutes,
-/// so a new grant is acted on soon.
+/// in a row. One skipped while waiting on something outside HappyView
+/// ([`WAITING_ON_OTHERS`]) always waits 10 minutes, so a new grant, or an
+/// account its PDS made ready, is acted on soon.
 pub async fn enqueue_space_migration(
     state: &AppState,
     space_id: &str,
@@ -1058,6 +1070,17 @@ mod tests {
             serde_json::json!({ "status": "skipped", "reason": "awaiting_authorization" });
         let minutes = chrono::Duration::minutes;
         for (state, space) in enqueue_states().await {
+            for reason in WAITING_ON_OTHERS {
+                let key = format!("{space}-{reason}");
+                let waiting = serde_json::json!({ "status": "skipped", "reason": reason });
+                for ago in [300, 200, 100, 5] {
+                    past_run(&state, &key, "completed", waiting.clone(), minutes(ago)).await;
+                }
+                let left = wait_left(&state, &key).await.expect("cooling down");
+                assert!(left <= minutes(5), "{reason}: {left}");
+            }
+        }
+        for (state, space) in enqueue_states().await {
             let backend = state.db_backend;
             for ago in [300, 200, 100] {
                 past_run(&state, &space, "completed", skipped.clone(), minutes(ago)).await;
@@ -1083,7 +1106,7 @@ mod tests {
                 backend,
             );
             crate::db::query(&sql)
-                .bind("active-one")
+                .bind(format!("active-{other}"))
                 .bind(JOB_TYPE)
                 .bind(USER)
                 .bind(crate::db::now_rfc3339())
@@ -1093,7 +1116,7 @@ mod tests {
                 .unwrap();
             assert!(matches!(
                 enqueue_space_migration(&state, &other, USER, MigrationVia::OAuthSession).await.unwrap(),
-                Enqueued::AlreadyPending(id) if id == "active-one"
+                Enqueued::AlreadyPending(id) if id == format!("active-{other}")
             ));
 
             // already-native resets.
