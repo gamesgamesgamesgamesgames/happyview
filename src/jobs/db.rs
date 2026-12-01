@@ -146,6 +146,79 @@ pub async fn create_job(
     Ok(id)
 }
 
+/// What [`create_job_once`] did.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum CreatedOnce {
+    /// A new pending job, with its id.
+    Created(String),
+    /// A job with the same type and key was already pending, running,
+    /// pausing, paused or cancelling, so none was created. Carries its id.
+    AlreadyActive(String),
+}
+
+/// Create a job unless one with the same `job_type` and `dedupe_key` is
+/// active (pending, running, pausing, paused or cancelling).
+///
+/// The guard is a unique partial index, so two instances enqueueing at once
+/// still create one job. The insert is `ON CONFLICT DO NOTHING`; when it
+/// inserts nothing, the active job's id is read back. If that job finished
+/// in between, the insert is tried again.
+pub async fn create_job_once(
+    state: &AppState,
+    job_type: &str,
+    dedupe_key: &str,
+    input: &Value,
+    created_by: &str,
+    api_client_id: Option<&str>,
+    dpop_key_id: Option<&str>,
+) -> Result<CreatedOnce, AppError> {
+    let input_str = serde_json::to_string(input)
+        .map_err(|e| AppError::Internal(format!("failed to serialize job input: {e}")))?;
+    let insert = adapt_sql(
+        "INSERT INTO happyview_jobs (id, job_type, status, input, created_by, created_at, inherit_auth, api_client_id, dpop_key_id, dedupe_key) \
+         VALUES (?, ?, 'pending', ?, ?, ?, ?, ?, ?, ?) ON CONFLICT DO NOTHING",
+        state.db_backend,
+    );
+    let active = adapt_sql(
+        "SELECT id FROM happyview_jobs WHERE job_type = ? AND dedupe_key = ? \
+         AND status IN ('pending', 'running', 'pausing', 'paused', 'cancelling')",
+        state.db_backend,
+    );
+
+    for _ in 0..3 {
+        let id = Uuid::new_v4().to_string();
+        let inserted = crate::db::query(&insert)
+            .bind(&id)
+            .bind(job_type)
+            .bind(&input_str)
+            .bind(created_by)
+            .bind(now_rfc3339())
+            .bind(false)
+            .bind(api_client_id)
+            .bind(dpop_key_id)
+            .bind(dedupe_key)
+            .execute(&state.db)
+            .await
+            .map_err(|e| AppError::Internal(format!("failed to create job: {e}")))?
+            .rows_affected();
+        if inserted == 1 {
+            return Ok(CreatedOnce::Created(id));
+        }
+        let existing: Option<(String,)> = crate::db::query_as(&active)
+            .bind(job_type)
+            .bind(dedupe_key)
+            .fetch_optional(&state.db)
+            .await
+            .map_err(|e| AppError::Internal(format!("failed to read active job: {e}")))?;
+        if let Some((id,)) = existing {
+            return Ok(CreatedOnce::AlreadyActive(id));
+        }
+    }
+    Err(AppError::Internal(format!(
+        "could not create or find an active {job_type} job for {dedupe_key}"
+    )))
+}
+
 pub async fn get_job(state: &AppState, id: &str) -> Result<Option<Job>, AppError> {
     let sql = adapt_sql(
         &format!("SELECT {JOB_COLUMNS} FROM happyview_jobs WHERE id = ?"),
