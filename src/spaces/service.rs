@@ -59,6 +59,20 @@ pub(crate) async fn is_super_admin(state: &AppState, did: &str) -> Result<bool, 
     Ok(row.is_some_and(|(is_super,)| is_super != 0))
 }
 
+/// Check `token` against a fixed key, for a credential naming a space that
+/// doesn't exist, so that answer costs the same signature check as a
+/// credential that doesn't verify. The result is discarded.
+pub(crate) fn check_credential_against_nothing(token: &str) {
+    static KEY: std::sync::OnceLock<crate::spaces::commit::SpaceVerifyingKey> =
+        std::sync::OnceLock::new();
+    let key = KEY.get_or_init(|| {
+        let signing = p256::ecdsa::SigningKey::from_slice(&[0x5a; 32])
+            .expect("a fixed scalar is a valid P-256 key");
+        crate::spaces::commit::SpaceVerifyingKey::P256(*signing.verifying_key())
+    });
+    let _ = crate::spaces::credential::verify_credential_with_key(token, key);
+}
+
 /// The one answer to a space credential that doesn't verify, whatever the
 /// reason, including that the space it names doesn't exist.
 pub(crate) fn invalid_space_credential() -> AppError {

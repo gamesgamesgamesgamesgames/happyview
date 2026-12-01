@@ -210,6 +210,9 @@ async fn get_space(
     let credential_only = claims.identity.is_none();
     let space = match resolve(&state, &query.space).await {
         Err(e) if credential_only && !matches!(e, AppError::Internal(_)) => {
+            if let Some(token) = &claims.space_credential {
+                service::check_credential_against_nothing(token);
+            }
             return Err(service::invalid_space_credential());
         }
         result => result?,

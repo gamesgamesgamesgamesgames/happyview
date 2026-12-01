@@ -905,7 +905,10 @@ async fn require_auth_or_credential(
             .await
             .map_err(|e| match e {
                 AppError::Internal(_) => e,
-                _ => service::invalid_space_credential(),
+                _ => {
+                    service::check_credential_against_nothing(token);
+                    service::invalid_space_credential()
+                }
             })?;
         let verified = service::verify_space_credential(state, &space, token).await?;
         return Ok(verified.sub);
