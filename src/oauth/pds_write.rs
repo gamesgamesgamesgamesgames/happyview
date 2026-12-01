@@ -722,6 +722,63 @@ pub(crate) async fn dpop_pds_get_once(
     Ok(Some((buffered.status.as_u16(), buffered.body)))
 }
 
+/// [`dpop_pds_get`] with the session's current access token, never
+/// refreshing it: for background reads that must not rotate an app's tokens.
+/// An expired or refused token comes back as the PDS's answer.
+#[allow(clippy::too_many_arguments)]
+pub async fn dpop_pds_get_unrefreshed(
+    http: &reqwest::Client,
+    pool: &sqlx::AnyPool,
+    backend: DatabaseBackend,
+    encryption_key: &crate::plugin::encryption::Keyring,
+    plc_url: &str,
+    api_client_id: &str,
+    user_did: &str,
+    dpop_key_id: &str,
+    xrpc_method: &str,
+    query: &str,
+    extra_headers: &[(String, String)],
+) -> Result<reqwest::Response, AppError> {
+    let creds = resolve_credentials(
+        http,
+        pool,
+        backend,
+        encryption_key,
+        plc_url,
+        api_client_id,
+        user_did,
+        dpop_key_id,
+    )
+    .await?;
+    // The proof's `htu` carries no query (RFC 9449 §4.2).
+    let proof_url = format!(
+        "{}/xrpc/{}",
+        creds.pds_url.trim_end_matches('/'),
+        xrpc_method
+    );
+    let mut request_url = proof_url.clone();
+    if !query.is_empty() {
+        request_url.push('?');
+        request_url.push_str(query);
+    }
+    let access_token = creds.session.access_token.clone();
+    let (buffered, _) =
+        send_with_nonce_retry(NoncePolicy::Resource, None, "PDS request", |nonce| {
+            let proof =
+                generate_dpop_proof(&creds.private_jwk, "GET", &proof_url, &access_token, nonce)?;
+            let mut request = http
+                .get(&request_url)
+                .header("Authorization", format!("DPoP {access_token}"))
+                .header("DPoP", proof);
+            for (name, value) in extra_headers {
+                request = request.header(name, value);
+            }
+            Ok(request)
+        })
+        .await?;
+    buffered.into_response()
+}
+
 /// Make an authenticated blob upload to a PDS using a DPoP session.
 #[allow(clippy::too_many_arguments)]
 pub async fn dpop_pds_post_blob(
