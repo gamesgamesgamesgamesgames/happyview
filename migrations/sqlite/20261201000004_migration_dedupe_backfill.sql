@@ -29,3 +29,7 @@ WHERE job_type = 'happyview.migrate-space-repo' AND dedupe_key IS NULL
         AND k.dedupe_key = json_extract(happyview_jobs.input, '$.space_id') || char(31) || json_extract(happyview_jobs.input, '$.author_did')
         AND k.status IN ('pending', 'running', 'pausing', 'paused', 'cancelling')
   );
+
+-- The backoff reads a repo's finished migration jobs, newest first.
+CREATE INDEX IF NOT EXISTS idx_happyview_jobs_dedupe_completed
+    ON happyview_jobs (job_type, dedupe_key, completed_at);

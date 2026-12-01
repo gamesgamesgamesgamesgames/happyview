@@ -154,8 +154,17 @@ async fn cooling_down(
     let Ok(ended) = chrono::DateTime::parse_from_rfc3339(ended) else {
         return Ok(None);
     };
-    let until = ended.with_timezone(&chrono::Utc) + COOLDOWNS[in_a_row.min(COOLDOWNS.len()) - 1];
-    Ok((chrono::Utc::now() < until).then(|| (until, how_it_ended(status, result.as_deref()))))
+    let reason = how_it_ended(status, result.as_deref());
+    // A run skipped for want of authorization wrote nothing, and what ends
+    // it is a new grant, which a caller can't wait a day to act on: it
+    // always waits the shortest time.
+    let tier = if reason == "awaiting_authorization" {
+        1
+    } else {
+        in_a_row.min(COOLDOWNS.len())
+    };
+    let until = ended.with_timezone(&chrono::Utc) + COOLDOWNS[tier - 1];
+    Ok((chrono::Utc::now() < until).then_some((until, reason)))
 }
 
 /// The id of the repo's active migration job, if any.
@@ -189,9 +198,10 @@ async fn active_migration(state: &AppState, key: &str) -> Result<Option<String>,
 ///
 /// Nothing is enqueued for the space authority's own repo
 /// ([`Enqueued::Skipped`]), or while the repo's recent runs ended without
-/// moving it ([`Enqueued::CoolingDown`]): a run skipped for want of
-/// authorization, failed, stopped, or cancelled waits 10 minutes, then 1
-/// hour, 6 hours and 24 hours as more come in a row.
+/// moving it ([`Enqueued::CoolingDown`]): a run that failed, stopped, or was
+/// cancelled waits 10 minutes, then 1 hour, 6 hours and 24 hours as more come
+/// in a row. One skipped for want of authorization always waits 10 minutes,
+/// so a new grant is acted on soon.
 pub async fn enqueue_space_migration(
     state: &AppState,
     space_id: &str,
@@ -1035,6 +1045,96 @@ mod tests {
             past_run(&state, &third, "completed", migrated.clone(), hours(20)).await;
             past_run(&state, &third, "failed", null.clone(), hours(1)).await;
             assert_eq!(wait_left(&state, &third).await, None, "{backend:?}");
+        }
+    }
+
+    /// Skips for want of authorization never wait longer than the first
+    /// tier, however many came in a row: a new grant must be acted on soon.
+    /// An active job wins over a cooldown, and `already-native` resets one.
+    #[tokio::test]
+    async fn authorization_skips_wait_briefly_and_other_outcomes_reset_or_win() {
+        let null = serde_json::Value::Null;
+        let skipped =
+            serde_json::json!({ "status": "skipped", "reason": "awaiting_authorization" });
+        let minutes = chrono::Duration::minutes;
+        for (state, space) in enqueue_states().await {
+            let backend = state.db_backend;
+            for ago in [300, 200, 100] {
+                past_run(&state, &space, "completed", skipped.clone(), minutes(ago)).await;
+            }
+            past_run(&state, &space, "completed", skipped.clone(), minutes(5)).await;
+            let left = wait_left(&state, &space).await.expect("cooling down");
+            assert!(left <= minutes(5), "{backend:?} {left}");
+
+            // A stopped run counts as not moved; an active job wins.
+            let other = format!("{space}-b");
+            past_run(
+                &state,
+                &other,
+                "completed",
+                serde_json::json!({ "status": "stopped" }),
+                minutes(1),
+            )
+            .await;
+            assert!(wait_left(&state, &other).await.is_some(), "{backend:?}");
+            let sql = crate::db::adapt_sql(
+                "INSERT INTO happyview_jobs (id, job_type, status, input, created_by, created_at, dedupe_key) \
+                 VALUES (?, ?, 'pending', '{}', ?, ?, ?)",
+                backend,
+            );
+            crate::db::query(&sql)
+                .bind("active-one")
+                .bind(JOB_TYPE)
+                .bind(USER)
+                .bind(crate::db::now_rfc3339())
+                .bind(dedupe_key(&other, USER))
+                .execute(&state.db)
+                .await
+                .unwrap();
+            assert!(matches!(
+                enqueue_space_migration(&state, &other, USER, MigrationVia::OAuthSession).await.unwrap(),
+                Enqueued::AlreadyPending(id) if id == "active-one"
+            ));
+
+            // already-native resets.
+            let third = format!("{space}-c");
+            past_run(&state, &third, "failed", null.clone(), minutes(300)).await;
+            past_run(
+                &state,
+                &third,
+                "completed",
+                serde_json::json!({ "status": "already-native" }),
+                minutes(200),
+            )
+            .await;
+            assert_eq!(wait_left(&state, &third).await, None, "{backend:?}");
+        }
+    }
+
+    /// A space with a DID of its own enqueues its members' repos.
+    #[tokio::test]
+    async fn a_members_repo_in_a_space_with_its_own_did_is_enqueued() {
+        for (state, space) in enqueue_states().await {
+            let mut own = a_space();
+            own.id = space.clone();
+            own.skey = space.clone();
+            own.did = "did:plc:spacespacespacespacespace".into();
+            own.authority_did = own.did.clone();
+            db::create_space(&state.db, state.db_backend, &own)
+                .await
+                .unwrap();
+            enqueue_new(&state, &space).await;
+            assert_eq!(
+                enqueue_space_migration(
+                    &state,
+                    &space,
+                    "did:plc:spacespacespacespacespace",
+                    MigrationVia::OAuthSession
+                )
+                .await
+                .unwrap(),
+                Enqueued::Skipped("authority_repo")
+            );
         }
     }
 

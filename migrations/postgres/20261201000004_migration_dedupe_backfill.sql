@@ -30,3 +30,7 @@ FROM (
     ORDER BY key, created_at, id
 ) k
 WHERE j.id = k.id;
+
+-- The backoff reads a repo's finished migration jobs, newest first.
+CREATE INDEX IF NOT EXISTS idx_happyview_jobs_dedupe_completed
+    ON happyview_jobs (job_type, dedupe_key, completed_at);
