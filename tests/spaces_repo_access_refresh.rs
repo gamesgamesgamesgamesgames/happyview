@@ -29,9 +29,9 @@ async fn response_json(resp: axum::response::Response) -> Value {
     serde_json::from_slice(&body).unwrap_or(Value::Null)
 }
 
-/// An authorization server whose first refresh answers `FIRST` and every
-/// later one `SECOND`.
-async fn authorization_server() -> MockServer {
+/// An authorization server whose first refresh answers `FIRST`, and every
+/// later one `later`.
+async fn authorization_server(later: ResponseTemplate) -> MockServer {
     let server = MockServer::start().await;
     let issuer = server.uri();
     Mock::given(http_method("GET"))
@@ -42,23 +42,105 @@ async fn authorization_server() -> MockServer {
         })))
         .mount(&server)
         .await;
-    for (token, times) in [(FIRST, Some(1)), (SECOND, None)] {
-        let mock = Mock::given(http_method("POST"))
-            .and(path("/oauth/token"))
-            .respond_with(ResponseTemplate::new(200).set_body_json(json!({
-                "access_token": token,
-                "refresh_token": format!("{token}-refresh"),
-                "token_type": "DPoP",
-                "expires_in": 3600,
-                "sub": DID,
-                "scope": GRANT,
-            })));
-        match times {
-            Some(n) => mock.up_to_n_times(n).with_priority(1).mount(&server).await,
-            None => mock.with_priority(2).mount(&server).await,
-        }
-    }
+    Mock::given(http_method("POST"))
+        .and(path("/oauth/token"))
+        .respond_with(token_response(FIRST))
+        .up_to_n_times(1)
+        .with_priority(1)
+        .mount(&server)
+        .await;
+    Mock::given(http_method("POST"))
+        .and(path("/oauth/token"))
+        .respond_with(later)
+        .with_priority(2)
+        .mount(&server)
+        .await;
     server
+}
+
+fn token_response(token: &str) -> ResponseTemplate {
+    ResponseTemplate::new(200).set_body_json(json!({
+        "access_token": token,
+        "refresh_token": format!("{token}-refresh"),
+        "token_type": "DPoP",
+        "expires_in": 3600,
+        "sub": DID,
+        "scope": GRANT,
+    }))
+}
+
+/// How many refreshes the authorization server has answered.
+async fn refreshes(issuer: &MockServer) -> usize {
+    issuer
+        .received_requests()
+        .await
+        .unwrap_or_default()
+        .iter()
+        .filter(|r| r.url.path() == "/oauth/token")
+        .count()
+}
+
+/// An app with a session for `DID`, registered against an authorization
+/// server that answers later refreshes with `later`, and a PDS that takes
+/// only `SECOND`. Answers the app, the server, the session's access and its
+/// key id.
+async fn session_with(later: ResponseTemplate) -> (TestApp, MockServer, RepoAccess, String) {
+    let app = TestApp::new_with_encryption().await;
+    let issuer = authorization_server(later).await;
+    app.mock_session_verification(DID, DID).await;
+    Mock::given(http_method("GET"))
+        .and(path(format!(
+            "/pds/{DID}/.well-known/oauth-protected-resource"
+        )))
+        .respond_with(
+            ResponseTemplate::new(200)
+                .set_body_json(json!({ "authorization_servers": [issuer.uri()] })),
+        )
+        .mount(&app.mock_server)
+        .await;
+    let list = format!("/pds/{DID}/xrpc/com.atproto.space.listRepoOps");
+    Mock::given(http_method("GET"))
+        .and(path(list.clone()))
+        .and(header("authorization", format!("DPoP {SECOND}").as_str()))
+        .respond_with(ResponseTemplate::new(200).set_body_json(json!({ "ops": [] })))
+        .with_priority(1)
+        .mount(&app.mock_server)
+        .await;
+    Mock::given(http_method("GET"))
+        .and(path(list))
+        .respond_with(
+            ResponseTemplate::new(401)
+                .set_body_json(json!({ "error": "ExpiredToken", "message": "expired" })),
+        )
+        .with_priority(2)
+        .mount(&app.mock_server)
+        .await;
+    let (api_client_id, dpop_key_id) = register(&app, &issuer).await;
+    let access = RepoAccess::ApiClient {
+        api_client_id,
+        dpop_key_id: dpop_key_id.clone(),
+        pds: format!("{}/pds/{DID}", app.mock_server.uri()),
+    };
+    (app, issuer, access, dpop_key_id)
+}
+
+async fn read_refreshing(app: &TestApp, access: &RepoAccess) -> Result<Value, String> {
+    let params = [
+        ("space", "at:space/x".to_string()),
+        ("repo", DID.to_string()),
+    ];
+    access
+        .get_json_refreshing(
+            &app.state,
+            &space(),
+            DID,
+            "com.atproto.space.listRepoOps",
+            &params,
+            Vec::new(),
+        )
+        .await
+        .map(|(body, _)| body)
+        .map_err(|e| e.to_string())
 }
 
 /// Register an app's session for `DID`, and answer its client id and key id.
@@ -162,91 +244,41 @@ async fn set_expiry(app: &TestApp, dpop_key_id: &str, expires_at: Option<&str>) 
 #[serial]
 async fn a_lapsed_token_is_refreshed_for_a_migrations_read() {
     common::require_db!();
-    let app = TestApp::new_with_encryption().await;
-    let issuer = authorization_server().await;
-    app.mock_session_verification(DID, DID).await;
-    Mock::given(http_method("GET"))
-        .and(path(format!(
-            "/pds/{DID}/.well-known/oauth-protected-resource"
-        )))
-        .respond_with(
-            ResponseTemplate::new(200)
-                .set_body_json(json!({ "authorization_servers": [issuer.uri()] })),
-        )
-        .mount(&app.mock_server)
-        .await;
-    // The PDS takes only the refreshed token.
-    let list = format!("/pds/{DID}/xrpc/com.atproto.space.listRepoOps");
-    Mock::given(http_method("GET"))
-        .and(path(list.clone()))
-        .and(header("authorization", format!("DPoP {SECOND}").as_str()))
-        .respond_with(ResponseTemplate::new(200).set_body_json(json!({ "ops": [] })))
-        .with_priority(1)
-        .mount(&app.mock_server)
-        .await;
-    Mock::given(http_method("GET"))
-        .and(path(list))
-        .respond_with(
-            ResponseTemplate::new(401)
-                .set_body_json(json!({ "error": "ExpiredToken", "message": "expired" })),
-        )
-        .with_priority(2)
-        .mount(&app.mock_server)
-        .await;
+    let (app, _issuer, access, dpop_key_id) = session_with(token_response(SECOND)).await;
 
-    let (api_client_id, dpop_key_id) = register(&app, &issuer).await;
-    let access = RepoAccess::ApiClient {
-        api_client_id,
-        dpop_key_id: dpop_key_id.clone(),
-        pds: format!("{}/pds/{DID}", app.mock_server.uri()),
-    };
+    // A sync read never refreshes: the lapsed token is refused.
     let params = [
         ("space", "at:space/x".to_string()),
         ("repo", DID.to_string()),
     ];
-    let read = |refreshing: bool| {
-        let (access, space, params) = (&access, space(), &params);
-        let state = &app.state;
-        async move {
-            if refreshing {
-                access
-                    .get_json_refreshing(
-                        state,
-                        &space,
-                        DID,
-                        "com.atproto.space.listRepoOps",
-                        params,
-                        Vec::new(),
-                    )
-                    .await
-            } else {
-                access
-                    .get_json(
-                        state,
-                        &space,
-                        DID,
-                        "com.atproto.space.listRepoOps",
-                        params,
-                        Vec::new(),
-                    )
-                    .await
-            }
-        }
-    };
-
-    // A sync read never refreshes: the lapsed token is refused.
-    assert!(read(false).await.is_err());
+    assert!(
+        access
+            .get_json(
+                &app.state,
+                &space(),
+                DID,
+                "com.atproto.space.listRepoOps",
+                &params,
+                Vec::new(),
+            )
+            .await
+            .is_err()
+    );
 
     // Refused by the PDS though its expiry hasn't passed: refreshed, and
     // read again.
-    let (body, _) = read(true).await.expect("refreshed and read");
-    assert_eq!(body, json!({ "ops": [] }));
+    assert_eq!(
+        read_refreshing(&app, &access).await.unwrap(),
+        json!({ "ops": [] })
+    );
 
     // Past its expiry, or with none on record: refreshed before the read.
     for expiry in [Some("2020-01-01T00:00:00+00:00"), None] {
         set_expiry(&app, &dpop_key_id, expiry).await;
-        let (body, _) = read(true).await.expect("refreshed and read");
-        assert_eq!(body, json!({ "ops": [] }));
+        assert_eq!(
+            read_refreshing(&app, &access).await.unwrap(),
+            json!({ "ops": [] })
+        );
         let (expires_at,): (Option<String>,) = happyview::db::query_as(&adapt_sql(
             "SELECT token_expires_at FROM happyview_dpop_sessions WHERE dpop_key_id = ?",
             app.state.db_backend,
@@ -261,4 +293,62 @@ async fn a_lapsed_token_is_refreshed_for_a_migrations_read() {
             "the refresh recorded a new expiry"
         );
     }
+}
+
+/// A current token the PDS takes is not refreshed.
+#[tokio::test]
+#[serial]
+async fn a_current_token_is_not_refreshed() {
+    common::require_db!();
+    let (app, issuer, access, _) = session_with(token_response(SECOND)).await;
+    // Bring the session to `SECOND`, which the PDS takes.
+    read_refreshing(&app, &access).await.unwrap();
+    let before = refreshes(&issuer).await;
+
+    for _ in 0..3 {
+        read_refreshing(&app, &access).await.unwrap();
+    }
+    assert_eq!(refreshes(&issuer).await, before);
+}
+
+/// Reads at once on a lapsed token refresh it once.
+#[tokio::test]
+#[serial]
+async fn concurrent_reads_on_a_lapsed_token_refresh_it_once() {
+    common::require_db!();
+    let (app, issuer, access, dpop_key_id) = session_with(token_response(SECOND)).await;
+    set_expiry(&app, &dpop_key_id, Some("2020-01-01T00:00:00+00:00")).await;
+    let before = refreshes(&issuer).await;
+
+    let reads = futures::future::join_all((0..5).map(|_| read_refreshing(&app, &access))).await;
+    for read in reads {
+        assert_eq!(read.unwrap(), json!({ "ops": [] }));
+    }
+    assert_eq!(refreshes(&issuer).await, before + 1);
+}
+
+/// A refresh the authorization server refuses leaves the session in place,
+/// and asks for a new sign-in.
+#[tokio::test]
+#[serial]
+async fn a_refused_refresh_leaves_the_session_and_asks_to_sign_in_again() {
+    common::require_db!();
+    let refused = ResponseTemplate::new(400).set_body_json(json!({
+        "error": "invalid_grant",
+        "error_description": "refresh token revoked",
+    }));
+    let (app, _issuer, access, dpop_key_id) = session_with(refused).await;
+    set_expiry(&app, &dpop_key_id, Some("2020-01-01T00:00:00+00:00")).await;
+
+    let err = read_refreshing(&app, &access).await.unwrap_err();
+    assert!(err.contains("re-authenticate"), "{err}");
+    let (sessions,): (i64,) = happyview::db::query_as(&adapt_sql(
+        "SELECT COUNT(*) FROM happyview_dpop_sessions WHERE dpop_key_id = ?",
+        app.state.db_backend,
+    ))
+    .bind(&dpop_key_id)
+    .fetch_one(&app.state.db)
+    .await
+    .unwrap();
+    assert_eq!(sessions, 1, "the session is left for re-authentication");
 }
