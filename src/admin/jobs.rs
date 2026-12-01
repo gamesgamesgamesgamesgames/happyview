@@ -78,6 +78,12 @@ pub async fn cancel_job(
     if !jobs::db::change_status(&state, &id, &job.status, to).await? {
         return Err(moved_on());
     }
+    // A migration cancelled without running again may have left records on
+    // the user's PDS from an earlier run (a pause, or a wait the PDS asked
+    // for). A run of its own removes them; a running one does so itself.
+    if to == "cancelled" && job.job_type == jobs::native::migrate_space_repo::JOB_TYPE {
+        jobs::native::migrate_space_repo::clean_up_after_cancel(&state, &job).await;
+    }
     Ok(Json(serde_json::json!({ "status": to })))
 }
 
