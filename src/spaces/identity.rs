@@ -46,6 +46,7 @@ const SETTLE_AFTER_SECS: i64 = 120;
 
 pub const EVENT_OPERATION: &str = "space_identity.plc_operation_submitted";
 pub const EVENT_EXPORT: &str = "space_identity.rotation_key_exported";
+pub const EVENT_SETTLED: &str = "space_identity.plc_operation_settled";
 
 const OP_PREPARED: &str = "prepared";
 const OP_PUBLISHED: &str = "published";
@@ -53,6 +54,11 @@ const OP_FAILED: &str = "failed";
 /// Accepted by the directory, then nullified by an operation signed with a
 /// higher rotation key.
 const OP_NULLIFIED: &str = "nullified";
+
+/// How long after it was first submitted an operation whose answer was lost
+/// may still be submitted again. Past this it is given up rather than sent
+/// long after its operator was told it was pending.
+const RESUBMIT_WITHIN_SECS: i64 = 15 * 60;
 
 /// How many times an operation whose answer keeps getting lost is submitted
 /// again before it is given up as failed.
@@ -648,26 +654,33 @@ fn pending(id: &str) -> AppError {
         status: axum::http::StatusCode::SERVICE_UNAVAILABLE,
         code: "PlcOperationPending",
         message: format!(
-            "the PLC directory's answer was lost; operation {id} is pending, and is checked and \
-             submitted again in a few minutes"
+            "the PLC directory's answer was lost; operation {id} is pending. The next change to \
+             this DID after two minutes checks it, and submits it again if it is still \
+             missing, for up to fifteen minutes"
         ),
     }
 }
 
 /// Settle operations left `prepared` by a lost answer, once nothing has
-/// touched them for longer than a submission takes:
+/// touched them for longer than a submission takes. Each is first claimed,
+/// so two requests (or two instances) never settle the same one, and then:
 ///
-/// - published, or nullified, if the directory's log shows them;
-/// - submitted again if the DID's head is still the one they chain on (the
-///   same signed operation, so this is safe however many times it reaches
-///   the directory), and given up as failed after [`MAX_SUBMISSIONS`];
-/// - failed if the head has moved on without them.
+/// - published, or nullified, if the directory's log shows it;
+/// - submitted again if it is less than [`RESUBMIT_WITHIN_SECS`] old and the
+///   DID's head is still the one it chains on (the same signed operation, so
+///   this is safe however many times it reaches the directory). A refusal,
+///   or a third lost answer, is checked against the log once more before the
+///   operation is given up as failed;
+/// - failed otherwise: the head has moved on without it, or it is too old to
+///   submit unasked.
 ///
-/// Left as they are if the log can't be read.
+/// Left as they are if the log can't be read. Each outcome is recorded in the
+/// audit log.
 async fn settle_prepared(state: &AppState, did: &str) -> Result<(), AppError> {
     let before = (chrono::Utc::now() - chrono::Duration::seconds(SETTLE_AFTER_SECS)).to_rfc3339();
-    let rows: Vec<(String, String, String, i64)> = crate::db::query_as(&adapt_sql(
-        "SELECT id, prev, signed_op, submissions FROM happyview_space_plc_ops WHERE did = ? AND state = ? AND updated_at < ?",
+    let rows: Vec<(String, String, String, i64, String, String)> = crate::db::query_as(&adapt_sql(
+        "SELECT id, prev, signed_op, submissions, created_at, updated_at FROM happyview_space_plc_ops \
+         WHERE did = ? AND state = ? AND updated_at < ?",
         state.db_backend,
     ))
     .bind(did)
@@ -689,51 +702,104 @@ async fn settle_prepared(state: &AppState, did: &str) -> Result<(), AppError> {
         .rev()
         .find(|e| !e.nullified)
         .map(|e| e.cid.clone());
-    for (id, prev, signed, submissions) in rows {
+    let resubmit_after =
+        (chrono::Utc::now() - chrono::Duration::seconds(RESUBMIT_WITHIN_SECS)).to_rfc3339();
+    for (id, prev, signed, submissions, created_at, updated_at) in rows {
+        if !claim(state, &id, &updated_at).await? {
+            continue;
+        }
         let signed: serde_json::Value = serde_json::from_str(&signed).unwrap_or_default();
-        if let Some(found) = state_in_log(&log, &signed) {
-            set_op_state(state, &id, found).await?;
-            continue;
-        }
-        if head_cid.as_deref() != Some(prev.as_str()) {
-            // The DID moved on without it, so it can never be accepted.
-            set_op_state(state, &id, OP_FAILED).await?;
-            continue;
-        }
-        match crate::plc::submit_classified(&state.http, &state.config.plc_url, did, &signed).await
-        {
-            Submitted::Accepted => set_op_state(state, &id, OP_PUBLISHED).await?,
-            Submitted::Refused(_) => set_op_state(state, &id, OP_FAILED).await?,
-            Submitted::Unknown(_) if submissions + 1 >= MAX_SUBMISSIONS => {
-                set_op_state(state, &id, OP_FAILED).await?
-            }
-            Submitted::Unknown(_) => {
-                crate::db::query(&adapt_sql(
-                    "UPDATE happyview_space_plc_ops SET submissions = ?, updated_at = ? WHERE id = ?",
-                    state.db_backend,
-                ))
-                .bind(submissions + 1)
-                .bind(now_rfc3339())
-                .bind(&id)
-                .execute(&state.db)
+        let outcome = if let Some(found) = state_in_log(&log, &signed) {
+            Some(found)
+        } else if head_cid.as_deref() != Some(prev.as_str()) || created_at < resubmit_after {
+            Some(OP_FAILED)
+        } else {
+            match crate::plc::submit_classified(&state.http, &state.config.plc_url, did, &signed)
                 .await
-                .map_err(|e| {
-                    AppError::Internal(format!("failed to record an operation's state: {e}"))
-                })?;
+            {
+                Submitted::Accepted => Some(OP_PUBLISHED),
+                Submitted::Unknown(_) if submissions + 1 < MAX_SUBMISSIONS => {
+                    record_submission(state, &id, submissions + 1).await?;
+                    None
+                }
+                // Refused, or a last answer lost too: it may still have
+                // landed in the meantime, so the log decides.
+                Submitted::Refused(_) | Submitted::Unknown(_) => {
+                    let log = crate::plc::fetch_audit_log(&state.http, &state.config.plc_url, did)
+                        .await
+                        .ok()
+                        .flatten()
+                        .unwrap_or_default();
+                    Some(state_in_log(&log, &signed).unwrap_or(OP_FAILED))
+                }
             }
+        };
+        if let Some(outcome) = outcome {
+            set_op_state(state, &id, outcome).await?;
+            log_event(
+                &state.db,
+                EventLog {
+                    event_type: EVENT_SETTLED.into(),
+                    severity: if outcome == OP_PUBLISHED {
+                        Severity::Warn
+                    } else {
+                        Severity::Error
+                    },
+                    actor_did: None,
+                    subject: Some(did.to_string()),
+                    detail: serde_json::json!({ "operation": id, "state": outcome }),
+                },
+                state.db_backend,
+            )
+            .await;
         }
     }
     Ok(())
 }
 
+/// Claim a prepared operation for settling: only one request whose read of
+/// it is still current gets it.
+async fn claim(state: &AppState, id: &str, updated_at: &str) -> Result<bool, AppError> {
+    let claimed = crate::db::query(&adapt_sql(
+        "UPDATE happyview_space_plc_ops SET updated_at = ? WHERE id = ? AND state = ? AND updated_at = ?",
+        state.db_backend,
+    ))
+    .bind(now_rfc3339())
+    .bind(id)
+    .bind(OP_PREPARED)
+    .bind(updated_at)
+    .execute(&state.db)
+    .await
+    .map_err(|e| AppError::Internal(format!("failed to claim an operation: {e}")))?;
+    Ok(claimed.rows_affected() == 1)
+}
+
+async fn record_submission(state: &AppState, id: &str, submissions: i64) -> Result<(), AppError> {
+    crate::db::query(&adapt_sql(
+        "UPDATE happyview_space_plc_ops SET submissions = ?, updated_at = ? WHERE id = ? AND state = ?",
+        state.db_backend,
+    ))
+    .bind(submissions)
+    .bind(now_rfc3339())
+    .bind(id)
+    .bind(OP_PREPARED)
+    .execute(&state.db)
+    .await
+    .map_err(|e| AppError::Internal(format!("failed to record an operation's state: {e}")))?;
+    Ok(())
+}
+
+/// Move a prepared operation to `op_state`. An operation already settled is
+/// left as it is.
 async fn set_op_state(state: &AppState, id: &str, op_state: &str) -> Result<(), AppError> {
     crate::db::query(&adapt_sql(
-        "UPDATE happyview_space_plc_ops SET state = ?, updated_at = ? WHERE id = ?",
+        "UPDATE happyview_space_plc_ops SET state = ?, updated_at = ? WHERE id = ? AND state = ?",
         state.db_backend,
     ))
     .bind(op_state)
     .bind(now_rfc3339())
     .bind(id)
+    .bind(OP_PREPARED)
     .execute(&state.db)
     .await
     .map_err(|e| AppError::Internal(format!("failed to record an operation's state: {e}")))?;
@@ -742,8 +808,7 @@ async fn set_op_state(state: &AppState, id: &str, op_state: &str) -> Result<(), 
 
 fn in_flight() -> AppError {
     AppError::Conflict(
-        "another operation on this DID is pending; it is checked and settled within a few minutes"
-            .into(),
+        "another operation on this DID is pending; try again once it is settled".into(),
     )
 }
 
@@ -1383,117 +1448,199 @@ mod tests {
 
     #[tokio::test]
     async fn a_lost_answer_is_pending_and_settled_from_the_log() {
-        let f = fixture(None, 503).await;
-        let err = run(&f, &add(&other_key(9)), Confirmations::default())
-            .await
-            .unwrap_err();
-        assert!(is_pending(&err), "{err:?}");
-        assert_eq!(ops(&f).await, vec!["prepared"]);
+        for f in fixtures(None, 503).await {
+            let err = run(&f, &add(&other_key(9)), Confirmations::default())
+                .await
+                .unwrap_err();
+            assert!(is_pending(&err), "{err:?}");
+            assert_eq!(ops(&f).await, vec!["prepared"]);
 
-        // While it may still be in flight, nothing else is signed for the DID,
-        // and the caller is told so before anything is spent.
-        let err = check_limit(&f.state, &f.did).await.unwrap_err();
-        assert!(matches!(err, AppError::Conflict(_)), "{err:?}");
+            // While it may still be in flight, nothing else is signed for the DID,
+            // and the caller is told so before anything is spent.
+            let err = check_limit(&f.state, &f.did).await.unwrap_err();
+            assert!(matches!(err, AppError::Conflict(_)), "{err:?}");
 
-        // Once it's old enough to settle, and the directory's log shows it
-        // was accepted after all, it counts as published.
-        let signed = age_pending(&f).await;
-        log_is(
-            &f.plc,
-            &f.did,
-            vec![(GENESIS_CID, f.genesis.clone()), ("bafyreiadded", signed)],
-            1,
-        )
-        .await;
-        check_limit(&f.state, &f.did).await.unwrap();
-        assert_eq!(ops(&f).await, vec!["published"]);
+            // Once it's old enough to settle, and the directory's log shows it
+            // was accepted after all, it counts as published.
+            let signed = age_pending(&f).await;
+            log_is(
+                &f.plc,
+                &f.did,
+                vec![(GENESIS_CID, f.genesis.clone()), ("bafyreiadded", signed)],
+                1,
+            )
+            .await;
+            check_limit(&f.state, &f.did).await.unwrap();
+            assert_eq!(ops(&f).await, vec!["published"]);
+        }
     }
 
     #[tokio::test]
     async fn an_operation_that_never_arrived_is_submitted_again() {
-        let f = fixture(None, 503).await;
-        assert!(
-            run(&f, &add(&other_key(9)), Confirmations::default())
-                .await
-                .is_err()
-        );
-        let signed = age_pending(&f).await;
-        // The directory answers now.
-        Mock::given(method("POST"))
-            .respond_with(ResponseTemplate::new(200))
-            .with_priority(1)
-            .mount(&f.plc)
-            .await;
-        check_limit(&f.state, &f.did).await.unwrap();
-        assert_eq!(ops(&f).await, vec!["published"]);
-        let sent = submitted(&f.plc).await;
-        assert_eq!(sent.len(), 2, "submitted once more");
-        assert_eq!(sent[1], signed, "the same signed operation");
+        for f in fixtures(None, 503).await {
+            assert!(
+                run(&f, &add(&other_key(9)), Confirmations::default())
+                    .await
+                    .is_err()
+            );
+            let signed = age_pending(&f).await;
+            // The directory answers now.
+            Mock::given(method("POST"))
+                .respond_with(ResponseTemplate::new(200))
+                .with_priority(1)
+                .mount(&f.plc)
+                .await;
+            check_limit(&f.state, &f.did).await.unwrap();
+            assert_eq!(ops(&f).await, vec!["published"]);
+            let sent = submitted(&f.plc).await;
+            assert_eq!(sent.len(), 2, "submitted once more");
+            assert_eq!(sent[1], signed, "the same signed operation");
+        }
     }
 
     #[tokio::test]
     async fn an_operation_whose_answers_keep_getting_lost_is_given_up() {
-        let f = fixture(None, 503).await;
-        assert!(
-            run(&f, &add(&other_key(9)), Confirmations::default())
-                .await
-                .is_err()
-        );
-        for _ in 1..MAX_SUBMISSIONS {
-            age_pending(&f).await;
-            settle_prepared(&f.state, &f.did).await.unwrap();
+        for f in fixtures(None, 503).await {
+            assert!(
+                run(&f, &add(&other_key(9)), Confirmations::default())
+                    .await
+                    .is_err()
+            );
+            for _ in 1..MAX_SUBMISSIONS {
+                age_pending(&f).await;
+                settle_prepared(&f.state, &f.did).await.unwrap();
+            }
+            assert_eq!(ops(&f).await, vec!["failed"]);
+            assert_eq!(submitted(&f.plc).await.len() as i64, MAX_SUBMISSIONS);
+            check_limit(&f.state, &f.did).await.unwrap();
         }
-        assert_eq!(ops(&f).await, vec!["failed"]);
-        assert_eq!(submitted(&f.plc).await.len() as i64, MAX_SUBMISSIONS);
-        check_limit(&f.state, &f.did).await.unwrap();
     }
 
     #[tokio::test]
     async fn an_operation_passed_by_the_dids_head_fails() {
-        let f = fixture(None, 503).await;
-        assert!(
-            run(&f, &add(&other_key(9)), Confirmations::default())
-                .await
-                .is_err()
-        );
-        age_pending(&f).await;
-        let mut other = f.genesis.clone();
-        other["prev"] = serde_json::json!(GENESIS_CID);
-        other["sig"] = serde_json::json!("someone-elses");
-        log_is(
-            &f.plc,
-            &f.did,
-            vec![(GENESIS_CID, f.genesis.clone()), ("bafyreiother", other)],
-            1,
-        )
-        .await;
-        settle_prepared(&f.state, &f.did).await.unwrap();
-        assert_eq!(ops(&f).await, vec!["failed"]);
+        for f in fixtures(None, 503).await {
+            assert!(
+                run(&f, &add(&other_key(9)), Confirmations::default())
+                    .await
+                    .is_err()
+            );
+            age_pending(&f).await;
+            let mut other = f.genesis.clone();
+            other["prev"] = serde_json::json!(GENESIS_CID);
+            other["sig"] = serde_json::json!("someone-elses");
+            log_is(
+                &f.plc,
+                &f.did,
+                vec![(GENESIS_CID, f.genesis.clone()), ("bafyreiother", other)],
+                1,
+            )
+            .await;
+            settle_prepared(&f.state, &f.did).await.unwrap();
+            assert_eq!(ops(&f).await, vec!["failed"]);
+        }
     }
 
     #[tokio::test]
     async fn an_operation_accepted_then_nullified_is_recorded_so() {
+        for f in fixtures(None, 503).await {
+            assert!(
+                run(&f, &add(&other_key(9)), Confirmations::default())
+                    .await
+                    .is_err()
+            );
+            let signed = age_pending(&f).await;
+            let entries = serde_json::json!([
+                { "did": f.did, "cid": GENESIS_CID, "nullified": false,
+                  "createdAt": "2026-12-01T00:00:00.000Z", "operation": f.genesis },
+                { "did": f.did, "cid": "bafyreiadded", "nullified": true,
+                  "createdAt": "2026-12-01T00:01:00.000Z", "operation": signed },
+            ]);
+            Mock::given(method("GET"))
+                .and(path(format!("/{}/log/audit", f.did)))
+                .respond_with(ResponseTemplate::new(200).set_body_json(entries))
+                .with_priority(1)
+                .mount(&f.plc)
+                .await;
+            settle_prepared(&f.state, &f.did).await.unwrap();
+            assert_eq!(ops(&f).await, vec!["nullified"]);
+        }
+    }
+
+    #[tokio::test]
+    async fn an_operation_too_old_to_resubmit_is_given_up() {
+        for f in fixtures(None, 503).await {
+            assert!(
+                run(&f, &add(&other_key(9)), Confirmations::default())
+                    .await
+                    .is_err()
+            );
+            age_pending(&f).await;
+            crate::db::query(&adapt_sql(
+                "UPDATE happyview_space_plc_ops SET created_at = ? WHERE did = ?",
+                f.state.db_backend,
+            ))
+            .bind((chrono::Utc::now() - chrono::Duration::minutes(20)).to_rfc3339())
+            .bind(&f.did)
+            .execute(&f.state.db)
+            .await
+            .unwrap();
+            settle_prepared(&f.state, &f.did).await.unwrap();
+            assert_eq!(ops(&f).await, vec!["failed"]);
+            assert_eq!(submitted(&f.plc).await.len(), 1, "not submitted again");
+
+            let (detail,): (String,) = crate::db::query_as(&adapt_sql(
+                "SELECT detail FROM happyview_event_logs WHERE event_type = ? AND subject = ?",
+                f.state.db_backend,
+            ))
+            .bind(EVENT_SETTLED)
+            .bind(&f.did)
+            .fetch_one(&f.state.db)
+            .await
+            .unwrap();
+            assert!(detail.contains("\"state\":\"failed\""), "{detail}");
+        }
+    }
+
+    #[tokio::test]
+    async fn two_settles_at_once_resubmit_an_operation_once() {
+        for f in fixtures(None, 503).await {
+            assert!(
+                run(&f, &add(&other_key(9)), Confirmations::default())
+                    .await
+                    .is_err()
+            );
+            age_pending(&f).await;
+            Mock::given(method("POST"))
+                .respond_with(ResponseTemplate::new(200))
+                .with_priority(1)
+                .mount(&f.plc)
+                .await;
+            let (a, b) = tokio::join!(
+                settle_prepared(&f.state, &f.did),
+                settle_prepared(&f.state, &f.did),
+            );
+            a.unwrap();
+            b.unwrap();
+            assert_eq!(ops(&f).await, vec!["published"]);
+            assert_eq!(submitted(&f.plc).await.len(), 2, "submitted again once");
+        }
+    }
+
+    #[tokio::test]
+    async fn a_settled_operation_is_never_settled_again() {
         let f = fixture(None, 503).await;
         assert!(
             run(&f, &add(&other_key(9)), Confirmations::default())
                 .await
                 .is_err()
         );
-        let signed = age_pending(&f).await;
-        let entries = serde_json::json!([
-            { "did": f.did, "cid": GENESIS_CID, "nullified": false,
-              "createdAt": "2026-12-01T00:00:00.000Z", "operation": f.genesis },
-            { "did": f.did, "cid": "bafyreiadded", "nullified": true,
-              "createdAt": "2026-12-01T00:01:00.000Z", "operation": signed },
-        ]);
-        Mock::given(method("GET"))
-            .and(path(format!("/{}/log/audit", f.did)))
-            .respond_with(ResponseTemplate::new(200).set_body_json(entries))
-            .with_priority(1)
-            .mount(&f.plc)
-            .await;
-        settle_prepared(&f.state, &f.did).await.unwrap();
-        assert_eq!(ops(&f).await, vec!["nullified"]);
+        let (id,): (String,) = crate::db::query_as("SELECT id FROM happyview_space_plc_ops")
+            .fetch_one(&f.state.db)
+            .await
+            .unwrap();
+        set_op_state(&f.state, &id, OP_PUBLISHED).await.unwrap();
+        set_op_state(&f.state, &id, OP_FAILED).await.unwrap();
+        assert_eq!(ops(&f).await, vec!["published"]);
     }
 
     #[tokio::test]

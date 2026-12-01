@@ -44,6 +44,7 @@ pub const PROTECTED_EVENT_TYPES: &[&str] = &[
     "auth.reauthenticated",
     crate::spaces::identity::EVENT_OPERATION,
     crate::spaces::identity::EVENT_EXPORT,
+    crate::spaces::identity::EVENT_SETTLED,
     crate::admin::space_identity::EVENT_SETTING,
 ];
 

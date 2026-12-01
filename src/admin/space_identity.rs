@@ -162,8 +162,9 @@ pub(super) async fn add_rotation_key(
         key: body.key.trim().to_string(),
         position: body.position,
     };
-    let prepared = identity::prepare(&state, &space.did, &edit, Confirmations::default()).await?;
+    // Settled first, so the update is built on the head as it will be.
     identity::check_limit(&state, &space.did).await?;
+    let prepared = identity::prepare(&state, &space.did, &edit, Confirmations::default()).await?;
     crate::auth::reauth::consume(
         &state,
         &key,
@@ -218,8 +219,8 @@ pub(super) async fn submit_operation(
         relinquish: body.confirm_relinquish,
         warnings: body.acknowledge_warnings,
     };
-    let prepared = identity::prepare(&state, &space.did, &edit, confirm).await?;
     identity::check_limit(&state, &space.did).await?;
+    let prepared = identity::prepare(&state, &space.did, &edit, confirm).await?;
     crate::auth::reauth::consume(
         &state,
         &key,
