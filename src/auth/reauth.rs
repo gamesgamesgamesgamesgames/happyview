@@ -12,8 +12,10 @@
 //! authenticated by the dashboard session rather than an `Authorization`
 //! header.
 //!
-//! A token belongs to one DID and one browser, authorizes one action, and is
-//! stored only as its SHA-256.
+//! A token belongs to one DID and one browser, and authorizes the one action
+//! the sign-in was started for (`reauth_for`, such as
+//! `rotation-keys:<space id>`; see [`valid_action`]). It is stored only as its
+//! SHA-256.
 //!
 //! `prompt=login` is a request to the user's PDS, not something HappyView can
 //! verify: atproto OAuth tells the client nothing about when the user last
@@ -51,8 +53,30 @@ fn hash(token: &str) -> String {
     hex::encode(Sha256::digest(token.as_bytes()))
 }
 
-/// Mint a token for `did`, returning it. Expired tokens are swept first.
-pub async fn mint(state: &AppState, did: &str) -> Result<String, AppError> {
+/// Whether `action` names an action a token can be minted for: a kind and a
+/// target, as `kind:target`, in a small alphabet.
+pub fn valid_action(action: &str) -> bool {
+    let Some((kind, target)) = action.split_once(':') else {
+        return false;
+    };
+    !kind.is_empty()
+        && kind.len() <= 32
+        && kind.bytes().all(|b| b.is_ascii_lowercase() || b == b'-')
+        && !target.is_empty()
+        && target.len() <= 128
+        && target
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_' | b'.' | b':'))
+}
+
+/// Mint a token for `did` to take `action`, returning it. Expired tokens are
+/// swept first.
+pub async fn mint(state: &AppState, did: &str, action: &str) -> Result<String, AppError> {
+    if !valid_action(action) {
+        return Err(AppError::BadRequest(format!(
+            "'{action}' isn't an action a sign-in can confirm"
+        )));
+    }
     let now = chrono::Utc::now();
     crate::db::query(&adapt_sql(
         "DELETE FROM happyview_reauth_tokens WHERE expires_at <= ?",
@@ -70,11 +94,12 @@ pub async fn mint(state: &AppState, did: &str) -> Result<String, AppError> {
 
     let expires = now + chrono::Duration::seconds(TTL_SECS);
     crate::db::query(&adapt_sql(
-        "INSERT INTO happyview_reauth_tokens (token_hash, did, expires_at, created_at) VALUES (?, ?, ?, ?)",
+        "INSERT INTO happyview_reauth_tokens (token_hash, did, action, expires_at, created_at) VALUES (?, ?, ?, ?, ?)",
         state.db_backend,
     ))
     .bind(hash(&token))
     .bind(did)
+    .bind(action)
     .bind(expires.to_rfc3339())
     .bind(now_rfc3339())
     .execute(&state.db)
@@ -106,9 +131,10 @@ pub fn by_session(headers: &HeaderMap) -> bool {
     !headers.contains_key(axum::http::header::AUTHORIZATION)
 }
 
-/// Spend `did`'s token from the reauth cookie in `headers`. Refused with
-/// [`required`] when the request isn't authenticated by a session cookie, or
-/// the cookie is missing, unsigned, expired, spent or another DID's.
+/// Spend `did`'s token for `action` from the reauth cookie in `headers`.
+/// Refused with [`required`] when the request isn't authenticated by a
+/// session cookie, or the cookie is missing, unsigned, expired, spent, another
+/// DID's, or minted for another action.
 ///
 /// One `DELETE` both checks and spends the token, so two requests carrying
 /// it can't both succeed.
@@ -116,6 +142,7 @@ pub async fn consume(
     state: &AppState,
     key: &Key,
     did: &str,
+    action: &str,
     headers: &HeaderMap,
 ) -> Result<(), AppError> {
     if !by_session(headers) {
@@ -126,11 +153,12 @@ pub async fn consume(
     let jar = SignedCookieJar::from_headers(headers, key.clone());
     let token = jar.get(COOKIE).ok_or_else(required)?;
     let spent = crate::db::query(&adapt_sql(
-        "DELETE FROM happyview_reauth_tokens WHERE token_hash = ? AND did = ? AND expires_at > ?",
+        "DELETE FROM happyview_reauth_tokens WHERE token_hash = ? AND did = ? AND action = ? AND expires_at > ?",
         state.db_backend,
     ))
     .bind(hash(token.value()))
     .bind(did)
+    .bind(action)
     .bind(chrono::Utc::now().to_rfc3339())
     .execute(&state.db)
     .await
@@ -154,6 +182,13 @@ pub fn redirect_allowed(redirect: &str, own_origins: &[String], base_path: Optio
     );
     if redirect.is_empty() {
         return true;
+    }
+    // A path from the root, or an absolute address: a relative one would be
+    // followed from the callback's path, not checked as it is.
+    let rooted = redirect.starts_with('/') && !redirect.starts_with("//");
+    let absolute = redirect.starts_with("https://") || redirect.starts_with("http://");
+    if !rooted && !absolute {
+        return false;
     }
     if redirect
         .chars()
@@ -187,6 +222,8 @@ mod tests {
         crate::test_support::test_state_with_pool(crate::test_support::migrated_memory_pool().await)
     }
 
+    const ACTION: &str = "rotation-keys:space-1";
+
     fn key() -> Key {
         Key::derive_from(&[7u8; 64])
     }
@@ -217,30 +254,81 @@ mod tests {
     #[tokio::test]
     async fn a_token_authorizes_one_action_by_its_own_did() {
         let state = state().await;
-        let token = mint(&state, "did:plc:alice").await.unwrap();
+        let token = mint(&state, "did:plc:alice", ACTION).await.unwrap();
 
-        let err = consume(&state, &key(), "did:plc:bob", &headers(&token))
+        let err = consume(&state, &key(), "did:plc:bob", ACTION, &headers(&token))
             .await
             .unwrap_err();
         assert!(is_required(&err), "{err:?}");
-        consume(&state, &key(), "did:plc:alice", &headers(&token))
+        consume(&state, &key(), "did:plc:alice", ACTION, &headers(&token))
             .await
             .unwrap();
-        let err = consume(&state, &key(), "did:plc:alice", &headers(&token))
+        let err = consume(&state, &key(), "did:plc:alice", ACTION, &headers(&token))
             .await
             .unwrap_err();
         assert!(is_required(&err), "{err:?}");
     }
 
     #[tokio::test]
+    async fn a_token_confirms_only_the_action_it_was_minted_for() {
+        let state = state().await;
+        let token = mint(&state, "did:plc:alice", ACTION).await.unwrap();
+        let err = consume(
+            &state,
+            &key(),
+            "did:plc:alice",
+            "export:space-1",
+            &headers(&token),
+        )
+        .await
+        .unwrap_err();
+        assert!(is_required(&err), "{err:?}");
+        let err = consume(
+            &state,
+            &key(),
+            "did:plc:alice",
+            "rotation-keys:space-2",
+            &headers(&token),
+        )
+        .await
+        .unwrap_err();
+        assert!(is_required(&err), "{err:?}");
+        consume(&state, &key(), "did:plc:alice", ACTION, &headers(&token))
+            .await
+            .unwrap();
+    }
+
+    #[test]
+    fn only_well_formed_actions_are_minted() {
+        for ok in [
+            "rotation-keys:3f2a",
+            "setting:space_handoff.rotation_keys",
+            "export:a1b2-c3",
+        ] {
+            assert!(valid_action(ok), "{ok}");
+        }
+        for bad in [
+            "",
+            "export",
+            ":x",
+            "Export:x",
+            "export:",
+            "export:a b",
+            "export:<x>",
+        ] {
+            assert!(!valid_action(bad), "{bad}");
+        }
+    }
+
+    #[tokio::test]
     async fn two_requests_cant_both_spend_one_token() {
         let state = state().await;
-        let token = mint(&state, "did:plc:alice").await.unwrap();
+        let token = mint(&state, "did:plc:alice", ACTION).await.unwrap();
         let h = headers(&token);
         let k = key();
         let (a, b) = tokio::join!(
-            consume(&state, &k, "did:plc:alice", &h),
-            consume(&state, &k, "did:plc:alice", &h),
+            consume(&state, &k, "did:plc:alice", ACTION, &h),
+            consume(&state, &k, "did:plc:alice", ACTION, &h),
         );
         assert_eq!(a.is_ok() as u8 + b.is_ok() as u8, 1, "{a:?} {b:?}");
     }
@@ -248,13 +336,13 @@ mod tests {
     #[tokio::test]
     async fn an_unsigned_cookie_is_refused() {
         let state = state().await;
-        let token = mint(&state, "did:plc:alice").await.unwrap();
+        let token = mint(&state, "did:plc:alice", ACTION).await.unwrap();
         let mut h = HeaderMap::new();
         h.insert(
             axum::http::header::COOKIE,
             format!("{COOKIE}={token}").parse().unwrap(),
         );
-        let err = consume(&state, &key(), "did:plc:alice", &h)
+        let err = consume(&state, &key(), "did:plc:alice", ACTION, &h)
             .await
             .unwrap_err();
         assert!(is_required(&err), "{err:?}");
@@ -263,18 +351,18 @@ mod tests {
     #[tokio::test]
     async fn a_request_with_an_authorization_header_cant_spend_a_token() {
         let state = state().await;
-        let token = mint(&state, "did:plc:alice").await.unwrap();
+        let token = mint(&state, "did:plc:alice", ACTION).await.unwrap();
         let mut h = headers(&token);
         h.insert(
             axum::http::header::AUTHORIZATION,
             "Bearer hv_apikey".parse().unwrap(),
         );
-        let err = consume(&state, &key(), "did:plc:alice", &h)
+        let err = consume(&state, &key(), "did:plc:alice", ACTION, &h)
             .await
             .unwrap_err();
         assert!(matches!(err, AppError::Forbidden(_)), "{err:?}");
         // The token wasn't spent by the refusal.
-        consume(&state, &key(), "did:plc:alice", &headers(&token))
+        consume(&state, &key(), "did:plc:alice", ACTION, &headers(&token))
             .await
             .unwrap();
     }
@@ -282,12 +370,12 @@ mod tests {
     #[tokio::test]
     async fn no_token_or_an_expired_one_is_refused() {
         let state = state().await;
-        let err = consume(&state, &key(), "did:plc:alice", &HeaderMap::new())
+        let err = consume(&state, &key(), "did:plc:alice", ACTION, &HeaderMap::new())
             .await
             .unwrap_err();
         assert!(is_required(&err), "{err:?}");
 
-        let token = mint(&state, "did:plc:alice").await.unwrap();
+        let token = mint(&state, "did:plc:alice", ACTION).await.unwrap();
         crate::db::query(&adapt_sql(
             "UPDATE happyview_reauth_tokens SET expires_at = ?",
             state.db_backend,
@@ -296,7 +384,7 @@ mod tests {
         .execute(&state.db)
         .await
         .unwrap();
-        let err = consume(&state, &key(), "did:plc:alice", &headers(&token))
+        let err = consume(&state, &key(), "did:plc:alice", ACTION, &headers(&token))
             .await
             .unwrap_err();
         assert!(is_required(&err), "{err:?}");
@@ -305,7 +393,7 @@ mod tests {
     #[tokio::test]
     async fn only_the_hash_is_stored() {
         let state = state().await;
-        let token = mint(&state, "did:plc:alice").await.unwrap();
+        let token = mint(&state, "did:plc:alice", ACTION).await.unwrap();
         let (stored,): (String,) =
             crate::db::query_as("SELECT token_hash FROM happyview_reauth_tokens")
                 .fetch_one(&state.db)
@@ -339,7 +427,7 @@ mod tests {
         ] {
             let req = axum::http::Request::builder()
                 .uri(format!(
-                    "/auth/login?handle=alice.example&reauth=true&redirect_uri={redirect}"
+                    "/auth/login?handle=alice.example&reauth=true&reauth_for=export%3Aspace-1&redirect_uri={redirect}"
                 ))
                 .header("host", "hv.example")
                 .body(axum::body::Body::empty())
@@ -349,6 +437,21 @@ mod tests {
                 .await
                 .unwrap();
             assert_eq!(resp.status(), StatusCode::BAD_REQUEST, "{redirect}");
+        }
+        // Nor one that doesn't say what it confirms.
+        for reauth_for in ["", "&reauth_for=", "&reauth_for=export"] {
+            let req = axum::http::Request::builder()
+                .uri(format!(
+                    "/auth/login?handle=alice.example&reauth=true&redirect_uri=%2Fdashboard%2F{reauth_for}"
+                ))
+                .header("host", "hv.example")
+                .body(axum::body::Body::empty())
+                .unwrap();
+            let resp = crate::testkit::app::router(&state)
+                .oneshot(req)
+                .await
+                .unwrap();
+            assert_eq!(resp.status(), StatusCode::BAD_REQUEST, "{reauth_for}");
         }
     }
 
@@ -393,6 +496,8 @@ mod tests {
             "/",
             "/dashboardx/",
             "/dashboard/../admin/",
+            "dashboard/x",
+            "./dashboard/x",
         ] {
             assert!(!redirect_allowed(refused, &own, None), "{refused}");
         }

@@ -9,15 +9,18 @@ use tower::ServiceExt;
 use wiremock::matchers::{method, path};
 use wiremock::{Mock, MockServer, ResponseTemplate};
 
-const SUPER: &str = "did:plc:superadmin";
-const MANAGER: &str = "did:plc:manager";
-const READER: &str = "did:plc:reader";
-const API_KEY: &str = "hv_identitytestkey";
+const API_KEY_PREFIX: &str = "hv_identitytest";
 
+/// One test's world: a space on its own DID, three users and an API key,
+/// each with names of its own, so runs can share a Postgres database.
 struct Harness {
     state: AppState,
     _plc: MockServer,
     space: Space,
+    super_admin: String,
+    manager: String,
+    reader: String,
+    api_key: String,
 }
 
 async fn user(state: &AppState, did: &str, is_super: bool, permissions: &[Permission]) -> String {
@@ -48,10 +51,24 @@ async fn user(state: &AppState, did: &str, is_super: bool, permissions: &[Permis
     id
 }
 
+/// A harness on each test backend.
+async fn harnesses() -> Vec<Harness> {
+    let mut out = Vec::new();
+    for (pool, backend) in crate::test_support::test_pools().await {
+        out.push(harness_on(crate::test_support::test_state_with_pool_on(pool, backend)).await);
+    }
+    out
+}
+
 async fn harness() -> Harness {
-    let mut state = crate::test_support::test_state_with_pool(
+    harness_on(crate::test_support::test_state_with_pool(
         crate::test_support::migrated_memory_pool().await,
-    );
+    ))
+    .await
+}
+
+async fn harness_on(mut state: AppState) -> Harness {
+    let run = uuid::Uuid::new_v4().simple().to_string();
     let plc = MockServer::start().await;
     state.config.plc_url = plc.uri();
     state.config.public_url = "https://hv.example".into();
@@ -64,7 +81,7 @@ async fn harness() -> Harness {
         &state,
         "did:plc:creator",
         "com.example.forum",
-        "general",
+        &run,
         None,
     )
     .await
@@ -90,7 +107,7 @@ async fn harness() -> Harness {
         authority_did: did,
         creator_did: "did:plc:creator".into(),
         type_nsid: "com.example.forum".into(),
-        skey: "general".into(),
+        skey: run.clone(),
         display_name: None,
         description: None,
         read_policy: Default::default(),
@@ -105,29 +122,40 @@ async fn harness() -> Harness {
         .await
         .unwrap();
 
-    user(&state, SUPER, true, &[]).await;
-    let manager = user(
+    let super_admin = format!("did:plc:super{run}");
+    let manager = format!("did:plc:manager{run}");
+    let reader = format!("did:plc:reader{run}");
+    user(&state, &super_admin, true, &[]).await;
+    let manager_id = user(
         &state,
-        MANAGER,
+        &manager,
         false,
         &[Permission::SpacesManageIdentity, Permission::SpacesRead],
     )
     .await;
-    user(&state, READER, false, &[Permission::SpacesRead]).await;
+    user(&state, &reader, false, &[Permission::SpacesRead]).await;
+    let api_key = format!("{API_KEY_PREFIX}{run}");
     crate::db::query(&crate::db::adapt_sql(
         "INSERT INTO happyview_api_keys (id, user_id, name, key_hash, key_prefix, permissions, created_at) VALUES (?, ?, ?, ?, ?, ?, ?)",
         state.db_backend,
     ))
     .bind(uuid::Uuid::new_v4().to_string())
-    .bind(&manager)
+    .bind(&manager_id)
     .bind("test")
-    .bind(hex::encode(Sha256::digest(API_KEY.as_bytes())))
+    .bind(hex::encode(Sha256::digest(api_key.as_bytes())))
     .bind("hv_ident")
     .bind(r#"["spaces:manage-identity","spaces:read"]"#)
     .bind(crate::db::now_rfc3339())
     .execute(&state.db)
     .await
     .unwrap();
+
+    // The settings are the instance's, shared by every run on one database.
+    for key in SETTINGS {
+        super::super::settings::put_setting(&state.db, key, "off", state.db_backend)
+            .await
+            .unwrap();
+    }
 
     state
         .domain_cache
@@ -143,6 +171,10 @@ async fn harness() -> Harness {
         state,
         _plc: plc,
         space,
+        super_admin,
+        manager,
+        reader,
+        api_key,
     }
 }
 
@@ -154,14 +186,16 @@ impl Harness {
     }
 
     /// A Cookie header for `did`'s dashboard session, with a fresh reauth
-    /// token when `reauth`.
-    async fn cookies(&self, did: &str, reauth: bool) -> String {
+    /// token for `reauth` when it names an action.
+    async fn cookies(&self, did: &str, reauth: Option<&str>) -> String {
         let key = self.state.cookie_key.clone();
         let (_, session) = crate::testkit::app::admin_cookie_header(did, &key);
         let mut cookies = session.to_str().unwrap().to_string();
-        if reauth {
+        if let Some(action) = reauth {
             use axum::response::IntoResponse;
-            let token = crate::auth::reauth::mint(&self.state, did).await.unwrap();
+            let token = crate::auth::reauth::mint(&self.state, did, action)
+                .await
+                .unwrap();
             let jar = axum_extra::extract::cookie::SignedCookieJar::new(key).add(
                 crate::auth::reauth::cookie(token, "https://hv.example", None),
             );
@@ -220,38 +254,51 @@ impl Harness {
     }
 
     async fn tokens_left(&self) -> i64 {
-        let (n,): (i64,) = crate::db::query_as("SELECT COUNT(*) FROM happyview_reauth_tokens")
-            .fetch_one(&self.state.db)
-            .await
-            .unwrap();
+        let (n,): (i64,) = crate::db::query_as(&crate::db::adapt_sql(
+            "SELECT COUNT(*) FROM happyview_reauth_tokens WHERE did IN (?, ?, ?)",
+            self.state.db_backend,
+        ))
+        .bind(&self.super_admin)
+        .bind(&self.manager)
+        .bind(&self.reader)
+        .fetch_one(&self.state.db)
+        .await
+        .unwrap();
         n
+    }
+
+    fn add_key_action(&self) -> String {
+        action("rotation-keys", &self.space.id)
     }
 }
 
 #[tokio::test]
+#[serial_test::serial(space_handoff_settings)]
 async fn a_manager_with_a_fresh_token_adds_a_rotation_key() {
-    let h = harness().await;
-    h.enable(ROTATION_KEYS_SETTING).await;
-    let cookies = h.cookies(MANAGER, true).await;
-    let (status, body) = h
-        .call(
-            "POST",
-            &h.add_key_uri(),
-            Some(&cookies),
-            None,
-            h.add_key_body(),
-        )
-        .await;
-    assert_eq!(status, StatusCode::OK, "{body}");
-    assert_eq!(body["rotationKeysAdded"].as_array().unwrap().len(), 1);
-    assert_eq!(h.tokens_left().await, 0, "the token was spent");
+    for h in harnesses().await {
+        h.enable(ROTATION_KEYS_SETTING).await;
+        let cookies = h.cookies(&h.manager, Some(&h.add_key_action())).await;
+        let (status, body) = h
+            .call(
+                "POST",
+                &h.add_key_uri(),
+                Some(&cookies),
+                None,
+                h.add_key_body(),
+            )
+            .await;
+        assert_eq!(status, StatusCode::OK, "{body}");
+        assert_eq!(body["rotationKeysAdded"].as_array().unwrap().len(), 1);
+        assert_eq!(h.tokens_left().await, 0, "the token was spent");
+    }
 }
 
 #[tokio::test]
+#[serial_test::serial(space_handoff_settings)]
 async fn without_a_token_the_dashboard_is_asked_to_reauthenticate() {
     let h = harness().await;
     h.enable(ROTATION_KEYS_SETTING).await;
-    let cookies = h.cookies(MANAGER, false).await;
+    let cookies = h.cookies(&h.manager, None).await;
     let (status, body) = h
         .call(
             "POST",
@@ -266,76 +313,165 @@ async fn without_a_token_the_dashboard_is_asked_to_reauthenticate() {
 }
 
 #[tokio::test]
-async fn refusals_before_the_last_step_keep_the_token() {
+#[serial_test::serial(space_handoff_settings)]
+async fn a_token_for_another_action_or_space_doesnt_confirm_this_one() {
     let h = harness().await;
-    let cookies = h.cookies(MANAGER, true).await;
-
-    // The operator hasn't turned it on.
-    let (status, _) = h
-        .call(
-            "POST",
-            &h.add_key_uri(),
-            Some(&cookies),
-            None,
-            h.add_key_body(),
-        )
-        .await;
-    assert_eq!(status, StatusCode::FORBIDDEN);
-
     h.enable(ROTATION_KEYS_SETTING).await;
-    // The DID isn't confirmed.
-    let mut body = h.add_key_body();
-    body["confirmDid"] = serde_json::json!("did:plc:someoneelse");
-    let (status, _) = h
-        .call("POST", &h.add_key_uri(), Some(&cookies), None, body)
-        .await;
-    assert_eq!(status, StatusCode::BAD_REQUEST);
-    // The key isn't a did:key.
-    let mut body = h.add_key_body();
-    body["key"] = serde_json::json!("not-a-key");
-    let (status, _) = h
-        .call("POST", &h.add_key_uri(), Some(&cookies), None, body)
-        .await;
-    assert_eq!(status, StatusCode::BAD_REQUEST);
-
-    assert_eq!(h.tokens_left().await, 1, "nothing spent the token");
-    let (status, body) = h
-        .call(
-            "POST",
-            &h.add_key_uri(),
-            Some(&cookies),
-            None,
-            h.add_key_body(),
-        )
-        .await;
-    assert_eq!(status, StatusCode::OK, "{body}");
+    for other in [
+        action("export", &h.space.id),
+        action("rotation-keys", "another-space"),
+    ] {
+        let cookies = h.cookies(&h.manager, Some(&other)).await;
+        let (status, body) = h
+            .call(
+                "POST",
+                &h.add_key_uri(),
+                Some(&cookies),
+                None,
+                h.add_key_body(),
+            )
+            .await;
+        assert_eq!(status, StatusCode::UNAUTHORIZED, "{other}: {body}");
+    }
 }
 
 #[tokio::test]
+#[serial_test::serial(space_handoff_settings)]
+async fn refusals_before_the_last_step_keep_the_token() {
+    for h in harnesses().await {
+        let cookies = h.cookies(&h.manager, Some(&h.add_key_action())).await;
+
+        // The operator hasn't turned it on.
+        let (status, _) = h
+            .call(
+                "POST",
+                &h.add_key_uri(),
+                Some(&cookies),
+                None,
+                h.add_key_body(),
+            )
+            .await;
+        assert_eq!(status, StatusCode::FORBIDDEN);
+
+        h.enable(ROTATION_KEYS_SETTING).await;
+        // The DID isn't confirmed.
+        let mut body = h.add_key_body();
+        body["confirmDid"] = serde_json::json!("did:plc:someoneelse");
+        let (status, _) = h
+            .call("POST", &h.add_key_uri(), Some(&cookies), None, body)
+            .await;
+        assert_eq!(status, StatusCode::BAD_REQUEST);
+        // The key isn't a did:key.
+        let mut body = h.add_key_body();
+        body["key"] = serde_json::json!("not-a-key");
+        let (status, _) = h
+            .call("POST", &h.add_key_uri(), Some(&cookies), None, body)
+            .await;
+        assert_eq!(status, StatusCode::BAD_REQUEST);
+        // Another operation on the DID is pending.
+        crate::db::query(&crate::db::adapt_sql(
+            "INSERT INTO happyview_space_plc_ops (id, did, prev, signed_op, summary, state, actor_did, created_at, updated_at) \
+             VALUES (?, ?, 'bafyreigenesis', '{}', '{}', 'prepared', 'did:plc:x', ?, ?)",
+            h.state.db_backend,
+        ))
+        .bind(uuid::Uuid::new_v4().to_string())
+        .bind(&h.space.did)
+        .bind(crate::db::now_rfc3339())
+        .bind(crate::db::now_rfc3339())
+        .execute(&h.state.db)
+        .await
+        .unwrap();
+        let (status, _) = h
+            .call(
+                "POST",
+                &h.add_key_uri(),
+                Some(&cookies),
+                None,
+                h.add_key_body(),
+            )
+            .await;
+        assert_eq!(status, StatusCode::CONFLICT);
+
+        assert_eq!(h.tokens_left().await, 1, "nothing spent the token");
+    }
+}
+
+#[tokio::test]
+#[serial_test::serial(space_handoff_settings)]
 async fn an_api_key_can_never_act_even_with_a_token() {
     let h = harness().await;
     h.enable(ROTATION_KEYS_SETTING).await;
-    // A token minted in the manager's browser, sent along with their key.
-    let cookies = h.cookies(MANAGER, true).await;
+    h.enable(KEY_EXPORT_SETTING).await;
+    // Tokens minted in the user's browser, sent along with a key.
+    let cookies = h.cookies(&h.manager, Some(&h.add_key_action())).await;
     let (status, _) = h
         .call(
             "POST",
             &h.add_key_uri(),
             Some(&cookies),
-            Some(API_KEY),
+            Some(&h.api_key),
             h.add_key_body(),
         )
         .await;
     assert_eq!(status, StatusCode::FORBIDDEN);
-    assert_eq!(h.tokens_left().await, 1);
+
+    let export = action("export", &h.space.id);
+    let cookies = h.cookies(&h.super_admin, Some(&export)).await;
+    let (status, _) = h
+        .call(
+            "POST",
+            &format!("/admin/spaces/{}/identity/export-rotation-key", h.space.id),
+            Some(&cookies),
+            Some(&h.api_key),
+            serde_json::json!({ "confirmDid": h.space.did }),
+        )
+        .await;
+    assert_eq!(status, StatusCode::FORBIDDEN);
+
+    let setting = action("setting", ROTATION_KEYS_SETTING);
+    let cookies = h.cookies(&h.super_admin, Some(&setting)).await;
+    let (status, _) = h
+        .call(
+            "PUT",
+            &format!("/admin/spaces/identity-settings/{ROTATION_KEYS_SETTING}"),
+            Some(&cookies),
+            Some(&h.api_key),
+            serde_json::json!({ "value": "off" }),
+        )
+        .await;
+    assert_eq!(status, StatusCode::FORBIDDEN);
+    assert_eq!(h.tokens_left().await, 3, "no refusal spent a token");
 }
 
 #[tokio::test]
+#[serial_test::serial(space_handoff_settings)]
+async fn the_hosting_platform_cant_act() {
+    let mut h = harness().await;
+    h.enable(ROTATION_KEYS_SETTING).await;
+    let platform_key = "hv_platformidentitytest";
+    h.state.config.platform_api_key_hash =
+        Some(hex::encode(Sha256::digest(platform_key.as_bytes())));
+    let (status, _) = h
+        .call(
+            "POST",
+            &h.add_key_uri(),
+            None,
+            Some(platform_key),
+            h.add_key_body(),
+        )
+        .await;
+    assert_eq!(status, StatusCode::FORBIDDEN);
+}
+
+#[tokio::test]
+#[serial_test::serial(space_handoff_settings)]
 async fn the_permission_is_checked_before_the_space_is_looked_up() {
     let h = harness().await;
     h.enable(ROTATION_KEYS_SETTING).await;
-    let cookies = h.cookies(READER, true).await;
     for id in [h.space.id.as_str(), "no-such-space"] {
+        let cookies = h
+            .cookies(&h.reader, Some(&action("rotation-keys", id)))
+            .await;
         let (status, _) = h
             .call(
                 "POST",
@@ -350,10 +486,11 @@ async fn the_permission_is_checked_before_the_space_is_looked_up() {
 }
 
 #[tokio::test]
+#[serial_test::serial(space_handoff_settings)]
 async fn a_dry_run_needs_no_token_and_reports_what_it_would_refuse() {
     let h = harness().await;
     h.enable(PLC_OPERATIONS_SETTING).await;
-    let cookies = h.cookies(MANAGER, false).await;
+    let cookies = h.cookies(&h.manager, None).await;
     let (status, body) = h
         .call(
             "POST",
@@ -371,104 +508,135 @@ async fn a_dry_run_needs_no_token_and_reports_what_it_would_refuse() {
 }
 
 #[tokio::test]
+#[serial_test::serial(space_handoff_settings)]
 async fn only_a_super_admin_exports() {
-    let h = harness().await;
-    h.enable(KEY_EXPORT_SETTING).await;
-    let uri = format!("/admin/spaces/{}/identity/export-rotation-key", h.space.id);
-    let body = serde_json::json!({ "confirmDid": h.space.did });
+    for h in harnesses().await {
+        h.enable(KEY_EXPORT_SETTING).await;
+        let uri = format!("/admin/spaces/{}/identity/export-rotation-key", h.space.id);
+        let body = serde_json::json!({ "confirmDid": h.space.did });
+        let export = action("export", &h.space.id);
 
-    let (status, _) = h
-        .call(
-            "POST",
-            &uri,
-            Some(&h.cookies(MANAGER, true).await),
-            None,
-            body.clone(),
-        )
-        .await;
-    assert_eq!(status, StatusCode::FORBIDDEN);
+        let (status, _) = h
+            .call(
+                "POST",
+                &uri,
+                Some(&h.cookies(&h.manager, Some(&export)).await),
+                None,
+                body.clone(),
+            )
+            .await;
+        assert_eq!(status, StatusCode::FORBIDDEN);
 
-    let cookies = h.cookies(SUPER, true).await;
-    let req = Request::builder()
-        .method("POST")
-        .uri(&uri)
-        .header("host", "hv.example")
-        .header("content-type", "application/json")
-        .header("cookie", &cookies)
-        .body(Body::from(body.to_string()))
-        .unwrap();
-    let resp = crate::server::router(h.state.clone())
-        .oneshot(req)
-        .await
-        .unwrap();
-    assert_eq!(resp.status(), StatusCode::OK);
-    assert_eq!(resp.headers().get("cache-control").unwrap(), "no-store");
+        let cookies = h.cookies(&h.super_admin, Some(&export)).await;
+        let req = Request::builder()
+            .method("POST")
+            .uri(&uri)
+            .header("host", "hv.example")
+            .header("content-type", "application/json")
+            .header("cookie", &cookies)
+            .body(Body::from(body.to_string()))
+            .unwrap();
+        let resp = crate::server::router(h.state.clone())
+            .oneshot(req)
+            .await
+            .unwrap();
+        assert_eq!(resp.status(), StatusCode::OK);
+        assert_eq!(resp.headers().get("cache-control").unwrap(), "no-store");
+    }
 }
 
 #[tokio::test]
+#[serial_test::serial(space_handoff_settings)]
 async fn hand_off_settings_change_only_through_their_own_route() {
+    for h in harnesses().await {
+        let setting = action("setting", ROTATION_KEYS_SETTING);
+        // Not through the general settings route.
+        let (status, _) = h
+            .call(
+                "PUT",
+                &format!("/admin/settings/{ROTATION_KEYS_SETTING}"),
+                Some(&h.cookies(&h.super_admin, Some(&setting)).await),
+                None,
+                serde_json::json!({ "value": "admin" }),
+            )
+            .await;
+        assert_eq!(status, StatusCode::BAD_REQUEST);
+        assert_eq!(mode(&h.state, ROTATION_KEYS_SETTING).await, Mode::Off);
+
+        let uri = format!("/admin/spaces/identity-settings/{ROTATION_KEYS_SETTING}");
+        let on = serde_json::json!({ "value": "admin" });
+        // Not by a manager, nor without a token, nor as an unknown value.
+        let (status, _) = h
+            .call(
+                "PUT",
+                &uri,
+                Some(&h.cookies(&h.manager, Some(&setting)).await),
+                None,
+                on.clone(),
+            )
+            .await;
+        assert_eq!(status, StatusCode::FORBIDDEN);
+        let (status, _) = h
+            .call(
+                "PUT",
+                &uri,
+                Some(&h.cookies(&h.super_admin, None).await),
+                None,
+                on.clone(),
+            )
+            .await;
+        assert_eq!(status, StatusCode::UNAUTHORIZED);
+        let (status, _) = h
+            .call(
+                "PUT",
+                &uri,
+                Some(&h.cookies(&h.super_admin, Some(&setting)).await),
+                None,
+                serde_json::json!({ "value": "everyone" }),
+            )
+            .await;
+        assert_eq!(status, StatusCode::BAD_REQUEST);
+
+        let (status, _) = h
+            .call(
+                "PUT",
+                &uri,
+                Some(&h.cookies(&h.super_admin, Some(&setting)).await),
+                None,
+                on,
+            )
+            .await;
+        assert_eq!(status, StatusCode::NO_CONTENT);
+        assert_eq!(mode(&h.state, ROTATION_KEYS_SETTING).await, Mode::Admin);
+        let (detail,): (String,) = crate::db::query_as(&crate::db::adapt_sql(
+            "SELECT detail FROM happyview_event_logs WHERE event_type = ? AND actor_did = ?",
+            h.state.db_backend,
+        ))
+        .bind(EVENT_SETTING)
+        .bind(&h.super_admin)
+        .fetch_one(&h.state.db)
+        .await
+        .unwrap();
+        assert!(detail.contains("\"to\":\"admin\""), "{detail}");
+    }
+}
+
+#[tokio::test]
+#[serial_test::serial(space_handoff_settings)]
+async fn reads_are_rate_limited_per_caller() {
     let h = harness().await;
-    // Not through the general settings route.
+    let cookies = h.cookies(&h.reader, None).await;
+    let uri = format!("/admin/spaces/{}/identity", h.space.id);
+    for _ in 0..crate::spaces::identity::READS_PER_MINUTE {
+        let (status, body) = h
+            .call("GET", &uri, Some(&cookies), None, serde_json::json!({}))
+            .await;
+        assert_eq!(status, StatusCode::OK, "{body}");
+    }
     let (status, _) = h
-        .call(
-            "PUT",
-            &format!("/admin/settings/{ROTATION_KEYS_SETTING}"),
-            Some(&h.cookies(SUPER, true).await),
-            None,
-            serde_json::json!({ "value": "admin" }),
-        )
+        .call("GET", &uri, Some(&cookies), None, serde_json::json!({}))
         .await;
-    assert_eq!(status, StatusCode::BAD_REQUEST);
-    assert_eq!(mode(&h.state, ROTATION_KEYS_SETTING).await, Mode::Off);
-
-    let uri = format!("/admin/spaces/identity-settings/{ROTATION_KEYS_SETTING}");
-    let on = serde_json::json!({ "value": "admin" });
-    // Not by a manager, nor without a token, nor as an unknown value.
-    let (status, _) = h
-        .call(
-            "PUT",
-            &uri,
-            Some(&h.cookies(MANAGER, true).await),
-            None,
-            on.clone(),
-        )
-        .await;
-    assert_eq!(status, StatusCode::FORBIDDEN);
-    let (status, _) = h
-        .call(
-            "PUT",
-            &uri,
-            Some(&h.cookies(SUPER, false).await),
-            None,
-            on.clone(),
-        )
-        .await;
-    assert_eq!(status, StatusCode::UNAUTHORIZED);
-    let (status, _) = h
-        .call(
-            "PUT",
-            &uri,
-            Some(&h.cookies(SUPER, true).await),
-            None,
-            serde_json::json!({ "value": "owner" }),
-        )
-        .await;
-    assert_eq!(status, StatusCode::BAD_REQUEST);
-
-    let (status, _) = h
-        .call("PUT", &uri, Some(&h.cookies(SUPER, true).await), None, on)
-        .await;
-    assert_eq!(status, StatusCode::NO_CONTENT);
-    assert_eq!(mode(&h.state, ROTATION_KEYS_SETTING).await, Mode::Admin);
-    let (detail,): (String,) = crate::db::query_as(
-        "SELECT detail FROM happyview_event_logs WHERE event_type = ? AND subject = ?",
-    )
-    .bind(EVENT_SETTING)
-    .bind(ROTATION_KEYS_SETTING)
-    .fetch_one(&h.state.db)
-    .await
-    .unwrap();
-    assert!(detail.contains("\"to\":\"admin\""), "{detail}");
+    assert_eq!(status, StatusCode::TOO_MANY_REQUESTS);
 }
 
 #[test]
