@@ -65,11 +65,113 @@ pub enum Enqueued {
     /// A migration of this repo is already pending, running, pausing, paused
     /// or cancelling; nothing was enqueued. Carries that job's id.
     AlreadyPending(String),
+    /// The repo's last migration runs ended without moving it, the latest
+    /// within its backoff ([`COOLDOWNS`]); nothing was enqueued before
+    /// `until`. `reason` is how the latest one ended.
+    CoolingDown {
+        until: chrono::DateTime<chrono::Utc>,
+        reason: String,
+    },
+    /// The repo is not one to migrate automatically, for `reason`
+    /// (`authority_repo`); nothing was enqueued.
+    Skipped(&'static str),
 }
 
-/// The dedupe key of the migration of one repo: `space_id` and `author_did`.
+/// How long after a migration run that didn't move the repo the next one
+/// waits, by how many such runs came in a row: the last entry for any more.
+/// A run that moved the repo resets the count.
+pub const COOLDOWNS: [chrono::Duration; 4] = [
+    chrono::Duration::minutes(10),
+    chrono::Duration::hours(1),
+    chrono::Duration::hours(6),
+    chrono::Duration::hours(24),
+];
+
+/// The dedupe key of the migration of one repo: `space_id` and `author_did`,
+/// joined by the unit separator, which occurs in neither.
 fn dedupe_key(space_id: &str, author_did: &str) -> String {
-    format!("{space_id} {author_did}")
+    format!("{space_id}\u{1f}{author_did}")
+}
+
+/// Whether `author_did`'s repo in `space` is the space authority's own.
+/// HappyView hosts the space and writes its published records there, so it
+/// never migrates automatically.
+pub fn is_authority_repo(space: &crate::spaces::types::Space, author_did: &str) -> bool {
+    space.authority_did == author_did || space.did == author_did
+}
+
+/// Whether a finished migration job moved the repo (or found it moved).
+fn moved_the_repo(status: &str, result: Option<&str>) -> bool {
+    status == "completed"
+        && result
+            .and_then(|r| serde_json::from_str::<serde_json::Value>(r).ok())
+            .and_then(|r| r.get("status").and_then(|s| s.as_str()).map(str::to_string))
+            .is_some_and(|s| s == "migrated" || s == "already-native")
+}
+
+/// How a finished job that didn't move the repo ended, for
+/// [`Enqueued::CoolingDown`]: its result's reason or status, or its job status.
+fn how_it_ended(status: &str, result: Option<&str>) -> String {
+    let result = result.and_then(|r| serde_json::from_str::<serde_json::Value>(r).ok());
+    let field = |name: &str| {
+        result
+            .as_ref()
+            .and_then(|r| r.get(name))
+            .and_then(|v| v.as_str())
+            .map(str::to_string)
+    };
+    field("reason")
+        .or_else(|| field("status"))
+        .unwrap_or_else(|| status.to_string())
+}
+
+/// When the repo may next be migrated, if its recent runs ended without
+/// moving it: the latest's end plus the backoff for how many came in a row.
+async fn cooling_down(
+    state: &AppState,
+    key: &str,
+) -> Result<Option<(chrono::DateTime<chrono::Utc>, String)>, AppError> {
+    let sql = crate::db::adapt_sql(
+        "SELECT status, result, completed_at FROM happyview_jobs \
+          WHERE job_type = ? AND dedupe_key = ? AND completed_at IS NOT NULL \
+          ORDER BY completed_at DESC LIMIT ?",
+        state.db_backend,
+    );
+    let rows: Vec<(String, Option<String>, String)> = crate::db::query_as(&sql)
+        .bind(JOB_TYPE)
+        .bind(key)
+        .bind(COOLDOWNS.len() as i64)
+        .fetch_all(&state.db)
+        .await
+        .map_err(|e| AppError::Internal(format!("failed to read past migrations: {e}")))?;
+    let in_a_row = rows
+        .iter()
+        .take_while(|(status, result, _)| !moved_the_repo(status, result.as_deref()))
+        .count();
+    let Some((status, result, ended)) = rows.first().filter(|_| in_a_row > 0) else {
+        return Ok(None);
+    };
+    let Ok(ended) = chrono::DateTime::parse_from_rfc3339(ended) else {
+        return Ok(None);
+    };
+    let until = ended.with_timezone(&chrono::Utc) + COOLDOWNS[in_a_row.min(COOLDOWNS.len()) - 1];
+    Ok((chrono::Utc::now() < until).then(|| (until, how_it_ended(status, result.as_deref()))))
+}
+
+/// The id of the repo's active migration job, if any.
+async fn active_migration(state: &AppState, key: &str) -> Result<Option<String>, AppError> {
+    let sql = crate::db::adapt_sql(
+        "SELECT id FROM happyview_jobs WHERE job_type = ? AND dedupe_key = ? \
+           AND status IN ('pending', 'running', 'pausing', 'paused', 'cancelling')",
+        state.db_backend,
+    );
+    let row: Option<(String,)> = crate::db::query_as(&sql)
+        .bind(JOB_TYPE)
+        .bind(key)
+        .fetch_optional(&state.db)
+        .await
+        .map_err(|e| AppError::Internal(format!("failed to read active migration: {e}")))?;
+    Ok(row.map(|(id,)| id))
 }
 
 /// Enqueue the migration of `author_did`'s repo in `space_id`, unless one is
@@ -84,12 +186,37 @@ fn dedupe_key(space_id: &str, author_did: &str) -> String {
 /// When a migration is already active, `via` is dropped: that job keeps the
 /// session it was enqueued with. Should that session no longer work, the job
 /// ends, and the next enqueue creates one with the newer session.
+///
+/// Nothing is enqueued for the space authority's own repo
+/// ([`Enqueued::Skipped`]), or while the repo's recent runs ended without
+/// moving it ([`Enqueued::CoolingDown`]): a run skipped for want of
+/// authorization, failed, stopped, or cancelled waits 10 minutes, then 1
+/// hour, 6 hours and 24 hours as more come in a row.
 pub async fn enqueue_space_migration(
     state: &AppState,
     space_id: &str,
     author_did: &str,
     via: MigrationVia,
 ) -> Result<Enqueued, AppError> {
+    let space = {
+        let mut conn = state
+            .db
+            .acquire()
+            .await
+            .map_err(|e| AppError::Internal(format!("failed to acquire connection: {e}")))?;
+        db::get_space(&mut *conn, state.db_backend, space_id).await?
+    };
+    if space.is_some_and(|space| is_authority_repo(&space, author_did)) {
+        return Ok(Enqueued::Skipped("authority_repo"));
+    }
+    let key = dedupe_key(space_id, author_did);
+    if let Some(id) = active_migration(state, &key).await? {
+        return Ok(Enqueued::AlreadyPending(id));
+    }
+    if let Some((until, reason)) = cooling_down(state, &key).await? {
+        return Ok(Enqueued::CoolingDown { until, reason });
+    }
+
     let input = serde_json::json!({ "space_id": space_id, "author_did": author_did });
     let (api_client_id, dpop_key_id) = match &via {
         MigrationVia::OAuthSession => (None, None),
@@ -101,7 +228,7 @@ pub async fn enqueue_space_migration(
     let created = jobs_db::create_job_once(
         state,
         JOB_TYPE,
-        &dedupe_key(space_id, author_did),
+        &key,
         &input,
         author_did,
         api_client_id,
@@ -752,6 +879,268 @@ mod tests {
                 )
             })
             .collect()
+    }
+
+    /// End job `id` as `status`, with `result`, `ago` before now.
+    async fn end_job(
+        state: &AppState,
+        id: &str,
+        status: &str,
+        result: serde_json::Value,
+        ago: chrono::Duration,
+    ) {
+        let sql = crate::db::adapt_sql(
+            "UPDATE happyview_jobs SET status = ?, result = ?, completed_at = ? WHERE id = ?",
+            state.db_backend,
+        );
+        crate::db::query(&sql)
+            .bind(status)
+            .bind(result.to_string())
+            .bind((chrono::Utc::now() - ago).to_rfc3339())
+            .bind(id)
+            .execute(&state.db)
+            .await
+            .unwrap();
+    }
+
+    async fn enqueue_new(state: &AppState, space: &str) -> String {
+        match enqueue_space_migration(state, space, USER, MigrationVia::OAuthSession)
+            .await
+            .unwrap()
+        {
+            Enqueued::New(id) => id,
+            other => panic!("expected a new job, got {other:?}"),
+        }
+    }
+
+    /// A run skipped for want of authorization holds the next enqueue off
+    /// for ten minutes, and says why.
+    #[tokio::test]
+    async fn a_skipped_run_cools_the_repo_down() {
+        for (state, space) in enqueue_states().await {
+            let id = enqueue_new(&state, &space).await;
+            let skipped =
+                serde_json::json!({ "status": "skipped", "reason": "awaiting_authorization" });
+            end_job(
+                &state,
+                &id,
+                "completed",
+                skipped.clone(),
+                chrono::Duration::zero(),
+            )
+            .await;
+            let Enqueued::CoolingDown { until, reason } =
+                enqueue_space_migration(&state, &space, USER, MigrationVia::OAuthSession)
+                    .await
+                    .unwrap()
+            else {
+                panic!("{:?}: cooling down", state.db_backend);
+            };
+            assert_eq!(reason, "awaiting_authorization");
+            let wait = until - chrono::Utc::now();
+            assert!(wait > chrono::Duration::minutes(9) && wait <= chrono::Duration::minutes(10));
+
+            // Once the wait is over, the next one is enqueued.
+            end_job(
+                &state,
+                &id,
+                "completed",
+                skipped,
+                chrono::Duration::minutes(11),
+            )
+            .await;
+            enqueue_new(&state, &space).await;
+        }
+    }
+
+    /// A finished migration run of `space`'s repo, `ago` before now.
+    async fn past_run(
+        state: &AppState,
+        space: &str,
+        status: &str,
+        result: serde_json::Value,
+        ago: chrono::Duration,
+    ) {
+        let sql = crate::db::adapt_sql(
+            "INSERT INTO happyview_jobs (id, job_type, status, input, result, created_by, \
+             created_at, completed_at, dedupe_key) VALUES (?, ?, ?, '{}', ?, ?, ?, ?, ?)",
+            state.db_backend,
+        );
+        let at = (chrono::Utc::now() - ago).to_rfc3339();
+        crate::db::query(&sql)
+            .bind(uuid::Uuid::new_v4().to_string())
+            .bind(JOB_TYPE)
+            .bind(status)
+            .bind(result.to_string())
+            .bind(USER)
+            .bind(&at)
+            .bind(&at)
+            .bind(dedupe_key(space, USER))
+            .execute(&state.db)
+            .await
+            .unwrap();
+    }
+
+    async fn wait_left(state: &AppState, space: &str) -> Option<chrono::Duration> {
+        match enqueue_space_migration(state, space, USER, MigrationVia::OAuthSession)
+            .await
+            .unwrap()
+        {
+            Enqueued::CoolingDown { until, .. } => Some(until - chrono::Utc::now()),
+            Enqueued::New(_) => None,
+            other => panic!("{other:?}"),
+        }
+    }
+
+    /// Each further run in a row that doesn't move the repo waits longer,
+    /// up to a day; one that moves it starts over.
+    #[tokio::test]
+    async fn runs_that_keep_failing_back_off_until_one_moves_the_repo() {
+        let null = serde_json::Value::Null;
+        let migrated = serde_json::json!({ "status": "migrated" });
+        let hours = chrono::Duration::hours;
+        for (state, space) in enqueue_states().await {
+            let backend = state.db_backend;
+            // Two failures in a row: an hour after the latest.
+            past_run(&state, &space, "failed", null.clone(), hours(3)).await;
+            past_run(
+                &state,
+                &space,
+                "failed",
+                null.clone(),
+                chrono::Duration::minutes(30),
+            )
+            .await;
+            let left = wait_left(&state, &space).await.expect("cooling down");
+            assert!(
+                left > chrono::Duration::minutes(29) && left <= chrono::Duration::minutes(30),
+                "{backend:?} {left}"
+            );
+
+            // Five in a row: a day after the latest.
+            let other = format!("{space}-b");
+            for ago in [50, 40, 30, 25] {
+                past_run(&state, &other, "failed", null.clone(), hours(ago)).await;
+            }
+            past_run(&state, &other, "cancelled", null.clone(), hours(23)).await;
+            let left = wait_left(&state, &other).await.expect("cooling down");
+            assert!(left > hours(0) && left <= hours(1), "{backend:?} {left}");
+
+            // A run that moved the repo starts over: failures before it
+            // don't count.
+            let third = format!("{space}-c");
+            for ago in [50, 40, 30] {
+                past_run(&state, &third, "failed", null.clone(), hours(ago)).await;
+            }
+            past_run(&state, &third, "completed", migrated.clone(), hours(20)).await;
+            past_run(&state, &third, "failed", null.clone(), hours(1)).await;
+            assert_eq!(wait_left(&state, &third).await, None, "{backend:?}");
+        }
+    }
+
+    /// The space authority's own repo is never enqueued.
+    #[tokio::test]
+    async fn an_authority_repo_is_never_enqueued() {
+        for (state, space) in enqueue_states().await {
+            let mut authored = a_space();
+            authored.id = space.clone();
+            authored.skey = space.clone();
+            db::create_space(&state.db, state.db_backend, &authored)
+                .await
+                .unwrap();
+            assert_eq!(
+                enqueue_space_migration(&state, &space, USER, MigrationVia::OAuthSession)
+                    .await
+                    .unwrap(),
+                Enqueued::Skipped("authority_repo")
+            );
+        }
+    }
+
+    /// The backfill keys finished migration jobs and the oldest active one
+    /// per repo, and moves keys to the unit separator.
+    #[tokio::test]
+    async fn the_backfill_keys_older_migration_jobs() {
+        for db in crate::test_support::pre_upgrade_pools().await {
+            let state = crate::test_support::test_state_with_pool_on(db.pool.clone(), db.backend);
+            let insert = |id: &'static str,
+                          status: &'static str,
+                          at: &'static str,
+                          key: Option<&'static str>| {
+                let sql = crate::db::adapt_sql(
+                    "INSERT INTO happyview_jobs (id, job_type, status, input, created_by, created_at, dedupe_key) \
+                     VALUES (?, ?, ?, ?, ?, ?, ?)",
+                    db.backend,
+                );
+                let pool = db.pool.clone();
+                async move {
+                    crate::db::query(&sql)
+                        .bind(id)
+                        .bind(JOB_TYPE)
+                        .bind(status)
+                        .bind(
+                            serde_json::json!({ "space_id": "sp", "author_did": USER }).to_string(),
+                        )
+                        .bind(USER)
+                        .bind(at)
+                        .bind(key)
+                        .execute(&pool)
+                        .await
+                        .unwrap();
+                }
+            };
+            insert("done", "failed", "2026-11-01T00:00:00Z", None).await;
+            insert("older", "pending", "2026-11-02T00:00:00Z", None).await;
+            insert("newer", "pending", "2026-11-03T00:00:00Z", None).await;
+            let dir = match db.backend {
+                crate::db::DatabaseBackend::Postgres => "postgres",
+                crate::db::DatabaseBackend::Sqlite => "sqlite",
+            };
+            let file = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join(format!(
+                "migrations/{dir}/20261201000004_migration_dedupe_backfill.sql"
+            ));
+            let sql = std::fs::read_to_string(file).unwrap();
+            for statement in sql.split(";\n").filter(|s| {
+                s.lines()
+                    .any(|l| !l.trim().is_empty() && !l.starts_with("--"))
+            }) {
+                crate::db::query(statement).execute(&db.pool).await.unwrap();
+            }
+            let key = |id: &'static str| {
+                let sql = crate::db::adapt_sql(
+                    "SELECT dedupe_key FROM happyview_jobs WHERE id = ?",
+                    db.backend,
+                );
+                let pool = db.pool.clone();
+                async move {
+                    let (k,): (Option<String>,) = crate::db::query_as(&sql)
+                        .bind(id)
+                        .fetch_one(&pool)
+                        .await
+                        .unwrap();
+                    k
+                }
+            };
+            let want = Some(dedupe_key("sp", USER));
+            assert_eq!(key("done").await, want, "{:?}", db.backend);
+            assert_eq!(key("older").await, want, "{:?}", db.backend);
+            assert_eq!(key("newer").await, None, "{:?}", db.backend);
+            // A new enqueue finds the keyed active job.
+            assert!(matches!(
+                enqueue_space_migration(&state, "sp", USER, MigrationVia::OAuthSession)
+                    .await
+                    .unwrap(),
+                Enqueued::AlreadyPending(id) if id == "older"
+            ));
+            db.finish().await;
+        }
+    }
+
+    /// Keys join their parts with the unit separator.
+    #[test]
+    fn a_dedupe_key_is_unambiguous() {
+        assert_eq!(dedupe_key("a b", "c"), "a b\u{1f}c");
+        assert_ne!(dedupe_key("a b", "c"), dedupe_key("a", "b c"));
     }
 
     fn api_client(client: &str, key: &str) -> MigrationVia {
