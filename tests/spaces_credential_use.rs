@@ -529,6 +529,65 @@ async fn deleting_a_space_notifies_the_hosts_of_native_repos() {
     .await;
 }
 
+/// So does a host receiving a repo being moved there.
+#[tokio::test]
+#[serial]
+async fn deleting_a_space_notifies_the_host_of_a_migrating_repo() {
+    revocation_reaches_the_repo_host(happyview::spaces::host_mode::HostMode::Migrating, |space| {
+        ("com.atproto.space.deleteSpace", json!({ "space": space }))
+    })
+    .await;
+}
+
+/// With nothing revoked, a host about to receive a repo is sent nothing.
+#[tokio::test]
+#[serial]
+async fn a_host_is_sent_nothing_when_nothing_was_revoked() {
+    use wiremock::matchers::method;
+    use wiremock::{Mock, MockServer, ResponseTemplate};
+
+    common::require_db!();
+    let mut app = TestApp::new_with_encryption().await;
+    let key = key();
+    let (space, _credential) = setup(&mut app, &key).await;
+    let pds = MockServer::start().await;
+    Mock::given(method("POST"))
+        .respond_with(ResponseTemplate::new(200))
+        .mount(&pds)
+        .await;
+    let plc_store = common::plc::setup_mock_plc(&app.mock_server).await;
+    plc_store.write().await.insert(
+        MEMBER.to_string(),
+        json!({
+            "id": MEMBER,
+            "verificationMethod": [],
+            "service": [{ "id": "#atproto_pds", "type": "AtprotoPersonalDataServer", "serviceEndpoint": pds.uri() }],
+        }),
+    );
+    let mut parts = space.strip_prefix("at://").unwrap().split('/');
+    let (authority, _, space_type, skey) = (
+        parts.next().unwrap(),
+        parts.next().unwrap(),
+        parts.next().unwrap(),
+        parts.next().unwrap(),
+    );
+    let space_row = happyview::spaces::db::get_space_by_address(
+        &app.state.db,
+        app.state.db_backend,
+        authority,
+        space_type,
+        skey,
+    )
+    .await
+    .unwrap()
+    .unwrap();
+
+    happyview::spaces::notifications::announce_revoked_to_host(&app.state, &space_row, MEMBER)
+        .await
+        .unwrap();
+    assert!(pds.received_requests().await.unwrap_or_default().is_empty());
+}
+
 /// A host that held nothing when a credential was revoked hears of it when
 /// it is about to receive the repo.
 #[tokio::test]
@@ -640,6 +699,9 @@ async fn revocation_reaches_the_repo_host_then(
         }
         tokio::time::sleep(std::time::Duration::from_millis(100)).await;
     }
+    // Long enough for a second, duplicate delivery to show.
+    tokio::time::sleep(std::time::Duration::from_millis(300)).await;
+    received = pds.received_requests().await.unwrap_or_default();
     assert_eq!(received.len(), 1, "the {mode} repo's host should hear once");
     let body: Value = serde_json::from_slice(&received[0].body).unwrap();
     let jti = {

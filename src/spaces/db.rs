@@ -890,7 +890,7 @@ pub async fn outstanding_credential_subjects(
 /// The members whose repos in a space are held on their own PDS, in whole
 /// or in part: `native` repos, and repos being moved there (`migrating`).
 pub async fn list_repo_authors_on_remote_hosts(
-    pool: &sqlx::AnyPool,
+    executor: impl sqlx::Executor<'_, Database = sqlx::Any>,
     backend: DatabaseBackend,
     space_id: &str,
 ) -> Result<Vec<String>, AppError> {
@@ -900,7 +900,7 @@ pub async fn list_repo_authors_on_remote_hosts(
         backend,
     ))
     .bind(space_id)
-    .fetch_all(pool)
+    .fetch_all(executor)
     .await
     .map_err(|e| AppError::Internal(format!("failed to list repos on remote hosts: {e}")))?;
     Ok(rows.into_iter().map(|(did,)| did).collect())
@@ -908,8 +908,12 @@ pub async fn list_repo_authors_on_remote_hosts(
 
 /// The `jti`s of a space's credentials that haven't expired: the revoked
 /// ones, or (`revoked` false) the ones still in force.
+///
+/// Reads every such row and compares expiry as times, since `expires_at` is
+/// text in more than one shape. Credentials are short-lived and the expired
+/// ones are swept, so a space holds few.
 pub async fn list_unexpired_credential_jtis(
-    pool: &sqlx::AnyPool,
+    executor: impl sqlx::Executor<'_, Database = sqlx::Any>,
     backend: DatabaseBackend,
     space_id: &str,
     revoked: bool,
@@ -923,7 +927,7 @@ pub async fn list_unexpired_credential_jtis(
     };
     let rows: Vec<(String, String)> = crate::db::query_as(&adapt_sql(sql, backend))
         .bind(space_id)
-        .fetch_all(pool)
+        .fetch_all(executor)
         .await
         .map_err(|e| AppError::Internal(format!("failed to list space credentials: {e}")))?;
     let now = chrono::Utc::now();

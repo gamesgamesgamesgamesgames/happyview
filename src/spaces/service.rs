@@ -1812,17 +1812,25 @@ pub(crate) async fn delete_space(
     require_space_admin(state, &space, actor_did).await?;
     let registrations =
         db::list_notify_registrations(&state.db, state.db_backend, &space.id).await?;
-    // The hosts holding the space's repos, and the credentials in force, read
-    // before the deletion takes the rows that name them. Those hosts check the
-    // space's credentials without asking it, so they are told after.
-    let remote_repos =
-        db::list_repo_authors_on_remote_hosts(&state.db, state.db_backend, &space.id).await?;
-    let live_jtis =
-        db::list_unexpired_credential_jtis(&state.db, state.db_backend, &space.id, false).await?;
     let backend = state.db_backend;
-    let delegated = crate::db::retry_on_busy(|| async {
+    let (delegated, remote_repos, live_jtis) = crate::db::retry_on_busy(|| async {
         let mut tx = crate::db::begin_write(&state.db, backend).await?;
         db::lock_space_for_members(&mut *tx, backend, &space.id).await?;
+        // The hosts holding the space's repos, and the credentials in force,
+        // read under the lock (so none is issued or moved in between) and
+        // before the deletion takes the rows that name them. Those hosts
+        // check the space's credentials without asking it, so they are told
+        // after the commit.
+        let remote_repos =
+            match db::list_repo_authors_on_remote_hosts(&mut *tx, backend, &space.id).await {
+                Ok(repos) => repos,
+                Err(e) => return Ok(Err(e)),
+            };
+        let live_jtis =
+            match db::list_unexpired_credential_jtis(&mut *tx, backend, &space.id, false).await {
+                Ok(jtis) => jtis,
+                Err(e) => return Ok(Err(e)),
+            };
         let before = match readers_before(&mut tx, backend, &space.id).await {
             Ok(before) => before,
             Err(e) => return Ok(Err(e)),
@@ -1856,7 +1864,7 @@ pub(crate) async fn delete_space(
             Err(e) => return Ok(Err(e)),
         };
         tx.commit().await?;
-        Ok(Ok(delegated))
+        Ok(Ok((delegated, remote_repos, live_jtis)))
     })
     .await
     .map_err(|e: sqlx::Error| AppError::Internal(format!("failed to delete space: {e}")))??;

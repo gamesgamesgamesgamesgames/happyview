@@ -679,7 +679,9 @@ async fn deliver_revocations_to(
         space.did, space.type_nsid, space.skey
     );
     for repo in repos {
-        deliver_to_repo_host(state, space, &keyring, &space_uri, repo, jtis).await;
+        // Each host's failure is logged where it happens; the others are
+        // still told.
+        let _ = deliver_to_repo_host(state, space, &keyring, &space_uri, repo, jtis).await;
     }
     Ok(())
 }
@@ -692,7 +694,8 @@ async fn deliver_to_repo_host(
     space_uri: &str,
     repo: &str,
     jtis: &[String],
-) {
+) -> Result<(), String> {
+    let mut failure = None;
     let repo = repo.to_string();
     let space_uri = space_uri.to_string();
     let Some(endpoint) =
@@ -703,7 +706,7 @@ async fn deliver_to_repo_host(
             repo,
             "could not resolve a repo's host to revoke credentials"
         );
-        return;
+        return Err(format!("{repo}'s host could not be resolved"));
     };
     'batches: for batch in jtis.chunks(MAX_REVOKED_PER_CALL) {
         for (i, lxm) in NOTIFY_CREDENTIALS_REVOKED_LXMS.iter().enumerate() {
@@ -724,6 +727,7 @@ async fn deliver_to_repo_host(
                 Err(e) => {
                     // One repo's host is told nothing; the others still are.
                     tracing::warn!(repo, error = %e, "could not authenticate a revocation");
+                    failure = Some(format!("could not authenticate a revocation: {e}"));
                     break 'batches;
                 }
             };
@@ -767,17 +771,24 @@ async fn deliver_to_repo_host(
                 }
                 Err(e) => {
                     tracing::warn!(repo, error = %e, "repo host did not accept a revocation");
+                    failure = Some(format!("{repo}'s host did not accept a revocation: {e}"));
                 }
                 Ok(()) => {}
             }
             break;
         }
     }
+    failure.map_or(Ok(()), Err)
 }
 
 /// Tell the host of `author_did`'s repo in `space` every credential of the
 /// space that is revoked and not yet expired. For a host about to receive
 /// the repo, which heard none of the revocations made before.
+///
+/// Call it only once the repo's mode is `migrating` and committed: from then
+/// on a new revocation reaches this host through the fan-out, so nothing
+/// revoked between the two is missed. An error means the host may not have
+/// heard, and the caller should hold off sending it the repo.
 pub async fn announce_revoked_to_host(
     state: &crate::AppState,
     space: &crate::spaces::types::Space,
@@ -785,7 +796,22 @@ pub async fn announce_revoked_to_host(
 ) -> Result<(), AppError> {
     let jtis =
         db::list_unexpired_credential_jtis(&state.db, state.db_backend, &space.id, true).await?;
-    deliver_revocations_to(state, space, &[author_did.to_string()], &jtis).await
+    if jtis.is_empty() {
+        return Ok(());
+    }
+    let keyring = revocation_signer(state, space).await?.ok_or_else(|| {
+        AppError::Internal(format!(
+            "this instance can't sign revocations for {}",
+            space.authority_did
+        ))
+    })?;
+    let space_uri = format!(
+        "at://{}/space/{}/{}",
+        space.did, space.type_nsid, space.skey
+    );
+    deliver_to_repo_host(state, space, &keyring, &space_uri, author_did, &jtis)
+        .await
+        .map_err(AppError::BadGateway)
 }
 
 /// Tell `repos`' hosts that `jtis`, the credentials of a space that was
