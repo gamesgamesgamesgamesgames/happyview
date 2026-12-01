@@ -219,7 +219,13 @@ pub async fn check(state: &AppState, session: &ApiSession) -> Result<Vec<String>
                 );
                 enqueued.push(space_id);
             }
-            Ok(_) => {}
+            Ok(Enqueued::CoolingDown { until, reason }) => {
+                tracing::debug!(did = %session.did, space_id, %until, reason, "migration cooling down");
+            }
+            Ok(Enqueued::Skipped(reason)) => {
+                tracing::debug!(did = %session.did, space_id, reason, "repo not migrated");
+            }
+            Ok(Enqueued::AlreadyPending(_)) => {}
             Err(e) => {
                 tracing::warn!(did = %session.did, space_id, error = %e, "failed to enqueue migration");
             }
@@ -252,9 +258,8 @@ async fn granted_scope(state: &AppState, session: &ApiSession) -> Option<String>
     granted
 }
 
-/// Whether `granted` lets the job move this repo: create each of its
-/// collections, as the job checks, or, for an empty repo, create some record
-/// in the space (a bare grant taking the space type's `declared` collections).
+/// Whether `granted` lets the job move this repo, by the rule the job itself
+/// applies ([`migrate::scope_permits_migration`]).
 fn may_migrate(
     granted: &str,
     author_did: &str,
@@ -262,18 +267,7 @@ fn may_migrate(
     collections: &[String],
     declared: &[String],
 ) -> bool {
-    if !collections.is_empty() {
-        return migrate::scope_permits_migration(granted, author_did, space, collections);
-    }
-    crate::spaces::scope::grants_action_somewhere(
-        granted,
-        author_did,
-        declared,
-        &space.type_nsid,
-        &space.authority_did,
-        &space.skey,
-        happyview_scopes::SpaceAction::Create,
-    )
+    migrate::scope_permits_migration(granted, author_did, space, collections, declared)
 }
 
 /// Whether the session user's PDS serves spaces, as last detected. Never
@@ -457,12 +451,15 @@ mod tests {
 
     async fn seed_empty_polyfill_repo(f: &Fixture) {
         let (did, id) = (&f.session.did, &f.space_id);
+        let space_did = format!("did:plc:s{}", &id[6..29]);
         let now = now_rfc3339();
         exec(
             &f.state,
             "INSERT INTO happyview_spaces (id, did, authority_did, creator_did, type_nsid, skey, read_policy, write_policy, app_access, config, created_at, updated_at) \
              VALUES (?, ?, ?, ?, 'com.example.forum', ?, ?, ?, ?, '{}', ?, ?)",
-            &[id, did, did, did, id, MEMBER_LIST, MEMBER_LIST, OPEN, &now, &now],
+            // The space's own DID is its authority: an authority's repo
+            // never migrates.
+            &[id, &space_did, &space_did, did, id, MEMBER_LIST, MEMBER_LIST, OPEN, &now, &now],
         )
         .await;
         let sql = adapt_sql(
@@ -515,7 +512,8 @@ mod tests {
         }
     }
 
-    const COVERING: &str = "atproto space:com.example.forum?collection=com.example.forum.post";
+    const COVERING: &str =
+        "atproto space:com.example.forum?authority=*&collection=com.example.forum.post";
 
     #[tokio::test]
     async fn a_covering_grant_on_a_spaces_pds_enqueues_one_job_with_the_session() {
@@ -551,7 +549,9 @@ mod tests {
             enable_flag(&f.state).await;
             seed_api_session(
                 &f,
-                Some("atproto space:com.example.chat?collection=com.example.forum.post"),
+                Some(
+                    "atproto space:com.example.chat?authority=*&collection=com.example.forum.post",
+                ),
             )
             .await;
             seed_polyfill_repo(&f).await;
@@ -571,7 +571,7 @@ mod tests {
             seed_api_session(
                 &f,
                 Some(
-                    "atproto space:com.example.forum?collection=com.example.forum.post&action=read",
+                    "atproto space:com.example.forum?authority=*&collection=com.example.forum.post&action=read",
                 ),
             )
             .await;
@@ -753,7 +753,7 @@ mod tests {
             seed_api_session(
                 &f,
                 Some(
-                    "atproto space:com.example.forum?collection=com.example.forum.post&action=read",
+                    "atproto space:com.example.forum?authority=*&collection=com.example.forum.post&action=read",
                 ),
             )
             .await;

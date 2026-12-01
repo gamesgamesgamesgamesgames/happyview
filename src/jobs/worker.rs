@@ -186,6 +186,10 @@ pub async fn recover(state: &AppState) {
         Ok(settled) => tracing::info!(settled, "job worker: settled jobs whose worker stopped"),
         Err(e) => tracing::error!(error = %e, "job worker: failed to recover jobs"),
     }
+    // Including what jobs settled just now left behind.
+    if let Err(e) = super::native::migrate_space_repo::sweep_leftovers(state).await {
+        tracing::error!(error = %e, "job worker: failed to sweep migration leftovers");
+    }
 }
 
 /// Run pending job `id` here and now, as a test fires it, rather than
@@ -235,6 +239,13 @@ async fn execute_job_under(state: &AppState, job: &super::Job, lease: &db::Lease
         let outcome = match super::native::execute(state, job).await {
             super::native::NativeOutcome::Completed(v) => JobOutcome::Completed(v),
             super::native::NativeOutcome::Failed(e) => JobOutcome::Failed(e),
+            super::native::NativeOutcome::RetryAt {
+                not_before_ms,
+                result,
+            } => JobOutcome::RetryAt {
+                not_before_ms,
+                result,
+            },
         };
         finalize(state, job, lease, outcome).await;
         return;
@@ -356,6 +367,11 @@ async fn execute_job_under(state: &AppState, job: &super::Job, lease: &db::Lease
 pub(crate) enum JobOutcome {
     Completed(serde_json::Value),
     Failed(String),
+    /// Back to pending, to be claimed no earlier than `not_before_ms`.
+    RetryAt {
+        not_before_ms: i64,
+        result: serde_json::Value,
+    },
 }
 
 /// Apply pause/cancel semantics and record the terminal state.
@@ -379,7 +395,7 @@ async fn finalize(state: &AppState, job: &super::Job, lease: &db::Lease, outcome
                 serde_json::json!({ "job_id": job.id }),
             )
         }
-        (Some("pausing"), JobOutcome::Completed(_)) => {
+        (Some("pausing"), JobOutcome::Completed(_) | JobOutcome::RetryAt { .. }) => {
             let recorded = db::finish(state, &job.id, lease, db::Finish::Paused)
                 .await
                 .unwrap_or(false);
@@ -403,7 +419,7 @@ async fn finalize(state: &AppState, job: &super::Job, lease: &db::Lease, outcome
                 serde_json::json!({ "job_id": job.id }),
             )
         }
-        (Some("cancelling"), JobOutcome::Completed(_)) => {
+        (Some("cancelling"), JobOutcome::Completed(_) | JobOutcome::RetryAt { .. }) => {
             let recorded = db::finish(state, &job.id, lease, db::Finish::Cancelled)
                 .await
                 .unwrap_or(false);
@@ -425,6 +441,32 @@ async fn finalize(state: &AppState, job: &super::Job, lease: &db::Lease, outcome
                 "job.completed",
                 Severity::Info,
                 serde_json::json!({ "job_id": job.id, "result": result }),
+            )
+        }
+        (
+            _,
+            JobOutcome::RetryAt {
+                not_before_ms,
+                result,
+            },
+        ) => {
+            let recorded = db::finish(
+                state,
+                &job.id,
+                lease,
+                db::Finish::RetryAt {
+                    not_before_ms: *not_before_ms,
+                    progress: result,
+                },
+            )
+            .await
+            .unwrap_or(false);
+            tracing::info!(job_id = %job.id, not_before_ms, "job deferred");
+            (
+                recorded,
+                "job.deferred",
+                Severity::Info,
+                serde_json::json!({ "job_id": job.id, "not_before_ms": not_before_ms, "progress": result }),
             )
         }
         (_, JobOutcome::Failed(error)) => {

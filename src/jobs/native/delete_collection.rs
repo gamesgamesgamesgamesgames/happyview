@@ -174,6 +174,7 @@ mod tests {
         match outcome {
             NativeOutcome::Completed(result) => assert_eq!(result["deleted"], 3, "{result}"),
             NativeOutcome::Failed(e) => panic!("the delete failed: {e}"),
+            NativeOutcome::RetryAt { .. } => panic!("the delete was deferred"),
         }
         assert_eq!(state.records.count_collection(collection).await.unwrap(), 0);
     }

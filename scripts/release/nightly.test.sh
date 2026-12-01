@@ -78,7 +78,7 @@ YML
     git checkout -q beta
     for b in g-head g-edge g-older g-older-red g-none g-running g-missing g-cancelled g-red \
              g-cancelled-pass g-cancelled-partial g-other-fail apierr \
-             flaky notfound g-deep \
+             flaky notfound g-deep jobs502 jobs404 \
              green gcancel red pending busy; do
         git branch "$b" beta
     done
@@ -100,8 +100,9 @@ pushrun() {
     shift 5
     n=$((n + 1))
     [ -f "$work/runs/$b" ] || : > "$work/runs/$b"
-    printf '{"id":%s,"head_sha":"%s","status":"%s","conclusion":%s,"html_url":"https://push/%s"}\n' \
-        "$n" "$sha" "$st" "$( [ -n "$c" ] && echo "\"$c\"" || echo null)" "$n" >> "$work/runs/$b"
+    # A run's check suite is its id plus 1000, so a mix-up of the two fails.
+    printf '{"id":%s,"head_sha":"%s","status":"%s","conclusion":%s,"html_url":"https://push/%s","check_suite_id":%s}\n' \
+        "$n" "$sha" "$st" "$( [ -n "$c" ] && echo "\"$c\"" || echo null)" "$n" "$((n + 1000))" >> "$work/runs/$b"
     {
         echo "success	changes"
         echo "${c:-}	coverage"
@@ -142,6 +143,8 @@ pushrun p-ok        "$P2" completed success skipped
 for b in green gcancel busy; do pushrun "$b" "$C3" completed success success; done
 pushrun red         "$C3" completed failure failure
 pushrun flaky       "$C3" completed success success; FLAKY_RUN=$n
+pushrun jobs502     "$C3" completed success success; JOBS502_RUN=$n
+pushrun jobs404     "$C3" completed success success; JOBS404_RUN=$n
 pushrun g-deep      "$T"  completed success success  # older than the tag's newest run: never read
 pushrun g-deep      "$T"  completed cancelled cancelled
 pushrun g-deep      "$C3" completed success skipped
@@ -192,13 +195,21 @@ case "\$1 \$2" in
     echo "{\"workflow_run_id\":\$id,\"html_url\":\"https://runs/\$id\"}" ;;
   "run list")
     { [ -f "\$w/dispatch/\$b" ] && cat "\$w/dispatch/\$b"; true; } | jq -s . | out ;;
+  "api --paginate")
+    # a check suite's check runs: the jobs of run <suite - 1000>
+    case "\$3" in
+      repos/o/r/check-suites/*/check-runs\?filter=latest\&per_page=100) ;;
+      *) echo "unexpected gh \$*" >&2; exit 1 ;;
+    esac
+    run="\${3#repos/o/r/check-suites/}"; run=\$(( \${run%%/*} - 1000 ))
+    if [ "\$run" = "$FLAKY_RUN" ] && ! flaky checks; then echo "HTTP 502: Bad Gateway" >&2; exit 1; fi
+    [ "\$run" = "$JOBS502_RUN" ] && { echo "HTTP 502: Server Error" >&2; exit 1; }
+    [ "\$run" = "$JOBS404_RUN" ] && { echo "HTTP 404: Not Found" >&2; exit 1; }
+    jq -R -s '{check_runs: [split("\n")[] | select(length > 0) | split("\t") | {conclusion: .[0], name: .[1]}]}' "\$w/jobs/\$run" | out ;;
   "run view")
-    if [ "\$3" = "$FLAKY_RUN" ] && ! flaky view; then echo "HTTP 502: Bad Gateway" >&2; exit 1; fi
-    if [ -f "\$w/jobs/\$3" ]; then
-      jq -R -s '{jobs: [split("\n")[] | select(length > 0) | split("\t") | {conclusion: .[0], name: .[1]}]}' "\$w/jobs/\$3" | out
-    else
-      out < "\$w/view/\$3"
-    fi ;;
+    # only nightly.sh's poll of a release run; never a run's jobs
+    case " \$* " in *" --json jobs "*) echo "the jobs API is not used (HAP-589): gh \$*" >&2; exit 1 ;; esac
+    out < "\$w/view/\$3" ;;
   "release view")
     [ -f "\$w/release/\$3" ] || { echo "HTTP 502" >&2; exit 1; }
     out < "\$w/release/\$3" ;;
@@ -240,7 +251,7 @@ if ( cd "$work/clone" && bash "$here/ci-gate.sh" apierr origin/apierr ) >/dev/nu
     fail "an API error must fail ci-gate.sh"
 fi
 grep -q 'try 4 of 4 failed: HTTP 502' "$work/err" || fail "the last try's error names the status: $(cat "$work/err")"
-grep -q 'could not list the push runs of apierr' "$work/err" || fail "the gate says what it could not read"
+grep -q 'could not read the push runs of apierr.*try again later' "$work/err" || fail "the gate says what it could not read: $(cat "$work/err")"
 
 # A dropped stream on the run list and a 502 on the jobs, twice each, are
 # retried; a 404 is not.
@@ -249,12 +260,22 @@ got="$(cd "$work/clone" && bash "$here/ci-gate.sh" flaky origin/flaky 2>/dev/nul
     || fail "two failed reads, then a good one, must not fail ci-gate.sh"
 case " $got " in *" head	passed "*" server	passed "*) ;; *) fail "flaky: $got" ;; esac
 [ "$(grep -c 'branch=flaky' "$work/gh.log")" = 3 ] || fail "the run list read three times: $(cat "$work/gh.log")"
-[ "$(grep -c "run view $FLAKY_RUN" "$work/gh.log")" = 3 ] || fail "the jobs read three times: $(cat "$work/gh.log")"
+[ "$(grep -c "check-suites/$((FLAKY_RUN + 1000))/check-runs" "$work/gh.log")" = 3 ] || fail "the jobs read three times: $(cat "$work/gh.log")"
 : > "$work/gh.log"
 if ( cd "$work/clone" && bash "$here/ci-gate.sh" notfound origin/notfound ) >/dev/null 2>&1; then
     fail "a 404 must fail ci-gate.sh"
 fi
 [ "$(grep -c 'branch=notfound' "$work/gh.log")" = 1 ] || fail "a 404 is not retried: $(cat "$work/gh.log")"
+
+# Exit codes: 3 when GitHub kept failing (try again later), 2 when it refused.
+gate_rc() { ( cd "$work/clone" && bash "$here/ci-gate.sh" "$1" "origin/$1" ) >/dev/null 2>"$work/err" && echo 0 || echo $?; }
+[ "$(gate_rc apierr)" = 3 ] || fail "a 502 on every try of the run list exits 3"
+[ "$(gate_rc jobs502)" = 3 ] || fail "a 502 on every try of a run's jobs exits 3"
+grep -q "could not read the jobs of run $JOBS502_RUN (check suite $((JOBS502_RUN + 1000))).*try again later" "$work/err" \
+    || fail "the gate names the run and says to try again later: $(cat "$work/err")"
+[ "$(gate_rc notfound)" = 2 ] || fail "a 404 on the run list exits 2"
+[ "$(gate_rc jobs404)" = 2 ] || fail "a 404 on a run's jobs exits 2"
+if grep -q 'try again later' "$work/err"; then fail "a 404 is not something to try again later: $(cat "$work/err")"; fi
 
 # gh_read itself: what is tried again, and what is not.
 tries() { # <gh's error>: how many times gh_read calls a gh that always fails with it
@@ -266,6 +287,16 @@ tries() { # <gh's error>: how many times gh_read calls a gh that always fails wi
       GH_ERR="$1" gh_read api x 2>/dev/null || true
       wc -l < "$work/tries" | tr -d ' ' )
 }
+status() { # <gh's error>: gh_read's status once it gives up
+    # shellcheck source=scripts/release/gh-read.sh
+    ( . "$here/gh-read.sh"
+      # shellcheck disable=SC2329 # called by gh_read
+      gh() { echo "$GH_ERR" >&2; return 1; }
+      GH_ERR="$1" gh_read api x 2>/dev/null && echo 0 || echo $? )
+}
+[ "$(status 'HTTP 502: Bad Gateway')" = 3 ] || fail "a 502 on every try returns 3"
+[ "$(status 'stream error: stream ID 5; CANCEL; received from peer')" = 3 ] || fail "a dropped stream on every try returns 3"
+[ "$(status 'HTTP 404: Not Found')" = 1 ] || fail "a 404 returns 1"
 [ "$(tries 'HTTP 502: Bad Gateway')" = 4 ] || fail "a 502 is tried four times"
 [ "$(tries 'HTTP 429: Too Many Requests')" = 4 ] || fail "a 429 is tried four times"
 [ "$(tries 'HTTP 403: API rate limit exceeded for installation')" = 4 ] || fail "a rate-limit 403 is tried four times"
@@ -279,9 +310,9 @@ expect g-deep server untested "the tag's run was cancelled, and older runs do no
 if grep -q 'branch=g-deep.*page=2' "$work/gh.log"; then fail "read past the tag's run: $(cat "$work/gh.log")"; fi
 
 # --- nightly.sh ----------------------------------------------------------------------------
-run() {
+run() { # <branches> [dry run: true]
     : > "$work/gh.log"; : > "$work/summary"
-    ( cd "$work/clone" && POLL_SECONDS=0 GITHUB_STEP_SUMMARY="$work/summary" BRANCHES="$1" \
+    ( cd "$work/clone" && POLL_SECONDS=0 GITHUB_STEP_SUMMARY="$work/summary" BRANCHES="$1" DRY_RUN="${2:-false}" \
         bash "$here/nightly.sh" ) > "$work/out" 2>&1
 }
 dispatches() { grep -c 'dispatches' "$work/gh.log" || true; }
@@ -313,12 +344,16 @@ if run "relerr"; then fail "an unreadable release must fail the nightly run"; fi
 says '^relerr: \*\*error\*\*' "a release that cannot be read is an error, not released"
 
 if run "apierr green"; then fail "an API error must fail the nightly run"; fi
-says '^apierr: \*\*error\*\*' "API error reported"
+says '^apierr: \*\*error\*\*: GitHub.s API failed every try.*try again later' "API error reported, as GitHub's"
 says '^green: passed: no server version' "the other branches still run after an API error"
 grep -q '| `apierr` | \*\*error\*\* |' "$work/summary" || fail "the summary is written after an error"
 
 if run "g-older-red"; then fail "a failed server test must fail the nightly run"; fi
 says '^g-older-red: \*\*failed\*\*: `server`' "failed part reported"
+
+if run "jobs404"; then fail "a refused read must fail the nightly run"; fi
+says '^jobs404: \*\*error\*\*: a GitHub API call failed' "a refused read is a plain error"
+if grep -q 'try again later' "$work/out"; then fail "a 404 is not something to try again later: $(cat "$work/out")"; fi
 
 rm -f "$work"/flaky.*
 run "flaky" || fail "two failed reads, then a good one, must not fail the nightly run: $(cat "$work/out")"
@@ -329,6 +364,11 @@ run "green" || fail "green: $(cat "$work/out")"
 [ "$(dispatches)" = 1 ] || fail "green is dispatched (a plain CI dispatch is not a release run)"
 grep -q 'ref=green -f inputs\[release\]=true -F return_run_details=true' "$work/gh.log" \
     || fail "dispatch inputs: $(cat "$work/gh.log")"
+
+run "green" true || fail "dry run: $(cat "$work/out")"
+[ "$(dispatches)" = 0 ] || fail "a dry run dispatches nothing: $(cat "$work/gh.log")"
+says '^green: would release: dry run' "a dry run says what it would release"
+if run "red" true; then fail "a dry run still fails on a failed push run"; fi
 
 if run "gcancel"; then fail "a cancelled release run must fail the nightly run"; fi
 says '^gcancel: \*\*failed\*\*: the release run was cancelled' "a cancelled release run is reported as such"

@@ -834,3 +834,58 @@ async fn list_spaces_alias_checks_the_grant_against_the_filter() {
         assert_eq!(resp.status(), want, "{query}");
     }
 }
+
+/// Naming another account's spaces with `did` takes a super admin signed in to
+/// HappyView directly; an app's session can't, whoever it signs in.
+#[tokio::test]
+#[serial]
+async fn list_spaces_names_another_account_only_on_a_first_party_session() {
+    common::require_db!();
+    let app = new_app().await;
+    pds_with_spaces(&app).await;
+    seed_listed_space(&app).await;
+    happyview::db::query(&happyview::db::adapt_sql(
+        "INSERT INTO happyview_users (id, did, is_super, created_at) VALUES (?, ?, 1, ?)",
+        app.state.db_backend,
+    ))
+    .bind(uuid::Uuid::new_v4().to_string())
+    .bind(DID)
+    .bind(now_rfc3339())
+    .execute(&app.state.db)
+    .await
+    .unwrap();
+    let scopes = "atproto transition:generic space:*?authority=*&action=read_self";
+    let (client_key, dpop_key, _issuer) = register_session(&app, scopes, scopes, false).await;
+
+    for method in [
+        "com.atproto.space.listSpaces",
+        "dev.happyview.space.listSpaces",
+    ] {
+        let call = |query: String| {
+            app.router.clone().oneshot(dpop_request(
+                "GET",
+                &format!("/xrpc/{method}?{query}"),
+                &client_key,
+                &dpop_key,
+                None,
+            ))
+        };
+        let resp = call("did=did%3Aplc%3Asomeoneelse".into()).await.unwrap();
+        assert_eq!(resp.status(), StatusCode::FORBIDDEN, "{method}");
+        let body = response_json(resp).await;
+        assert!(
+            body["error"]
+                .as_str()
+                .unwrap_or_default()
+                .contains("lists only the caller's own spaces"),
+            "{method}: {body}"
+        );
+        // Naming oneself is still the caller's own listing.
+        let resp = call(format!("did={}", urlencoding::encode(DID)))
+            .await
+            .unwrap();
+        assert_eq!(resp.status(), StatusCode::OK, "{method}");
+        let resp = call(String::new()).await.unwrap();
+        assert_eq!(resp.status(), StatusCode::OK, "{method}");
+    }
+}

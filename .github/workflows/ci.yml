@@ -1233,6 +1233,8 @@ jobs:
     runs-on: ubuntu-latest
     permissions:
       actions: read
+      # ci-gate.sh reads each run's job results from its check runs.
+      checks: read
       contents: read
     # One output per releasable part, `passed` or the reason it is held back;
     # `failed` lists the parts (or `head`) whose tests failed.
@@ -1269,7 +1271,13 @@ jobs:
             for p in $parts; do echo "$p=passed" >> "$GITHUB_OUTPUT"; done
             exit 0
           fi
-          gate="$(bash scripts/release/ci-gate.sh "$BRANCH" "$SHA")"
+          rc=0
+          gate="$(bash scripts/release/ci-gate.sh "$BRANCH" "$SHA")" || rc=$?
+          if [ "$rc" = 3 ]; then
+            echo "::error::GitHub's API failed every try while the gate read this commit's push runs, so nothing was released. That is GitHub, not this commit: run the release again later."
+            exit 1
+          fi
+          [ "$rc" = 0 ] || exit "$rc"
           failed=""
           {
             echo "## Release gate for \`${SHA:0:12}\`"
