@@ -28,6 +28,63 @@ pub struct LoginQuery {
     client_id: Option<String>,
 }
 
+/// Whether the account's stored session still works: it is pinned to a key
+/// this instance still holds (or to none), and its PDS still accepts it,
+/// refreshing it if its access token has expired. A refresh token that
+/// expired or was revoked fails here.
+async fn kept_session_usable(state: &AppState, did: &str) -> bool {
+    let key_held = match crate::auth::oauth_store::lookup_signing_kid(
+        &state.db,
+        state.db_backend,
+        crate::auth::oauth_store::SESSIONS_TABLE,
+        did,
+    )
+    .await
+    {
+        Ok(Some(kid)) => state
+            .oauth
+            .get_for_kid(&state.config.instance_client_id_url(), &kid)
+            .is_some(),
+        Ok(None) => true,
+        Err(_) => false,
+    };
+    if !key_held {
+        return false;
+    }
+    // Only a definite refusal of the session's tokens counts against it. A
+    // timeout, a server error or an unreachable PDS says nothing about them,
+    // and losing the session over one is what keeping it avoids.
+    let check = async {
+        let session = crate::repo::get_oauth_session(state, did).await?;
+        crate::repo::pds::pds_get_json(state, &session, "com.atproto.server.getSession", &[])
+            .await
+            .map(|_| ())
+    };
+    match tokio::time::timeout(KEPT_SESSION_CHECK_TIMEOUT, check).await {
+        Ok(Ok(())) | Err(_) => true,
+        Ok(Err(e)) => !refuses_the_session(&e),
+    }
+}
+
+/// How long a sign-in waits to learn whether a kept session still works.
+const KEPT_SESSION_CHECK_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(3);
+
+/// Whether an error resuming or using a session says its tokens are refused:
+/// a refresh the authorization server turned down, or a token the PDS
+/// rejects.
+fn refuses_the_session(e: &AppError) -> bool {
+    let text = e.to_string();
+    [
+        "invalid_grant",
+        "invalid_token",
+        "InvalidToken",
+        "ExpiredToken",
+        "401",
+    ]
+    .iter()
+    .any(|marker| text.contains(marker))
+}
+
 /// Remove `space:` scopes when the user's PDS cannot serve spaces.
 ///
 /// A handle that does not resolve, a DID document we cannot read, or a probe
@@ -323,8 +380,13 @@ async fn callback(
         iss: query.iss,
     };
 
-    let (session, _app_state) = crate::auth::atrium_panic::catch(oauth_client.callback(params))
-        .await
+    // A sign-in that grants fewer space scopes than the stored session keeps
+    // that session (`keep_wider_session`), and with it the key it is pinned to.
+    let (exchanged, kept_wider) = crate::auth::oauth_store::keep_wider_session(
+        crate::auth::atrium_panic::catch(oauth_client.callback(params)),
+    )
+    .await;
+    let (session, _app_state) = exchanged
         .map_err(|panic| {
             tracing::warn!(panic = %panic, "OAuth token exchange failed");
             AppError::BadGateway(crate::auth::atrium_panic::EXCHANGE_REFUSED.into())
@@ -337,15 +399,33 @@ async fn callback(
         .await
         .ok_or_else(|| AppError::Internal("no DID in OAuth session".into()))?;
 
-    if let Err(e) = crate::auth::oauth_store::repin_signing_kid(
-        &state.db,
-        state.db_backend,
-        "happyview_oauth_sessions",
-        "did",
-        did.as_ref(),
-        exchange_kid.as_deref(),
-    )
-    .await
+    // The kept session must still be usable: one pinned to a key no longer
+    // held can't be resumed, so the new sign-in's session is stored after all.
+    let kept_wider = match kept_wider {
+        Some(new_json) if !kept_session_usable(&state, did.as_ref()).await => {
+            let store = crate::auth::oauth_store::DbSessionStore::new(
+                state.db.clone(),
+                state.db_backend,
+                state.config.keyring(),
+            );
+            if let Err(e) = store.set_json(did.as_ref(), &new_json).await {
+                tracing::error!(did = %did.as_ref(), error = %e, "failed to store the new session");
+            }
+            false
+        }
+        kept => kept.is_some(),
+    };
+
+    if !kept_wider
+        && let Err(e) = crate::auth::oauth_store::repin_signing_kid(
+            &state.db,
+            state.db_backend,
+            "happyview_oauth_sessions",
+            "did",
+            did.as_ref(),
+            exchange_kid.as_deref(),
+        )
+        .await
     {
         tracing::error!(
             did = %did.as_ref(),
@@ -784,6 +864,48 @@ mod space_scope_gate_tests {
         let out = drop_space_scopes_if_unsupported(&state, "not a handle", input).await;
 
         assert_eq!(names(&out), vec!["atproto", "repo:com.example.post"]);
+    }
+
+    #[tokio::test]
+    async fn a_kept_session_must_be_pinned_to_a_held_key() {
+        let state = crate::test_support::test_state_with_pool(
+            crate::test_support::migrated_memory_pool().await,
+        );
+        for (did, kid) in [
+            ("did:plc:keptgonekid", Some("a-key-no-longer-held")),
+            ("did:plc:keptnokid", None),
+        ] {
+            crate::db::query(
+                "INSERT INTO happyview_oauth_sessions (did, session_data, signing_kid) VALUES (?, '{}', ?)",
+            )
+            .bind(did)
+            .bind(kid)
+            .execute(&state.db)
+            .await
+            .unwrap();
+        }
+        assert!(!kept_session_usable(&state, "did:plc:keptgonekid").await);
+    }
+
+    /// Only a refusal of the session's tokens makes it unusable; a PDS that
+    /// can't be reached or fails says nothing about them.
+    #[test]
+    fn only_a_refusal_of_its_tokens_makes_a_session_unusable() {
+        for refused in [
+            AppError::Auth("no OAuth session for did:plc:a: invalid_grant".into()),
+            AppError::Internal("PDS query failed: 401 InvalidToken".into()),
+            AppError::Internal("PDS query failed: ExpiredToken".into()),
+        ] {
+            assert!(refuses_the_session(&refused), "{refused}");
+        }
+        for transient in [
+            AppError::Internal(
+                "PDS query failed: error sending request: connection refused".into(),
+            ),
+            AppError::Internal("PDS query failed: 502 Bad Gateway".into()),
+        ] {
+            assert!(!refuses_the_session(&transient), "{transient}");
+        }
     }
 
     #[tokio::test]

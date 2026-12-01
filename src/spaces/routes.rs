@@ -1064,14 +1064,17 @@ async fn create_record(
         happyview_scopes::SpaceAction::Create,
     )
     .await?;
-    let (uri, cid) = service::create_record_at(
-        &state,
-        &did,
-        xrpc_claims.space_credential.as_deref(),
-        &input.space,
-        &input.collection,
-        input.rkey.as_deref(),
-        input.record,
+    let (uri, cid) = crate::spaces::repo_access::as_caller(
+        crate::spaces::repo_access::caller_of(&state, &xrpc_claims).await,
+        service::create_record_at(
+            &state,
+            &did,
+            xrpc_claims.space_credential.as_deref(),
+            &input.space,
+            &input.collection,
+            input.rkey.as_deref(),
+            input.record,
+        ),
     )
     .await?;
     let uri = crate::spaces::UriForm::of(&input.space).write(&uri);
@@ -1100,15 +1103,18 @@ async fn put_record(
         )
         .await?;
     }
-    let (uri, cid) = service::put_record(
-        &state,
-        &did,
-        xrpc_claims.space_credential.as_deref(),
-        &input.space,
-        &input.collection,
-        &input.rkey,
-        input.record,
-        input.swap_record,
+    let (uri, cid) = crate::spaces::repo_access::as_caller(
+        crate::spaces::repo_access::caller_of(&state, &xrpc_claims).await,
+        service::put_record(
+            &state,
+            &did,
+            xrpc_claims.space_credential.as_deref(),
+            &input.space,
+            &input.collection,
+            &input.rkey,
+            input.record,
+            input.swap_record,
+        ),
     )
     .await?;
     let uri = crate::spaces::UriForm::of(&input.space).write(&uri);
@@ -1132,13 +1138,16 @@ async fn delete_record(
         happyview_scopes::SpaceAction::Delete,
     )
     .await?;
-    service::delete_record(
-        &state,
-        &did,
-        &input.space,
-        &input.collection,
-        &input.rkey,
-        input.swap_record,
+    crate::spaces::repo_access::as_caller(
+        crate::spaces::repo_access::caller_of(&state, &xrpc_claims).await,
+        service::delete_record(
+            &state,
+            &did,
+            &input.space,
+            &input.collection,
+            &input.rkey,
+            input.swap_record,
+        ),
     )
     .await?;
     Ok(Json(serde_json::json!({ "success": true })))
@@ -1223,12 +1232,15 @@ async fn apply_writes(
         "at://{}/space/{}/{}",
         space.did, space.type_nsid, space.skey
     );
-    if let Some(forwarded) = service::forward_write_if_native(
-        &state,
-        &space,
-        &did,
-        "com.atproto.space.applyWrites",
-        pds_apply_writes_body(&space_uri, &did, input.swap_commit.as_deref(), &writes),
+    if let Some(forwarded) = crate::spaces::repo_access::as_caller(
+        crate::spaces::repo_access::caller_of(&state, &xrpc_claims).await,
+        service::forward_write_if_native(
+            &state,
+            &space,
+            &did,
+            "com.atproto.space.applyWrites",
+            pds_apply_writes_body(&space_uri, &did, input.swap_commit.as_deref(), &writes),
+        ),
     )
     .await?
     {
@@ -1521,12 +1533,15 @@ async fn clear_records(
     );
     // Forwarded only when the check above was the one for a repo on the PDS.
     if on_pds
-        && let Some(forwarded) = service::forward_write_if_native(
-            &state,
-            &space,
-            &did,
-            "com.atproto.space.clearRecords",
-            serde_json::json!({ "space": space_uri, "repo": did }),
+        && let Some(forwarded) = crate::spaces::repo_access::as_caller(
+            crate::spaces::repo_access::caller_of(&state, &xrpc_claims).await,
+            service::forward_write_if_native(
+                &state,
+                &space,
+                &did,
+                "com.atproto.space.clearRecords",
+                serde_json::json!({ "space": space_uri, "repo": did }),
+            ),
         )
         .await?
     {
