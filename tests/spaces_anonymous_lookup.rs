@@ -1,5 +1,6 @@
-//! An anonymous request to a space method gets the same answer whether the
-//! space it names exists or not.
+//! An anonymous request to a space method, or one carrying a credential this
+//! instance never issued, gets the same answer whether the space it names
+//! exists or not.
 
 mod common;
 
@@ -89,9 +90,41 @@ const METHODS: &[(&str, &str)] = &[
     ("POST", "dev.happyview.space.updateSpace"),
 ];
 
-async fn answer(app: &TestApp, verb: &str, nsid: &str, space: &str) -> (StatusCode, String) {
+/// A key of the caller's own, which a self-minted credential is bound to.
+fn own_key() -> p256::ecdsa::SigningKey {
+    p256::ecdsa::SigningKey::from_slice(&[7u8; 32]).unwrap()
+}
+
+/// A credential for `space` that this instance never issued, bound to
+/// `own_key()`, so the request signature verifies and the credential doesn't.
+fn self_minted_credential(space: &str) -> String {
+    use happyview::spaces::credential::{Confirmation, SpaceCredentialClaims};
+    let now = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .unwrap()
+        .as_secs();
+    let claims = SpaceCredentialClaims {
+        iss: AUTHORITY.into(),
+        sub: space.into(),
+        iat: now,
+        exp: now + 600,
+        jti: "self-minted".into(),
+        cnf: Some(Confirmation {
+            kid: happyview::spaces::http_signature::did_key(own_key().verifying_key()),
+        }),
+    };
+    happyview::spaces::credential::sign_credential_with_key(&claims, &own_key()).unwrap()
+}
+
+async fn answer(
+    app: &TestApp,
+    verb: &str,
+    nsid: &str,
+    space: &str,
+    credential: Option<&str>,
+) -> (StatusCode, String) {
     let repo = AUTHORITY;
-    let req = if verb == "GET" {
+    let mut req = if verb == "GET" {
         Request::builder().uri(format!(
             "/xrpc/{nsid}?space={}&repo={repo}&did={repo}&collection=com.example.note&rkey=a&cid=bafkreigh2akiscaildcqabsyg3dfr6chu3fgpregiymsck7e7aqa4s52zy",
             urlencoding::encode(space)
@@ -102,6 +135,19 @@ async fn answer(app: &TestApp, verb: &str, nsid: &str, space: &str) -> (StatusCo
             .uri(format!("/xrpc/{nsid}"))
             .header("content-type", "application/json")
     };
+    if let Some(audience) = credential {
+        let token = self_minted_credential(space);
+        let signed = happyview::spaces::http_signature::sign(
+            &own_key(),
+            &format!("Atproto-Space-Credential {token}"),
+            audience,
+        );
+        for (name, value) in &signed {
+            req = req.header(name, value);
+        }
+    }
+    // Every field any of these methods requires, so each request reaches the
+    // handler rather than failing on its input.
     let body = if verb == "GET" {
         Body::empty()
     } else {
@@ -111,6 +157,10 @@ async fn answer(app: &TestApp, verb: &str, nsid: &str, space: &str) -> (StatusCo
                 "rkey": "a", "record": { "$type": "com.example.note" }, "writes": [],
                 "members": [], "dids": [], "credentials": ["j"], "repoRev": "3l2tkbx7225co",
                 "data": { "$bytes": "AA" }, "service": "did:web:x#s", "inviteId": "x", "token": "x",
+                "nested": format!("at://{AUTHORITY}/space/{TYPE}/other"),
+                "read": false, "write": false,
+                "policy": { "$type": "com.atproto.memberspace.policy" },
+                "credentialKey": happyview::spaces::http_signature::did_key(own_key().verifying_key()),
             })
             .to_string(),
         )
@@ -174,26 +224,36 @@ async fn an_anonymous_request_gets_one_answer_whether_the_space_exists() {
     .unwrap();
 
     let mut differ = Vec::new();
-    for (verb, nsid) in METHODS {
-        let here = answer(
-            &app,
-            verb,
-            nsid,
-            &format!("at://{AUTHORITY}/space/{TYPE}/here"),
-        )
-        .await;
-        let gone = answer(
-            &app,
-            verb,
-            nsid,
-            &format!("at://{AUTHORITY}/space/{TYPE}/gone"),
-        )
-        .await;
-        if here != gone {
-            differ.push(format!(
-                "{verb} {nsid}: {} {} | {} {}",
-                here.0, here.1, gone.0, gone.1
-            ));
+    // Anonymous; then a self-minted credential, addressed to the space's
+    // authority and to another DID.
+    for credential in [None, Some(AUTHORITY), Some("did:plc:anonlookup-elsewhere")] {
+        for (verb, nsid) in METHODS {
+            let here = answer(
+                &app,
+                verb,
+                nsid,
+                &format!("at://{AUTHORITY}/space/{TYPE}/here"),
+                credential,
+            )
+            .await;
+            let gone = answer(
+                &app,
+                verb,
+                nsid,
+                &format!("at://{AUTHORITY}/space/{TYPE}/gone"),
+                credential,
+            )
+            .await;
+            if here != gone {
+                differ.push(format!(
+                    "{} {verb} {nsid}: {} {} | {} {}",
+                    credential.unwrap_or("anonymous"),
+                    here.0,
+                    here.1,
+                    gone.0,
+                    gone.1
+                ));
+            }
         }
     }
     assert!(differ.is_empty(), "\n{}", differ.join("\n"));

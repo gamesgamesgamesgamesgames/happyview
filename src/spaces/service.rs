@@ -59,6 +59,12 @@ pub(crate) async fn is_super_admin(state: &AppState, did: &str) -> Result<bool, 
     Ok(row.is_some_and(|(is_super,)| is_super != 0))
 }
 
+/// The one answer to a space credential that doesn't verify, whatever the
+/// reason, including that the space it names doesn't exist.
+pub(crate) fn invalid_space_credential() -> AppError {
+    AppError::Auth("invalid space credential".into())
+}
+
 /// Verify a space credential this instance issued for `space`, returning its
 /// claims.
 ///
@@ -73,6 +79,9 @@ pub(crate) async fn verify_space_credential(
     let encryption_key = &state.config.keyring().ok_or_else(|| {
         AppError::Internal("TOKEN_ENCRYPTION_KEY is required for space credentials".into())
     })?;
+    // Until the credential's signature verifies, every failure is answered
+    // alike, and as for a space that doesn't exist: the token's claims are
+    // the caller's own until then.
     let key = crate::spaces::auth::space_verifying_key(
         &state.db,
         state.db_backend,
@@ -80,8 +89,13 @@ pub(crate) async fn verify_space_credential(
         &state.config.public_url,
         space,
     )
-    .await?;
-    let claims = crate::spaces::credential::verify_credential_with_key(token, &key)?;
+    .await
+    .map_err(|e| match e {
+        AppError::Internal(_) => e,
+        _ => invalid_space_credential(),
+    })?;
+    let claims = crate::spaces::credential::verify_credential_with_key(token, &key)
+        .map_err(|_| invalid_space_credential())?;
 
     let space_uri = format!(
         "at://{}/space/{}/{}",
