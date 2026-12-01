@@ -512,24 +512,10 @@ pub(crate) async fn space_rate_limit(
         return Ok(next.run(request).await);
     }
     let (mut parts, body) = request.into_parts();
-    let claims = <XrpcClaims as axum::extract::FromRequestParts<AppState>>::from_request_parts(
-        &mut parts, &state,
-    )
-    .await?;
-    let params = parse_query_params(parts.uri.query().unwrap_or_default());
-    // Every caller spends a budget of its own: a registered API client its
-    // client's, anyone else one keyed on who they are, or, unidentified, on
-    // the address they call from, sized by the instance's defaults.
-    let rate_key = if let Some(sa) = &claims.service_auth {
-        format!("service:{}", sa.did)
-    } else if let Some(identity) = &claims.identity {
-        match resolve_client_key(&state.rate_limiter, Some(identity), &parts, &params, |id| {
-            record_secret_use(&state, id)
-        }) {
-            Ok(key) if key != ANONYMOUS_CLIENT_KEY => key,
-            _ => format!("user:{}", identity.did()),
-        }
-    } else {
+    // The address's budget, which an unidentified caller spends, and which a
+    // request that fails to authenticate spends before it is refused: proving
+    // who one is costs this instance work, a DID resolution for service auth.
+    let address_key = {
         let peer = parts
             .extensions
             .get::<axum::extract::ConnectInfo<std::net::SocketAddr>>()
@@ -538,29 +524,55 @@ pub(crate) async fn space_rate_limit(
             .headers
             .get("x-forwarded-for")
             .and_then(|v| v.to_str().ok());
-        match crate::rate_limit::client_ip(peer, forwarded_for, &state.config.trusted_proxies) {
-            Some(ip) => format!("ip:{ip}"),
-            None => ANONYMOUS_CLIENT_KEY.to_string(),
+        crate::rate_limit::client_ip(peer, forwarded_for, &state.config.trusted_proxies)
+            .map(crate::rate_limit::address_key)
+            .unwrap_or_else(|| ANONYMOUS_CLIENT_KEY.to_string())
+    };
+    let claims =
+        match <XrpcClaims as axum::extract::FromRequestParts<AppState>>::from_request_parts(
+            &mut parts, &state,
+        )
+        .await
+        {
+            Ok(claims) => claims,
+            Err(e) => {
+                let kind = method_kind(&parts);
+                if let CheckResult::Limited {
+                    retry_after,
+                    limit,
+                    reset,
+                } = spend_space_budget(&state, &address_key, kind)
+                {
+                    return Err(AppError::RateLimited {
+                        retry_after,
+                        limit,
+                        reset,
+                    });
+                }
+                return Err(e);
+            }
+        };
+    let params = parse_query_params(parts.uri.query().unwrap_or_default());
+    // Every caller spends a budget of its own: a registered API client its
+    // client's, anyone else one keyed on who they are, or, unidentified, on
+    // the address they call from, sized by the instance's defaults.
+    let rate_key = if let Some(sa) = &claims.service_auth {
+        format!("service:{}", sa.did)
+    } else {
+        let client = resolve_client_key(
+            &state.rate_limiter,
+            claims.identity.as_ref(),
+            &parts,
+            &params,
+            |id| record_secret_use(&state, id),
+        );
+        match (client, &claims.identity) {
+            (Ok(key), _) if key != ANONYMOUS_CLIENT_KEY => key,
+            (_, Some(identity)) => format!("user:{}", identity.did()),
+            (_, None) => address_key,
         }
     };
-    let kind = if parts.method == axum::http::Method::GET {
-        "query"
-    } else {
-        "procedure"
-    };
-    let cost = state.rate_limiter.default_cost_for_type(&rate_key, kind);
-    // With no address to key on, which only an in-process call lacks, the
-    // shared anonymous budget applies only if an operator set one.
-    let check = if rate_key == ANONYMOUS_CLIENT_KEY {
-        state.rate_limiter.check(&rate_key, cost)
-    } else {
-        state.rate_limiter.check_or_default(
-            &rate_key,
-            cost,
-            state.config.default_rate_limit_capacity,
-            state.config.default_rate_limit_refill_rate,
-        )
-    };
+    let check = spend_space_budget(&state, &rate_key, method_kind(&parts));
     if let CheckResult::Limited {
         retry_after,
         limit,
@@ -588,6 +600,31 @@ pub(crate) async fn space_rate_limit(
         apply_rate_limit_headers(&mut response, remaining, limit, reset);
     }
     Ok(response)
+}
+
+fn method_kind(parts: &Parts) -> &'static str {
+    if parts.method == axum::http::Method::GET {
+        "query"
+    } else {
+        "procedure"
+    }
+}
+
+/// Spend one call of `kind` from `key`'s budget: its registered one, or one
+/// sized by the instance's defaults. With no address to key on, which only
+/// an in-process call lacks, the shared anonymous budget applies only if an
+/// operator set one.
+fn spend_space_budget(state: &AppState, key: &str, kind: &str) -> CheckResult {
+    let cost = state.rate_limiter.default_cost_for_type(key, kind);
+    if key == ANONYMOUS_CLIENT_KEY {
+        return state.rate_limiter.check(key, cost);
+    }
+    state.rate_limiter.check_or_default(
+        key,
+        cost,
+        state.config.default_rate_limit_capacity,
+        state.config.default_rate_limit_refill_rate,
+    )
 }
 
 /// Catch-all GET handler for XRPC queries.

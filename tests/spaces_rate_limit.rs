@@ -259,3 +259,142 @@ async fn the_credential_exchange_is_charged_once() {
         .unwrap();
     assert_ne!(status(&app, req).await, StatusCode::TOO_MANY_REQUESTS);
 }
+
+/// IPv6 callers in one /64 share a budget.
+#[tokio::test]
+#[serial]
+async fn ipv6_callers_in_one_64_share_a_budget() {
+    common::require_db!();
+    let app = app_with_budget_of_one().await;
+    let at = |addr: &str| {
+        Request::builder()
+            .uri(format!(
+                "/xrpc/com.atproto.space.getSpace?space={}",
+                urlencoding::encode(SPACE)
+            ))
+            .extension(ConnectInfo(
+                format!("[{addr}]:4000").parse::<SocketAddr>().unwrap(),
+            ))
+            .body(Body::empty())
+            .unwrap()
+    };
+    assert_ne!(
+        status(&app, at("2001:db8:1:2::1")).await,
+        StatusCode::TOO_MANY_REQUESTS
+    );
+    assert_eq!(
+        status(&app, at("2001:db8:1:2::ffff")).await,
+        StatusCode::TOO_MANY_REQUESTS
+    );
+    assert_ne!(
+        status(&app, at("2001:db8:1:3::1")).await,
+        StatusCode::TOO_MANY_REQUESTS
+    );
+}
+
+/// A request whose authorization doesn't verify spends its address's budget
+/// before it is refused.
+#[tokio::test]
+#[serial]
+async fn a_failed_authorization_spends_the_address_budget() {
+    common::require_db!();
+    let app = app_with_budget_of_one().await;
+    let bogus = || {
+        Request::builder()
+            .uri(format!(
+                "/xrpc/com.atproto.space.getSpace?space={}",
+                urlencoding::encode(SPACE)
+            ))
+            .header("authorization", "Bearer not.a.token")
+            .extension(ConnectInfo(
+                "203.0.113.20:4000".parse::<SocketAddr>().unwrap(),
+            ))
+            .body(Body::empty())
+            .unwrap()
+    };
+    let first = status(&app, bogus()).await;
+    assert_ne!(first, StatusCode::TOO_MANY_REQUESTS);
+    assert!(first.is_client_error(), "{first}");
+    assert_eq!(status(&app, bogus()).await, StatusCode::TOO_MANY_REQUESTS);
+}
+
+/// A signed-in caller with no client key spends a budget of its own.
+#[tokio::test]
+#[serial]
+async fn a_signed_in_caller_without_a_client_key_spends_its_own_budget() {
+    common::require_db!();
+    let app = app_with_budget_of_one().await;
+    let (name, value) =
+        common::auth::admin_cookie_header("did:plc:ratelimiteduser", &app.state.cookie_key);
+    let call = || {
+        Request::builder()
+            .uri(format!(
+                "/xrpc/com.atproto.space.getSpace?space={}",
+                urlencoding::encode(SPACE)
+            ))
+            .header(name.clone(), value.clone())
+            .extension(ConnectInfo(
+                "203.0.113.21:4000".parse::<SocketAddr>().unwrap(),
+            ))
+            .body(Body::empty())
+            .unwrap()
+    };
+    assert_ne!(status(&app, call()).await, StatusCode::TOO_MANY_REQUESTS);
+    assert_eq!(status(&app, call()).await, StatusCode::TOO_MANY_REQUESTS);
+    // The address it called from has spent nothing.
+    assert_ne!(
+        status(&app, get_space("203.0.113.21", None)).await,
+        StatusCode::TOO_MANY_REQUESTS
+    );
+}
+
+/// An unauthenticated call from a proven API client spends the client's
+/// budget, not its address's.
+#[tokio::test]
+#[serial]
+async fn an_anonymous_call_from_a_proven_client_spends_the_clients_budget() {
+    common::require_db!();
+    let app = app_with_budget_of_one().await;
+    let (client_key, client_secret, _id) = app.create_api_client("confidential", None).await;
+    {
+        use sha2::{Digest, Sha256};
+        app.state.rate_limiter.register_client_identity(
+            client_key.clone(),
+            happyview::rate_limit::ClientIdentity {
+                secrets: vec![happyview::rate_limit::SecretHash {
+                    id: "s".into(),
+                    hash: hex::encode(Sha256::digest(client_secret.as_bytes())),
+                }],
+                client_uri: "https://test.example.com".into(),
+            },
+        );
+    }
+    app.state.rate_limiter.register_client_limit(
+        client_key.clone(),
+        Some(2),
+        Some(0.000_1),
+        1,
+        0.000_1,
+    );
+    let call = || {
+        Request::builder()
+            .uri(format!(
+                "/xrpc/com.atproto.space.getSpace?space={}",
+                urlencoding::encode(SPACE)
+            ))
+            .header("x-client-key", &client_key)
+            .header("x-client-secret", &client_secret)
+            .extension(ConnectInfo(
+                "203.0.113.22:4000".parse::<SocketAddr>().unwrap(),
+            ))
+            .body(Body::empty())
+            .unwrap()
+    };
+    assert_ne!(status(&app, call()).await, StatusCode::TOO_MANY_REQUESTS);
+    assert_ne!(status(&app, call()).await, StatusCode::TOO_MANY_REQUESTS);
+    assert_eq!(status(&app, call()).await, StatusCode::TOO_MANY_REQUESTS);
+    assert_ne!(
+        status(&app, get_space("203.0.113.22", None)).await,
+        StatusCode::TOO_MANY_REQUESTS
+    );
+}
