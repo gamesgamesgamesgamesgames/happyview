@@ -582,6 +582,18 @@ mod tests {
             seed_api_session(&f, Some(COVERING)).await;
             seed_polyfill_repo(&f).await;
             set_verdict(&f, "present").await;
+            // Everything else lets it through: as a member's repo, it
+            // would be enqueued.
+            assert_eq!(
+                check(&f.state, &f.session).await.unwrap(),
+                vec![f.space_id.clone()]
+            );
+            exec(
+                &f.state,
+                "DELETE FROM happyview_jobs WHERE input LIKE ?",
+                &[&format!("%{}%", f.space_id)],
+            )
+            .await;
             exec(
                 &f.state,
                 "UPDATE happyview_spaces SET did = ?, authority_did = ? WHERE id = ?",

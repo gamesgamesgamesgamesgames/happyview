@@ -75,13 +75,13 @@ pub enum Enqueued {
     AlreadyPending(String),
     /// The repo's last migration runs ended without moving it, the latest
     /// within its backoff ([`COOLDOWNS`]); nothing was enqueued before
-    /// `until`. `reason` is how the latest one ended.
+    /// `until`. `after` is how the latest one ended.
     CoolingDown {
         until: chrono::DateTime<chrono::Utc>,
         after: LastOutcome,
     },
-    /// The repo is not one to migrate automatically, for `reason`
-    /// (`authority_repo`); nothing was enqueued.
+    /// The repo is not one to migrate ([`SkipReason::AuthorityRepo`]);
+    /// nothing was enqueued.
     Skipped(SkipReason),
 }
 
@@ -753,10 +753,10 @@ enum Readiness {
 }
 
 impl Readiness {
-    fn reason(self) -> (SkipReason, &'static str) {
-        match self {
-            // Not a skip; never asked of a ready account.
-            Self::Ready => (SkipReason::NoKemKey, ""),
+    /// Why an account that isn't ready is skipped; `None` when it's ready.
+    fn reason(self) -> Option<(SkipReason, &'static str)> {
+        Some(match self {
+            Self::Ready => return None,
             Self::NoKey => (
                 SkipReason::NoKemKey,
                 "the account's DID document names no usable #atproto_kem key",
@@ -765,7 +765,7 @@ impl Readiness {
                 SkipReason::PdsMismatch,
                 "the account's DID document names another PDS than the one the job's session writes to",
             ),
-        }
+        })
     }
 }
 
@@ -1124,8 +1124,7 @@ async fn migrate(state: &AppState, job: &Job, input: &Input) -> Result<NativeOut
             .await);
         }
     };
-    if ready != Readiness::Ready {
-        let (reason, detail) = ready.reason();
+    if let Some((reason, detail)) = ready.reason() {
         return Ok(skipped_after_revert(state, input, reason, detail).await);
     }
     // And the PDS must serve spaces now, asked afresh rather than from the
@@ -3330,6 +3329,25 @@ mod tests {
         assert_eq!(
             LastOutcome::Skipped(SkipReason::PdsMismatch).to_string(),
             "skipped: pds_mismatch"
+        );
+    }
+
+    /// Exactly these skips wait on something outside HappyView, and get the
+    /// shortest cooldown.
+    #[test]
+    fn the_skips_that_wait_on_others_are_these() {
+        let waiting: Vec<SkipReason> = SkipReason::ALL
+            .into_iter()
+            .filter(|r| r.waits_on_others())
+            .collect();
+        assert_eq!(
+            waiting,
+            vec![
+                SkipReason::AwaitingAuthorization,
+                SkipReason::NoKemKey,
+                SkipReason::DidUnresolved,
+                SkipReason::PdsMismatch,
+            ]
         );
     }
 
