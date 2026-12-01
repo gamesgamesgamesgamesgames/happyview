@@ -242,16 +242,10 @@ pub(crate) async fn check_access(
             "service auth must be addressed to this instance's managing app".into(),
         ));
     }
-    // The instance's own DID, as configured, rather than one derived from
-    // the request's Host header.
-    let instance = crate::auth::service_auth::instance_did(
-        &state.db,
-        state.db_backend,
-        &state.config.public_url,
-    )
-    .await?;
-    let aud = format!("{instance}{}", sa.aud_fragment);
-    let answer = answer(&state, &sa.did, &aud, &params).await?;
+    // The token's whole audience, as signed. It must be exactly the managing
+    // app the space was handed to, which names the instance's DID as it was
+    // configured then, not as a request's Host header derives it.
+    let answer = answer(&state, &sa.did, &sa.aud, &params).await?;
     Ok(Json(answer))
 }
 
@@ -280,7 +274,6 @@ async fn answer(
     if issuer != uri.did {
         return Err(space_not_found());
     }
-    state.managing_app_issuers.charge(issuer)?;
     let space: Space = crate::spaces::db::get_space_by_address(
         &state.db,
         state.db_backend,
@@ -296,6 +289,10 @@ async fn answer(
     if issuer != space.authority_did {
         return Err(space_not_found());
     }
+    // Charged only once the issuer is the authority of a space handed off
+    // here, so the limiter tracks real authorities and no one else can fill
+    // it.
+    state.managing_app_issuers.charge(issuer)?;
     // Addressed to the managing app the space was handed to, which a later
     // change to the fragment setting doesn't move.
     if aud != delegation.managing_app {
@@ -886,6 +883,15 @@ mod tests {
             space: &Space,
             token: Option<&str>,
         ) -> (StatusCode, serde_json::Value) {
+            call_on(state, space, token, "hv.example").await
+        }
+
+        async fn call_on(
+            state: &AppState,
+            space: &Space,
+            token: Option<&str>,
+            host: &str,
+        ) -> (StatusCode, serde_json::Value) {
             let query = format!(
                 "space={}&repo={MEMBER}",
                 urlencoding::encode(&format!(
@@ -895,7 +901,7 @@ mod tests {
             );
             let mut req = Request::builder()
                 .uri(format!("/xrpc/{CHECK_ACCESS}?{query}"))
-                .header("host", "hv.example");
+                .header("host", host);
             if let Some(token) = token {
                 req = req.header("authorization", format!("Bearer {token}"));
             }
@@ -966,8 +972,7 @@ mod tests {
             // Not this instance's DID, and not a space DID it holds.
             let t = token(&key, AUTHORITY, AUTHORITY, CHECK_ACCESS);
             let (status, _) = call(&state, &space, Some(&t)).await;
-            assert!(status.is_client_error(), "{status}");
-            assert_ne!(status, StatusCode::OK);
+            assert_eq!(status, StatusCode::UNAUTHORIZED);
         }
 
         #[tokio::test]
@@ -980,6 +985,57 @@ mod tests {
             let t = token(&forged, AUTHORITY, &aud(), CHECK_ACCESS);
             let (status, _) = call(&state, &space, Some(&t)).await;
             assert_eq!(status, StatusCode::UNAUTHORIZED);
+        }
+
+        /// On a did:web instance the middleware reads the instance's DID
+        /// from the Host header, so a token for another of its hosts gets that
+        /// far. It must still name the managing app the space was handed to.
+        #[tokio::test]
+        async fn on_did_web_only_the_delegated_audience_is_answered() {
+            let key = crate::spaces::authority::random_key().unwrap();
+            let (mut state, _plc) = served(&key).await;
+            state.config.public_url = "https://hv.example".into();
+            crate::service_identity::upsert_identity(
+                &state.db,
+                state.db_backend,
+                &crate::service_identity::IdentityMode::DidWeb,
+                None,
+                None,
+                None,
+                None,
+            )
+            .await
+            .unwrap();
+            state
+                .domain_cache
+                .insert(crate::domain::Domain {
+                    id: "other".into(),
+                    url: "https://other.example".into(),
+                    is_primary: false,
+                    created_at: crate::db::now_rfc3339(),
+                    updated_at: crate::db::now_rfc3339(),
+                })
+                .await;
+            let space = space(&state, Policy::Public, Policy::Public, AppAccess::Open).await;
+            let managing_app = format!("did:web:hv.example{DEFAULT_FRAGMENT}");
+            record_delegation(
+                &state.db,
+                state.db_backend,
+                &space.id,
+                "https://pds.example",
+                &managing_app,
+            )
+            .await
+            .unwrap();
+
+            let t = token(&key, AUTHORITY, &managing_app, CHECK_ACCESS);
+            let (status, body) = call_on(&state, &space, Some(&t), "hv.example").await;
+            assert_eq!(status, StatusCode::OK, "{body}");
+
+            let other = format!("did:web:other.example{DEFAULT_FRAGMENT}");
+            let t = token(&key, AUTHORITY, &other, CHECK_ACCESS);
+            let (status, body) = call_on(&state, &space, Some(&t), "other.example").await;
+            assert_eq!(status, StatusCode::FORBIDDEN, "{body}");
         }
 
         #[tokio::test]
