@@ -796,9 +796,6 @@ function TransferOwnershipDialog({
   );
 }
 
-/** The template the server applies to a user added without one. */
-const DEFAULT_TEMPLATE = "viewer";
-
 function AddUserDialog({
   onSuccess,
   templates,
@@ -810,8 +807,7 @@ function AddUserDialog({
 }) {
   const [dids, setDids] = useState<string[]>([]);
   const [accountBlocked, setAccountBlocked] = useState(false);
-  // A user added with no template gets Viewer, so the picker starts there.
-  const [template, setTemplate] = useState<string>(DEFAULT_TEMPLATE);
+  const [template, setTemplate] = useState<string>("");
   const [open, setOpen] = useState(false);
 
   async function handleAdd() {
@@ -823,7 +819,7 @@ function AddUserDialog({
       await addUser(body);
       toast.success("User added");
       setDids([]);
-      setTemplate(DEFAULT_TEMPLATE);
+      setTemplate("");
       setOpen(false);
       onSuccess();
     } catch (e: unknown) {
@@ -851,8 +847,8 @@ function AddUserDialog({
         <ResponsiveDialogHeader>
           <ResponsiveDialogTitle>Add User</ResponsiveDialogTitle>
           <ResponsiveDialogDescription>
-            Add a new user by their handle or DID, and choose their permission
-            template.
+            Add a new user by their handle or DID, and optionally assign a
+            permission template.
           </ResponsiveDialogDescription>
         </ResponsiveDialogHeader>
         <div className="flex flex-col gap-4">
@@ -872,7 +868,7 @@ function AddUserDialog({
             <Label htmlFor="user-template">Template</Label>
             <Select value={template} onValueChange={setTemplate}>
               <SelectTrigger id="user-template">
-                <SelectValue placeholder="Viewer" />
+                <SelectValue placeholder="No template: Viewer" />
               </SelectTrigger>
               <SelectContent>
                 {templates.map((t) => (
