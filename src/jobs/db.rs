@@ -630,11 +630,18 @@ pub async fn finish(
             vec![Bind::Int(not_before_ms), Bind::Text(to_json(progress)?)],
         ),
     };
+    // A deferral lands only on a job still running: a pause or cancel asked
+    // since the run last looked is left for recovery to settle as asked,
+    // rather than overwritten with pending.
+    let still = if matches!(finish, Finish::RetryAt { .. }) {
+        "status = 'running'"
+    } else {
+        "status IN ('running', 'cancelling', 'pausing')"
+    };
     let sql = adapt_sql(
         &format!(
             "UPDATE happyview_jobs SET {set}, lease_until = NULL \
-              WHERE id = ? AND claimed_by = ? AND attempt = ? \
-                AND status IN ('running', 'cancelling', 'pausing')"
+              WHERE id = ? AND claimed_by = ? AND attempt = ? AND {still}"
         ),
         state.db_backend,
     );
@@ -1289,9 +1296,6 @@ mod lease_tests {
         assert_eq!(claimed[0].attempt, 1);
     }
 
-    /// One instance, as before leases: the worker's claim runs the job and
-    /// its outcome is recorded. On the SQLite pool alone, which no other
-    /// test shares, since `claim_next_job` takes the oldest pending job.
     /// A run finished as `RetryAt` goes back to pending with its progress,
     /// and no worker claims it before its time; once due, it is claimed as
     /// any other, and that does not count as a lost lease.
@@ -1353,6 +1357,41 @@ mod lease_tests {
         dbs.finish().await;
     }
 
+    /// A pause asked after the run last looked is not overwritten by its
+    /// deferral.
+    #[tokio::test]
+    async fn a_deferral_does_not_undo_a_pause() {
+        let dbs = Databases::open().await;
+        for (state, _) in dbs.instances() {
+            let id = new_job(&state).await;
+            let claimed = claim_next_job(&state, "w").await.unwrap().expect("a job");
+            assert!(
+                change_status(&state, &id, "running", "pausing")
+                    .await
+                    .unwrap()
+            );
+            let progress = serde_json::json!({});
+            assert!(
+                !finish(
+                    &state,
+                    &id,
+                    &lease("w", &claimed),
+                    Finish::RetryAt {
+                        not_before_ms: now_millis() + 60_000,
+                        progress: &progress,
+                    }
+                )
+                .await
+                .unwrap()
+            );
+            assert_eq!(job(&state, &id).await.status, "pausing");
+        }
+        dbs.finish().await;
+    }
+
+    /// One instance, as before leases: the worker's claim runs the job and
+    /// its outcome is recorded. On the SQLite pool alone, which no other
+    /// test shares, since `claim_next_job` takes the oldest pending job.
     #[tokio::test]
     async fn a_single_worker_claims_and_finishes_as_before() {
         let (pool, backend) = test_pools().await.remove(0);

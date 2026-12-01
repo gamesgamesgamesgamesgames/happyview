@@ -716,3 +716,99 @@ async fn an_unwritten_author_still_gets_state_on_first_write() {
     assert_eq!(status, StatusCode::OK, "{body}");
     assert!(!body["commit"].is_null(), "{body}");
 }
+
+async fn post_as(
+    app: &TestApp,
+    did: &str,
+    method: &str,
+    body: Value,
+) -> axum::http::Response<Body> {
+    let (name, value) = cookie_for(app, did);
+    let req = Request::builder()
+        .method("POST")
+        .uri(format!("/xrpc/{method}"))
+        .header("content-type", "application/json")
+        .header(name, value)
+        .body(Body::from(body.to_string()))
+        .unwrap();
+    app.router.clone().oneshot(req).await.unwrap()
+}
+
+/// While a migration holds a repo's writes for its last catch-up, every
+/// record write to that repo answers 503 with Retry-After and changes
+/// nothing; once the hold is gone, writes land again. Each write path checks
+/// inside its own transaction, so a write that read the repo as hosted here
+/// before the hold, or before the hand-off, is refused too.
+#[tokio::test]
+#[serial]
+async fn every_record_write_waits_while_a_migration_holds_the_repo() {
+    common::require_db!();
+    let (app, space_id, space_uri, did) = setup("held").await;
+    let existing = create_record(&app, &space_uri, &did, json!({ "n": 0 })).await;
+    let rkey = existing["uri"]
+        .as_str()
+        .unwrap()
+        .rsplit('/')
+        .next()
+        .unwrap()
+        .to_string();
+
+    let sql = happyview::db::adapt_sql(
+        "INSERT INTO happyview_space_write_holds (space_id, author_did, until_ms) VALUES (?, ?, ?)",
+        app.state.db_backend,
+    );
+    happyview::db::query(&sql)
+        .bind(&space_id)
+        .bind(&did)
+        .bind(chrono::Utc::now().timestamp_millis() + 60_000)
+        .execute(&app.state.db)
+        .await
+        .unwrap();
+    let before = get_repo_state(&app, &space_uri, &did).await;
+
+    for (method, body) in [
+        (
+            "com.atproto.space.createRecord",
+            json!({ "space": space_uri, "collection": COLLECTION, "record": { "n": 1 } }),
+        ),
+        (
+            "com.atproto.space.putRecord",
+            json!({ "space": space_uri, "collection": COLLECTION, "rkey": rkey, "record": { "n": 2 } }),
+        ),
+        (
+            "com.atproto.space.deleteRecord",
+            json!({ "space": space_uri, "collection": COLLECTION, "rkey": rkey }),
+        ),
+        (
+            "com.atproto.space.applyWrites",
+            json!({ "space": space_uri, "writes": [
+                { "action": "create", "collection": COLLECTION, "value": { "n": 3 } },
+            ] }),
+        ),
+        (
+            "com.atproto.space.clearRecords",
+            json!({ "space": space_uri, "repo": did }),
+        ),
+    ] {
+        let resp = post_as(&app, &did, method, body).await;
+        assert_eq!(resp.status(), StatusCode::SERVICE_UNAVAILABLE, "{method}");
+        assert!(resp.headers().contains_key("retry-after"), "{method}");
+        assert_eq!(json_of(resp).await["error"], "RepoMoving", "{method}");
+    }
+    assert_eq!(
+        get_repo_state(&app, &space_uri, &did).await,
+        before,
+        "a held write changed the repo"
+    );
+
+    let sql = happyview::db::adapt_sql(
+        "DELETE FROM happyview_space_write_holds WHERE space_id = ?",
+        app.state.db_backend,
+    );
+    happyview::db::query(&sql)
+        .bind(&space_id)
+        .execute(&app.state.db)
+        .await
+        .unwrap();
+    create_record(&app, &space_uri, &did, json!({ "n": 4 })).await;
+}
