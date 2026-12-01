@@ -906,6 +906,41 @@ pub async fn list_repo_authors_on_remote_hosts(
     Ok(rows.into_iter().map(|(did,)| did).collect())
 }
 
+/// The `jti`s of a space's credentials that haven't expired: the revoked
+/// ones, or (`revoked` false) the ones still in force.
+pub async fn list_unexpired_credential_jtis(
+    pool: &sqlx::AnyPool,
+    backend: DatabaseBackend,
+    space_id: &str,
+    revoked: bool,
+) -> Result<Vec<String>, AppError> {
+    let sql = if revoked {
+        "SELECT jti, expires_at FROM happyview_space_credentials \
+         WHERE space_id = ? AND jti IS NOT NULL AND revoked_at IS NOT NULL"
+    } else {
+        "SELECT jti, expires_at FROM happyview_space_credentials \
+         WHERE space_id = ? AND jti IS NOT NULL AND revoked_at IS NULL"
+    };
+    let rows: Vec<(String, String)> = crate::db::query_as(&adapt_sql(sql, backend))
+        .bind(space_id)
+        .fetch_all(pool)
+        .await
+        .map_err(|e| AppError::Internal(format!("failed to list space credentials: {e}")))?;
+    let now = chrono::Utc::now();
+    // Written in more than one RFC 3339 shape, so compared as times. One
+    // that doesn't parse is kept: telling a host too much is harmless.
+    let mut jtis: Vec<String> = rows
+        .into_iter()
+        .filter(|(_, expires_at)| {
+            chrono::DateTime::parse_from_rfc3339(expires_at).map_or(true, |e| e > now)
+        })
+        .map(|(jti, _)| jti)
+        .collect();
+    jtis.sort();
+    jtis.dedup();
+    Ok(jtis)
+}
+
 /// Mark this space's credentials with any of `jtis` revoked, as an authority's
 /// `notifyCredentialRevoked` asks. Idempotent: a credential already revoked
 /// keeps its first revocation time. Returns how many were newly revoked.
@@ -2512,6 +2547,64 @@ mod remote_host_tests {
                 vec!["did:plc:anative", "did:plc:bmigrating"],
                 "{backend:?}"
             );
+        }
+    }
+}
+
+#[cfg(test)]
+mod credential_jti_tests {
+    use super::*;
+
+    /// Revoked and in-force credentials are listed apart, and expired ones
+    /// not at all.
+    #[tokio::test]
+    async fn unexpired_jtis_are_listed_by_whether_they_are_revoked() {
+        for (pool, backend) in crate::test_support::test_pools().await {
+            let n = uuid::Uuid::new_v4().simple().to_string();
+            let space = Space {
+                id: format!("sp-{n}"),
+                did: format!("did:plc:{}", &n[..24]),
+                authority_did: format!("did:plc:{}", &n[..24]),
+                creator_did: format!("did:plc:{}", &n[..24]),
+                type_nsid: "com.example.forum".into(),
+                skey: n.clone(),
+                display_name: None,
+                description: None,
+                read_policy: crate::spaces::types::Policy::MemberList,
+                write_policy: crate::spaces::types::Policy::MemberList,
+                app_access: crate::spaces::types::AppAccess::Open,
+                config: Default::default(),
+                revision: None,
+                created_at: now_rfc3339(),
+                updated_at: now_rfc3339(),
+            };
+            create_space(&pool, backend, &space).await.unwrap();
+            let later = (chrono::Utc::now() + chrono::Duration::minutes(10)).to_rfc3339();
+            let earlier = "2020-01-01T00:00:00+00:00".to_string();
+            for (jti, expires_at, revoked) in [
+                ("live", &later, false),
+                ("revoked", &later, true),
+                ("expired", &earlier, false),
+                ("expired-revoked", &earlier, true),
+            ] {
+                crate::db::query(&adapt_sql(
+                    "INSERT INTO happyview_space_credentials (id, space_id, issued_to, token_hash, jti, expires_at, created_at, revoked_at) VALUES (?, ?, 'did:plc:m', 'h', ?, ?, ?, ?)",
+                    backend,
+                ))
+                .bind(format!("{n}-{jti}"))
+                .bind(&space.id)
+                .bind(jti)
+                .bind(expires_at)
+                .bind(now_rfc3339())
+                .bind(revoked.then(now_rfc3339))
+                .execute(&pool)
+                .await
+                .unwrap();
+            }
+
+            let list = |revoked| list_unexpired_credential_jtis(&pool, backend, &space.id, revoked);
+            assert_eq!(list(false).await.unwrap(), vec!["live"], "{backend:?}");
+            assert_eq!(list(true).await.unwrap(), vec!["revoked"], "{backend:?}");
         }
     }
 }

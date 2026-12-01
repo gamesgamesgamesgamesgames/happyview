@@ -1812,6 +1812,13 @@ pub(crate) async fn delete_space(
     require_space_admin(state, &space, actor_did).await?;
     let registrations =
         db::list_notify_registrations(&state.db, state.db_backend, &space.id).await?;
+    // The hosts holding the space's repos, and the credentials in force, read
+    // before the deletion takes the rows that name them. Those hosts check the
+    // space's credentials without asking it, so they are told after.
+    let remote_repos =
+        db::list_repo_authors_on_remote_hosts(&state.db, state.db_backend, &space.id).await?;
+    let live_jtis =
+        db::list_unexpired_credential_jtis(&state.db, state.db_backend, &space.id, false).await?;
     let backend = state.db_backend;
     let delegated = crate::db::retry_on_busy(|| async {
         let mut tx = crate::db::begin_write(&state.db, backend).await?;
@@ -1854,6 +1861,7 @@ pub(crate) async fn delete_space(
     .await
     .map_err(|e: sqlx::Error| AppError::Internal(format!("failed to delete space: {e}")))??;
     notifications::announce_space_deleted(state, &space, registrations);
+    notifications::announce_deleted_space_credentials(state, &space, remote_repos, live_jtis);
     announce_all_revoked(state, delegated);
     Ok(())
 }

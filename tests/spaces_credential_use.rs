@@ -518,10 +518,50 @@ async fn revocation_reaches_the_native_host(revoke: impl Fn(&str) -> (&'static s
     revocation_reaches_the_repo_host(happyview::spaces::host_mode::HostMode::Native, revoke).await;
 }
 
+/// Deleting a space tells the hosts of its native repos that its
+/// credentials still in force no longer hold.
+#[tokio::test]
+#[serial]
+async fn deleting_a_space_notifies_the_hosts_of_native_repos() {
+    revocation_reaches_the_native_host(|space| {
+        ("com.atproto.space.deleteSpace", json!({ "space": space }))
+    })
+    .await;
+}
+
+/// A host that held nothing when a credential was revoked hears of it when
+/// it is about to receive the repo.
+#[tokio::test]
+#[serial]
+async fn a_host_about_to_receive_a_repo_hears_of_earlier_revocations() {
+    revocation_reaches_the_repo_host_then(
+        happyview::spaces::host_mode::HostMode::Polyfill,
+        |space| {
+            (
+                "com.atproto.memberspace.removeMembers",
+                json!({ "space": space, "dids": [MEMBER] }),
+            )
+        },
+        true,
+    )
+    .await;
+}
+
 /// [`revocation_reaches_the_native_host`], with `MEMBER`'s repo in `mode`.
 async fn revocation_reaches_the_repo_host(
     mode: happyview::spaces::host_mode::HostMode,
     revoke: impl Fn(&str) -> (&'static str, Value),
+) {
+    revocation_reaches_the_repo_host_then(mode, revoke, false).await;
+}
+
+/// [`revocation_reaches_the_repo_host`]; with `announce`, the revocation
+/// reaches no host itself, and `MEMBER`'s host is then told with
+/// `announce_revoked_to_host`.
+async fn revocation_reaches_the_repo_host_then(
+    mode: happyview::spaces::host_mode::HostMode,
+    revoke: impl Fn(&str) -> (&'static str, Value),
+    announce: bool,
 ) {
     use wiremock::matchers::{method, path};
     use wiremock::{Mock, MockServer, ResponseTemplate};
@@ -581,6 +621,16 @@ async fn revocation_reaches_the_repo_host(
 
     let (nsid, body) = revoke(&space);
     space_admin(&app, nsid, body).await;
+    if announce {
+        tokio::time::sleep(std::time::Duration::from_millis(500)).await;
+        assert!(
+            pds.received_requests().await.unwrap_or_default().is_empty(),
+            "a {mode} repo's host isn't told at revocation"
+        );
+        happyview::spaces::notifications::announce_revoked_to_host(&app.state, &space_row, MEMBER)
+            .await
+            .unwrap();
+    }
 
     let mut received = Vec::new();
     for _ in 0..50 {
