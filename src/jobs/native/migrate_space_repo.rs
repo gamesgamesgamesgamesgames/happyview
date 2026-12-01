@@ -526,9 +526,12 @@ async fn host_records(state: &AppState, target: &Target<'_>) -> Result<HostSet, 
         .collect())
 }
 
-/// The records migrations of this repo have written to the PDS and not
-/// deleted since.
-async fn sent_ledger(state: &AppState, input: &Input) -> Result<HostSet, AppError> {
+/// The records migrations of this repo may have put on the PDS: each one's
+/// CIDs, more than one while a change to it has been sent but not accepted.
+type Ledger = std::collections::BTreeMap<Key, std::collections::BTreeSet<String>>;
+
+/// The ledger of this repo.
+async fn sent_ledger(state: &AppState, input: &Input) -> Result<Ledger, AppError> {
     let sql = crate::db::adapt_sql(
         "SELECT collection, rkey, cid FROM happyview_space_migration_sent \
           WHERE space_id = ? AND author_did = ?",
@@ -540,22 +543,35 @@ async fn sent_ledger(state: &AppState, input: &Input) -> Result<HostSet, AppErro
         .fetch_all(&state.db)
         .await
         .map_err(|e| AppError::Internal(format!("failed to read the migration ledger: {e}")))?;
-    Ok(rows
-        .into_iter()
-        .map(|(collection, rkey, cid)| ((collection, rkey), cid))
-        .collect())
+    let mut ledger = Ledger::new();
+    for (collection, rkey, cid) in rows {
+        ledger.entry((collection, rkey)).or_default().insert(cid);
+    }
+    Ok(ledger)
 }
 
 /// Which half of a batch [`note_batch`] records.
 #[derive(Clone, Copy, PartialEq)]
 enum Noting {
-    /// Before the batch is sent: the CID of each create and update. Noted
-    /// first, so the ledger lists every record the PDS may hold even if the
-    /// run dies before the PDS answers; a listing for a write that never
-    /// landed matches nothing on the PDS, so it costs nothing.
+    /// Before the batch is sent: the CID of each create and update, beside
+    /// any CID already listed for the record. Noted first, so the ledger
+    /// lists every version the PDS may hold even if the run dies before the
+    /// PDS answers; a listing for a write that never landed matches nothing
+    /// on the PDS, so it costs nothing.
     Sending,
-    /// After the PDS accepted it: the removal of each delete.
+    /// After the PDS accepted it: each create's and update's other CIDs,
+    /// which the PDS no longer holds, and each delete's record.
     Accepted,
+}
+
+/// One change to the ledger.
+enum Entry<'a> {
+    /// List this version of the record.
+    List(&'a Key, &'a str),
+    /// The PDS holds this version and no other: unlist the rest.
+    Settle(&'a Key, &'a str),
+    /// Unlist every version.
+    UnlistAll(&'a Key),
 }
 
 /// Keep the ledger a superset of what migrations put on the PDS.
@@ -565,55 +581,49 @@ async fn note_batch(
     chunk: &[Write<'_>],
     noting: Noting,
 ) -> Result<(), AppError> {
-    let entries: Vec<(&Key, Option<&str>)> = chunk
+    let entries: Vec<Entry<'_>> = chunk
         .iter()
         .filter_map(|w| match (noting, w.record) {
-            (Noting::Sending, Some(r)) => Some((&w.key, Some(r.cid.as_str()))),
-            (Noting::Accepted, None) => Some((&w.key, None)),
-            _ => None,
+            (Noting::Sending, Some(r)) => Some(Entry::List(&w.key, r.cid.as_str())),
+            (Noting::Accepted, Some(r)) => Some(Entry::Settle(&w.key, r.cid.as_str())),
+            (Noting::Accepted, None) => Some(Entry::UnlistAll(&w.key)),
+            (Noting::Sending, None) => None,
         })
         .collect();
     note(state, input, &entries).await
 }
 
-/// Upsert each `(key, Some(cid))` into the ledger, and remove each
-/// `(key, None)`, in one transaction.
-async fn note(
-    state: &AppState,
-    input: &Input,
-    entries: &[(&Key, Option<&str>)],
-) -> Result<(), AppError> {
+/// Apply `entries` to the ledger in one transaction.
+async fn note(state: &AppState, input: &Input, entries: &[Entry<'_>]) -> Result<(), AppError> {
     if entries.is_empty() {
         return Ok(());
     }
-    let upsert = crate::db::adapt_sql(
+    let sql = |s: &str| crate::db::adapt_sql(s, state.db_backend);
+    let list = sql(
         "INSERT INTO happyview_space_migration_sent (space_id, author_did, collection, rkey, cid) \
-         VALUES (?, ?, ?, ?, ?) \
-         ON CONFLICT (space_id, author_did, collection, rkey) DO UPDATE SET cid = excluded.cid",
-        state.db_backend,
+         VALUES (?, ?, ?, ?, ?) ON CONFLICT DO NOTHING",
     );
-    let delete = crate::db::adapt_sql(
-        "DELETE FROM happyview_space_migration_sent \
-          WHERE space_id = ? AND author_did = ? AND collection = ? AND rkey = ?",
-        state.db_backend,
-    );
+    let settle = sql("DELETE FROM happyview_space_migration_sent \
+          WHERE space_id = ? AND author_did = ? AND collection = ? AND rkey = ? AND cid <> ?");
+    let unlist_all = sql("DELETE FROM happyview_space_migration_sent \
+          WHERE space_id = ? AND author_did = ? AND collection = ? AND rkey = ?");
     let mut tx = crate::db::begin_write(&state.db, state.db_backend)
         .await
         .map_err(|e| AppError::Internal(format!("failed to begin transaction: {e}")))?;
-    for (key, cid) in entries {
-        let query = match cid {
-            Some(cid) => crate::db::query(&upsert)
-                .bind(&input.space_id)
-                .bind(&input.author_did)
-                .bind(&key.0)
-                .bind(&key.1)
-                .bind(*cid),
-            None => crate::db::query(&delete)
-                .bind(&input.space_id)
-                .bind(&input.author_did)
-                .bind(&key.0)
-                .bind(&key.1),
+    for entry in entries {
+        let (statement, key, cid) = match entry {
+            Entry::List(key, cid) => (&list, key, Some(cid)),
+            Entry::Settle(key, cid) => (&settle, key, Some(cid)),
+            Entry::UnlistAll(key) => (&unlist_all, key, None),
         };
+        let mut query = crate::db::query(statement)
+            .bind(&input.space_id)
+            .bind(&input.author_did)
+            .bind(&key.0)
+            .bind(&key.1);
+        if let Some(cid) = cid {
+            query = query.bind(*cid);
+        }
         query.execute(&mut *tx).await.map_err(|e| {
             AppError::Internal(format!("failed to update the migration ledger: {e}"))
         })?;
@@ -1640,9 +1650,24 @@ mod tests {
         note_batch(state, input, chunk, Noting::Accepted).await
     }
 
+    fn listed(ledger: Ledger) -> Vec<(String, Vec<String>)> {
+        ledger
+            .into_iter()
+            .map(|((_, rkey), cids)| (rkey, cids.into_iter().collect()))
+            .collect()
+    }
+
+    fn entry(rkey: &str, cids: &[&str]) -> (String, Vec<String>) {
+        (
+            rkey.to_string(),
+            cids.iter().map(|c| c.to_string()).collect(),
+        )
+    }
+
     /// A batch noted as sending but never accepted (the run died, or the
-    /// PDS refused it) keeps its records listed, deletes included: the
-    /// ledger never lists less than the PDS may hold.
+    /// PDS refused it) keeps every version it may have left listed: the one
+    /// the PDS held before, and the one sent. The ledger never lists less
+    /// than the PDS may hold.
     #[tokio::test]
     async fn the_ledger_lists_a_batch_before_it_is_sent() {
         let (state, _, input) = migrating().await;
@@ -1650,7 +1675,7 @@ mod tests {
         sent_ok(&state, &input, &delta_writes(&HostSet::new(), &first))
             .await
             .unwrap();
-        let after = vec![record("a.b", "2", "c2"), record("a.b", "3", "c3")];
+        let after = vec![record("a.b", "2", "c2x"), record("a.b", "3", "c3")];
         note_batch(
             &state,
             &input,
@@ -1659,17 +1684,18 @@ mod tests {
         )
         .await
         .unwrap();
-        let listed: Vec<Key> = sent_ledger(&state, &input)
-            .await
-            .unwrap()
-            .into_keys()
-            .collect();
-        let key = |r: &str| ("a.b".to_string(), r.to_string());
-        assert_eq!(listed, vec![key("1"), key("2"), key("3")]);
+        assert_eq!(
+            listed(sent_ledger(&state, &input).await.unwrap()),
+            vec![
+                entry("1", &["c1"]),
+                entry("2", &["c2", "c2x"]),
+                entry("3", &["c3"])
+            ]
+        );
     }
 
-    /// The ledger notes the CID of each create and update the PDS accepted,
-    /// and drops each record a delete removed.
+    /// Once the PDS accepts a batch, an updated record keeps only the
+    /// version sent, and a deleted one is unlisted.
     #[tokio::test]
     async fn the_ledger_follows_what_was_sent() {
         let (state, _, input) = migrating().await;
@@ -1681,18 +1707,10 @@ mod tests {
         sent_ok(&state, &input, &delta_writes(&keyed(&first), &after))
             .await
             .unwrap();
-
-        let ledger = sent_ledger(&state, &input).await.unwrap();
         assert_eq!(
-            ledger.into_iter().collect::<Vec<_>>(),
-            vec![(("a.b".to_string(), "2".to_string()), "c2x".to_string())]
+            listed(sent_ledger(&state, &input).await.unwrap()),
+            vec![entry("2", &["c2x"])]
         );
-        let (cid,): (String,) =
-            crate::db::query_as("SELECT cid FROM happyview_space_migration_sent")
-                .fetch_one(&state.db)
-                .await
-                .unwrap();
-        assert_eq!(cid, "c2x");
     }
 
     /// A host that asks for a short wait is waited out and the same batch
