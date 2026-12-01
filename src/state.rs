@@ -94,6 +94,7 @@ pub fn state_with_pool_on(
         labeler_subscription_cache: Arc::new(crate::labeler::SubscriptionCache::default()),
         repo_event_held: Arc::default(),
         repo_update_senders: Arc::default(),
+        managing_app_issuers: Arc::default(),
         rate_limiter: crate::rate_limit::RateLimiter::new(crate::rate_limit::RateLimitDefaults {
             query_cost: 1,
             procedure_cost: 1,

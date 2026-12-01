@@ -352,6 +352,57 @@ pub(crate) async fn writer_admitted(
     .await
 }
 
+/// `repo`'s read and write access to `space` under the policy stored here, as
+/// a managing app answers `checkAccess` for a space another host now serves.
+///
+/// `None` is a read with no user, which only a public read policy allows.
+/// Read also needs `client_id` to pass the space's app access. A stored
+/// policy that is itself delegated to a managing app is refused rather than
+/// passed on: HappyView answers only for spaces whose access it decides.
+pub(crate) async fn managed_access(
+    state: &crate::AppState,
+    space: &Space,
+    repo: Option<&str>,
+    client_id: Option<&str>,
+) -> Result<(bool, bool), AppError> {
+    if matches!(space.read_policy, Policy::ManagingApp { .. })
+        || matches!(space.write_policy, Policy::ManagingApp { .. })
+    {
+        return Err(AppError::XrpcError {
+            status: axum::http::StatusCode::BAD_REQUEST,
+            code: "InvalidRequest",
+            message: "this space's access is decided by another managing app".into(),
+        });
+    }
+    let encryption_key = &state.config.keyring().ok_or_else(|| {
+        AppError::Internal("TOKEN_ENCRYPTION_KEY is required for space policy checks".into())
+    })?;
+    let auth_ctx = ServiceAuthCtx {
+        pool: &state.db,
+        backend: state.db_backend,
+        encryption_key,
+        public_url: &state.config.public_url,
+        plc_url: &state.config.plc_url,
+    };
+    let subject = repo.unwrap_or_default();
+    let check = |policy, access| {
+        policy_allows(
+            &state.http,
+            auth_ctx,
+            policy,
+            space,
+            subject,
+            client_id,
+            &space.authority_did,
+            access,
+        )
+    };
+    let read = check(&space.read_policy, AccessKind::Read).await?
+        && check_app_access(space, client_id).is_ok();
+    let write = check(&space.write_policy, AccessKind::Write).await?;
+    Ok((read, write))
+}
+
 /// Whether a space credential may be minted for this user, per `read_policy`.
 async fn check_mint_policy(
     http: &reqwest::Client,

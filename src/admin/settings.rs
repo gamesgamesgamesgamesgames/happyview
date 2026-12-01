@@ -44,6 +44,10 @@ const ENV_FALLBACKS: &[(&str, &str)] = &[
     (crate::metrics::ENABLED_KEY, "SCRIPT_METRICS_ENABLED"),
     ("script_wall_clock_seconds", "SCRIPT_WALL_CLOCK_SECONDS"),
     (
+        crate::spaces::managing_app::FRAGMENT_SETTING,
+        "SPACES_MANAGING_APP_FRAGMENT",
+    ),
+    (
         "space_access_log_retention_days",
         "SPACE_ACCESS_LOG_RETENTION_DAYS",
     ),
