@@ -11,8 +11,11 @@
 # when there is one. A 4xx is not retried, since asking again gets the same
 # answer, and neither is gh's "release not found", which carries no status;
 # 429 and a 403 for a rate limit are. On success it prints gh's output,
-# ending in one newline (nothing at all for empty output); once every try
-# has failed it returns 1, and the caller says what it could not read.
+# ending in one newline (nothing at all for empty output). It returns 1 when
+# GitHub gave an answer that asking again will not change (a 4xx), and 3
+# when every try failed on an error worth retrying (a 5xx, a dropped stream,
+# a rate limit): GitHub is having trouble, and the same read is likely to
+# work later. Either way the caller says what it could not read.
 #
 # Only for reads. Never wrap a write, such as a workflow dispatch, in it: a
 # write that GitHub carried out but whose answer was lost would run twice.
@@ -36,9 +39,13 @@ gh_read() {
             return 0
         fi
         echo "gh $*: try $try of $tries failed: $(tr '\n' ' ' < "$err")" >&2
-        if [ "$try" -ge "$tries" ] || gh_read_final "$err"; then
+        if gh_read_final "$err"; then
             rm -f "$err"
             return 1
+        fi
+        if [ "$try" -ge "$tries" ]; then
+            rm -f "$err"
+            return 3
         fi
         sleep "${waits[$((try - 1))]}"
     done

@@ -46,6 +46,13 @@ pub fn is_native(job_type: &str) -> bool {
 pub enum NativeOutcome {
     Completed(serde_json::Value),
     Failed(String),
+    /// Not finished, and to run again no earlier than `not_before_ms`
+    /// (epoch milliseconds): the job goes back to pending, `result` kept as
+    /// its progress. For a host that asked to be left alone for a while.
+    RetryAt {
+        not_before_ms: i64,
+        result: serde_json::Value,
+    },
 }
 
 /// Dispatch to the handler for this job type.
