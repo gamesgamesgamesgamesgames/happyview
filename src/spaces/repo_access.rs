@@ -138,6 +138,8 @@ impl RepoAccess {
     /// job, whose reads must not fail when a token lapses mid-run. Never for
     /// a session from [`readers`], which may be another app's.
     #[allow(clippy::too_many_arguments)]
+    // Its caller, the migration job's reads, lands separately.
+    #[allow(dead_code)]
     pub(crate) async fn get_json_refreshing(
         &self,
         state: &AppState,
