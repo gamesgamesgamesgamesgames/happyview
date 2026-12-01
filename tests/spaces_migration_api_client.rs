@@ -10,7 +10,7 @@ use axum::body::Body;
 use axum::http::{Request, StatusCode};
 use happyview::db::{adapt_sql, now_rfc3339};
 use happyview::jobs::native::migrate_space_repo::{
-    Enqueued, JOB_TYPE, MigrationVia, enqueue_space_migration,
+    Enqueued, MigrationVia, enqueue_space_migration,
 };
 use happyview::spaces::db as spaces_db;
 use happyview::spaces::types::*;
@@ -30,14 +30,15 @@ const SPACE_TYPE: &str = "com.example.gallery";
 const COLLECTION: &str = "com.example.photo";
 const GRANT: &str = "atproto space:com.example.gallery?authority=*&collection=*";
 const TOKEN: &str = "token-for-the-app";
+const OTHER_TOKEN: &str = "token-for-another-app";
 
 async fn response_json(resp: axum::response::Response) -> Value {
     let body = resp.into_body().collect().await.unwrap().to_bytes();
     serde_json::from_slice(&body).unwrap_or(Value::Null)
 }
 
-/// An authorization server that answers every refresh with `TOKEN`.
-async fn authorization_server() -> MockServer {
+/// An authorization server that answers every refresh with `token`.
+async fn authorization_server(token: &str) -> MockServer {
     let server = MockServer::start().await;
     let issuer = server.uri();
     Mock::given(http_method("GET"))
@@ -51,8 +52,8 @@ async fn authorization_server() -> MockServer {
     Mock::given(http_method("POST"))
         .and(path("/oauth/token"))
         .respond_with(ResponseTemplate::new(200).set_body_json(json!({
-            "access_token": TOKEN,
-            "refresh_token": format!("{TOKEN}-refresh"),
+            "access_token": token,
+            "refresh_token": format!("{token}-refresh"),
             "token_type": "DPoP",
             "expires_in": 3600,
             "sub": DID,
@@ -63,9 +64,9 @@ async fn authorization_server() -> MockServer {
     server
 }
 
-/// Register an app's session for `DID`, granted `GRANT`, and answer its
-/// (api_client_id, dpop_key_id).
-async fn app_session(app: &TestApp, issuer: &MockServer) -> (String, String) {
+/// Register an app's session for `DID` with `token`, granted `GRANT`, and
+/// answer its (api_client_id, dpop_key_id).
+async fn app_session(app: &TestApp, issuer: &MockServer, token: &str) -> (String, String) {
     let (client_key, client_secret, client_id) = app.create_api_client("confidential", None).await;
     happyview::db::query(&adapt_sql(
         "UPDATE happyview_api_clients SET scopes = ? WHERE id = ?",
@@ -103,8 +104,8 @@ async fn app_session(app: &TestApp, issuer: &MockServer) -> (String, String) {
             json!({
                 "provision_id": key_body["provision_id"],
                 "did": DID,
-                "access_token": TOKEN,
-                "refresh_token": format!("{TOKEN}-refresh"),
+                "access_token": token,
+                "refresh_token": format!("{token}-refresh"),
                 "expires_at": (chrono::Utc::now() + chrono::Duration::hours(1)).to_rfc3339(),
                 "scopes": GRANT,
                 "pds_url": format!("{}/pds/{DID}", app.mock_server.uri()),
@@ -120,19 +121,19 @@ async fn app_session(app: &TestApp, issuer: &MockServer) -> (String, String) {
     // The grant as the authorization server reported it, which the trigger
     // records before it enqueues.
     happyview::db::query(&adapt_sql(
-        "UPDATE happyview_dpop_sessions SET granted_scope = ? WHERE user_did = ?",
+        "UPDATE happyview_dpop_sessions SET granted_scope = ? WHERE api_client_id = ?",
         app.state.db_backend,
     ))
     .bind(GRANT)
-    .bind(DID)
+    .bind(&client_id)
     .execute(&app.state.db)
     .await
     .unwrap();
     happyview::db::query_as(&adapt_sql(
-        "SELECT api_client_id, dpop_key_id FROM happyview_dpop_sessions WHERE user_did = ?",
+        "SELECT api_client_id, dpop_key_id FROM happyview_dpop_sessions WHERE api_client_id = ?",
         app.state.db_backend,
     ))
-    .bind(DID)
+    .bind(&client_id)
     .fetch_one(&app.state.db)
     .await
     .unwrap()
@@ -207,26 +208,27 @@ async fn finished(app: &TestApp, id: &str) -> (String, Option<String>, Option<St
     panic!("the migration job did not finish");
 }
 
-#[tokio::test]
-#[serial]
-async fn a_migration_writes_with_the_session_it_was_enqueued_for() {
-    common::require_db!();
+/// A HappyView app, and a PDS for `DID` that holds nothing in the space yet,
+/// takes writes, and has no commit to show, so a run stops before handing
+/// off. Two apps hold sessions for `DID`, each its own token; answers both.
+async fn environment() -> (TestApp, (String, String), (String, String), [MockServer; 2]) {
     let mut app = TestApp::new_with_encryption().await;
     app.state.config.public_url = "http://hv.test".into();
     app.rebuild_router();
-    let issuer = authorization_server().await;
+    let (issuer, other_issuer) = (
+        authorization_server(TOKEN).await,
+        authorization_server(OTHER_TOKEN).await,
+    );
     app.mock_session_verification(DID, DID).await;
     Mock::given(http_method("GET"))
         .and(path(format!(
             "/pds/{DID}/.well-known/oauth-protected-resource"
         )))
         .respond_with(ResponseTemplate::new(200).set_body_json(json!({
-            "authorization_servers": [issuer.uri()],
+            "authorization_servers": [issuer.uri(), other_issuer.uri()],
         })))
         .mount(&app.mock_server)
         .await;
-    // The PDS: holds nothing in the space yet, takes writes, and has no
-    // commit to show, so the run stops before handing off.
     Mock::given(http_method("GET"))
         .and(path(format!(
             "/pds/{DID}/xrpc/com.atproto.space.listRepoOps"
@@ -241,37 +243,76 @@ async fn a_migration_writes_with_the_session_it_was_enqueued_for() {
         .respond_with(ResponseTemplate::new(200).set_body_json(json!({})))
         .mount(&app.mock_server)
         .await;
+    let other = app_session(&app, &other_issuer, OTHER_TOKEN).await;
+    let named = app_session(&app, &issuer, TOKEN).await;
+    (app, named, other, [issuer, other_issuer])
+}
 
-    let (api_client_id, dpop_key_id) = app_session(&app, &issuer).await;
-    let space = polyfill_repo(&app).await;
+async fn enqueue(app: &TestApp, space: &Space, session: (String, String)) -> String {
     let Enqueued::New(job_id) = enqueue_space_migration(
         &app.state,
         &space.id,
         DID,
         MigrationVia::ApiClient {
-            api_client_id,
-            dpop_key_id,
+            api_client_id: session.0,
+            dpop_key_id: session.1,
         },
     )
     .await
     .unwrap() else {
         panic!("a new migration job");
     };
+    job_id
+}
+
+/// Every request the PDS received, as (path, authorization header).
+async fn pds_requests(app: &TestApp) -> Vec<(String, String)> {
+    app.mock_server
+        .received_requests()
+        .await
+        .unwrap()
+        .into_iter()
+        .filter(|r| r.url.path().contains("/xrpc/com.atproto.space."))
+        .map(|r| {
+            let auth = r
+                .headers
+                .get("authorization")
+                .and_then(|v| v.to_str().ok())
+                .unwrap_or_default()
+                .to_string();
+            (r.url.path().to_string(), auth)
+        })
+        .collect()
+}
+
+#[tokio::test]
+#[serial]
+async fn a_migration_writes_with_the_session_it_was_enqueued_for() {
+    common::require_db!();
+    let (app, named, _other, _issuers) = environment().await;
+    let space = polyfill_repo(&app).await;
+    let job_id = enqueue(&app, &space, named).await;
 
     let workers = Workers::one(&app.state);
     let (status, result, error) = finished(&app, &job_id).await;
     workers.stop().await;
-    // No commit to verify: the run fails after its writes. Not for want of a
-    // HappyView sign-in session, which this user has none of.
+    // No commit to show: the run fails at verification, after its writes.
     assert_eq!(status, "failed", "{result:?} {error:?}");
     assert!(
-        !error
-            .as_deref()
-            .unwrap_or_default()
-            .contains("awaiting_authorization"),
+        error.as_deref().unwrap_or_default().contains("404"),
         "{error:?}"
     );
 
+    // Every call, reads included, went with the named app's session, and
+    // none with the other app's, which holds a session for the same user.
+    let requests = pds_requests(&app).await;
+    assert!(
+        requests.iter().any(|(p, _)| p.ends_with("listRepoOps")),
+        "{requests:?}"
+    );
+    for (p, auth) in &requests {
+        assert_eq!(auth, &format!("DPoP {TOKEN}"), "{p}");
+    }
     let writes: Vec<_> = app
         .mock_server
         .received_requests()
@@ -285,16 +326,43 @@ async fn a_migration_writes_with_the_session_it_was_enqueued_for() {
         })
         .collect();
     assert_eq!(writes.len(), 1, "one batch for the one record");
-    let auth = writes[0]
-        .headers
-        .get("authorization")
-        .and_then(|v| v.to_str().ok())
-        .unwrap_or_default()
-        .to_string();
-    assert_eq!(auth, format!("DPoP {TOKEN}"));
     assert!(writes[0].headers.contains_key("dpop"));
     let body: Value = serde_json::from_slice(&writes[0].body).unwrap();
     assert_eq!(body["repo"], DID);
     assert_eq!(body["writes"][0]["rkey"], "r1");
-    let _ = JOB_TYPE;
+}
+
+/// A session whose app was deactivated writes nothing: the run skips for
+/// want of authorization and leaves the repo on HappyView.
+#[tokio::test]
+#[serial]
+async fn a_migration_for_an_inactive_apps_session_writes_nothing() {
+    common::require_db!();
+    let (app, named, _other, _issuers) = environment().await;
+    happyview::db::query(&adapt_sql(
+        "UPDATE happyview_api_clients SET is_active = 0 WHERE id = ?",
+        app.state.db_backend,
+    ))
+    .bind(&named.0)
+    .execute(&app.state.db)
+    .await
+    .unwrap();
+    let space = polyfill_repo(&app).await;
+    let job_id = enqueue(&app, &space, named).await;
+
+    let workers = Workers::one(&app.state);
+    let (status, result, _) = finished(&app, &job_id).await;
+    workers.stop().await;
+    assert_eq!(status, "completed");
+    let result: Value = serde_json::from_str(&result.unwrap()).unwrap();
+    assert_eq!(result["reason"], "awaiting_authorization", "{result}");
+    assert!(pds_requests(&app).await.is_empty());
+    let mut conn = app.state.db.acquire().await.unwrap();
+    let repo = spaces_db::get_or_create_repo_state(&mut conn, app.state.db_backend, &space.id, DID)
+        .await
+        .unwrap();
+    assert_eq!(
+        repo.host_mode,
+        happyview::spaces::host_mode::HostMode::Polyfill
+    );
 }

@@ -126,27 +126,52 @@ async fn migration_access(
     input: &Input,
 ) -> Result<Option<(crate::spaces::repo_access::RepoAccess, String)>, AppError> {
     use crate::spaces::repo_access::RepoAccess;
-    if let (Some(api_client_id), Some(dpop_key_id)) = (&job.api_client_id, &job.dpop_key_id) {
-        let Some((Some(granted), expires_at)) =
-            crate::oauth::sessions::get_granted_scope_and_expiry(
-                &state.db,
-                state.db_backend,
-                api_client_id,
-                &input.author_did,
-                dpop_key_id,
-            )
-            .await?
-        else {
+    let (api_client_id, dpop_key_id) = match (&job.api_client_id, &job.dpop_key_id) {
+        (Some(client), Some(key)) => (client, key),
+        (None, None) => {
+            let Some(scope) = granted_scope(state, &input.author_did).await? else {
+                return Ok(None);
+            };
+            let session = crate::repo::get_oauth_session(state, &input.author_did).await?;
+            return Ok(Some((RepoAccess::OAuth(Box::new(session)), scope)));
+        }
+        // Names an app but not its key, or the reverse: never HappyView's
+        // own session in its place.
+        _ => return Ok(None),
+    };
+    {
+        // The grant as the authorization server reports it now: refreshed,
+        // under the session's refresh lock, when the token has expired or
+        // its expiry is unknown, as a forwarded write checks it. A run that
+        // resumes after a long wait finds the token lapsed, and must not
+        // skip for that.
+        let Some(keyring) = state.config.keyring() else {
             return Ok(None);
         };
-        // Reported for a token that has since expired: not known to hold.
-        let expired = expires_at
-            .as_deref()
-            .and_then(|at| chrono::DateTime::parse_from_rfc3339(at).ok())
-            .is_some_and(|at| at < chrono::Utc::now());
-        if expired {
-            return Ok(None);
-        }
+        let granted = match crate::oauth::pds_write::verified_granted_scope(
+            &state.http,
+            &state.db,
+            state.db_backend,
+            &keyring,
+            &state.oauth,
+            &state.config.plc_url,
+            api_client_id,
+            &input.author_did,
+            dpop_key_id,
+        )
+        .await
+        {
+            Ok(granted) => granted,
+            Err(e) => {
+                tracing::info!(
+                    author_did = %input.author_did,
+                    api_client_id,
+                    error = %e,
+                    "the job's session has no grant that can be confirmed"
+                );
+                return Ok(None);
+            }
+        };
         let sql = crate::db::adapt_sql(
             "SELECT s.pds_url FROM happyview_dpop_sessions s \
              JOIN happyview_api_clients c ON c.id = s.api_client_id AND c.is_active = 1 \
@@ -164,20 +189,15 @@ async fn migration_access(
         let Some(pds) = pds.and_then(|(pds,)| pds) else {
             return Ok(None);
         };
-        return Ok(Some((
+        Ok(Some((
             RepoAccess::ApiClient {
                 api_client_id: api_client_id.clone(),
                 dpop_key_id: dpop_key_id.clone(),
                 pds,
             },
             granted,
-        )));
+        )))
     }
-    let Some(scope) = granted_scope(state, &input.author_did).await? else {
-        return Ok(None);
-    };
-    let session = crate::repo::get_oauth_session(state, &input.author_did).await?;
-    Ok(Some((RepoAccess::OAuth(Box::new(session)), scope)))
 }
 
 /// The scope string a stored OAuth session was granted.
@@ -235,10 +255,11 @@ pub fn scope_permits_migration(
             happyview_scopes::SpaceAction::Create,
         );
     }
-    let granted = happyview_scopes::ScopePermissions::parse(scope);
     collections.iter().all(|collection| {
-        granted.allows_space_for_user(
+        crate::spaces::scope::grants_cover(
+            scope,
             author_did,
+            declared,
             &space.type_nsid,
             &space.authority_did,
             &space.skey,
@@ -971,15 +992,46 @@ async fn upload_blobs(
         else {
             continue;
         };
-        let RepoAccess::OAuth(session) = access else {
-            match access.post_blob(state, author_did, &mime, bytes).await {
-                Ok(_) => continue,
-                // `post_blob` words a refusal with its status; a 429 there
-                // carries no headers, so the host gets the default wait.
-                Err(AppError::Internal(e)) if e.contains("refused a blob upload: 429") => {
-                    return Err(rate_limited(&Default::default()));
+        let session = match access {
+            RepoAccess::OAuth(session) => session,
+            RepoAccess::ApiClient {
+                api_client_id,
+                dpop_key_id,
+                ..
+            } => {
+                let keyring = state.config.keyring().ok_or_else(|| {
+                    AppError::Internal("TOKEN_ENCRYPTION_KEY not configured".into())
+                })?;
+                let resp = crate::oauth::pds_write::dpop_pds_post_blob(
+                    &state.http,
+                    &state.db,
+                    state.db_backend,
+                    &keyring,
+                    &state.oauth,
+                    &state.config.plc_url,
+                    api_client_id,
+                    author_did,
+                    dpop_key_id,
+                    &mime,
+                    bytes,
+                )
+                .await?;
+                let status = resp.status();
+                if status.as_u16() == 429 {
+                    return Err(rate_limited(resp.headers()));
                 }
-                Err(e) => return Err(e),
+                if !status.is_success() {
+                    let detail = resp.text().await.unwrap_or_default();
+                    return Err(AppError::Internal(format!(
+                        "the PDS refused blob {cid}: {status} {detail}"
+                    )));
+                }
+                continue;
+            }
+            RepoAccess::Host { .. } => {
+                return Err(AppError::Forbidden(
+                    "a host credential reads a repo and cannot write to it".into(),
+                ));
             }
         };
         let request = XrpcRequest {
@@ -1503,6 +1555,30 @@ mod tests {
             &a_space(),
             &collections,
             &[]
+        ));
+    }
+
+    /// A bare grant takes the space type's declared collections, for a repo
+    /// with records as for an empty one.
+    #[test]
+    fn a_bare_grant_covers_a_repo_of_declared_collections() {
+        let declared = vec!["com.example.a".to_string()];
+        let bare = format!("space:com.example.forum?authority={USER}");
+        let collections = vec!["com.example.a".to_string()];
+        assert!(scope_permits_migration(
+            &bare,
+            USER,
+            &a_space(),
+            &collections,
+            &declared
+        ));
+        let undeclared = vec!["com.example.b".to_string()];
+        assert!(!scope_permits_migration(
+            &bare,
+            USER,
+            &a_space(),
+            &undeclared,
+            &declared
         ));
     }
 
