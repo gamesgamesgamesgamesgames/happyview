@@ -61,8 +61,8 @@ pub async fn store_dpop_session(
 
     let now = now_rfc3339();
     let sql = adapt_sql(
-        r#"INSERT INTO happyview_dpop_sessions (id, api_client_id, dpop_key_id, user_did, access_token_enc, refresh_token_enc, token_expires_at, scopes, pds_url, issuer, signing_kid, created_at, updated_at)
-           VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+        r#"INSERT INTO happyview_dpop_sessions (id, api_client_id, dpop_key_id, user_did, access_token_enc, refresh_token_enc, token_expires_at, scopes, pds_url, issuer, signing_kid, granted_at, created_at, updated_at)
+           VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
            ON CONFLICT (api_client_id, user_did, dpop_key_id) DO UPDATE SET
                access_token_enc = EXCLUDED.access_token_enc,
                refresh_token_enc = EXCLUDED.refresh_token_enc,
@@ -71,6 +71,7 @@ pub async fn store_dpop_session(
                pds_url = EXCLUDED.pds_url,
                issuer = EXCLUDED.issuer,
                granted_scope = NULL,
+               granted_at = EXCLUDED.granted_at,
                updated_at = EXCLUDED.updated_at"#,
         backend,
     );
@@ -87,6 +88,7 @@ pub async fn store_dpop_session(
         .bind(pds_url)
         .bind(issuer)
         .bind(signing_kid)
+        .bind(&now)
         .bind(&now)
         .bind(&now)
         .execute(pool)
@@ -344,6 +346,26 @@ pub async fn get_dpop_session_scopes(
         .map_err(|e| AppError::Internal(format!("failed to look up DPoP session scopes: {e}")))?;
 
     Ok(row.map(|(scopes,)| scopes))
+}
+
+/// When the session's current grant was registered, or `None` for a session
+/// registered before HappyView recorded it.
+pub async fn get_dpop_session_granted_at(
+    pool: &sqlx::AnyPool,
+    backend: DatabaseBackend,
+    api_client_id: &str,
+    dpop_key_id: &str,
+) -> Result<Option<String>, AppError> {
+    let row: Option<(Option<String>,)> = crate::db::query_as(&adapt_sql(
+        "SELECT granted_at FROM happyview_dpop_sessions WHERE api_client_id = ? AND dpop_key_id = ?",
+        backend,
+    ))
+    .bind(api_client_id)
+    .bind(dpop_key_id)
+    .fetch_optional(pool)
+    .await
+    .map_err(|e| AppError::Internal(format!("failed to look up a DPoP session: {e}")))?;
+    Ok(row.and_then(|(at,)| at))
 }
 
 pub async fn get_dpop_session_by_key_id(

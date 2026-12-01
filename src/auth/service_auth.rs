@@ -236,7 +236,7 @@ fn decode_multibase_key(multibase_str: &str, method_type: &str) -> Result<Vec<u8
 }
 
 // Signature verification
-fn verify_es256(msg: &[u8], sig_bytes: &[u8], key_bytes: &[u8]) -> bool {
+pub(crate) fn verify_es256(msg: &[u8], sig_bytes: &[u8], key_bytes: &[u8]) -> bool {
     let Ok(verifying_key) = P256Key::from_sec1_bytes(key_bytes) else {
         tracing::warn!("failed to parse P-256 public key");
         return false;
@@ -411,7 +411,7 @@ pub fn decode_jwt_payload(token: &str) -> Result<PublicJwtPayload, AppError> {
     serde_json::from_slice(&payload_bytes).map_err(|_| AppError::Auth("invalid JWT payload".into()))
 }
 
-fn verify_es256k(msg: &[u8], sig_bytes: &[u8], key_bytes: &[u8]) -> bool {
+pub(crate) fn verify_es256k(msg: &[u8], sig_bytes: &[u8], key_bytes: &[u8]) -> bool {
     use k256::ecdsa::{Signature as K256Signature, VerifyingKey as K256Key, signature::Verifier};
 
     let Ok(verifying_key) = K256Key::from_sec1_bytes(key_bytes) else {

@@ -450,7 +450,7 @@ async fn hand_off_settings_change_only_through_their_own_route() {
             &uri,
             Some(&h.cookies(SUPER, true).await),
             None,
-            serde_json::json!({ "value": "owner" }),
+            serde_json::json!({ "value": "everyone" }),
         )
         .await;
     assert_eq!(status, StatusCode::BAD_REQUEST);
@@ -472,10 +472,45 @@ async fn hand_off_settings_change_only_through_their_own_route() {
 }
 
 #[test]
-fn anything_but_admin_is_off() {
+fn anything_but_admin_or_owner_is_off() {
     assert_eq!(Mode::parse(None), Mode::Off);
     assert_eq!(Mode::parse(Some("")), Mode::Off);
     assert_eq!(Mode::parse(Some("on")), Mode::Off);
-    assert_eq!(Mode::parse(Some("owner")), Mode::Off);
     assert_eq!(Mode::parse(Some(" admin ")), Mode::Admin);
+    assert_eq!(Mode::parse(Some("owner")), Mode::Owner);
+}
+
+#[tokio::test]
+async fn only_rotation_keys_reach_owners() {
+    let h = harness().await;
+    let uri = |key: &str| format!("/admin/spaces/identity-settings/{key}");
+    let owner = serde_json::json!({ "value": "owner" });
+    for key in [PLC_OPERATIONS_SETTING, KEY_EXPORT_SETTING] {
+        let (status, _) = h
+            .call(
+                "PUT",
+                &uri(key),
+                Some(&h.cookies(SUPER, true).await),
+                None,
+                owner.clone(),
+            )
+            .await;
+        assert_eq!(status, StatusCode::BAD_REQUEST, "{key}");
+        // Set some other way, it still stops at admins.
+        super::super::settings::put_setting(&h.state.db, key, "owner", h.state.db_backend)
+            .await
+            .unwrap();
+        assert_eq!(mode(&h.state, key).await, Mode::Admin, "{key}");
+    }
+    let (status, _) = h
+        .call(
+            "PUT",
+            &uri(ROTATION_KEYS_SETTING),
+            Some(&h.cookies(SUPER, true).await),
+            None,
+            owner,
+        )
+        .await;
+    assert_eq!(status, StatusCode::NO_CONTENT);
+    assert_eq!(mode(&h.state, ROTATION_KEYS_SETTING).await, Mode::Owner);
 }

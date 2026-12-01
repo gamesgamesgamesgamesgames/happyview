@@ -41,32 +41,48 @@ pub const SETTINGS: &[&str] = &[
 /// The protected audit event a change to one of [`SETTINGS`] writes.
 pub const EVENT_SETTING: &str = "space_handoff.setting_changed";
 
-/// Who a hand-off setting lets act. Owners acting on their own spaces come
-/// with the owner-facing methods; until then `owner` is refused as a value.
+/// Who a hand-off setting lets act.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
 pub enum Mode {
     /// No one. The default, and how an unreadable value is read.
     Off,
     /// Admins holding `spaces:manage-identity`.
     Admin,
+    /// Admins, and each space's creator for their own space, through
+    /// [`crate::spaces::owner_identity`]. Only adding rotation keys goes this
+    /// far.
+    Owner,
 }
 
 impl Mode {
     fn parse(value: Option<&str>) -> Self {
         match value.map(str::trim) {
             Some("admin") => Self::Admin,
+            Some("owner") => Self::Owner,
             _ => Self::Off,
+        }
+    }
+
+    /// The most `key` can be set to.
+    fn ceiling(key: &str) -> Self {
+        if key == ROTATION_KEYS_SETTING {
+            Self::Owner
+        } else {
+            Self::Admin
         }
     }
 }
 
-/// The mode `key` is set to.
+/// The mode `key` is set to, no further than it can go: an `owner` set for
+/// a setting that stops at admins (through its environment variable, say)
+/// reads as `admin`.
 pub async fn mode(state: &AppState, key: &str) -> Mode {
     Mode::parse(
         super::settings::get_setting(&state.db, key, state.db_backend)
             .await
             .as_deref(),
     )
+    .min(Mode::ceiling(key))
 }
 
 async fn require_mode(state: &AppState, key: &str) -> Result<(), AppError> {
@@ -275,10 +291,16 @@ pub(super) async fn put_setting(
     }
     super::settings::refuse_if_locked(&key)?;
     let value = body.value.trim();
-    if !matches!(value, "off" | "admin") {
-        return Err(AppError::BadRequest(
-            "the value must be 'off' or 'admin'".into(),
-        ));
+    let allowed: &[&str] = if Mode::ceiling(&key) == Mode::Owner {
+        &["off", "admin", "owner"]
+    } else {
+        &["off", "admin"]
+    };
+    if !allowed.contains(&value) {
+        return Err(AppError::BadRequest(format!(
+            "the value must be one of {}",
+            allowed.join(", ")
+        )));
     }
     let previous = mode(&state, &key).await;
     crate::auth::reauth::consume(&state, &cookie_key, &auth.did, &headers).await?;

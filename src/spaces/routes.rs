@@ -687,6 +687,16 @@ pub fn space_routes() -> Router<AppState> {
             &format!("/xrpc/{LEGACY_NS}.space.listInvites"),
             get(list_invites),
         )
+        // A creator taking control of their space's DID (HappyView
+        // extension, served but not advertised).
+        .route(
+            &format!("/xrpc/{}", crate::spaces::owner_identity::GET_IDENTITY),
+            get(crate::spaces::owner_identity::get_identity),
+        )
+        .route(
+            &format!("/xrpc/{}", crate::spaces::owner_identity::ADD_ROTATION_KEY),
+            post(crate::spaces::owner_identity::add_rotation_key),
+        )
         // Backward-compatible aliases (dev.happyview.space.*) — kept until v3
         .route(
             &format!("/xrpc/{LEGACY_NS}.space.listSpaces"),
