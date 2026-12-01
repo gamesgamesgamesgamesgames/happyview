@@ -725,6 +725,7 @@ async fn writes_accepted_while_a_repo_migrates_reach_the_pds() {
         .try_init();
     let (app, account, space_uri, space, scope) = space_with_records(300).await;
     sign_in(&app, &account, &scope).await;
+    start_migration(&app, &space.id, &account.did).await;
     let workers = Workers::one(&app.state);
 
     // rkey → text after each acknowledged write; `None` once deleted.
@@ -846,5 +847,25 @@ async fn writes_accepted_while_a_repo_migrates_reach_the_pds() {
     assert!(
         matches!(outcome, Ok(SyncOutcome::Applied { .. })),
         "{outcome:?}"
+    );
+}
+
+/// Enqueue the repo's migration, as the trigger does for a session that may
+/// write it.
+async fn start_migration(app: &TestApp, space_id: &str, did: &str) {
+    let enqueued = happyview::jobs::native::migrate_space_repo::enqueue_space_migration(
+        &app.state,
+        space_id,
+        did,
+        happyview::jobs::native::migrate_space_repo::MigrationVia::OAuthSession,
+    )
+    .await
+    .expect("the migration is enqueued");
+    assert!(
+        matches!(
+            enqueued,
+            happyview::jobs::native::migrate_space_repo::Enqueued::New(_)
+        ),
+        "{enqueued:?}"
     );
 }
