@@ -100,6 +100,46 @@ async fn repos_are_counted_by_host_mode() {
     assert_eq!(b["native"], json!(1));
 }
 
+/// An API-client session for `did` whose authorization server granted
+/// `granted`.
+async fn seed_api_session(app: &TestApp, did: &str, granted: &str) {
+    let now = happyview::db::now_rfc3339();
+    let backend = app.state.db_backend;
+    happyview::db::query(&happyview::db::adapt_sql(
+        "INSERT INTO happyview_api_clients (id, client_key, client_secret_hash, name, client_id_url, client_uri, redirect_uris, scopes, client_type, is_active, created_by, created_at, updated_at) \
+         VALUES ('c-status', 'hvc_status', '', 'test', 'https://status.example', '', '[]', '', 'confidential', 1, ?, ?, ?)",
+        backend,
+    ))
+    .bind(did)
+    .bind(&now)
+    .bind(&now)
+    .execute(&app.state.db)
+    .await
+    .unwrap();
+    happyview::db::query(&happyview::db::adapt_sql(
+        "INSERT INTO happyview_dpop_keys (id, provision_id, api_client_id, private_key_enc, jwk_thumbprint, created_at) VALUES ('k-status', 'p-status', 'c-status', ?, 't-status', ?)",
+        backend,
+    ))
+    .bind(vec![0u8])
+    .bind(&now)
+    .execute(&app.state.db)
+    .await
+    .unwrap();
+    happyview::db::query(&happyview::db::adapt_sql(
+        "INSERT INTO happyview_dpop_sessions (id, api_client_id, dpop_key_id, user_did, access_token_enc, scopes, granted_scope, created_at, updated_at) \
+         VALUES ('s-status', 'c-status', 'k-status', ?, ?, 'atproto', ?, ?, ?)",
+        backend,
+    ))
+    .bind(did)
+    .bind(vec![0u8])
+    .bind(granted)
+    .bind(&now)
+    .bind(&now)
+    .execute(&app.state.db)
+    .await
+    .unwrap();
+}
+
 #[tokio::test]
 #[serial]
 async fn awaiting_authorization_is_distinguished_from_a_failure() {
@@ -143,11 +183,26 @@ async fn awaiting_authorization_is_distinguished_from_a_failure() {
     )
     .await;
 
+    // So can one whose app's session was granted space: access.
+    seed_repo(
+        &app,
+        "sp-app",
+        "did:plc:dddddddddddddddddddddddd",
+        "polyfill",
+    )
+    .await;
+    seed_api_session(
+        &app,
+        "did:plc:dddddddddddddddddddddddd",
+        "atproto space:com.example.forum?collection=*",
+    )
+    .await;
+
     let body = status(&app).await;
     assert_eq!(
         body["awaitingAuthorization"],
         json!(2),
-        "two accounts are waiting on the user; the third can migrate: {body}"
+        "two accounts are waiting on the user; the other two can migrate: {body}"
     );
 }
 

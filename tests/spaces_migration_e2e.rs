@@ -3,7 +3,8 @@
 //! Every step runs against real servers: HappyView's own `/auth/login` and
 //! `/auth/callback`, a real OAuth grant with DPoP from pds.js, the migration job
 //! run by the job worker, then sync and write forwarding over the resulting
-//! session.
+//! session. The job is enqueued directly: what starts one in production, an
+//! API-client session, is tested in `spaces_migration_trigger`.
 //!
 //! Ignored by default; it needs the pds.js stack and a test database:
 //!
@@ -198,7 +199,7 @@ fn query_param(url: &str, key: &str) -> String {
 #[tokio::test]
 #[ignore]
 #[serial]
-async fn signing_in_moves_a_users_space_to_their_pds_and_keeps_it_in_sync() {
+async fn a_users_space_moves_to_their_pds_and_keeps_it_in_sync() {
     common::require_db!();
     // Server-side errors surface only in logs; `--nocapture` shows them.
     let _ = tracing_subscriber::fmt()
@@ -340,6 +341,22 @@ async fn signing_in_moves_a_users_space_to_their_pds_and_keeps_it_in_sync() {
     );
 
     // --- The migration job moves the repo ---------------------------------
+
+    // HappyView's own sign-in doesn't start a migration: an API-client
+    // session does (`spaces::migration_trigger`, tested on its own). The job
+    // is enqueued here as one started for this session would be.
+    let enqueued = happyview::jobs::native::migrate_space_repo::enqueue_space_migration(
+        &app.state,
+        &space.id,
+        &account.did,
+        happyview::jobs::native::migrate_space_repo::MigrationVia::OAuthSession,
+    )
+    .await
+    .expect("the migration is enqueued");
+    assert!(matches!(
+        enqueued,
+        happyview::jobs::native::migrate_space_repo::Enqueued::New(_)
+    ));
 
     let workers = Workers::one(&app.state);
     let (status, result) = wait_for_migration(&app).await;

@@ -84,7 +84,13 @@ pub async fn migration_status(
     })))
 }
 
-/// Accounts that own polyfill repos but hold no session granting `space:`.
+/// For display only, so a rough count: any `space` grant counts, current or
+/// not, whichever space it covers.
+///
+/// Accounts that own polyfill repos but hold no session granting `space:`:
+/// neither an API-client session whose authorization server granted one,
+/// which is what triggers a migration, nor (for migrations enqueued before)
+/// a HappyView session.
 async fn count_awaiting_authorization(state: &AppState) -> Result<i64, AppError> {
     let sql = adapt_sql(
         "SELECT DISTINCT author_did FROM happyview_space_repo_state WHERE host_mode = 'polyfill'",
@@ -95,12 +101,28 @@ async fn count_awaiting_authorization(state: &AppState) -> Result<i64, AppError>
         .await
         .map_err(|e| AppError::Internal(format!("failed to list polyfill authors: {e}")))?;
 
+    let grants_space = |scope: &str| {
+        scope
+            .split_whitespace()
+            .any(happyview_scopes::is_space_scope)
+    };
+    let api_grants = adapt_sql(
+        "SELECT granted_scope FROM happyview_dpop_sessions \
+         WHERE user_did = ? AND granted_scope IS NOT NULL",
+        state.db_backend,
+    );
     let mut awaiting = 0i64;
     for (did,) in dids {
-        let scope = crate::jobs::native::migrate_space_repo::granted_scope(state, &did).await?;
-        let has_space_grant = scope
-            .as_deref()
-            .is_some_and(|s| s.split_whitespace().any(happyview_scopes::is_space_scope));
+        let granted: Vec<(String,)> = crate::db::query_as(&api_grants)
+            .bind(&did)
+            .fetch_all(&state.db)
+            .await
+            .map_err(|e| AppError::Internal(format!("failed to read session grants: {e}")))?;
+        let mut has_space_grant = granted.iter().any(|(scope,)| grants_space(scope));
+        if !has_space_grant {
+            let scope = crate::jobs::native::migrate_space_repo::granted_scope(state, &did).await?;
+            has_space_grant = scope.as_deref().is_some_and(grants_space);
+        }
         if !has_space_grant {
             awaiting += 1;
         }
