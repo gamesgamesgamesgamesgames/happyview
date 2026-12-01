@@ -19,9 +19,19 @@ use common::app::TestApp;
 const AUTHORITY: &str = "did:plc:anonlookup-authority";
 const TYPE: &str = "com.example.anonlookup";
 
-/// Every space method that names a space. `listRepos` and `listWriters` have
-/// their own test, in `spaces_list_repos_auth.rs`.
+/// Every space method that names a space.
 const METHODS: &[(&str, &str)] = &[
+    ("GET", "com.atproto.space.listRepos"),
+    ("GET", "com.atproto.space.listWriters"),
+    ("POST", "com.atproto.space.authorizeSpaceSync"),
+    ("POST", "com.atproto.space.getSpaceCredential"),
+    ("POST", "com.atproto.space.removeWriter"),
+    ("GET", "com.atproto.space.exportSpaceMeta"),
+    ("POST", "com.atproto.space.importSpaceMeta"),
+    ("POST", "com.atproto.space.importRepo"),
+    ("POST", "dev.happyview.space.putNestedSpace"),
+    ("POST", "dev.happyview.space.removeNestedSpace"),
+    ("GET", "dev.happyview.space.listNestedSpaces"),
     ("POST", "com.atproto.space.applyWrites"),
     ("POST", "com.atproto.space.clearRecords"),
     ("POST", "com.atproto.space.createRecord"),
