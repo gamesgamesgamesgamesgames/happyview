@@ -562,12 +562,17 @@ fn keyed(records: &[SpaceRecord]) -> HostSet {
 /// The repo as the PDS holds it now, folded from its oplog. A space the PDS
 /// has never seen has an empty oplog.
 async fn host_records(state: &AppState, target: &Target<'_>) -> Result<HostSet, AppError> {
-    let ops = native_client::list_repo_ops(
+    let session = target.session;
+    let ops = native_client::collect_repo_ops_in_host_form(
         state,
-        target.session,
+        Some(&target.pds),
         target.space_uri,
         &target.input.author_did,
         None,
+        |params| async move {
+            crate::repo::pds::pds_get_json(state, session, "com.atproto.space.listRepoOps", &params)
+                .await
+        },
     )
     .await?;
     Ok(native_client::latest_op_per_record(&ops)
