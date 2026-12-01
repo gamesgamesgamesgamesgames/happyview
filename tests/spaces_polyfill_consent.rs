@@ -857,9 +857,35 @@ async fn list_spaces_names_another_account_only_on_a_first_party_session() {
     let scopes = "atproto transition:generic space:*?authority=*&action=read_self";
     let (client_key, dpop_key, _issuer) = register_session(&app, scopes, scopes, false).await;
 
-    let (status, body) =
-        list_spaces(&app, &client_key, &dpop_key, "did=did%3Aplc%3Asomeoneelse").await;
-    assert_eq!(status, StatusCode::FORBIDDEN, "{body}");
-    let (status, body) = list_spaces(&app, &client_key, &dpop_key, "").await;
-    assert_eq!(status, StatusCode::OK, "{body}");
+    for method in [
+        "com.atproto.space.listSpaces",
+        "dev.happyview.space.listSpaces",
+    ] {
+        let call = |query: String| {
+            app.router.clone().oneshot(dpop_request(
+                "GET",
+                &format!("/xrpc/{method}?{query}"),
+                &client_key,
+                &dpop_key,
+                None,
+            ))
+        };
+        let resp = call("did=did%3Aplc%3Asomeoneelse".into()).await.unwrap();
+        assert_eq!(resp.status(), StatusCode::FORBIDDEN, "{method}");
+        let body = response_json(resp).await;
+        assert!(
+            body["error"]
+                .as_str()
+                .unwrap_or_default()
+                .contains("lists only the caller's own spaces"),
+            "{method}: {body}"
+        );
+        // Naming oneself is still the caller's own listing.
+        let resp = call(format!("did={}", urlencoding::encode(DID)))
+            .await
+            .unwrap();
+        assert_eq!(resp.status(), StatusCode::OK, "{method}");
+        let resp = call(String::new()).await.unwrap();
+        assert_eq!(resp.status(), StatusCode::OK, "{method}");
+    }
 }
