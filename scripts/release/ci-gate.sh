@@ -43,9 +43,11 @@
 # jobs say.
 #
 # Runs are read newest first, and a part stops reading at the push run of
-# its tag's commit: anything older tested code from before the tag. A run
-# read that way can only be passed over, never counted, so the cutoff can
-# turn a part `untested` but never `passed`.
+# its tag's commit: anything older tested code from before the tag. Runs cut
+# off that way are passed over, never counted, so the cutoff can turn a part
+# `untested` but never `passed`. If the tag's commit has several push runs,
+# only the newest is read: when that one is incomplete and an older one
+# failed, the part reads `untested` rather than `failed`. Neither releases.
 #
 # Each GitHub read is tried up to four times (gh-read.sh), and only a read
 # that fails every time stops the gate.
@@ -196,9 +198,10 @@ while [ ${#pending[@]} -gt 0 ]; do
         fetch_jobs "$id"
         case "$(judge "$id" "$(cat "$work/$part.jobs")")" in
             incomplete)
-                # The tag's own commit: every older run tested older code.
+                # The tag's own commit: every older run tested older code
+                # (or, rarely, the same commit again: see the top).
                 if [ "$run_sha" = "$(cat "$work/$part.base")" ]; then
-                    printf '%s\tuntested\t%s\n' "$part" "$url"
+                    printf '%s\tuntested\t%s\n' "$part" "$run_url"
                 else
                     left+=("$part")
                 fi ;;

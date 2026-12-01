@@ -333,7 +333,13 @@ jobs:
       - name: Publish the release
         run: |
           set -euo pipefail
-          draft="$(gh release view "$TAG" -R "$GITHUB_REPOSITORY" --json isDraft --jq .isDraft)"
+          # Four tries, as scripts/release/gh-read.sh does: one dropped
+          # stream or 502 should not leave a built release unpublished.
+          for try in 1 2 3 4; do
+            draft="$(gh release view "$TAG" -R "$GITHUB_REPOSITORY" --json isDraft --jq .isDraft)" && break
+            [ "$try" -lt 4 ] || { echo "could not read $TAG's draft state after 4 tries" >&2; exit 1; }
+            sleep $(( try * 3 ))
+          done
           if [ "$draft" != true ]; then
             echo "$TAG is already published."
             exit 0

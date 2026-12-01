@@ -256,6 +256,23 @@ if ( cd "$work/clone" && bash "$here/ci-gate.sh" notfound origin/notfound ) >/de
 fi
 [ "$(grep -c 'branch=notfound' "$work/gh.log")" = 1 ] || fail "a 404 is not retried: $(cat "$work/gh.log")"
 
+# gh_read itself: what is tried again, and what is not.
+tries() { # <gh's error>: how many times gh_read calls a gh that always fails with it
+    # shellcheck source=scripts/release/gh-read.sh
+    ( . "$here/gh-read.sh"
+      : > "$work/tries"
+      # shellcheck disable=SC2329 # called by gh_read
+      gh() { echo x >> "$work/tries"; echo "$GH_ERR" >&2; return 1; }
+      GH_ERR="$1" gh_read api x 2>/dev/null || true
+      wc -l < "$work/tries" | tr -d ' ' )
+}
+[ "$(tries 'HTTP 502: Bad Gateway')" = 4 ] || fail "a 502 is tried four times"
+[ "$(tries 'HTTP 429: Too Many Requests')" = 4 ] || fail "a 429 is tried four times"
+[ "$(tries 'HTTP 403: API rate limit exceeded for installation')" = 4 ] || fail "a rate-limit 403 is tried four times"
+[ "$(tries 'HTTP 403: Resource not accessible by integration')" = 1 ] || fail "any other 403 is tried once"
+[ "$(tries 'release not found')" = 1 ] || fail "a missing release is tried once"
+[ "$(tries 'stream error: stream ID 5; CANCEL; received from peer')" = 4 ] || fail "a dropped stream is tried four times"
+
 # Reading stops at the tag's own run: the older run on page 2 is never read.
 : > "$work/gh.log"
 expect g-deep server untested "the tag's run was cancelled, and older runs do not count"
