@@ -237,6 +237,13 @@ async fn login(
     // carrying `space:` scopes, which fails the whole login. So unsupported
     // scopes are removed before the request is built.
     let scopes = drop_space_scopes_if_unsupported(&state, &query.handle, scopes).await;
+    // A reauth sign-in only proves the user is present, and its session is
+    // never stored, so it asks for nothing more than `atproto`.
+    let scopes = if query.reauth {
+        vec![Scope::Known(KnownScope::Atproto)]
+    } else {
+        scopes
+    };
 
     tracing::debug!(scopes = ?scopes, client_id = ?query.client_id, "resolved oauth scopes");
 
@@ -461,12 +468,20 @@ async fn callback(
         iss: query.iss,
     };
 
-    // A sign-in that grants fewer space scopes than the stored session keeps
-    // that session (`keep_wider_session`), and with it the key it is pinned to.
-    let (exchanged, kept_wider) = crate::auth::oauth_store::keep_wider_session(
-        crate::auth::atrium_panic::catch(oauth_client.callback(params)),
-    )
-    .await;
+    // A reauth sign-in stores no session at all: the account's stored one,
+    // and the key it is pinned to, stay as they were. Otherwise a sign-in
+    // that grants fewer space scopes than the stored session keeps that
+    // session (`keep_wider_session`), and with it the key it is pinned to.
+    let reauthenticating = reauth_for.is_some();
+    let exchange = crate::auth::atrium_panic::catch(oauth_client.callback(params));
+    let (exchanged, kept_wider) = if reauthenticating {
+        (
+            crate::auth::oauth_store::without_storing_session(exchange).await,
+            None,
+        )
+    } else {
+        crate::auth::oauth_store::keep_wider_session(exchange).await
+    };
     let (session, _app_state) = exchanged
         .map_err(|panic| {
             tracing::warn!(panic = %panic, "OAuth token exchange failed");
@@ -482,7 +497,9 @@ async fn callback(
 
     // The kept session must still be usable: one pinned to a key no longer
     // held can't be resumed, so the new sign-in's session is stored after all.
+    // A reauth sign-in stored nothing, so it has nothing to keep or re-pin.
     let kept_wider = match kept_wider {
+        _ if reauthenticating => true,
         Some(new_json) if !kept_session_usable(&state, did.as_ref()).await => {
             let store = crate::auth::oauth_store::DbSessionStore::new(
                 state.db.clone(),

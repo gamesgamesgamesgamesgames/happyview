@@ -245,6 +245,18 @@ tokio::task_local! {
     /// Set while a sign-in's code exchange stores its session. Holds the new
     /// session's JSON when the earlier session was kept instead.
     static NEW_AUTHORIZATION: std::sync::Mutex<Option<String>>;
+
+    /// Set while a sign-in that only re-authenticates exchanges its code.
+    static DISCARD_SESSION: ();
+}
+
+/// Run a re-authentication's code exchange without storing the session it
+/// yields. A reauth sign-in proves the user is present; it isn't a grant for
+/// HappyView to keep. Storing it would replace the account's stored session,
+/// which the write bridge, space sync and lexicon publishing act through,
+/// with this narrower one.
+pub async fn without_storing_session<F: std::future::Future>(fut: F) -> F::Output {
+    DISCARD_SESSION.scope((), fut).await
 }
 
 /// Run a sign-in's code exchange, keeping the account's stored session when
@@ -324,6 +336,9 @@ impl Store<Did, Session> for DbSessionStore {
     }
 
     async fn set(&self, key: Did, value: Session) -> Result<(), Self::Error> {
+        if DISCARD_SESSION.try_with(|_| ()).is_ok() {
+            return Ok(());
+        }
         let json = serde_json::to_string(&value)?;
         if self.table == SESSIONS_TABLE
             && NEW_AUTHORIZATION.try_with(|_| ()).is_ok()
@@ -587,6 +602,61 @@ pub(crate) mod tests {
         assert!(!stored.contains("tok-secret"));
         let session = store.get(&did).await.unwrap().expect("the session opens");
         assert_eq!(session.token_set.access_token, "tok-secret");
+    }
+
+    /// A reauth sign-in's exchange leaves the account's stored session, and
+    /// the key it is pinned to, exactly as they were.
+    #[tokio::test]
+    async fn a_reauth_exchange_leaves_the_stored_session_alone() {
+        let pool = sessions_pool().await;
+        let did = Did::new("did:plc:admin".to_string()).unwrap();
+        let store = DbSessionStore::new(pool.clone(), DatabaseBackend::Sqlite, Some(KEY.into()))
+            .with_signing_kid(Some("kid-wide".into()));
+        store
+            .set(did.clone(), sample_session("tok-wide"))
+            .await
+            .unwrap();
+        let before = raw_row(&pool, did.as_ref()).await;
+
+        let narrower = DbSessionStore::new(pool.clone(), DatabaseBackend::Sqlite, Some(KEY.into()))
+            .with_signing_kid(Some("kid-other".into()));
+        super::without_storing_session(narrower.set(did.clone(), sample_session("tok-reauth")))
+            .await
+            .unwrap();
+
+        assert_eq!(raw_row(&pool, did.as_ref()).await, before);
+        let (kid,): (Option<String>,) =
+            crate::db::query_as("SELECT signing_kid FROM happyview_oauth_sessions WHERE did = ?")
+                .bind(did.as_ref())
+                .fetch_one(&pool)
+                .await
+                .unwrap();
+        assert_eq!(kid.as_deref(), Some("kid-wide"));
+        assert_eq!(
+            store
+                .get(&did)
+                .await
+                .unwrap()
+                .unwrap()
+                .token_set
+                .access_token,
+            "tok-wide"
+        );
+        // Outside a reauth, the same write replaces it as before.
+        narrower
+            .set(did.clone(), sample_session("tok-new"))
+            .await
+            .unwrap();
+        assert_eq!(
+            store
+                .get(&did)
+                .await
+                .unwrap()
+                .unwrap()
+                .token_set
+                .access_token,
+            "tok-new"
+        );
     }
 
     /// A refresh after sealing rewrites the row under the same flag, and a row
