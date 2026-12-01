@@ -877,10 +877,9 @@ async fn latest_migration(app: &TestApp) -> (String, Value) {
     wait_for_migration(app).await
 }
 
-/// A migration that ended after the PDS took its records, as a failed
-/// verify, a pause or a cancel leaves it, can be run again: the next run
-/// sends only the difference, including deletes of records it sent before
-/// and HappyView no longer holds, and hands off.
+/// A repo whose records the PDS already holds (here, from a finished move
+/// the repo was then taken back from) can be migrated again: the next run
+/// sends only the difference and hands off.
 #[tokio::test]
 #[ignore]
 #[serial]
@@ -906,10 +905,6 @@ async fn a_migration_that_ended_partway_can_be_run_again() {
             "com.atproto.space.putRecord",
             json!({ "space": space_uri, "collection": COLLECTION, "rkey": "pre00001",
                     "record": { "$type": COLLECTION, "text": "changed after the first run" } }),
-        ),
-        (
-            "com.atproto.space.deleteRecord",
-            json!({ "space": space_uri, "collection": COLLECTION, "rkey": "pre00002" }),
         ),
     ] {
         let (status, resp) = hv_post(&app, &account.did, method, body).await;
@@ -1059,6 +1054,94 @@ async fn ledger_rows(app: &TestApp, space_id: &str) -> i64 {
     n
 }
 
+/// A migration paused partway resumes from what the PDS holds, including
+/// changes made on HappyView while it waited: a record it had sent and
+/// HappyView then deleted is deleted on the PDS too.
+#[tokio::test]
+#[ignore]
+#[serial]
+async fn a_paused_migration_resumes_from_what_the_pds_holds() {
+    common::require_db!();
+    let (app, account, space_uri, space, scope) = space_with_records(400).await;
+    sign_in(&app, &account, &scope).await;
+    let workers = Workers::one(&app.state);
+
+    let sql = happyview::db::adapt_sql(
+        "SELECT status, progress FROM happyview_jobs WHERE job_type = ?",
+        app.state.db_backend,
+    );
+    let read = || async {
+        let (status, progress): (String, String) = happyview::db::query_as(&sql)
+            .bind(happyview::jobs::native::migrate_space_repo::JOB_TYPE)
+            .fetch_one(&app.state.db)
+            .await
+            .unwrap();
+        let written = serde_json::from_str::<Value>(&progress)
+            .ok()
+            .and_then(|p| p["records_written"].as_u64())
+            .unwrap_or(0);
+        (status, written)
+    };
+    let mut paused = false;
+    for _ in 0..600 {
+        let (status, written) = read().await;
+        if status == "running" && written > 0 {
+            set_job_status(&app, "running", "pausing").await;
+            paused = true;
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+    assert!(paused, "the replay never got going");
+    for _ in 0..240 {
+        if read().await.0 != "pausing" {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(250)).await;
+    }
+    assert_eq!(read().await.0, "paused");
+    assert_eq!(
+        repo_host_mode(&app, &space.id, &account.did).await,
+        HostMode::Polyfill
+    );
+    let partial = pds_texts(&account, &space_uri).await;
+    assert!(
+        partial.contains_key("pre00001"),
+        "the first batch is on the PDS"
+    );
+    assert!(partial.len() < 400, "the pause stopped the replay");
+
+    for (method, body) in [
+        (
+            "com.atproto.space.createRecord",
+            json!({ "space": space_uri, "collection": COLLECTION, "rkey": "whilepaused",
+                    "record": { "$type": COLLECTION, "text": "written while paused" } }),
+        ),
+        (
+            "com.atproto.space.putRecord",
+            json!({ "space": space_uri, "collection": COLLECTION, "rkey": "pre00000",
+                    "record": { "$type": COLLECTION, "text": "changed while paused" } }),
+        ),
+        (
+            "com.atproto.space.deleteRecord",
+            json!({ "space": space_uri, "collection": COLLECTION, "rkey": "pre00001" }),
+        ),
+    ] {
+        let (status, resp) = hv_post(&app, &account.did, method, body).await;
+        assert!(status.is_success(), "{method} ({status}): {resp}");
+    }
+
+    set_job_status(&app, "paused", "pending").await;
+    let (status, result) = latest_migration(&app).await;
+    workers.stop().await;
+    assert_eq!(status, "completed", "{result}");
+    assert_eq!(result["status"], "migrated", "{result}");
+    assert_eq!(
+        pds_texts(&account, &space_uri).await,
+        texts_here(&app, &space, &account.did).await
+    );
+}
+
 async fn set_job_status(app: &TestApp, from: &str, to: &str) {
     let sql = happyview::db::adapt_sql(
         "UPDATE happyview_jobs SET status = ? WHERE job_type = ? AND status = ?",
@@ -1139,46 +1222,78 @@ async fn a_cancelled_migration_leaves_nothing_on_the_pds() {
     assert_eq!(ledger_rows(&app, &space.id).await, 0);
 }
 
-/// A failed run removes what migrations sent, and only that: a record in
-/// the space HappyView never sent stays.
+/// Start a migration of a repo of `n` records and pause it once the PDS has
+/// taken some of it. Returns once the job is paused.
+async fn pause_partway(app: &TestApp) {
+    let sql = happyview::db::adapt_sql(
+        "SELECT status, progress FROM happyview_jobs WHERE job_type = ?",
+        app.state.db_backend,
+    );
+    let read = || async {
+        let (status, progress): (String, String) = happyview::db::query_as(&sql)
+            .bind(happyview::jobs::native::migrate_space_repo::JOB_TYPE)
+            .fetch_one(&app.state.db)
+            .await
+            .unwrap();
+        let written = serde_json::from_str::<Value>(&progress)
+            .ok()
+            .and_then(|p| p["records_written"].as_u64())
+            .unwrap_or(0);
+        (status, written)
+    };
+    let mut asked = false;
+    for _ in 0..600 {
+        let (status, written) = read().await;
+        if status == "running" && written > 0 {
+            set_job_status(app, "running", "pausing").await;
+            asked = true;
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+    assert!(asked, "the replay never got going");
+    for _ in 0..240 {
+        if read().await.0 != "pausing" {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(250)).await;
+    }
+    assert_eq!(read().await.0, "paused");
+}
+
+/// A failed run removes what migrations sent and is still there as sent,
+/// and only that: a record in the space HappyView never sent stays, and so
+/// does a record it sent that was changed on the PDS since.
 #[tokio::test]
 #[ignore]
 #[serial]
 async fn a_failed_migration_removes_what_it_sent_and_nothing_else() {
     common::require_db!();
-    let (app, account, space_uri, space, scope) = space_with_records(30).await;
+    let (app, account, space_uri, space, scope) = space_with_records(400).await;
     sign_in(&app, &account, &scope).await;
     let workers = Workers::one(&app.state);
-    let (status, result) = latest_migration(&app).await;
-    assert_eq!(result["status"], "migrated", "{status} {result}");
-    assert_eq!(ledger_rows(&app, &space.id).await, 30);
+    pause_partway(&app).await;
+    assert!(ledger_rows(&app, &space.id).await > 0);
 
-    // Back on HappyView with its copy on the PDS, as a stopped run leaves
-    // it; then a record HappyView never sent appears there.
-    set_mode(&app, &space.id, &account.did, HostMode::Polyfill).await;
-    let (s, w) = pds_post(
-        Some(&account.token),
-        "com.atproto.space.createRecord",
+    // On the PDS meanwhile: a record HappyView never sent, and one it sent,
+    // changed.
+    for body in [
         json!({ "space": space_uri, "repo": account.did, "collection": COLLECTION, "rkey": "stranger",
                 "record": { "$type": COLLECTION, "text": "not from HappyView" } }),
-    )
-    .await;
-    assert!(s < 300, "{w}");
+        json!({ "space": space_uri, "repo": account.did, "collection": COLLECTION, "rkey": "pre00000",
+                "record": { "$type": COLLECTION, "text": "changed on the PDS" } }),
+    ] {
+        let (s, w) = pds_post(Some(&account.token), "com.atproto.space.putRecord", body).await;
+        assert!(s < 300, "{w}");
+    }
 
-    tokio::time::sleep(Duration::from_millis(1100)).await;
-    happyview::jobs::native::migrate_space_repo::enqueue_space_migration(
-        &app.state,
-        &space.id,
-        &account.did,
-        happyview::jobs::native::migrate_space_repo::MigrationVia::OAuthSession,
-    )
-    .await
-    .unwrap();
-    let (status, _) = latest_migration(&app).await;
+    // Resumed, the run finds the stranger and fails.
+    set_job_status(&app, "paused", "pending").await;
+    let (status, result) = latest_migration(&app).await;
     workers.stop().await;
-    assert_eq!(status, "failed");
+    assert_eq!(status, "failed", "{result}");
     let left: Vec<String> = pds_texts(&account, &space_uri).await.into_keys().collect();
-    assert_eq!(left, vec!["stranger".to_string()]);
+    assert_eq!(left, vec!["pre00000".to_string(), "stranger".to_string()]);
     assert_eq!(ledger_rows(&app, &space.id).await, 0);
     assert_eq!(
         repo_host_mode(&app, &space.id, &account.did).await,
@@ -1186,37 +1301,30 @@ async fn a_failed_migration_removes_what_it_sent_and_nothing_else() {
     );
 }
 
-/// A migration cancelled while waiting (paused, or deferred by a rate
-/// limit) gets a run of its own that removes what earlier runs sent.
+/// A migration cancelled while paused gets a run of its own that removes
+/// what it sent.
 #[tokio::test]
 #[ignore]
 #[serial]
 async fn a_migration_cancelled_while_waiting_is_cleaned_up() {
     common::require_db!();
-    let (app, account, space_uri, space, scope) = space_with_records(30).await;
+    let (app, account, space_uri, space, scope) = space_with_records(400).await;
     sign_in(&app, &account, &scope).await;
     let workers = Workers::one(&app.state);
-    let (_, result) = latest_migration(&app).await;
-    assert_eq!(result["status"], "migrated", "{result}");
-    workers.stop().await;
+    pause_partway(&app).await;
+    let sent = ledger_rows(&app, &space.id).await;
+    assert!(sent > 0);
+    assert!(!pds_texts(&account, &space_uri).await.is_empty());
 
-    // What a paused run leaves: the copy on the PDS, the repo on HappyView,
-    // and a paused job, which an operator then cancels.
-    set_mode(&app, &space.id, &account.did, HostMode::Polyfill).await;
-    tokio::time::sleep(Duration::from_millis(1100)).await;
-    let happyview::jobs::native::migrate_space_repo::Enqueued::New(job_id) =
-        happyview::jobs::native::migrate_space_repo::enqueue_space_migration(
-            &app.state,
-            &space.id,
-            &account.did,
-            happyview::jobs::native::migrate_space_repo::MigrationVia::OAuthSession,
-        )
+    let sql = happyview::db::adapt_sql(
+        "SELECT id FROM happyview_jobs WHERE job_type = ? AND status = 'paused'",
+        app.state.db_backend,
+    );
+    let (job_id,): (String,) = happyview::db::query_as(&sql)
+        .bind(happyview::jobs::native::migrate_space_repo::JOB_TYPE)
+        .fetch_one(&app.state.db)
         .await
-        .unwrap()
-    else {
-        panic!("a new job");
-    };
-    set_job_status(&app, "pending", "paused").await;
+        .unwrap();
     let resp = app
         .router
         .clone()
@@ -1232,12 +1340,11 @@ async fn a_migration_cancelled_while_waiting_is_cleaned_up() {
         .unwrap();
     assert!(resp.status().is_success(), "cancel: {}", resp.status());
 
-    let workers = Workers::one(&app.state);
     let (status, result) = latest_migration(&app).await;
     workers.stop().await;
     assert_eq!(status, "completed", "{result}");
     assert_eq!(result["status"], "cleaned_up", "{result}");
-    assert_eq!(result["records_removed"], 30, "{result}");
+    assert_eq!(result["records_removed"], sent, "{result}");
     assert!(pds_texts(&account, &space_uri).await.is_empty());
     assert_eq!(ledger_rows(&app, &space.id).await, 0);
 }

@@ -186,6 +186,10 @@ pub async fn recover(state: &AppState) {
         Ok(settled) => tracing::info!(settled, "job worker: settled jobs whose worker stopped"),
         Err(e) => tracing::error!(error = %e, "job worker: failed to recover jobs"),
     }
+    // Including what jobs settled just now left behind.
+    if let Err(e) = super::native::migrate_space_repo::sweep_leftovers(state).await {
+        tracing::error!(error = %e, "job worker: failed to sweep migration leftovers");
+    }
 }
 
 /// Run pending job `id` here and now, as a test fires it, rather than

@@ -32,6 +32,7 @@ pub const JOB_TYPE: &str = "happyview.migrate-space-repo";
 /// progress is visible while the job runs.
 const BATCH_SIZE: usize = 50;
 
+#[derive(Clone)]
 struct Input {
     space_id: String,
     author_did: String,
@@ -117,7 +118,35 @@ pub async fn enqueue_space_migration(
     .await?;
     Ok(match created {
         jobs_db::CreatedOnce::Created(id) => Enqueued::New(id),
-        jobs_db::CreatedOnce::AlreadyActive(id) => Enqueued::AlreadyPending(id),
+        jobs_db::CreatedOnce::AlreadyActive(id) => {
+            // The active job may be a cleanup. Asked for a migration now, it
+            // migrates instead, or right after, rather than swallow the ask.
+            let sql = crate::db::adapt_sql(
+                "UPDATE happyview_jobs SET input = ? WHERE id = ? AND input = ? \
+                 AND status IN ('pending', 'running', 'pausing', 'paused', 'cancelling')",
+                state.db_backend,
+            );
+            if let Some(active) = jobs_db::get_job(state, &id).await?
+                && active
+                    .input
+                    .get("clean_up")
+                    .and_then(serde_json::Value::as_bool)
+                    == Some(true)
+                && active.input.get("then_migrate").is_none()
+            {
+                let mut upgraded = active.input.clone();
+                upgraded["then_migrate"] = true.into();
+                let stored = |v: &serde_json::Value| serde_json::to_string(v).unwrap_or_default();
+                crate::db::query(&sql)
+                    .bind(stored(&upgraded))
+                    .bind(&id)
+                    .bind(stored(&active.input))
+                    .execute(&state.db)
+                    .await
+                    .map_err(|e| AppError::Internal(format!("failed to update job: {e}")))?;
+            }
+            Enqueued::AlreadyPending(id)
+        }
     })
 }
 
@@ -164,8 +193,8 @@ pub async fn clean_up_after_cancel(state: &AppState, job: &Job) {
     if input.clean_up {
         return;
     }
-    // A pause or a deferral stops only at a batch boundary, after the
-    // ledger noted the batch, so an empty ledger means nothing was left.
+    // The ledger lists everything a migration may have put on the PDS; an
+    // empty one means nothing was left.
     match sent_ledger(state, &input).await {
         Ok(listed) if listed.is_empty() => return,
         Ok(_) => {}
@@ -451,7 +480,7 @@ async fn migrate(state: &AppState, job: &Job, input: &Input) -> Result<NativeOut
     let here = keyed(&records);
     let strangers: Vec<String> = on_pds
         .keys()
-        .filter(|k| !ours.contains(*k) && !here.contains_key(*k))
+        .filter(|k| !ours.contains_key(*k) && !here.contains_key(*k))
         .map(|(c, r)| format!("{c}/{r}"))
         .collect();
     if !strangers.is_empty() {
@@ -462,16 +491,6 @@ async fn migrate(state: &AppState, job: &Job, input: &Input) -> Result<NativeOut
             strangers[0]
         )));
     }
-    // What the PDS holds of this repo's records is the user's data as
-    // HappyView holds it, whichever run (or a native sync, before a fall
-    // back to polyfill) put it there: list it, so a record HappyView later
-    // deletes is deleted there too rather than taken for a stranger.
-    let adopted: Vec<(&Key, Option<&str>)> = on_pds
-        .iter()
-        .filter(|(k, _)| here.contains_key(*k) && !ours.contains(*k))
-        .map(|(k, cid)| (k, Some(cid.as_str())))
-        .collect();
-    note(state, input, &adopted).await?;
 
     let writes = delta_writes(&on_pds, &records);
     let total = writes.len();
@@ -617,22 +636,22 @@ async fn host_records(state: &AppState, target: &Target<'_>) -> Result<HostSet, 
 
 /// The records migrations of this repo have written to the PDS and not
 /// deleted since.
-async fn sent_ledger(
-    state: &AppState,
-    input: &Input,
-) -> Result<std::collections::BTreeSet<Key>, AppError> {
+async fn sent_ledger(state: &AppState, input: &Input) -> Result<HostSet, AppError> {
     let sql = crate::db::adapt_sql(
-        "SELECT collection, rkey FROM happyview_space_migration_sent \
+        "SELECT collection, rkey, cid FROM happyview_space_migration_sent \
           WHERE space_id = ? AND author_did = ?",
         state.db_backend,
     );
-    let rows: Vec<(String, String)> = crate::db::query_as(&sql)
+    let rows: Vec<(String, String, String)> = crate::db::query_as(&sql)
         .bind(&input.space_id)
         .bind(&input.author_did)
         .fetch_all(&state.db)
         .await
         .map_err(|e| AppError::Internal(format!("failed to read the migration ledger: {e}")))?;
-    Ok(rows.into_iter().collect())
+    Ok(rows
+        .into_iter()
+        .map(|(collection, rkey, cid)| ((collection, rkey), cid))
+        .collect())
 }
 
 /// Which half of a batch [`note_batch`] records.
@@ -876,9 +895,20 @@ enum CleanUp {
     },
 }
 
-/// Delete from the PDS every record of this repo a migration put there: the
-/// ones in the ledger, and any the PDS holds that match HappyView's copy (a
-/// batch the PDS took from a run that died before noting it).
+/// Of what the ledger lists, the records still on the PDS as a migration
+/// sent them: same key, same CID. A record someone changed on the PDS since
+/// is theirs now, and a record the ledger doesn't list was never HappyView's
+/// to remove.
+fn leftovers(ledger: &HostSet, on_pds: &HostSet) -> Vec<Key> {
+    ledger
+        .iter()
+        .filter(|(key, cid)| on_pds.get(*key) == Some(*cid))
+        .map(|(key, _)| key.clone())
+        .collect()
+}
+
+/// Delete from the PDS what migrations of this repo put there and is still
+/// there as sent ([`leftovers`]), then stop listing it.
 async fn clean_up(state: &AppState, job: &Job, input: &Input) -> Result<CleanUp, AppError> {
     let (space, mode) = {
         let mut conn = state
@@ -888,7 +918,12 @@ async fn clean_up(state: &AppState, job: &Job, input: &Input) -> Result<CleanUp,
             .map_err(|e| AppError::Internal(format!("failed to acquire connection: {e}")))?;
         let space = db::get_space(&mut *conn, state.db_backend, &input.space_id)
             .await?
-            .ok_or_else(|| AppError::NotFound(format!("space {} not found", input.space_id)))?;
+            .ok_or_else(|| {
+                AppError::NotFound(format!(
+                    "space {} was deleted, so its copy on the PDS can't be named",
+                    input.space_id
+                ))
+            })?;
         let mode = db::read_repo_state(
             &mut conn,
             state.db_backend,
@@ -905,6 +940,9 @@ async fn clean_up(state: &AppState, job: &Job, input: &Input) -> Result<CleanUp,
         )));
     }
     let ledger = sent_ledger(state, input).await?;
+    if ledger.is_empty() {
+        return Ok(CleanUp::Removed(0));
+    }
     let session = crate::repo::get_oauth_session(state, &input.author_did).await?;
     let space_uri = format!(
         "at://{}/space/{}/{}",
@@ -916,38 +954,30 @@ async fn clean_up(state: &AppState, job: &Job, input: &Input) -> Result<CleanUp,
         space_uri: &space_uri,
         input,
     };
-    let ours = keyed(
-        &db::list_all_space_records(
-            &state.db,
-            state.db_backend,
-            &input.space_id,
-            &input.author_did,
-        )
-        .await?,
-    );
     let on_pds = host_records(state, &target).await?;
 
-    let writes: Vec<Write<'_>> = on_pds
-        .keys()
-        .filter(|k| ledger.contains(*k) || ours.contains_key(*k))
-        .map(|k| Write {
+    let writes: Vec<Write<'_>> = leftovers(&ledger, &on_pds)
+        .into_iter()
+        .map(|key| Write {
             op: serde_json::json!({
                 "$type": "com.atproto.space.applyWrites#delete",
-                "collection": k.0,
-                "rkey": k.1,
+                "collection": key.0,
+                "rkey": key.1,
             }),
-            key: k.clone(),
+            key,
             record: None,
         })
         .collect();
+    let lost = || async { jobs_db::should_stop(state, &job.id).await == Some("lost") };
+    let taken_over = || AppError::Internal("the job was taken over".into());
     let mut removed = 0usize;
     let mut waited = std::time::Duration::ZERO;
     for chunk in writes.chunks(BATCH_SIZE) {
         loop {
             // A stop asked of the run doesn't stop its cleanup; only losing
             // the job does, as the run that took it owns the repo now.
-            if jobs_db::should_stop(state, &job.id).await == Some("lost") {
-                return Err(AppError::Internal("the job was taken over".into()));
+            if lost().await {
+                return Err(taken_over());
             }
             match target.send(state, chunk).await {
                 Ok(()) => break,
@@ -957,7 +987,12 @@ async fn clean_up(state: &AppState, job: &Job, input: &Input) -> Result<CleanUp,
                             <= WAITING_IN_RUN =>
                 {
                     waited += std::time::Duration::from_secs(retry_after);
-                    tokio::time::sleep(std::time::Duration::from_secs(retry_after)).await;
+                    for _ in 0..retry_after {
+                        if lost().await {
+                            return Err(taken_over());
+                        }
+                        tokio::time::sleep(std::time::Duration::from_secs(1)).await;
+                    }
                 }
                 Err(AppError::RateLimited { retry_after, .. }) => {
                     return Ok(CleanUp::Deferred {
@@ -970,28 +1005,25 @@ async fn clean_up(state: &AppState, job: &Job, input: &Input) -> Result<CleanUp,
         }
         removed += chunk.len();
     }
-    // Listed, but no longer on the PDS: nothing left to remove.
-    forget_sent(state, input).await?;
+    // Listed, but no longer on the PDS as sent: gone, or someone else's now.
+    // Only what this cleanup read is forgotten, never a listing made since.
+    if lost().await {
+        return Err(taken_over());
+    }
+    let gone: Vec<(&Key, Option<&str>)> = ledger
+        .iter()
+        .filter(|(key, cid)| on_pds.get(*key) != Some(*cid))
+        .map(|(key, _)| (key, None))
+        .collect();
+    note(state, input, &gone).await?;
     Ok(CleanUp::Removed(removed))
-}
-
-/// Clear the ledger for this repo.
-async fn forget_sent(state: &AppState, input: &Input) -> Result<(), AppError> {
-    let sql = crate::db::adapt_sql(
-        "DELETE FROM happyview_space_migration_sent WHERE space_id = ? AND author_did = ?",
-        state.db_backend,
-    );
-    crate::db::query(&sql)
-        .bind(&input.space_id)
-        .bind(&input.author_did)
-        .execute(&state.db)
-        .await
-        .map_err(|e| AppError::Internal(format!("failed to clear the migration ledger: {e}")))?;
-    Ok(())
 }
 
 /// A run enqueued by [`enqueue_space_cleanup`].
 async fn clean_up_run(state: &AppState, job: &Job, input: &Input) -> NativeOutcome {
+    if migration_asked(state, job).await {
+        return migrate_instead(state, job, input).await;
+    }
     let mode = {
         let Ok(mut conn) = state.db.acquire().await else {
             return NativeOutcome::Failed("failed to acquire connection".into());
@@ -1023,6 +1055,9 @@ async fn clean_up_run(state: &AppState, job: &Job, input: &Input) -> NativeOutco
         HostMode::Polyfill => {}
     }
     match clean_up(state, job, input).await {
+        Ok(CleanUp::Removed(_)) if migration_asked(state, job).await => {
+            migrate_instead(state, job, input).await
+        }
         Ok(CleanUp::Removed(removed)) => NativeOutcome::Completed(serde_json::json!({
             "status": "cleaned_up",
             "records_removed": removed,
@@ -1033,6 +1068,80 @@ async fn clean_up_run(state: &AppState, job: &Job, input: &Input) -> NativeOutco
         },
         Err(e) => NativeOutcome::Failed(e.to_string()),
     }
+}
+
+/// Whether a migration of the repo was asked for while this cleanup job was
+/// active ([`enqueue_space_migration`] marks it so).
+async fn migration_asked(state: &AppState, job: &Job) -> bool {
+    jobs_db::get_job(state, &job.id)
+        .await
+        .ok()
+        .flatten()
+        .and_then(|j| {
+            j.input
+                .get("then_migrate")
+                .and_then(serde_json::Value::as_bool)
+        })
+        .unwrap_or(false)
+}
+
+/// A cleanup job's run, migrating the repo instead.
+async fn migrate_instead(state: &AppState, job: &Job, input: &Input) -> NativeOutcome {
+    let input = Input {
+        clean_up: false,
+        ..input.clone()
+    };
+    match migrate(state, job, &input).await {
+        Ok(outcome) => outcome,
+        Err(e) => failed(state, job, &input, e).await,
+    }
+}
+
+/// How long after a migration job of a repo ends before the sweep tries to
+/// clean up what it left: long enough not to hammer a PDS, or a session,
+/// that refused the last try.
+const SWEEP_AFTER: chrono::Duration = chrono::Duration::hours(6);
+
+/// Enqueue a cleanup for every repo whose ledger still lists records on a
+/// PDS while the repo is back on HappyView and no job of its is active: a
+/// run's own cleanup failed, a deferred or paused job was cancelled, or
+/// recovery settled a run that died. Not within [`SWEEP_AFTER`] of the
+/// repo's last job ending. Runs with job recovery.
+pub async fn sweep_leftovers(state: &AppState) -> Result<usize, AppError> {
+    let active = "'pending', 'running', 'pausing', 'paused', 'cancelling'";
+    let sql = crate::db::adapt_sql(
+        &format!(
+            "SELECT DISTINCT l.space_id, l.author_did FROM happyview_space_migration_sent l \
+             LEFT JOIN happyview_space_repo_state r \
+               ON r.space_id = l.space_id AND r.author_did = l.author_did \
+             WHERE (r.host_mode IS NULL OR r.host_mode = 'polyfill') \
+               AND EXISTS (SELECT 1 FROM happyview_spaces s WHERE s.id = l.space_id) \
+               AND NOT EXISTS (SELECT 1 FROM happyview_jobs j \
+                 WHERE j.job_type = ? AND j.dedupe_key = l.space_id || ' ' || l.author_did \
+                   AND (j.status IN ({active}) OR j.completed_at > ?))"
+        ),
+        state.db_backend,
+    );
+    let since = (chrono::Utc::now() - SWEEP_AFTER).to_rfc3339();
+    let repos: Vec<(String, String)> = crate::db::query_as(&sql)
+        .bind(JOB_TYPE)
+        .bind(&since)
+        .fetch_all(&state.db)
+        .await
+        .map_err(|e| AppError::Internal(format!("failed to find migration leftovers: {e}")))?;
+    let mut enqueued = 0;
+    for (space_id, author_did) in repos {
+        if let Enqueued::New(id) = enqueue_space_cleanup(state, &space_id, &author_did).await? {
+            tracing::info!(
+                space_id,
+                author_did,
+                job_id = id,
+                "enqueued cleanup of a migration's leftovers"
+            );
+            enqueued += 1;
+        }
+    }
+    Ok(enqueued)
 }
 
 /// How many times the hand-off sends the writes that landed during the
@@ -1174,6 +1283,18 @@ async fn hand_off(
     repo_state.sync_cursor = Some(rev.to_string());
     repo_state.host_mode = HostMode::Native;
     db::update_repo_state(&mut *tx, state.db_backend, &repo_state).await?;
+    // The PDS copy is the repo now, not something a migration left there:
+    // nothing may ever clean it up as one.
+    let forget = crate::db::adapt_sql(
+        "DELETE FROM happyview_space_migration_sent WHERE space_id = ? AND author_did = ?",
+        state.db_backend,
+    );
+    crate::db::query(&forget)
+        .bind(&input.space_id)
+        .bind(&input.author_did)
+        .execute(&mut *tx)
+        .await
+        .map_err(|e| AppError::Internal(format!("failed to clear the migration ledger: {e}")))?;
     service::release_writes(
         &mut *tx,
         state.db_backend,
@@ -1321,6 +1442,11 @@ where
                     let wait = std::time::Duration::from_secs(retry_after);
                     waited += wait;
                     if wait > LONGEST_WAIT_IN_RUN || waited > WAITING_IN_RUN {
+                        // A stop asked during the refused batch wins: a
+                        // cancelled run cleans up rather than waits.
+                        if let Some(reason) = jobs_db::should_stop(state, &job.id).await {
+                            return Ok(Replayed::Stopped { reason, written });
+                        }
                         return Ok(Replayed::Deferred {
                             not_before_ms: chrono::Utc::now().timestamp_millis()
                                 + wait.as_millis() as i64,
@@ -1839,6 +1965,13 @@ mod tests {
     #[tokio::test]
     async fn a_handoff_not_asked_to_stop_flips_the_repo() {
         let (state, job, input) = migrating().await;
+        sent_ok(
+            &state,
+            &input,
+            &delta_writes(&HostSet::new(), &[record("a.b", "1", "c1")]),
+        )
+        .await
+        .unwrap();
 
         assert!(matches!(
             hand_off(&state, &job, &input, &[], "rev1", false)
@@ -1849,6 +1982,8 @@ mod tests {
         let repo = repo(&state, &input).await;
         assert_eq!(repo.host_mode, HostMode::Native);
         assert_eq!(repo.sync_cursor.as_deref(), Some("rev1"));
+        // The PDS copy is the repo now: nothing lists it as a leftover.
+        assert!(sent_ledger(&state, &input).await.unwrap().is_empty());
     }
 
     fn record(collection: &str, rkey: &str, cid: &str) -> SpaceRecord {
@@ -1963,10 +2098,94 @@ mod tests {
         let listed: Vec<Key> = sent_ledger(&state, &input)
             .await
             .unwrap()
-            .into_iter()
+            .into_keys()
             .collect();
         let key = |r: &str| ("a.b".to_string(), r.to_string());
         assert_eq!(listed, vec![key("1"), key("2"), key("3")]);
+    }
+
+    /// Cleanup removes only what the ledger lists and the PDS still holds as
+    /// sent: not a record changed on the PDS since, and not one the ledger
+    /// doesn't list, whatever HappyView holds.
+    #[test]
+    fn only_records_still_as_sent_are_leftovers() {
+        let set = |pairs: &[(&str, &str)]| -> HostSet {
+            pairs
+                .iter()
+                .map(|(r, c)| (("a.b".to_string(), r.to_string()), c.to_string()))
+                .collect()
+        };
+        let ledger = set(&[("sent", "c1"), ("changed", "c2"), ("gone", "c3")]);
+        let on_pds = set(&[("sent", "c1"), ("changed", "c2x"), ("theirs", "c4")]);
+        assert_eq!(
+            leftovers(&ledger, &on_pds),
+            vec![("a.b".to_string(), "sent".to_string())]
+        );
+    }
+
+    /// A migration asked for while a cleanup of the same repo is active
+    /// upgrades that job, which then migrates, rather than being swallowed.
+    #[tokio::test]
+    async fn a_migration_asked_during_a_cleanup_upgrades_it() {
+        let (state, _, input) = migrating().await;
+        // The migration job `migrating()` made is finished.
+        crate::db::query("UPDATE happyview_jobs SET status = 'completed'")
+            .execute(&state.db)
+            .await
+            .unwrap();
+        let Enqueued::New(cleanup) = enqueue_space_cleanup(&state, "sp1", USER).await.unwrap()
+        else {
+            panic!("a cleanup job");
+        };
+        let asked = enqueue_space_migration(&state, "sp1", USER, MigrationVia::OAuthSession)
+            .await
+            .unwrap();
+        assert_eq!(asked, Enqueued::AlreadyPending(cleanup.clone()));
+        let job = jobs_db::get_job(&state, &cleanup).await.unwrap().unwrap();
+        assert_eq!(job.input["then_migrate"], true);
+        assert!(migration_asked(&state, &job).await);
+        let _ = input;
+    }
+
+    /// The sweep enqueues a cleanup for a repo back on HappyView whose ledger
+    /// still lists records, once, and not again soon after a job ended.
+    #[tokio::test]
+    async fn the_sweep_cleans_up_what_runs_left_behind() {
+        let (state, _, input) = migrating().await;
+        crate::db::query("UPDATE happyview_jobs SET status = 'completed', completed_at = ?")
+            .bind((chrono::Utc::now() - chrono::Duration::hours(7)).to_rfc3339())
+            .execute(&state.db)
+            .await
+            .unwrap();
+        sent_ok(
+            &state,
+            &input,
+            &delta_writes(&HostSet::new(), &[record("a.b", "1", "c1")]),
+        )
+        .await
+        .unwrap();
+
+        // Still migrating: a run owns it.
+        assert_eq!(sweep_leftovers(&state).await.unwrap(), 0);
+        revert(&state, &input).await.unwrap();
+        assert_eq!(sweep_leftovers(&state).await.unwrap(), 1);
+        // The cleanup job is active.
+        assert_eq!(sweep_leftovers(&state).await.unwrap(), 0);
+        // It failed just now: not again for a while.
+        crate::db::query(
+            "UPDATE happyview_jobs SET status = 'failed', completed_at = ? WHERE status = 'pending'",
+        )
+        .bind(chrono::Utc::now().to_rfc3339())
+        .execute(&state.db)
+        .await
+        .unwrap();
+        assert_eq!(sweep_leftovers(&state).await.unwrap(), 0);
+        crate::db::query("UPDATE happyview_jobs SET completed_at = ?")
+            .bind((chrono::Utc::now() - chrono::Duration::hours(7)).to_rfc3339())
+            .execute(&state.db)
+            .await
+            .unwrap();
+        assert_eq!(sweep_leftovers(&state).await.unwrap(), 1);
     }
 
     /// The ledger notes the CID of each create and update the PDS accepted,
@@ -1986,7 +2205,7 @@ mod tests {
         let ledger = sent_ledger(&state, &input).await.unwrap();
         assert_eq!(
             ledger.into_iter().collect::<Vec<_>>(),
-            vec![("a.b".to_string(), "2".to_string())]
+            vec![(("a.b".to_string(), "2".to_string()), "c2x".to_string())]
         );
         let (cid,): (String,) =
             crate::db::query_as("SELECT cid FROM happyview_space_migration_sent")
