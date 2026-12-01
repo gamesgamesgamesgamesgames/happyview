@@ -230,10 +230,9 @@ pub async fn kem_key_ready(
         return Ok(*ready);
     }
     let ready = kem_key_ready_now(state, did, pds).await?;
-    READY
-        .lock()
-        .unwrap_or_else(|e| e.into_inner())
-        .insert(key, (Instant::now(), ready));
+    let mut answers = READY.lock().unwrap_or_else(|e| e.into_inner());
+    answers.retain(|_, (at, _)| at.elapsed() < KEM_READY_FOR);
+    answers.insert(key, (Instant::now(), ready));
     Ok(ready)
 }
 
@@ -247,17 +246,55 @@ pub async fn kem_key_ready_now(
     pds: Option<&str>,
 ) -> Result<bool, AppError> {
     let doc = crate::profile::resolve_did_document(&state.http, &state.config.plc_url, did).await?;
-    Ok(kem_ready_in(&doc, pds))
+    Ok(readiness(&doc, pds) == Readiness::Ready)
 }
 
-/// [`kem_key_ready`] for a resolved document.
-fn kem_ready_in(doc: &crate::profile::DidDocument, pds: Option<&str>) -> bool {
-    let has_key = matches!(crate::spaces::space_mac::author_kem_key(doc), Ok(Some(_)));
+/// Whether an account is ready for its repos to move to a PDS, and if not,
+/// why: the job's skip reason.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Readiness {
+    Ready,
+    /// No usable P-256 `#atproto_kem` key in the DID document.
+    NoKey,
+    /// The document names another host than the one asked about.
+    OtherPds,
+}
+
+impl Readiness {
+    fn reason(self) -> (&'static str, &'static str) {
+        match self {
+            Self::Ready => ("ready", ""),
+            Self::NoKey => (
+                "no_kem_key",
+                "the account's DID document names no usable #atproto_kem key",
+            ),
+            Self::OtherPds => (
+                "pds_mismatch",
+                "the account's DID document names another PDS than the one the job's session writes to",
+            ),
+        }
+    }
+}
+
+/// [`Readiness`] for a resolved document.
+fn readiness(doc: &crate::profile::DidDocument, pds: Option<&str>) -> Readiness {
+    match crate::spaces::space_mac::author_kem_key(doc) {
+        Ok(Some(_)) => {}
+        Ok(None) => return Readiness::NoKey,
+        Err(e) => {
+            tracing::warn!(error = %e, "an account's #atproto_kem key is unusable");
+            return Readiness::NoKey;
+        }
+    }
     let same_host = pds.is_none_or(|pds| {
         crate::profile::find_service_endpoint(doc, "atproto_pds")
             .is_some_and(|named| named.trim_end_matches('/') == pds.trim_end_matches('/'))
     });
-    has_key && same_host
+    if same_host {
+        Readiness::Ready
+    } else {
+        Readiness::OtherPds
+    }
 }
 
 /// The scope string a stored OAuth session was granted.
@@ -547,15 +584,30 @@ async fn migrate(state: &AppState, job: &Job, input: &Input) -> Result<NativeOut
     }
 
     // The account must be ready on the host the job writes to: resolved
-    // afresh, since the key may have changed since the repo was enqueued.
-    if !kem_key_ready_now(state, &input.author_did, Some(&access.pds())).await? {
-        return Ok(skipped_after_revert(
-            state,
-            input,
-            "no_kem_key",
-            "the account's DID document names no #atproto_kem key at the PDS the job writes to",
-        )
-        .await);
+    // afresh, since the key may have changed since the repo was enqueued. A
+    // document that can't be read now is a reason to wait, not a failure.
+    let ready = match crate::profile::resolve_did_document(
+        &state.http,
+        &state.config.plc_url,
+        &input.author_did,
+    )
+    .await
+    {
+        Ok(doc) => readiness(&doc, Some(&access.pds())),
+        Err(e) => {
+            tracing::info!(author_did = %input.author_did, error = %e, "DID document unreadable");
+            return Ok(skipped_after_revert(
+                state,
+                input,
+                "did_unresolved",
+                "the account's DID document could not be read",
+            )
+            .await);
+        }
+    };
+    if ready != Readiness::Ready {
+        let (reason, detail) = ready.reason();
+        return Ok(skipped_after_revert(state, input, reason, detail).await);
     }
 
     set_mode(state, input, HostMode::Migrating).await?;
@@ -1684,20 +1736,46 @@ mod tests {
     #[test]
     fn an_account_is_ready_with_a_kem_key_at_its_pds() {
         let pds = "https://pds.example";
-        assert!(kem_ready_in(&did_doc(true, pds), Some(pds)));
-        assert!(kem_ready_in(
-            &did_doc(true, "https://pds.example/"),
-            Some(pds)
-        ));
-        assert!(kem_ready_in(&did_doc(true, pds), None));
-        assert!(!kem_ready_in(&did_doc(false, pds), Some(pds)));
-        assert!(!kem_ready_in(&did_doc(false, pds), None));
-        assert!(!kem_ready_in(
-            &did_doc(true, "https://other.example"),
-            Some(pds)
-        ));
+        let ready = |doc, pds| readiness(&doc, pds);
+        assert_eq!(ready(did_doc(true, pds), Some(pds)), Readiness::Ready);
+        assert_eq!(
+            ready(did_doc(true, "https://pds.example/"), Some(pds)),
+            Readiness::Ready
+        );
+        assert_eq!(ready(did_doc(true, pds), None), Readiness::Ready);
+        assert_eq!(ready(did_doc(false, pds), Some(pds)), Readiness::NoKey);
+        assert_eq!(ready(did_doc(false, pds), None), Readiness::NoKey);
+        assert_eq!(
+            ready(did_doc(true, "https://other.example"), Some(pds)),
+            Readiness::OtherPds
+        );
     }
 
+    /// A relative `#atproto_kem` id counts; a key that isn't usable P-256
+    /// (secp256k1, bad multibase, none given) is no key.
+    #[test]
+    fn only_a_usable_p256_kem_key_counts() {
+        let doc = |vm: serde_json::Value| -> crate::profile::DidDocument {
+            serde_json::from_value(serde_json::json!({ "id": USER, "verificationMethod": [vm] }))
+                .unwrap()
+        };
+        let p256 = happyview_plc::private_key_to_did_key(&[7u8; 32]).unwrap();
+        let p256 = p256.trim_start_matches("did:key:");
+        let relative = doc(serde_json::json!({
+            "id": "#atproto_kem", "type": "Multikey", "publicKeyMultibase": p256,
+        }));
+        assert_eq!(readiness(&relative, None), Readiness::Ready);
+        for vm in [
+            // secp256k1 multicodec (0xe7 0x01) with junk after it.
+            serde_json::json!({ "id": "#atproto_kem", "type": "Multikey",
+                                "publicKeyMultibase": "zQ3shokFTS3brHcDQrn82RUDfCZESWL1ZdCEJwekUDPQiYBme" }),
+            serde_json::json!({ "id": "#atproto_kem", "type": "Multikey", "publicKeyMultibase": "not-multibase" }),
+            serde_json::json!({ "id": "#atproto_kem", "type": "Multikey" }),
+            serde_json::json!({ "id": "#atproto", "type": "Multikey", "publicKeyMultibase": p256 }),
+        ] {
+            assert_eq!(readiness(&doc(vm.clone()), None), Readiness::NoKey, "{vm}");
+        }
+    }
     /// An empty repo needs a grant to create some record in the space: a
     /// read grant, or one for another space type, is not enough. A bare
     /// grant takes the type's declared collections.

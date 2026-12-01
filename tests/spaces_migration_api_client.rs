@@ -423,4 +423,12 @@ async fn a_migration_for_an_account_without_a_kem_key_writes_nothing() {
             .any(|(p, _)| p.ends_with("applyWrites") || p.ends_with("listRepoOps")),
         "nothing is read or written"
     );
+    let mut conn = app.state.db.acquire().await.unwrap();
+    let repo = spaces_db::get_or_create_repo_state(&mut conn, app.state.db_backend, &space.id, DID)
+        .await
+        .unwrap();
+    assert_eq!(
+        repo.host_mode,
+        happyview::spaces::host_mode::HostMode::Polyfill
+    );
 }
