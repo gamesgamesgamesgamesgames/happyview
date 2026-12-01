@@ -50,6 +50,23 @@ pub const EVENT_EXPORT: &str = "space_identity.rotation_key_exported";
 const OP_PREPARED: &str = "prepared";
 const OP_PUBLISHED: &str = "published";
 const OP_FAILED: &str = "failed";
+/// Accepted by the directory, then nullified by an operation signed with a
+/// higher rotation key.
+const OP_NULLIFIED: &str = "nullified";
+
+/// How many times an operation whose answer keeps getting lost is submitted
+/// again before it is given up as failed.
+const MAX_SUBMISSIONS: i64 = 3;
+
+/// How long a DID's head is reused for reads (the view and dry runs), which
+/// sign nothing.
+const READ_CACHE_SECS: u64 = 10;
+
+/// Reads (the view and dry runs) one caller may make in a minute.
+pub const READS_PER_MINUTE: u32 = 30;
+
+/// Callers and DIDs tracked at once by the read limit and cache.
+const MAX_TRACKED: usize = 10_000;
 
 /// Multicodec prefix of a P-256 private key (`p256-priv`, 0x1306).
 const P256_PRIV_MULTICODEC: [u8; 2] = [0x86, 0x26];
@@ -142,7 +159,58 @@ fn public_did_key(key: &SigningKey) -> String {
     )
 }
 
-/// The DID's newest operation the directory hasn't nullified.
+static HEADS: std::sync::LazyLock<
+    dashmap::DashMap<String, (std::time::Instant, crate::plc::AuditEntry)>,
+> = std::sync::LazyLock::new(Default::default);
+
+static READS: std::sync::LazyLock<dashmap::DashMap<String, (i64, u32)>> =
+    std::sync::LazyLock::new(Default::default);
+
+/// Count a read (the view or a dry run) by `caller`, refusing it past
+/// [`READS_PER_MINUTE`]. Each read can reach the PLC directory, whose limits
+/// the instance's own identity work shares.
+pub fn charge_read(caller: &str) -> Result<(), AppError> {
+    let now = chrono::Utc::now().timestamp();
+    if !READS.contains_key(caller) && READS.len() >= MAX_TRACKED {
+        READS.retain(|_, (start, _)| now - *start < 60);
+        if READS.len() >= MAX_TRACKED {
+            return Err(rate_limited(1, READS_PER_MINUTE));
+        }
+    }
+    let mut entry = READS.entry(caller.to_string()).or_insert((now, 0));
+    let (start, count) = &mut *entry;
+    if now - *start >= 60 {
+        *start = now;
+        *count = 0;
+    }
+    if *count >= READS_PER_MINUTE {
+        return Err(rate_limited(
+            (60 - (now - *start)).max(1) as u64,
+            READS_PER_MINUTE,
+        ));
+    }
+    *count += 1;
+    Ok(())
+}
+
+/// The DID's head for a read, reused for [`READ_CACHE_SECS`].
+async fn cached_head(state: &AppState, did: &str) -> Result<crate::plc::AuditEntry, AppError> {
+    if let Some(hit) = HEADS.get(did)
+        && hit.0.elapsed().as_secs() < READ_CACHE_SECS
+    {
+        return Ok(hit.1.clone());
+    }
+    let fresh = head(state, did).await?;
+    if HEADS.len() >= MAX_TRACKED {
+        HEADS.retain(|_, (at, _)| at.elapsed().as_secs() < READ_CACHE_SECS);
+    }
+    if HEADS.len() < MAX_TRACKED {
+        HEADS.insert(did.to_string(), (std::time::Instant::now(), fresh.clone()));
+    }
+    Ok(fresh)
+}
+
+/// The DID's newest operation the directory hasn't nullified, read now.
 async fn head(state: &AppState, did: &str) -> Result<crate::plc::AuditEntry, AppError> {
     let head = crate::plc::fetch_head(&state.http, &state.config.plc_url, did).await?;
     if head.operation["type"] != "plc_operation" {
@@ -219,7 +287,7 @@ pub struct IdentityView {
 
 pub async fn view(state: &AppState, did: &str) -> Result<IdentityView, AppError> {
     let known = known(state, did).await?;
-    let head = head(state, did).await?;
+    let head = cached_head(state, did).await?;
     let rotation_keys: Vec<RotationKey> = strings(&head.operation, "rotationKeys")
         .into_iter()
         .map(|key| {
@@ -366,17 +434,23 @@ fn host_warnings(
     };
     lost_key("atproto", &known.signing_key);
     lost_key("atproto_kem", &known.kem_key);
-    let endpoint = |op: &serde_json::Value| {
-        op["services"]["atproto_pds"]["endpoint"]
-            .as_str()
-            .map(|e| e.trim_end_matches('/').to_owned())
-    };
+    // The names syncers written before the Oct 29 text look up.
+    lost_key(
+        crate::spaces::authority::LEGACY_SIGNING_METHOD,
+        &known.signing_key,
+    );
     let here = Some(public_url.trim_end_matches('/').to_owned());
-    if endpoint(before) == here && endpoint(after) != here {
-        warnings.push(
-            "#atproto_pds would no longer be this instance, but HappyView keeps hosting the space"
-                .into(),
-        );
+    for service in ["atproto_pds", crate::spaces::authority::LEGACY_HOST_SERVICE] {
+        let endpoint = |op: &serde_json::Value| {
+            op["services"][service]["endpoint"]
+                .as_str()
+                .map(|e| e.trim_end_matches('/').to_owned())
+        };
+        if endpoint(before) == here && endpoint(after) != here {
+            warnings.push(format!(
+                "#{service} would no longer be this instance, but HappyView keeps hosting the space"
+            ));
+        }
     }
     warnings
 }
@@ -424,6 +498,8 @@ pub struct Prepared {
     did: String,
     prev: String,
     signed: serde_json::Value,
+    /// Built for a dry run: checked but unsigned, so never submitted.
+    dry_run: bool,
     pub summary: Summary,
 }
 
@@ -445,8 +521,34 @@ pub async fn prepare(
     edit: &Edit,
     confirm: Confirmations,
 ) -> Result<Prepared, AppError> {
+    build(state, did, edit, confirm, false).await
+}
+
+/// [`prepare`] for a dry run: against a head read moments ago, checked
+/// against the directory's limits as [`prepare`] checks it, but not signed,
+/// so no key is unsealed. The result can't be committed.
+pub async fn dry_run(
+    state: &AppState,
+    did: &str,
+    edit: &Edit,
+    confirm: Confirmations,
+) -> Result<Prepared, AppError> {
+    build(state, did, edit, confirm, true).await
+}
+
+async fn build(
+    state: &AppState,
+    did: &str,
+    edit: &Edit,
+    confirm: Confirmations,
+    dry_run: bool,
+) -> Result<Prepared, AppError> {
     let known = known(state, did).await?;
-    let head = head(state, did).await?;
+    let head = if dry_run {
+        cached_head(state, did).await?
+    } else {
+        head(state, did).await?
+    };
     let current = &head.operation;
     if !strings(current, "rotationKeys").contains(&known.rotation_key) {
         return Err(AppError::Conflict(
@@ -505,24 +607,67 @@ pub async fn prepare(
     }
     // Checked against the directory's limits as it is signed: a key that
     // isn't a did:key, or a sixth rotation key, fails here as a bad request.
-    let key = rotation_key(state, did).await?;
-    let signed = happyview_plc::sign_operation(&unsigned, &key)?;
+    // A dry run checks the same with a signature-sized placeholder.
+    let signed = if dry_run {
+        let mut placeholder = unsigned.clone();
+        placeholder["sig"] = serde_json::json!("A".repeat(86));
+        happyview_plc::check_operation(&placeholder)?;
+        placeholder
+    } else {
+        let key = rotation_key(state, did).await?;
+        happyview_plc::sign_operation(&unsigned, &key)?
+    };
     Ok(Prepared {
         did: did.to_string(),
         prev: head.cid,
         signed,
+        dry_run,
         summary,
     })
 }
 
-/// Settle operations left `prepared` for longer than a submission takes, by
-/// a request whose answer was lost: published if the directory's log holds
-/// them, failed if the log doesn't and has moved past their `prev`, and left
-/// as they are if the log can't be read.
+/// What the directory's log says of an operation signed as `signed`:
+/// published, nullified since, or nothing.
+fn state_in_log(
+    log: &[crate::plc::AuditEntry],
+    signed: &serde_json::Value,
+) -> Option<&'static str> {
+    log.iter()
+        .find(|e| e.operation["sig"] == signed["sig"])
+        .map(|e| {
+            if e.nullified {
+                OP_NULLIFIED
+            } else {
+                OP_PUBLISHED
+            }
+        })
+}
+
+fn pending(id: &str) -> AppError {
+    AppError::XrpcError {
+        status: axum::http::StatusCode::SERVICE_UNAVAILABLE,
+        code: "PlcOperationPending",
+        message: format!(
+            "the PLC directory's answer was lost; operation {id} is pending, and is checked and \
+             submitted again in a few minutes"
+        ),
+    }
+}
+
+/// Settle operations left `prepared` by a lost answer, once nothing has
+/// touched them for longer than a submission takes:
+///
+/// - published, or nullified, if the directory's log shows them;
+/// - submitted again if the DID's head is still the one they chain on (the
+///   same signed operation, so this is safe however many times it reaches
+///   the directory), and given up as failed after [`MAX_SUBMISSIONS`];
+/// - failed if the head has moved on without them.
+///
+/// Left as they are if the log can't be read.
 async fn settle_prepared(state: &AppState, did: &str) -> Result<(), AppError> {
     let before = (chrono::Utc::now() - chrono::Duration::seconds(SETTLE_AFTER_SECS)).to_rfc3339();
-    let rows: Vec<(String, String, String)> = crate::db::query_as(&adapt_sql(
-        "SELECT id, prev, signed_op FROM happyview_space_plc_ops WHERE did = ? AND state = ? AND created_at < ?",
+    let rows: Vec<(String, String, String, i64)> = crate::db::query_as(&adapt_sql(
+        "SELECT id, prev, signed_op, submissions FROM happyview_space_plc_ops WHERE did = ? AND state = ? AND updated_at < ?",
         state.db_backend,
     ))
     .bind(did)
@@ -538,14 +683,44 @@ async fn settle_prepared(state: &AppState, did: &str) -> Result<(), AppError> {
     else {
         return Ok(());
     };
-    for (id, prev, signed) in rows {
+    HEADS.remove(did);
+    let head_cid = log
+        .iter()
+        .rev()
+        .find(|e| !e.nullified)
+        .map(|e| e.cid.clone());
+    for (id, prev, signed, submissions) in rows {
         let signed: serde_json::Value = serde_json::from_str(&signed).unwrap_or_default();
-        if log.iter().any(|e| e.operation["sig"] == signed["sig"]) {
-            set_op_state(state, &id, OP_PUBLISHED).await?;
-        } else if log.iter().any(|e| e.operation["prev"] == prev.as_str()) {
-            // Something else was chained on the same head, so this one can
-            // never be accepted.
+        if let Some(found) = state_in_log(&log, &signed) {
+            set_op_state(state, &id, found).await?;
+            continue;
+        }
+        if head_cid.as_deref() != Some(prev.as_str()) {
+            // The DID moved on without it, so it can never be accepted.
             set_op_state(state, &id, OP_FAILED).await?;
+            continue;
+        }
+        match crate::plc::submit_classified(&state.http, &state.config.plc_url, did, &signed).await
+        {
+            Submitted::Accepted => set_op_state(state, &id, OP_PUBLISHED).await?,
+            Submitted::Refused(_) => set_op_state(state, &id, OP_FAILED).await?,
+            Submitted::Unknown(_) if submissions + 1 >= MAX_SUBMISSIONS => {
+                set_op_state(state, &id, OP_FAILED).await?
+            }
+            Submitted::Unknown(_) => {
+                crate::db::query(&adapt_sql(
+                    "UPDATE happyview_space_plc_ops SET submissions = ?, updated_at = ? WHERE id = ?",
+                    state.db_backend,
+                ))
+                .bind(submissions + 1)
+                .bind(now_rfc3339())
+                .bind(&id)
+                .execute(&state.db)
+                .await
+                .map_err(|e| {
+                    AppError::Internal(format!("failed to record an operation's state: {e}"))
+                })?;
+            }
         }
     }
     Ok(())
@@ -563,6 +738,13 @@ async fn set_op_state(state: &AppState, id: &str, op_state: &str) -> Result<(), 
     .await
     .map_err(|e| AppError::Internal(format!("failed to record an operation's state: {e}")))?;
     Ok(())
+}
+
+fn in_flight() -> AppError {
+    AppError::Conflict(
+        "another operation on this DID is pending; it is checked and settled within a few minutes"
+            .into(),
+    )
 }
 
 fn rate_limited(window_secs: u64, limit: u32) -> AppError {
@@ -617,6 +799,19 @@ async fn count(
 /// limit, without reserving it. A caller checks this before spending
 /// anything on the operation; [`commit`] checks again as it reserves.
 pub async fn check_limit(state: &AppState, did: &str) -> Result<(), AppError> {
+    settle_prepared(state, did).await?;
+    let (pending_ops,): (i64,) = crate::db::query_as(&adapt_sql(
+        "SELECT COUNT(*) FROM happyview_space_plc_ops WHERE did = ? AND state = ?",
+        state.db_backend,
+    ))
+    .bind(did)
+    .bind(OP_PREPARED)
+    .fetch_one(&state.db)
+    .await
+    .map_err(|e| AppError::Internal(format!("failed to count a DID's operations: {e}")))?;
+    if pending_ops > 0 {
+        return Err(in_flight());
+    }
     let since = (chrono::Utc::now() - chrono::Duration::hours(1)).to_rfc3339();
     let (n,): (i64,) = crate::db::query_as(&adapt_sql(
         "SELECT COUNT(*) FROM happyview_space_plc_ops WHERE did = ? AND state <> ? AND created_at > ?",
@@ -655,9 +850,7 @@ async fn reserve(
     )
     .await?;
     if in_flight > 0 {
-        return Err(AppError::Conflict(
-            "another operation on this DID is still being submitted".into(),
-        ));
+        return Err(self::in_flight());
     }
     let since = (chrono::Utc::now() - chrono::Duration::hours(1)).to_rfc3339();
     let recent = count(
@@ -707,6 +900,11 @@ pub async fn commit(
     actor_did: &str,
     prepared: Prepared,
 ) -> Result<Summary, AppError> {
+    if prepared.dry_run {
+        return Err(AppError::Internal(
+            "a dry run's operation can't be submitted".into(),
+        ));
+    }
     settle_prepared(state, &prepared.did).await?;
     let id = reserve(state, actor_did, &prepared).await?;
     let did = prepared.did.as_str();
@@ -718,21 +916,21 @@ pub async fn commit(
         Submitted::Accepted => (OP_PUBLISHED, None),
         Submitted::Refused(e) => (OP_FAILED, Some(e)),
         Submitted::Unknown(e) => {
+            tracing::warn!(did, operation = %id, error = %e, "a PLC submission's answer was lost");
             match crate::plc::fetch_audit_log(&state.http, &state.config.plc_url, did).await {
-                Ok(Some(log))
-                    if log
-                        .iter()
-                        .any(|x| x.operation["sig"] == prepared.signed["sig"]) =>
-                {
-                    (OP_PUBLISHED, None)
-                }
-                _ => (OP_PREPARED, Some(e)),
+                Ok(Some(log)) => match state_in_log(&log, &prepared.signed) {
+                    Some(found) => (found, None),
+                    None => (OP_PREPARED, Some(pending(&id))),
+                },
+                _ => (OP_PREPARED, Some(pending(&id))),
             }
         }
     };
     if outcome != OP_PREPARED {
         set_op_state(state, &id, outcome).await?;
     }
+    // A read after this one sees the DID as the directory now has it.
+    HEADS.remove(did);
 
     log_event(
         &state.db,
@@ -786,6 +984,9 @@ impl std::fmt::Debug for ExportedKey {
 /// [`export_rotation_key`] checks again as it records one.
 pub async fn check_export(state: &AppState, did: &str) -> Result<(), AppError> {
     known(state, did).await?;
+    // Unsealed here too, so a key that can't be unsealed is found before
+    // anything is spent on the export.
+    rotation_key(state, did).await?;
     let since = (chrono::Utc::now() - chrono::Duration::days(1)).to_rfc3339();
     let (n,): (i64,) = crate::db::query_as(&adapt_sql(
         "SELECT COUNT(*) FROM happyview_event_logs WHERE event_type = ? AND subject = ? AND created_at > ?",
@@ -1154,26 +1355,10 @@ mod tests {
         check_limit(&f.state, &f.did).await.unwrap();
     }
 
-    #[tokio::test]
-    async fn a_lost_answer_leaves_the_operation_to_be_settled() {
-        let f = fixture(None, 503).await;
-        assert!(
-            run(&f, &add(&other_key(9)), Confirmations::default())
-                .await
-                .is_err()
-        );
-        assert_eq!(ops(&f).await, vec!["prepared"]);
-
-        // While it may still be in flight, nothing else is signed for the DID.
-        let err = run(&f, &aka("a.example"), Confirmations::default())
-            .await
-            .unwrap_err();
-        assert!(matches!(err, AppError::Conflict(_)), "{err:?}");
-
-        // Once it's old enough to settle, and the directory's log shows it
-        // was accepted after all, it counts as published.
+    /// The stored operation, and its row made old enough to settle.
+    async fn age_pending(f: &Fixture) -> serde_json::Value {
         let (signed,): (String,) = crate::db::query_as(&adapt_sql(
-            "SELECT signed_op FROM happyview_space_plc_ops WHERE did = ?",
+            "SELECT signed_op FROM happyview_space_plc_ops WHERE did = ? AND state = 'prepared'",
             f.state.db_backend,
         ))
         .bind(&f.did)
@@ -1181,7 +1366,7 @@ mod tests {
         .await
         .unwrap();
         crate::db::query(&adapt_sql(
-            "UPDATE happyview_space_plc_ops SET created_at = ? WHERE did = ?",
+            "UPDATE happyview_space_plc_ops SET updated_at = ? WHERE did = ?",
             f.state.db_backend,
         ))
         .bind((chrono::Utc::now() - chrono::Duration::minutes(10)).to_rfc3339())
@@ -1189,7 +1374,30 @@ mod tests {
         .execute(&f.state.db)
         .await
         .unwrap();
-        let signed: serde_json::Value = serde_json::from_str(&signed).unwrap();
+        serde_json::from_str(&signed).unwrap()
+    }
+
+    fn is_pending(err: &AppError) -> bool {
+        matches!(err, AppError::XrpcError { code, .. } if *code == "PlcOperationPending")
+    }
+
+    #[tokio::test]
+    async fn a_lost_answer_is_pending_and_settled_from_the_log() {
+        let f = fixture(None, 503).await;
+        let err = run(&f, &add(&other_key(9)), Confirmations::default())
+            .await
+            .unwrap_err();
+        assert!(is_pending(&err), "{err:?}");
+        assert_eq!(ops(&f).await, vec!["prepared"]);
+
+        // While it may still be in flight, nothing else is signed for the DID,
+        // and the caller is told so before anything is spent.
+        let err = check_limit(&f.state, &f.did).await.unwrap_err();
+        assert!(matches!(err, AppError::Conflict(_)), "{err:?}");
+
+        // Once it's old enough to settle, and the directory's log shows it
+        // was accepted after all, it counts as published.
+        let signed = age_pending(&f).await;
         log_is(
             &f.plc,
             &f.did,
@@ -1197,8 +1405,122 @@ mod tests {
             1,
         )
         .await;
-        settle_prepared(&f.state, &f.did).await.unwrap();
+        check_limit(&f.state, &f.did).await.unwrap();
         assert_eq!(ops(&f).await, vec!["published"]);
+    }
+
+    #[tokio::test]
+    async fn an_operation_that_never_arrived_is_submitted_again() {
+        let f = fixture(None, 503).await;
+        assert!(
+            run(&f, &add(&other_key(9)), Confirmations::default())
+                .await
+                .is_err()
+        );
+        let signed = age_pending(&f).await;
+        // The directory answers now.
+        Mock::given(method("POST"))
+            .respond_with(ResponseTemplate::new(200))
+            .with_priority(1)
+            .mount(&f.plc)
+            .await;
+        check_limit(&f.state, &f.did).await.unwrap();
+        assert_eq!(ops(&f).await, vec!["published"]);
+        let sent = submitted(&f.plc).await;
+        assert_eq!(sent.len(), 2, "submitted once more");
+        assert_eq!(sent[1], signed, "the same signed operation");
+    }
+
+    #[tokio::test]
+    async fn an_operation_whose_answers_keep_getting_lost_is_given_up() {
+        let f = fixture(None, 503).await;
+        assert!(
+            run(&f, &add(&other_key(9)), Confirmations::default())
+                .await
+                .is_err()
+        );
+        for _ in 1..MAX_SUBMISSIONS {
+            age_pending(&f).await;
+            settle_prepared(&f.state, &f.did).await.unwrap();
+        }
+        assert_eq!(ops(&f).await, vec!["failed"]);
+        assert_eq!(submitted(&f.plc).await.len() as i64, MAX_SUBMISSIONS);
+        check_limit(&f.state, &f.did).await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn an_operation_passed_by_the_dids_head_fails() {
+        let f = fixture(None, 503).await;
+        assert!(
+            run(&f, &add(&other_key(9)), Confirmations::default())
+                .await
+                .is_err()
+        );
+        age_pending(&f).await;
+        let mut other = f.genesis.clone();
+        other["prev"] = serde_json::json!(GENESIS_CID);
+        other["sig"] = serde_json::json!("someone-elses");
+        log_is(
+            &f.plc,
+            &f.did,
+            vec![(GENESIS_CID, f.genesis.clone()), ("bafyreiother", other)],
+            1,
+        )
+        .await;
+        settle_prepared(&f.state, &f.did).await.unwrap();
+        assert_eq!(ops(&f).await, vec!["failed"]);
+    }
+
+    #[tokio::test]
+    async fn an_operation_accepted_then_nullified_is_recorded_so() {
+        let f = fixture(None, 503).await;
+        assert!(
+            run(&f, &add(&other_key(9)), Confirmations::default())
+                .await
+                .is_err()
+        );
+        let signed = age_pending(&f).await;
+        let entries = serde_json::json!([
+            { "did": f.did, "cid": GENESIS_CID, "nullified": false,
+              "createdAt": "2026-12-01T00:00:00.000Z", "operation": f.genesis },
+            { "did": f.did, "cid": "bafyreiadded", "nullified": true,
+              "createdAt": "2026-12-01T00:01:00.000Z", "operation": signed },
+        ]);
+        Mock::given(method("GET"))
+            .and(path(format!("/{}/log/audit", f.did)))
+            .respond_with(ResponseTemplate::new(200).set_body_json(entries))
+            .with_priority(1)
+            .mount(&f.plc)
+            .await;
+        settle_prepared(&f.state, &f.did).await.unwrap();
+        assert_eq!(ops(&f).await, vec!["nullified"]);
+    }
+
+    #[tokio::test]
+    async fn a_dry_run_unseals_nothing() {
+        let mut f = fixture(None, 200).await;
+        f.state.config.token_encryption_key = None;
+        let prepared = dry_run(
+            &f.state,
+            &f.did,
+            &add(&other_key(9)),
+            Confirmations::default(),
+        )
+        .await
+        .unwrap();
+        assert_eq!(prepared.summary.rotation_keys_added.len(), 1);
+        assert!(commit(&f.state, ADMIN, prepared).await.is_err());
+        // A real one needs the key.
+        assert!(
+            prepare(
+                &f.state,
+                &f.did,
+                &add(&other_key(9)),
+                Confirmations::default()
+            )
+            .await
+            .is_err()
+        );
     }
 
     #[tokio::test]
@@ -1348,6 +1670,7 @@ mod tests {
             did: did.clone(),
             prev: after.head_cid.clone(),
             signed: serde_json::json!({ "type": "plc_operation", "prev": GENESIS_CID, "sig": "x" }),
+            dry_run: false,
             summary: Summary::default(),
         };
         let err = commit(&state, ADMIN, stale).await.unwrap_err();
@@ -1385,6 +1708,20 @@ mod tests {
         assert_eq!(s.services_changed, vec!["atproto_pds"]);
         assert!(!s.also_known_as_changed);
         assert!(!s.relinquishes);
+        assert_eq!(s.warnings.len(), 2, "{:?}", s.warnings);
+
+        // The names earlier syncers look up warn the same way.
+        let legacy_before = serde_json::json!({
+            "rotationKeys": ["b"],
+            "verificationMethods": { "atproto": "k1", "atproto_space": "k1" },
+            "services": { "atproto_space_host": { "endpoint": "https://hv.example" } },
+        });
+        let legacy_after = serde_json::json!({
+            "rotationKeys": ["b"],
+            "verificationMethods": { "atproto": "k1" },
+            "services": {},
+        });
+        let s = summarize(&legacy_before, &legacy_after, &known, "https://hv.example");
         assert_eq!(s.warnings.len(), 2, "{:?}", s.warnings);
         assert!(summarize(&before, &before, &known, "https://hv.example").is_empty());
         assert!(

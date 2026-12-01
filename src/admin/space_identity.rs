@@ -124,6 +124,13 @@ async fn authorize_caller(
     require_mode(state, setting).await
 }
 
+/// The action a reauth sign-in confirms for `kind` on `target`, as the
+/// dashboard names it in `reauth_for`: `rotation-keys:<space id>`,
+/// `operations:<space id>`, `export:<space id>` or `setting:<key>`.
+pub fn action(kind: &str, target: &str) -> String {
+    format!("{kind}:{target}")
+}
+
 fn confirm_did(space: &Space, confirm_did: Option<&str>) -> Result<(), AppError> {
     if confirm_did == Some(space.did.as_str()) {
         Ok(())
@@ -141,6 +148,7 @@ pub(super) async fn get_identity(
     Path(id): Path<String>,
 ) -> Result<Json<IdentityView>, AppError> {
     auth.require(Permission::SpacesRead).await?;
+    identity::charge_read(&auth.did)?;
     let space = load_space(&state, &id).await?;
     Ok(Json(identity::view(&state, &space.did).await?))
 }
@@ -172,7 +180,14 @@ pub(super) async fn add_rotation_key(
     };
     let prepared = identity::prepare(&state, &space.did, &edit, Confirmations::default()).await?;
     identity::check_limit(&state, &space.did).await?;
-    crate::auth::reauth::consume(&state, &key, &auth.did, &headers).await?;
+    crate::auth::reauth::consume(
+        &state,
+        &key,
+        &auth.did,
+        &action("rotation-keys", &space.id),
+        &headers,
+    )
+    .await?;
     Ok(Json(identity::commit(&state, &auth.did, prepared).await?))
 }
 
@@ -210,7 +225,8 @@ pub(super) async fn submit_operation(
             relinquish: true,
             warnings: true,
         };
-        let prepared = identity::prepare(&state, &space.did, &edit, confirm).await?;
+        identity::charge_read(&auth.did)?;
+        let prepared = identity::dry_run(&state, &space.did, &edit, confirm).await?;
         return Ok(Json(prepared.summary));
     }
     confirm_did(&space, body.confirm_did.as_deref())?;
@@ -220,7 +236,14 @@ pub(super) async fn submit_operation(
     };
     let prepared = identity::prepare(&state, &space.did, &edit, confirm).await?;
     identity::check_limit(&state, &space.did).await?;
-    crate::auth::reauth::consume(&state, &key, &auth.did, &headers).await?;
+    crate::auth::reauth::consume(
+        &state,
+        &key,
+        &auth.did,
+        &action("operations", &space.id),
+        &headers,
+    )
+    .await?;
     Ok(Json(identity::commit(&state, &auth.did, prepared).await?))
 }
 
@@ -250,7 +273,14 @@ pub(super) async fn export_rotation_key(
     let space = load_space(&state, &id).await?;
     confirm_did(&space, body.confirm_did.as_deref())?;
     identity::check_export(&state, &space.did).await?;
-    crate::auth::reauth::consume(&state, &key, &auth.did, &headers).await?;
+    crate::auth::reauth::consume(
+        &state,
+        &key,
+        &auth.did,
+        &action("export", &space.id),
+        &headers,
+    )
+    .await?;
     let exported = identity::export_rotation_key(&state, &space.did, &auth.did).await?;
     Ok((
         [(header::CACHE_CONTROL, HeaderValue::from_static("no-store"))],
@@ -303,7 +333,14 @@ pub(super) async fn put_setting(
         )));
     }
     let previous = mode(&state, &key).await;
-    crate::auth::reauth::consume(&state, &cookie_key, &auth.did, &headers).await?;
+    crate::auth::reauth::consume(
+        &state,
+        &cookie_key,
+        &auth.did,
+        &action("setting", &key),
+        &headers,
+    )
+    .await?;
 
     let mut tx = crate::db::begin_write(&state.db, state.db_backend)
         .await

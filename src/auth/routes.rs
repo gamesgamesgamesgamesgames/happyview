@@ -31,6 +31,9 @@ pub struct LoginQuery {
     /// prompt for a fresh login, and the callback mints a reauth token.
     #[serde(default)]
     reauth: bool,
+    /// The one action a reauth sign-in confirms, such as
+    /// `rotation-keys:<space id>`.
+    reauth_for: Option<String>,
 }
 
 /// Whether the account's stored session still works: it is pinned to a key
@@ -203,6 +206,15 @@ async fn login(
                 "a reauth sign-in must return to this instance's dashboard".into(),
             ));
         }
+        if !query
+            .reauth_for
+            .as_deref()
+            .is_some_and(crate::auth::reauth::valid_action)
+        {
+            return Err(AppError::BadRequest(
+                "a reauth sign-in must name the action it confirms, as reauth_for".into(),
+            ));
+        }
     }
 
     tracing::debug!(handle = %query.handle, redirect_uri = ?query.redirect_uri, scope = ?query.scope, "login request");
@@ -285,29 +297,64 @@ async fn login(
         let redirect_uri = query.redirect_uri.as_deref().unwrap_or("");
         tracing::debug!(oauth_state = ?oauth_state, redirect_uri = %redirect_uri, client_id = ?effective_client_id, "storing redirect for state");
 
-        if let Some(oauth_state) = oauth_state {
-            let now = now_rfc3339();
-            let expires_at = (chrono::Utc::now() + chrono::Duration::minutes(10)).to_rfc3339();
-            let sql = adapt_sql(
-                "INSERT INTO happyview_auth_login_redirects (state, redirect_uri, client_id, kid, reauth, created_at, expires_at) VALUES (?, ?, ?, ?, ?, ?, ?)",
-                state.db_backend,
-            );
-            let _ = crate::db::query(&sql)
-                .bind(&oauth_state)
-                .bind(redirect_uri)
-                .bind(effective_client_id.as_deref())
-                .bind(authorize_kid.as_deref())
-                .bind(i64::from(query.reauth))
-                .bind(&now)
-                .bind(&expires_at)
-                .execute(&state.db)
-                .await;
-        } else {
-            tracing::warn!("no state key captured from OAuth authorize — redirect will be lost");
+        let stored = match oauth_state {
+            Some(oauth_state) => store_login_redirect(
+                &state,
+                &oauth_state,
+                redirect_uri,
+                effective_client_id.as_deref(),
+                authorize_kid.as_deref(),
+                query
+                    .reauth
+                    .then_some(query.reauth_for.as_deref())
+                    .flatten(),
+            )
+            .await
+            .map_err(|e| format!("failed to store the sign-in's redirect: {e}")),
+            None => Err("no state key captured from OAuth authorize".to_string()),
+        };
+        // A reauth sign-in that loses its record would finish as an
+        // ordinary one, and the action it was started for would never be
+        // confirmed, so it fails here instead. An ordinary sign-in only
+        // loses its redirect, as before.
+        if let Err(e) = stored {
+            if query.reauth {
+                return Err(AppError::Internal(e));
+            }
+            tracing::warn!(error = %e, "the redirect will be lost");
         }
     }
 
     Ok((jar, Json(serde_json::json!({ "url": url }))))
+}
+
+/// Record where the sign-in started under `oauth_state` returns to, and, for
+/// a reauth sign-in, the action it confirms.
+async fn store_login_redirect(
+    state: &AppState,
+    oauth_state: &str,
+    redirect_uri: &str,
+    client_id: Option<&str>,
+    kid: Option<&str>,
+    reauth_for: Option<&str>,
+) -> Result<(), sqlx::Error> {
+    let now = now_rfc3339();
+    let expires_at = (chrono::Utc::now() + chrono::Duration::minutes(10)).to_rfc3339();
+    crate::db::query(&adapt_sql(
+        "INSERT INTO happyview_auth_login_redirects (state, redirect_uri, client_id, kid, reauth, reauth_for, created_at, expires_at) VALUES (?, ?, ?, ?, ?, ?, ?, ?)",
+        state.db_backend,
+    ))
+    .bind(oauth_state)
+    .bind(redirect_uri)
+    .bind(client_id)
+    .bind(kid)
+    .bind(i64::from(reauth_for.is_some()))
+    .bind(reauth_for)
+    .bind(&now)
+    .bind(&expires_at)
+    .execute(&state.db)
+    .await
+    .map(|_| ())
 }
 
 async fn callback(
@@ -350,13 +397,17 @@ async fn callback(
     }
 
     // Look up the redirect URI and client_id from the database before the OAuth library consumes the state
-    let (redirect_url, client_id, authorize_kid, reauth) = if let Some(oauth_state) = &query.state {
+    let (redirect_url, client_id, authorize_kid, reauth_for) = if let Some(oauth_state) =
+        &query.state
+    {
         let sql = adapt_sql(
-            "SELECT redirect_uri, client_id, kid, reauth FROM happyview_auth_login_redirects WHERE state = ? AND expires_at > ?",
+            "SELECT redirect_uri, client_id, kid, reauth_for FROM happyview_auth_login_redirects WHERE state = ? AND expires_at > ?",
             state.db_backend,
         );
         let now = now_rfc3339();
-        let row: Option<(String, Option<String>, Option<String>, i64)> = crate::db::query_as(&sql)
+        // redirect_uri, client_id, kid, reauth_for
+        type RedirectRow = (String, Option<String>, Option<String>, Option<String>);
+        let row: Option<RedirectRow> = crate::db::query_as(&sql)
             .bind(oauth_state)
             .bind(&now)
             .fetch_optional(&state.db)
@@ -377,15 +428,15 @@ async fn callback(
 
         tracing::debug!(found_redirect = ?row, "redirect lookup result");
         match row {
-            Some((uri, cid, kid, reauth)) => {
+            Some((uri, cid, kid, reauth_for)) => {
                 let uri = if uri.is_empty() { None } else { Some(uri) };
-                (uri, cid, kid, reauth != 0)
+                (uri, cid, kid, reauth_for)
             }
-            None => (None, None, None, false),
+            None => (None, None, None, None),
         }
     } else {
         tracing::debug!("no state in callback query");
-        (None, None, None, false)
+        (None, None, None, None)
     };
 
     // Use the same OAuth client that was used for authorize, and the same
@@ -550,8 +601,8 @@ async fn callback(
     // Minted only now, once the account is known to be a user of this
     // instance. It goes back in a cookie for the admin API alone, never in
     // the redirect, and is never logged.
-    let reauth_cookie = if reauth {
-        let token = crate::auth::reauth::mint(&state, did.as_ref()).await?;
+    let reauth_cookie = if let Some(action) = reauth_for.as_deref() {
+        let token = crate::auth::reauth::mint(&state, did.as_ref(), action).await?;
         log_event(
             &state.db,
             EventLog {
@@ -559,7 +610,7 @@ async fn callback(
                 severity: Severity::Info,
                 actor_did: Some(did.as_ref().to_string()),
                 subject: None,
-                detail: serde_json::json!({}),
+                detail: serde_json::json!({ "for": action }),
             },
             state.db_backend,
         )
@@ -895,6 +946,29 @@ mod space_scope_gate_tests {
             "repo:com.example.post".into()
         )));
         assert!(!is_space_scope(&Scope::Known(KnownScope::Atproto)));
+    }
+
+    #[tokio::test]
+    async fn a_failure_to_store_a_sign_ins_redirect_is_reported() {
+        let state = crate::test_support::test_state_with_pool(
+            crate::test_support::migrated_memory_pool().await,
+        );
+        super::store_login_redirect(&state, "s1", "/dashboard/", None, None, Some("export:x"))
+            .await
+            .unwrap();
+        let (reauth, reauth_for): (i64, Option<String>) = crate::db::query_as(
+            "SELECT reauth, reauth_for FROM happyview_auth_login_redirects WHERE state = 's1'",
+        )
+        .fetch_one(&state.db)
+        .await
+        .unwrap();
+        assert_eq!((reauth, reauth_for.as_deref()), (1, Some("export:x")));
+        // The same state twice can't be stored, and says so.
+        assert!(
+            super::store_login_redirect(&state, "s1", "/dashboard/", None, None, Some("export:x"))
+                .await
+                .is_err()
+        );
     }
 
     #[tokio::test]
