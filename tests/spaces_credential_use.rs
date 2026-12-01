@@ -691,17 +691,15 @@ async fn revocation_reaches_the_repo_host_then(
             .unwrap();
     }
 
-    let mut received = Vec::new();
     for _ in 0..50 {
-        received = pds.received_requests().await.unwrap_or_default();
-        if !received.is_empty() {
+        if !pds.received_requests().await.unwrap_or_default().is_empty() {
             break;
         }
         tokio::time::sleep(std::time::Duration::from_millis(100)).await;
     }
     // Long enough for a second, duplicate delivery to show.
     tokio::time::sleep(std::time::Duration::from_millis(300)).await;
-    received = pds.received_requests().await.unwrap_or_default();
+    let received = pds.received_requests().await.unwrap_or_default();
     assert_eq!(received.len(), 1, "the {mode} repo's host should hear once");
     let body: Value = serde_json::from_slice(&received[0].body).unwrap();
     let jti = {
