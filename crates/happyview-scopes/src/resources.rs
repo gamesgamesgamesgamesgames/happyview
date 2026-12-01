@@ -1049,7 +1049,7 @@ mod space_tests {
 
     #[test]
     fn defaults_match_the_reference_parser() {
-        let p = SpacePermission::parse("space:com.example.forum?authority=*").unwrap();
+        let p = SpacePermission::parse("space:com.example.forum").unwrap();
         assert_eq!(p.space_type, "com.example.forum");
         // Defaults to `self`, so a bare grant covers only the granting user's
         // own spaces of that type.
@@ -1204,7 +1204,7 @@ mod space_tests {
 
     #[test]
     fn an_unresolved_self_authority_matches_nothing() {
-        let p = SpacePermission::parse("space:com.example.forum?authority=*").unwrap();
+        let p = SpacePermission::parse("space:com.example.forum").unwrap();
         assert!(!p.matches("com.example.forum", DID_A, "main", SpaceTarget::Read));
 
         let resolved = p.with_resolved_authority(DID_A);
