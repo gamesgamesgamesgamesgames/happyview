@@ -91,7 +91,7 @@ fn encapsulate_with(ephemeral: &SecretKey, author_kem: &PublicKey) -> Encapsulat
 
 /// DHKEM(P-256, HKDF-SHA256) from RFC 9180 §4.1, with both public keys in
 /// uncompressed form as the reference takes them from `parseDidKey`.
-fn derive_shared_secret(dh: &[u8], syncer: &PublicKey, author: &PublicKey) -> [u8; 32] {
+pub(crate) fn derive_shared_secret(dh: &[u8], syncer: &PublicKey, author: &PublicKey) -> [u8; 32] {
     // "KEM" || I2OSP(0x0010, 2) identifies DHKEM(P-256, HKDF-SHA256).
     let prefix: &[u8] = b"HPKE-v1KEM\x00\x10";
 
@@ -220,7 +220,7 @@ pub const COMMIT_MAC_HEADER: &str = "atproto-space-commit";
 pub const ACCEPT_SIGNATURE_HEADER: &str = "accept-signature";
 pub const SIGNATURE_INPUT_HEADER: &str = "signature-input";
 pub const SIGNATURE_HEADER: &str = "signature";
-const MAC_ALG: &str = "hmac-sha256";
+pub(crate) const MAC_ALG: &str = "hmac-sha256";
 /// The label this syncer requests its MAC under. A host may answer under
 /// another; the MAC is found by its tag.
 const MAC_LABEL: &str = "mac";
@@ -228,7 +228,7 @@ const MAC_LABEL: &str = "mac";
 /// HPKE (RFC 9180) base-mode key schedule for DHKEM(P-256, HKDF-SHA256),
 /// HKDF-SHA256 and the export-only AEAD, then a 32-byte export with an empty
 /// exporter context, under `info` "atproto-mac".
-fn export_secret(kem_secret: &[u8; 32]) -> [u8; 32] {
+pub(crate) fn export_secret(kem_secret: &[u8; 32]) -> [u8; 32] {
     // "HPKE" || KEM 0x0010 || KDF 0x0001 || AEAD 0xffff
     let suite: &[u8] = b"HPKE\x00\x10\x00\x01\xff\xff";
     let labeled = |label: &str, ikm: &[u8]| {
@@ -274,7 +274,7 @@ fn commit_mac_components() -> sfv::InnerList {
     )])
 }
 
-fn serialize_inner_list(list: &sfv::InnerList) -> Option<String> {
+pub(crate) fn serialize_inner_list(list: &sfv::InnerList) -> Option<String> {
     use sfv::FieldType;
     vec![sfv::ListEntry::InnerList(list.clone())].serialize()
 }
@@ -309,8 +309,14 @@ pub struct CommitMacHeaders<'a> {
 /// The signature base (RFC 9421 §2.5) for a commit MAC over `covered`, the
 /// `Atproto-Space-Commit` header as re-serialized from its parsed form.
 fn commit_signature_base(covered: &str, signature_params: &str) -> String {
+    signature_base(COMMIT_MAC_HEADER, covered, signature_params)
+}
+
+/// The signature base (RFC 9421 §2.5) for a MAC over the header `name`, flagged
+/// `sf`, with the value `covered` as re-serialized from its parsed form.
+pub(crate) fn signature_base(name: &str, covered: &str, signature_params: &str) -> String {
     format!(
-        "\"{COMMIT_MAC_PROFILE}\";sf: {}\n\"@signature-params\": {signature_params}",
+        "\"{name}\";sf: {}\n\"@signature-params\": {signature_params}",
         covered.trim()
     )
 }
