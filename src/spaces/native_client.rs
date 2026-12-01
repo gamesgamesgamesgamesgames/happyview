@@ -469,7 +469,7 @@ pub async fn get_blob_as_host_via(
 ) -> Result<(axum::body::Bytes, String), AppError> {
     // Settled before anything is resolved: a space with no key HappyView
     // holds is never read this way.
-    host_credential_key(state, space).await?;
+    let key = host_credential_key(state, space).await?;
     let pds = match pds {
         Some(pds) => pds.to_string(),
         None => {
@@ -484,7 +484,7 @@ pub async fn get_blob_as_host_via(
         Some(&pds),
         &space_uri,
         |space_ref| {
-            let pds = &pds;
+            let (pds, key) = (&pds, &key);
             async move {
                 let params = [
                     ("space", space_ref),
@@ -494,6 +494,7 @@ pub async fn get_blob_as_host_via(
                 let resp = host_get(
                     state,
                     space,
+                    key,
                     author_did,
                     pds,
                     "com.atproto.space.getBlob",
@@ -522,15 +523,33 @@ pub async fn get_blob_as_host_via(
     Ok((bytes, content_type))
 }
 
+/// A key HappyView issues space credentials with as a space's host, and the
+/// key id it names.
+#[derive(Clone)]
+pub struct HostKey {
+    key: p256::ecdsa::SigningKey,
+    kid: &'static str,
+}
+
+#[cfg(test)]
+impl HostKey {
+    pub(crate) fn for_test() -> Self {
+        Self {
+            key: p256::ecdsa::SigningKey::from_slice(&[0x31u8; 32]).unwrap(),
+            kid: crate::spaces::authority::SIGNING_KID,
+        }
+    }
+}
+
 /// The key HappyView issues a space credential for `space` with, as its
 /// host, and the key id to name it by. Only a space HappyView holds an
 /// authority key for has one: a space on a DID of its own, or one on the
 /// instance's DID. A space anchored on its creator's DID has no key a PDS
 /// would accept.
-async fn host_credential_key(
+pub(crate) async fn host_credential_key(
     state: &AppState,
     space: &crate::spaces::types::Space,
-) -> Result<(p256::ecdsa::SigningKey, &'static str), AppError> {
+) -> Result<HostKey, AppError> {
     let keyring = state
         .config
         .keyring()
@@ -543,7 +562,10 @@ async fn host_credential_key(
     )
     .await?
     {
-        Some(key) => Ok((key, crate::spaces::authority::SIGNING_KID)),
+        Some(key) => Ok(HostKey {
+            key,
+            kid: crate::spaces::authority::SIGNING_KID,
+        }),
         None if crate::spaces::auth::is_instance_authority(
             &state.db,
             state.db_backend,
@@ -552,11 +574,15 @@ async fn host_credential_key(
         )
         .await =>
         {
-            Ok((
-                crate::spaces::service::load_signing_key(&state.db, state.db_backend, &keyring)
-                    .await?,
-                crate::spaces::authority::LEGACY_SIGNING_KID,
-            ))
+            Ok(HostKey {
+                key: crate::spaces::service::load_signing_key(
+                    &state.db,
+                    state.db_backend,
+                    &keyring,
+                )
+                .await?,
+                kid: crate::spaces::authority::LEGACY_SIGNING_KID,
+            })
         }
         None => Err(AppError::Auth(format!(
             "HappyView holds no authority key for {} to issue a credential with",
@@ -575,9 +601,11 @@ async fn host_credential_key(
 /// Answers the response when it succeeded. A refusal is an error worded as
 /// [`crate::repo::pds::pds_get_json`] words one, so a refusal of the space
 /// URI's form is recognised.
+#[allow(clippy::too_many_arguments)]
 pub(crate) async fn host_get(
     state: &AppState,
     space: &crate::spaces::types::Space,
+    host_key: &HostKey,
     author_did: &str,
     pds: &str,
     method: &str,
@@ -596,7 +624,6 @@ pub(crate) async fn host_get(
         .find(|(k, _)| *k == "space")
         .map(|(_, v)| v.clone())
         .ok_or_else(|| AppError::Internal("a host read names no space".into()))?;
-    let (authority_key, kid) = host_credential_key(state, space).await?;
     let url = format!("{}/xrpc/{method}", pds.trim_end_matches('/'));
 
     let bound = crate::spaces::authority::random_key()?;
@@ -614,7 +641,8 @@ pub(crate) async fn host_get(
             kid: crate::spaces::http_signature::did_key(bound.verifying_key()),
         }),
     };
-    let token = crate::spaces::credential::sign_credential_with_kid(&claims, &authority_key, kid)?;
+    let token =
+        crate::spaces::credential::sign_credential_with_kid(&claims, &host_key.key, host_key.kid)?;
     // The Nov 12 scheme first. A host from before it names the credential
     // `Atproto-Space`, signed as simplespace syncers sign, and refuses the
     // newer scheme by name.

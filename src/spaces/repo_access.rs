@@ -1,16 +1,23 @@
 //! Who HappyView acts as on the host of a repo that lives on its author's PDS.
 //!
 //! A native repo is read (sync) and written (the deprecated write bridge) on
-//! the author's PDS. HappyView can do that with any of these, in this order:
+//! the author's PDS.
 //!
-//! 1. the author's HappyView OAuth session (`happyview_oauth_sessions`), when
-//!    its grant covers the space;
-//! 2. one of the author's API-client sessions (`happyview_dpop_sessions`),
-//!    newest first, whose authorization-server grant covers the space. Only
-//!    the grant the authorization server reported counts (`granted_scope`),
-//!    never the scopes the app registered;
-//! 3. for reads only, a space credential HappyView issues itself as the
-//!    space's host, for a space it holds an authority key for.
+//! **Reads** ([`readers`]) try, in order:
+//!
+//! 1. a space credential HappyView issues itself as the space's host, for a
+//!    space it holds an authority key for. It needs no user's tokens;
+//! 2. the author's HappyView OAuth session, when its grant covers the space;
+//! 3. a few of the author's API-client sessions (`happyview_dpop_sessions`) of
+//!    active apps, newest first, whose access token is current and whose
+//!    authorization-server grant covers the space. Only the grant the
+//!    authorization server reported counts (`granted_scope`), never the
+//!    scopes the app registered. A read never refreshes an app's tokens.
+//!
+//! **Writes** ([`writer`]) use only the caller's own session: an app's write
+//! goes through that app's session for the author, and a write from HappyView
+//! itself (its dashboard, a space credential, a plugin) through HappyView's
+//! OAuth session. The session's grant must permit the write.
 //!
 //! So sync no longer depends on one session row, which a logout, an expiry or
 //! a later narrower sign-in could take away.
@@ -20,7 +27,11 @@ use atrium_xrpc::http::{HeaderMap, HeaderName, HeaderValue};
 use crate::AppState;
 use crate::HappyViewOAuthSession;
 use crate::error::AppError;
+use crate::spaces::native_client::HostKey;
 use crate::spaces::types::Space;
+
+/// How many API-client sessions a read tries.
+const MAX_API_CLIENT_READERS: usize = 2;
 
 /// One way of reaching a native repo's host, held for the length of a sync
 /// or a write.
@@ -34,7 +45,7 @@ pub enum RepoAccess {
         pds: String,
     },
     /// A space credential HappyView issues itself as the space's host.
-    Host { pds: String },
+    Host { pds: String, key: HostKey },
 }
 
 impl std::fmt::Debug for RepoAccess {
@@ -53,17 +64,19 @@ impl RepoAccess {
         }
     }
 
-    /// The host this calls.
+    /// The host this calls, without a trailing slash.
     pub fn pds(&self) -> String {
-        match self {
+        let pds = match self {
             Self::OAuth(session) => atrium_xrpc::XrpcClient::base_uri(session.as_ref()),
-            Self::ApiClient { pds, .. } | Self::Host { pds } => pds.clone(),
-        }
+            Self::ApiClient { pds, .. } | Self::Host { pds, .. } => pds.clone(),
+        };
+        pds.trim_end_matches('/').to_string()
     }
 
     /// GET a space query, sending `send` with it, and answer its JSON body
     /// and the response's headers. A refusal is an error worded as
-    /// [`crate::repo::pds::pds_get_json`] words one.
+    /// [`crate::repo::pds::pds_get_json`] words one. An API-client session's
+    /// tokens are never refreshed here.
     pub async fn get_json(
         &self,
         state: &AppState,
@@ -96,12 +109,11 @@ impl RepoAccess {
                     .iter()
                     .filter_map(|(k, v)| Some((k.to_string(), v.to_str().ok()?.to_string())))
                     .collect();
-                let resp = crate::oauth::pds_write::dpop_pds_get(
+                let resp = crate::oauth::pds_write::dpop_pds_get_unrefreshed(
                     &state.http,
                     &state.db,
                     state.db_backend,
                     &keyring,
-                    &state.oauth,
                     &state.config.plc_url,
                     api_client_id,
                     author_did,
@@ -113,13 +125,13 @@ impl RepoAccess {
                 .await?;
                 json_answer(resp).await
             }
-            Self::Host { pds } => {
+            Self::Host { pds, key } => {
                 let mut extra = HeaderMap::new();
                 for (k, v) in send {
                     extra.insert(k, v);
                 }
                 let resp = crate::spaces::native_client::host_get(
-                    state, space, author_did, pds, method, params, extra,
+                    state, space, key, author_did, pds, method, params, extra,
                 )
                 .await?;
                 json_answer(resp).await
@@ -169,9 +181,7 @@ impl RepoAccess {
             )),
         }
     }
-}
 
-impl RepoAccess {
     /// Upload a blob to the author's PDS (`com.atproto.repo.uploadBlob`),
     /// with `content_type` as its media type, and answer the PDS's JSON
     /// (the blob ref). A refusal is an error carrying its status and body. A
@@ -189,19 +199,15 @@ impl RepoAccess {
                 String::from_utf8_lossy(body)
             ))
         };
-        match self {
+        let (status, body) = match self {
             Self::OAuth(session) => {
                 let resp =
                     crate::repo::pds::pds_post_blob(state, session, content_type, blob).await?;
-                let status = resp.status();
+                let status = resp.status().as_u16();
                 let body = axum::body::to_bytes(resp.into_body(), usize::MAX)
                     .await
                     .map_err(|e| AppError::Internal(format!("failed to read PDS response: {e}")))?;
-                if !status.is_success() {
-                    return Err(refused(status.as_u16(), &body));
-                }
-                serde_json::from_slice(&body)
-                    .map_err(|e| AppError::Internal(format!("PDS returned invalid JSON: {e}")))
+                (status, body)
             }
             Self::ApiClient {
                 api_client_id,
@@ -225,21 +231,24 @@ impl RepoAccess {
                     blob,
                 )
                 .await?;
-                let status = resp.status();
+                let status = resp.status().as_u16();
                 let body = resp
                     .bytes()
                     .await
                     .map_err(|e| AppError::Internal(format!("failed to read PDS response: {e}")))?;
-                if !status.is_success() {
-                    return Err(refused(status.as_u16(), &body));
-                }
-                serde_json::from_slice(&body)
-                    .map_err(|e| AppError::Internal(format!("PDS returned invalid JSON: {e}")))
+                (status, body)
             }
-            Self::Host { .. } => Err(AppError::Forbidden(
-                "a host credential reads a repo and cannot write to it".into(),
-            )),
+            Self::Host { .. } => {
+                return Err(AppError::Forbidden(
+                    "a host credential reads a repo and cannot write to it".into(),
+                ));
+            }
+        };
+        if !(200..300).contains(&status) {
+            return Err(refused(status, &body));
         }
+        serde_json::from_slice(&body)
+            .map_err(|e| AppError::Internal(format!("PDS returned invalid JSON: {e}")))
     }
 }
 
@@ -261,9 +270,104 @@ async fn json_answer(resp: reqwest::Response) -> Result<(serde_json::Value, Head
     Ok((json, headers))
 }
 
-/// Whether `granted` covers `author_did`'s repo in `space` at all: a `space`
-/// permission that reaches the space. The host decides each request.
-fn covers(granted: &str, author_did: &str, space: &Space) -> bool {
+/// Who a forwarded write is made for.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum WriteCaller {
+    /// An app, by its session for the author.
+    ApiClient {
+        api_client_id: String,
+        dpop_key_id: String,
+    },
+    /// HappyView itself: its dashboard, a space credential, a plugin.
+    HappyView,
+    /// An app whose session can't be named. Writes through no session.
+    Unknown,
+}
+
+tokio::task_local! {
+    static WRITE_CALLER: WriteCaller;
+}
+
+/// Run `fut` with writes forwarded for `caller`. Outside one, a write is
+/// HappyView's own.
+pub async fn as_caller<F: std::future::Future>(caller: WriteCaller, fut: F) -> F::Output {
+    WRITE_CALLER.scope(caller, fut).await
+}
+
+fn current_caller() -> WriteCaller {
+    WRITE_CALLER
+        .try_with(Clone::clone)
+        .unwrap_or(WriteCaller::HappyView)
+}
+
+/// The caller an XRPC request writes for: the app and session it
+/// authenticated with, or HappyView for a request with no app.
+pub async fn caller_of(
+    state: &AppState,
+    claims: &crate::auth::middleware::XrpcClaims,
+) -> WriteCaller {
+    let Some(identity) = claims.identity.as_ref() else {
+        return WriteCaller::HappyView;
+    };
+    match (identity.client_key(), identity.dpop_key_id()) {
+        (None, _) => WriteCaller::HappyView,
+        (Some(client_key), Some(dpop_key_id)) => {
+            match crate::repo::get_dpop_client_id(state, client_key).await {
+                Ok(api_client_id) => WriteCaller::ApiClient {
+                    api_client_id,
+                    dpop_key_id: dpop_key_id.to_string(),
+                },
+                Err(_) => WriteCaller::Unknown,
+            }
+        }
+        (Some(_), None) => WriteCaller::Unknown,
+    }
+}
+
+/// What a write needs a grant for: each `(action, collection)`. Empty means
+/// the write names none, and a grant reaching the space is enough.
+pub type WriteTargets = Vec<(happyview_scopes::SpaceAction, String)>;
+
+/// The targets of a forwarded write's body.
+pub fn write_targets(method: &str, body: &serde_json::Value) -> WriteTargets {
+    use happyview_scopes::SpaceAction::{Create, Delete, Update};
+    let collection = |v: &serde_json::Value| {
+        v.get("collection")
+            .and_then(|c| c.as_str())
+            .unwrap_or_default()
+            .to_string()
+    };
+    match method {
+        "com.atproto.space.createRecord" => vec![(Create, collection(body))],
+        "com.atproto.space.putRecord" => {
+            vec![(Create, collection(body)), (Update, collection(body))]
+        }
+        "com.atproto.space.deleteRecord" => vec![(Delete, collection(body))],
+        "com.atproto.space.applyWrites" => body
+            .get("writes")
+            .and_then(|w| w.as_array())
+            .into_iter()
+            .flatten()
+            .filter_map(|w| {
+                let kind = w.get("$type").and_then(|t| t.as_str())?;
+                let action = if kind.ends_with("#create") {
+                    Create
+                } else if kind.ends_with("#update") {
+                    Update
+                } else if kind.ends_with("#delete") {
+                    Delete
+                } else {
+                    return None;
+                };
+                Some((action, collection(w)))
+            })
+            .collect(),
+        _ => Vec::new(),
+    }
+}
+
+/// Whether `granted` reaches `author_did`'s repo in `space` at all.
+fn covers_read(granted: &str, author_did: &str, space: &Space) -> bool {
     happyview_scopes::ScopePermissions::parse(granted).allows_space_for_user(
         author_did,
         &space.type_nsid,
@@ -273,72 +377,263 @@ fn covers(granted: &str, author_did: &str, space: &Space) -> bool {
     )
 }
 
-/// The author's sessions whose grant covers the space, in the order they are
-/// tried: HappyView's own, then API-client sessions, newest first. A session
-/// that can't be read is left out, and logged.
-pub async fn sessions(state: &AppState, space: &Space, author_did: &str) -> Vec<RepoAccess> {
-    let mut out = Vec::new();
+/// Whether `granted` permits every one of `targets` in the repo. With none,
+/// a grant to create or delete some record in the space is needed.
+fn covers_write(granted: &str, author_did: &str, space: &Space, targets: &WriteTargets) -> bool {
+    let permissions = happyview_scopes::ScopePermissions::parse(granted);
+    let allows = |action, collection: &str| {
+        permissions.allows_space_for_user(
+            author_did,
+            &space.type_nsid,
+            &space.authority_did,
+            &space.skey,
+            happyview_scopes::SpaceTarget::Write { action, collection },
+        )
+    };
+    if targets.is_empty() {
+        return happyview_scopes::parse_scope_list(granted)
+            .iter()
+            .filter_map(|s| happyview_scopes::SpacePermission::parse(s))
+            .map(|p| p.with_resolved_authority(author_did))
+            .any(|p| {
+                p.collection.iter().any(|c| {
+                    let collection = if c == "*" { "app.example.any" } else { c };
+                    [
+                        happyview_scopes::SpaceAction::Create,
+                        happyview_scopes::SpaceAction::Delete,
+                    ]
+                    .into_iter()
+                    .any(|action| {
+                        p.matches(
+                            &space.type_nsid,
+                            &space.authority_did,
+                            &space.skey,
+                            happyview_scopes::SpaceTarget::Write { action, collection },
+                        )
+                    })
+                })
+            });
+    }
+    targets
+        .iter()
+        .all(|(action, collection)| allows(*action, collection))
+}
 
+/// HappyView's own session for the author, when its grant passes `ok`.
+async fn oauth_session(
+    state: &AppState,
+    author_did: &str,
+    ok: impl Fn(&str) -> bool,
+) -> Option<RepoAccess> {
     match crate::jobs::native::migrate_space_repo::granted_scope(state, author_did).await {
-        Ok(Some(scope)) if covers(&scope, author_did, space) => {
+        Ok(Some(scope)) if ok(&scope) => {
             match crate::repo::get_oauth_session(state, author_did).await {
-                Ok(session) => out.push(RepoAccess::OAuth(Box::new(session))),
+                Ok(session) => Some(RepoAccess::OAuth(Box::new(session))),
                 Err(e) => {
-                    tracing::debug!(author_did, error = %e, "the OAuth session can't be resumed")
+                    tracing::debug!(author_did, error = %e, "the OAuth session can't be resumed");
+                    None
                 }
             }
         }
-        Ok(_) => {}
-        Err(e) => tracing::warn!(author_did, error = %e, "could not read the OAuth session"),
+        Ok(_) => None,
+        Err(e) => {
+            tracing::warn!(author_did, error = %e, "could not read the OAuth session");
+            None
+        }
+    }
+}
+
+/// The ways to read the author's repo in the space, in the order to try them.
+pub async fn readers(state: &AppState, space: &Space, author_did: &str) -> Vec<RepoAccess> {
+    let mut out = Vec::new();
+
+    match crate::spaces::native_client::host_credential_key(state, space).await {
+        Ok(key) => match crate::profile::resolve_pds_endpoint(
+            &state.http,
+            &state.config.plc_url,
+            author_did,
+        )
+        .await
+        {
+            Ok(pds) => out.push(RepoAccess::Host {
+                pds: pds.trim_end_matches('/').to_string(),
+                key,
+            }),
+            Err(e) => tracing::debug!(author_did, error = %e, "the author's PDS can't be resolved"),
+        },
+        Err(e) => {
+            tracing::debug!(space_id = %space.id, error = %e, "no host credential for the space")
+        }
+    }
+
+    if let Some(access) =
+        oauth_session(state, author_did, |g| covers_read(g, author_did, space)).await
+    {
+        out.push(access);
     }
 
     match api_client_sessions(state, author_did).await {
         Ok(rows) => {
-            for (api_client_id, dpop_key_id, granted, pds) in rows {
-                let (Some(granted), Some(pds)) = (granted, pds) else {
-                    continue;
-                };
-                if covers(&granted, author_did, space) {
-                    out.push(RepoAccess::ApiClient {
-                        api_client_id,
-                        dpop_key_id,
-                        pds,
-                    });
-                }
-            }
+            let now = chrono::Utc::now();
+            out.extend(
+                rows.into_iter()
+                    .filter(|row| {
+                        // A read never refreshes, so an expired token is no use.
+                        row.expires_at
+                            .as_deref()
+                            .and_then(|e| chrono::DateTime::parse_from_rfc3339(e).ok())
+                            .is_some_and(|e| e > now)
+                            && row
+                                .granted
+                                .as_deref()
+                                .is_some_and(|g| covers_read(g, author_did, space))
+                    })
+                    .filter_map(|row| {
+                        Some(RepoAccess::ApiClient {
+                            api_client_id: row.api_client_id,
+                            dpop_key_id: row.dpop_key_id,
+                            pds: row.pds?.trim_end_matches('/').to_string(),
+                        })
+                    })
+                    .take(MAX_API_CLIENT_READERS),
+            );
         }
         Err(e) => tracing::warn!(author_did, error = %e, "could not list API-client sessions"),
     }
     out
 }
 
-/// [`sessions`], then the host credential, for a read.
-pub async fn readers(state: &AppState, space: &Space, author_did: &str) -> Vec<RepoAccess> {
-    let mut out = sessions(state, space, author_did).await;
-    match crate::profile::resolve_pds_endpoint(&state.http, &state.config.plc_url, author_did).await
-    {
-        Ok(pds) => out.push(RepoAccess::Host { pds }),
-        Err(e) => tracing::debug!(author_did, error = %e, "the author's PDS can't be resolved"),
+/// The session a write to the author's repo in the space goes through, for
+/// the current caller ([`as_caller`]): the calling app's own session for the
+/// author, or HappyView's own. `None` when that session isn't there or its
+/// grant doesn't permit `targets`. Never another app's session.
+pub async fn writer(
+    state: &AppState,
+    space: &Space,
+    author_did: &str,
+    targets: &WriteTargets,
+) -> Result<Option<RepoAccess>, AppError> {
+    match current_caller() {
+        WriteCaller::HappyView => Ok(oauth_session(state, author_did, |g| {
+            covers_write(g, author_did, space, targets)
+        })
+        .await),
+        WriteCaller::Unknown => Ok(None),
+        WriteCaller::ApiClient {
+            api_client_id,
+            dpop_key_id,
+        } => {
+            let Some(pds) =
+                active_session_pds(state, &api_client_id, author_did, &dpop_key_id).await?
+            else {
+                return Ok(None);
+            };
+            let Some(keyring) = state.config.keyring() else {
+                return Ok(None);
+            };
+            // The grant as the authorization server reported it in the
+            // current token's lifetime.
+            let granted = match crate::oauth::pds_write::verified_granted_scope(
+                &state.http,
+                &state.db,
+                state.db_backend,
+                &keyring,
+                &state.oauth,
+                &state.config.plc_url,
+                &api_client_id,
+                author_did,
+                &dpop_key_id,
+            )
+            .await
+            {
+                Ok(granted) => granted,
+                Err(e) => {
+                    tracing::debug!(author_did, error = %e, "no current grant for the session");
+                    return Ok(None);
+                }
+            };
+            if !covers_write(&granted, author_did, space, targets) {
+                return Ok(None);
+            }
+            Ok(Some(RepoAccess::ApiClient {
+                api_client_id,
+                dpop_key_id,
+                pds: pds.trim_end_matches('/').to_string(),
+            }))
+        }
     }
-    out
 }
 
-/// The author's API-client sessions, newest first: client, key, the grant
-/// the authorization server reported, and the PDS registration verified.
+/// One of the author's API-client sessions.
+struct ApiSessionRow {
+    api_client_id: String,
+    dpop_key_id: String,
+    granted: Option<String>,
+    expires_at: Option<String>,
+    pds: Option<String>,
+}
+
+/// The author's verified sessions with active apps, newest first.
 async fn api_client_sessions(
     state: &AppState,
     author_did: &str,
-) -> Result<Vec<(String, String, Option<String>, Option<String>)>, AppError> {
+) -> Result<Vec<ApiSessionRow>, AppError> {
     let sql = crate::db::adapt_sql(
-        "SELECT api_client_id, dpop_key_id, granted_scope, pds_url FROM happyview_dpop_sessions \
-         WHERE user_did = ? AND verified_at IS NOT NULL ORDER BY updated_at DESC, id DESC",
+        "SELECT s.api_client_id, s.dpop_key_id, s.granted_scope, s.token_expires_at, s.pds_url \
+         FROM happyview_dpop_sessions s \
+         JOIN happyview_api_clients c ON c.id = s.api_client_id AND c.is_active = 1 \
+         WHERE s.user_did = ? AND s.verified_at IS NOT NULL \
+         ORDER BY s.updated_at DESC, s.id DESC",
         state.db_backend,
     );
-    crate::db::query_as(&sql)
+    #[allow(clippy::type_complexity)]
+    let rows: Vec<(
+        String,
+        String,
+        Option<String>,
+        Option<String>,
+        Option<String>,
+    )> = crate::db::query_as(&sql)
         .bind(author_did)
         .fetch_all(&state.db)
         .await
-        .map_err(|e| AppError::Internal(format!("failed to list API-client sessions: {e}")))
+        .map_err(|e| AppError::Internal(format!("failed to list API-client sessions: {e}")))?;
+    Ok(rows
+        .into_iter()
+        .map(
+            |(api_client_id, dpop_key_id, granted, expires_at, pds)| ApiSessionRow {
+                api_client_id,
+                dpop_key_id,
+                granted,
+                expires_at,
+                pds,
+            },
+        )
+        .collect())
+}
+
+/// The verified PDS of one session, when its app is active.
+async fn active_session_pds(
+    state: &AppState,
+    api_client_id: &str,
+    author_did: &str,
+    dpop_key_id: &str,
+) -> Result<Option<String>, AppError> {
+    let sql = crate::db::adapt_sql(
+        "SELECT s.pds_url FROM happyview_dpop_sessions s \
+         JOIN happyview_api_clients c ON c.id = s.api_client_id AND c.is_active = 1 \
+         WHERE s.api_client_id = ? AND s.user_did = ? AND s.dpop_key_id = ? \
+         AND s.verified_at IS NOT NULL",
+        state.db_backend,
+    );
+    let row: Option<(Option<String>,)> = crate::db::query_as(&sql)
+        .bind(api_client_id)
+        .bind(author_did)
+        .bind(dpop_key_id)
+        .fetch_optional(&state.db)
+        .await
+        .map_err(|e| AppError::Internal(format!("failed to read a session: {e}")))?;
+    Ok(row.and_then(|(pds,)| pds))
 }
 
 #[cfg(test)]
@@ -366,18 +661,24 @@ mod tests {
         }
     }
 
-    /// An API-client session for `did`, whose authorization server granted
-    /// `granted`, registered with `registered`.
+    fn in_an_hour() -> String {
+        (chrono::Utc::now() + chrono::Duration::hours(1)).to_rfc3339()
+    }
+
+    /// An API-client session `c-{n}`/`k-{n}` for `did`, whose authorization
+    /// server granted `granted`, registered with `registered`, its token
+    /// expiring at `expires_at`.
     async fn seed_api_session(
         state: &AppState,
         did: &str,
         n: &str,
         granted: Option<&str>,
         registered: &str,
+        expires_at: &str,
     ) {
         let now = now_rfc3339();
-        let exec = |sql: &str| adapt_sql(sql, state.db_backend);
-        crate::db::query(&exec(
+        let sql = |sql: &str| adapt_sql(sql, state.db_backend);
+        crate::db::query(&sql(
             "INSERT INTO happyview_api_clients (id, client_key, client_secret_hash, name, client_id_url, client_uri, redirect_uris, scopes, client_type, is_active, created_by, created_at, updated_at) \
              VALUES (?, ?, '', 'test', ?, '', '[]', '', 'confidential', 1, ?, ?, ?)",
         ))
@@ -390,7 +691,7 @@ mod tests {
         .execute(&state.db)
         .await
         .unwrap();
-        crate::db::query(&exec(
+        crate::db::query(&sql(
             "INSERT INTO happyview_dpop_keys (id, provision_id, api_client_id, private_key_enc, jwk_thumbprint, created_at) VALUES (?, ?, ?, ?, ?, ?)",
         ))
         .bind(format!("k-{n}"))
@@ -402,9 +703,9 @@ mod tests {
         .execute(&state.db)
         .await
         .unwrap();
-        crate::db::query(&exec(
-            "INSERT INTO happyview_dpop_sessions (id, api_client_id, dpop_key_id, user_did, access_token_enc, scopes, granted_scope, pds_url, verified_at, created_at, updated_at) \
-             VALUES (?, ?, ?, ?, ?, ?, ?, 'https://pds.example', ?, ?, ?)",
+        crate::db::query(&sql(
+            "INSERT INTO happyview_dpop_sessions (id, api_client_id, dpop_key_id, user_did, access_token_enc, scopes, granted_scope, token_expires_at, pds_url, verified_at, created_at, updated_at) \
+             VALUES (?, ?, ?, ?, ?, ?, ?, ?, 'https://pds.example/', ?, ?, ?)",
         ))
         .bind(format!("s-{n}"))
         .bind(format!("c-{n}"))
@@ -413,6 +714,7 @@ mod tests {
         .bind(vec![0u8])
         .bind(registered)
         .bind(granted)
+        .bind(expires_at)
         .bind(&now)
         .bind(&now)
         .bind(&now)
@@ -421,9 +723,22 @@ mod tests {
         .unwrap();
     }
 
-    const GRANT: &str = "atproto space:com.example.forum?collection=com.example.forum.post";
+    async fn deactivate(state: &AppState, n: &str) {
+        crate::db::query(&adapt_sql(
+            "UPDATE happyview_api_clients SET is_active = 0 WHERE id = ?",
+            state.db_backend,
+        ))
+        .bind(format!("c-{n}"))
+        .execute(&state.db)
+        .await
+        .unwrap();
+    }
 
-    fn kinds(access: &[RepoAccess]) -> Vec<String> {
+    const GRANT: &str = "atproto space:com.example.forum?collection=com.example.forum.post";
+    const READ_ONLY: &str =
+        "atproto space:com.example.forum?collection=com.example.forum.post&action=read";
+
+    fn names(access: &[RepoAccess]) -> Vec<String> {
         access
             .iter()
             .map(|a| match a {
@@ -433,50 +748,153 @@ mod tests {
             .collect()
     }
 
-    /// Only an API-client session whose authorization server granted the
-    /// space is used; the scopes an app registered don't count, and neither
-    /// does a grant for another space type.
+    fn create() -> WriteTargets {
+        vec![(
+            happyview_scopes::SpaceAction::Create,
+            "com.example.forum.post".to_string(),
+        )]
+    }
+
+    async fn written_by(
+        state: &AppState,
+        did: &str,
+        caller: WriteCaller,
+        targets: WriteTargets,
+    ) -> Option<String> {
+        as_caller(caller, writer(state, &space(did), did, &targets))
+            .await
+            .unwrap()
+            .map(|a| names(&[a]).remove(0))
+    }
+
+    /// Reads use active apps' sessions whose authorization server granted the
+    /// space and whose token is current: not registered-only scopes, another
+    /// space type's grant, an expired token or a deactivated app.
     #[tokio::test]
-    async fn only_a_granted_space_scope_makes_an_api_client_session_usable() {
+    async fn a_read_uses_only_current_granted_sessions_of_active_apps() {
         for (pool, backend) in crate::test_support::test_pools().await {
             let state = crate::test_support::test_state_with_pool_on(pool, backend);
             let n = uuid::Uuid::new_v4().simple().to_string();
             let did = format!("did:plc:{}", &n[..24]);
-            seed_api_session(&state, &did, &format!("{n}a"), Some(GRANT), "atproto").await;
-            seed_api_session(&state, &did, &format!("{n}b"), Some("atproto"), GRANT).await;
+            let hour = in_an_hour();
+            let ok = format!("{n}a");
+            seed_api_session(&state, &did, &ok, Some(GRANT), "atproto", &hour).await;
+            seed_api_session(
+                &state,
+                &did,
+                &format!("{n}b"),
+                Some("atproto"),
+                GRANT,
+                &hour,
+            )
+            .await;
             seed_api_session(
                 &state,
                 &did,
                 &format!("{n}c"),
                 Some("atproto space:com.example.chat?collection=com.example.chat.msg"),
                 "atproto",
+                &hour,
             )
             .await;
-            seed_api_session(&state, &did, &format!("{n}d"), None, GRANT).await;
+            seed_api_session(
+                &state,
+                &did,
+                &format!("{n}d"),
+                Some(GRANT),
+                "atproto",
+                "2020-01-01T00:00:00+00:00",
+            )
+            .await;
+            seed_api_session(
+                &state,
+                &did,
+                &format!("{n}e"),
+                Some(GRANT),
+                "atproto",
+                &hour,
+            )
+            .await;
+            deactivate(&state, &format!("{n}e")).await;
 
-            let found = sessions(&state, &space(&did), &did).await;
-            assert_eq!(kinds(&found), vec![format!("c-{n}a")], "{backend:?}");
+            let found = readers(&state, &space(&did), &did).await;
+            assert_eq!(names(&found), vec![format!("c-{ok}")], "{backend:?}");
+            assert_eq!(found[0].pds(), "https://pds.example");
         }
     }
 
+    /// An app's write goes through its own session for the author, never
+    /// another app's, however well the other's grant covers it.
     #[tokio::test]
-    async fn a_host_credential_uploads_no_blob() {
-        let state = crate::test_support::test_state_with_pool(
-            crate::test_support::migrated_memory_pool().await,
-        );
-        let host = RepoAccess::Host {
-            pds: "https://pds.example".into(),
-        };
-        let err = host
-            .post_blob(
-                &state,
-                "did:plc:a",
-                "image/png",
-                axum::body::Bytes::from_static(b"x"),
-            )
-            .await
-            .expect_err("a host credential is read-only");
-        assert!(matches!(err, AppError::Forbidden(_)), "{err:?}");
+    async fn an_apps_write_never_uses_another_apps_session() {
+        for (pool, backend) in crate::test_support::test_pools().await {
+            let state = crate::test_support::test_state_with_pool_on(pool, backend);
+            let n = uuid::Uuid::new_v4().simple().to_string();
+            let did = format!("did:plc:{}", &n[..24]);
+            let (a, b) = (format!("{n}a"), format!("{n}b"));
+            seed_api_session(&state, &did, &a, Some(GRANT), "atproto", &in_an_hour()).await;
+            seed_api_session(&state, &did, &b, Some("atproto"), "atproto", &in_an_hour()).await;
+
+            let as_app = |n: &str| WriteCaller::ApiClient {
+                api_client_id: format!("c-{n}"),
+                dpop_key_id: format!("k-{n}"),
+            };
+            assert_eq!(
+                written_by(&state, &did, as_app(&a), create()).await,
+                Some(format!("c-{a}")),
+                "{backend:?}"
+            );
+            assert_eq!(
+                written_by(&state, &did, as_app(&b), create()).await,
+                None,
+                "{backend:?}"
+            );
+            // Nor does HappyView's own write, or an app's that can't be named.
+            assert_eq!(
+                written_by(&state, &did, WriteCaller::HappyView, create()).await,
+                None
+            );
+            assert_eq!(
+                written_by(&state, &did, WriteCaller::Unknown, create()).await,
+                None
+            );
+            // Nor one with another key of app A.
+            let other_key = WriteCaller::ApiClient {
+                api_client_id: format!("c-{a}"),
+                dpop_key_id: format!("k-{b}"),
+            };
+            assert_eq!(written_by(&state, &did, other_key, create()).await, None);
+        }
+    }
+
+    /// A write needs a grant for it: not a read-only one, and not a
+    /// deactivated app's.
+    #[tokio::test]
+    async fn a_write_needs_an_active_app_whose_grant_permits_it() {
+        for (pool, backend) in crate::test_support::test_pools().await {
+            let state = crate::test_support::test_state_with_pool_on(pool, backend);
+            let n = uuid::Uuid::new_v4().simple().to_string();
+            let did = format!("did:plc:{}", &n[..24]);
+            let (r, d) = (format!("{n}r"), format!("{n}d"));
+            seed_api_session(&state, &did, &r, Some(READ_ONLY), "atproto", &in_an_hour()).await;
+            seed_api_session(&state, &did, &d, Some(GRANT), "atproto", &in_an_hour()).await;
+            deactivate(&state, &d).await;
+            let as_app = |n: &str| WriteCaller::ApiClient {
+                api_client_id: format!("c-{n}"),
+                dpop_key_id: format!("k-{n}"),
+            };
+
+            assert_eq!(
+                written_by(&state, &did, as_app(&r), create()).await,
+                None,
+                "{backend:?}"
+            );
+            assert_eq!(
+                written_by(&state, &did, as_app(&d), create()).await,
+                None,
+                "{backend:?}"
+            );
+        }
     }
 
     /// HappyView's own session counts only when its grant covers the space:
@@ -498,7 +916,58 @@ mod tests {
             .await
             .unwrap();
 
-            assert!(sessions(&state, &space(&did), &did).await.is_empty());
+            assert!(readers(&state, &space(&did), &did).await.is_empty());
+            assert_eq!(
+                written_by(&state, &did, WriteCaller::HappyView, create()).await,
+                None,
+                "{backend:?}"
+            );
         }
+    }
+
+    #[test]
+    fn a_writes_targets_come_from_its_body() {
+        use happyview_scopes::SpaceAction::{Create, Delete, Update};
+        let c = "com.example.forum.post".to_string();
+        assert_eq!(
+            write_targets(
+                "com.atproto.space.putRecord",
+                &serde_json::json!({ "collection": c })
+            ),
+            vec![(Create, c.clone()), (Update, c.clone())]
+        );
+        assert_eq!(
+            write_targets(
+                "com.atproto.space.applyWrites",
+                &serde_json::json!({ "writes": [
+                    { "$type": "com.atproto.space.applyWrites#create", "collection": c },
+                    { "$type": "com.atproto.space.applyWrites#delete", "collection": c },
+                ]})
+            ),
+            vec![(Create, c.clone()), (Delete, c.clone())]
+        );
+        assert!(write_targets("com.atproto.space.clearRecords", &serde_json::json!({})).is_empty());
+    }
+
+    #[tokio::test]
+    async fn a_host_credential_uploads_no_blob() {
+        let state = crate::test_support::test_state_with_pool(
+            crate::test_support::migrated_memory_pool().await,
+        );
+        let key = HostKey::for_test();
+        let host = RepoAccess::Host {
+            pds: "https://pds.example".into(),
+            key,
+        };
+        let err = host
+            .post_blob(
+                &state,
+                "did:plc:a",
+                "image/png",
+                axum::body::Bytes::from_static(b"x"),
+            )
+            .await
+            .expect_err("a host credential is read-only");
+        assert!(matches!(err, AppError::Forbidden(_)), "{err:?}");
     }
 }

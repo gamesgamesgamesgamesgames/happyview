@@ -93,6 +93,26 @@ async fn enqueue_space_migrations(state: &AppState, did: &str) {
     }
 }
 
+/// Whether the account's stored session can still be resumed: it is pinned
+/// to a key this instance still holds, or to none.
+async fn kept_session_usable(state: &AppState, did: &str) -> bool {
+    match crate::auth::oauth_store::lookup_signing_kid(
+        &state.db,
+        state.db_backend,
+        crate::auth::oauth_store::SESSIONS_TABLE,
+        did,
+    )
+    .await
+    {
+        Ok(Some(kid)) => state
+            .oauth
+            .get_for_kid(&state.config.instance_client_id_url(), &kid)
+            .is_some(),
+        Ok(None) => true,
+        Err(_) => false,
+    }
+}
+
 /// Remove `space:` scopes when the user's PDS cannot serve spaces.
 ///
 /// A handle that does not resolve, a DID document we cannot read, or a probe
@@ -406,6 +426,23 @@ async fn callback(
         .did()
         .await
         .ok_or_else(|| AppError::Internal("no DID in OAuth session".into()))?;
+
+    // The kept session must still be usable: one pinned to a key no longer
+    // held can't be resumed, so the new sign-in's session is stored after all.
+    let kept_wider = match kept_wider {
+        Some(new_json) if !kept_session_usable(&state, did.as_ref()).await => {
+            let store = crate::auth::oauth_store::DbSessionStore::new(
+                state.db.clone(),
+                state.db_backend,
+                state.config.keyring(),
+            );
+            if let Err(e) = store.set_json(did.as_ref(), &new_json).await {
+                tracing::error!(did = %did.as_ref(), error = %e, "failed to store the new session");
+            }
+            false
+        }
+        kept => kept.is_some(),
+    };
 
     if !kept_wider
         && let Err(e) = crate::auth::oauth_store::repin_signing_kid(
@@ -1031,6 +1068,30 @@ mod space_scope_gate_tests {
 
         enqueue_space_migrations(&state, MIGRATING_USER).await;
         assert_eq!(pending_jobs(&state).await, 0);
+    }
+
+    /// A session pinned to a key this instance no longer holds can't be
+    /// resumed, so a sign-in doesn't keep it; one pinned to none can.
+    #[tokio::test]
+    async fn a_kept_session_must_be_pinned_to_a_held_key() {
+        let state = crate::test_support::test_state_with_pool(
+            crate::test_support::migrated_memory_pool().await,
+        );
+        for (did, kid) in [
+            ("did:plc:keptgonekid", Some("a-key-no-longer-held")),
+            ("did:plc:keptnokid", None),
+        ] {
+            crate::db::query(
+                "INSERT INTO happyview_oauth_sessions (did, session_data, signing_kid) VALUES (?, '{}', ?)",
+            )
+            .bind(did)
+            .bind(kid)
+            .execute(&state.db)
+            .await
+            .unwrap();
+        }
+        assert!(!kept_session_usable(&state, "did:plc:keptgonekid").await);
+        assert!(kept_session_usable(&state, "did:plc:keptnokid").await);
     }
 
     #[tokio::test]

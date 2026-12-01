@@ -692,16 +692,17 @@ pub(crate) async fn forward_write_if_native(
 
     // Without a usable session the write cannot reach the PDS, which is the
     // source of truth. Writing locally instead would fork the two copies, and
-    // the next sync would drop the record. Only the first session is used: a
-    // write isn't retried with another, which could apply it twice.
-    let access = crate::spaces::repo_access::sessions(state, space, author_did)
-        .await
-        .into_iter()
-        .next()
+    // the next sync would drop the record. The write goes through the
+    // caller's own session only, and isn't retried with another, which could
+    // apply it twice.
+    let targets = crate::spaces::repo_access::write_targets(method, &body);
+    let access = crate::spaces::repo_access::writer(state, space, author_did, &targets)
+        .await?
         .ok_or_else(|| {
             AppError::Forbidden(
-                "this space lives on your PDS and HappyView holds no session that may write \
-                 to it for you; re-authenticate with access to this space to continue writing"
+                "this space lives on your PDS and HappyView holds no session of yours that may \
+                 make this write there; re-authenticate with access to this space to continue \
+                 writing"
                     .into(),
             )
         })?;
