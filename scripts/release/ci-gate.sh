@@ -42,9 +42,20 @@
 # cancelled partway through therefore never counts, whatever its finished
 # jobs say.
 #
+# Runs are read newest first, and a part stops reading at the push run of
+# its tag's commit: anything older tested code from before the tag. A run
+# read that way can only be passed over, never counted, so the cutoff can
+# turn a part `untested` but never `passed`.
+#
+# Each GitHub read is tried up to four times (gh-read.sh), and only a read
+# that fails every time stops the gate.
+#
 # Env: GITHUB_REPOSITORY (owner/repo), GH_TOKEN (actions: read),
 # CI_GATE_MAX_PAGES (5: push runs are read 100 at a time, newest first).
 set -euo pipefail
+
+# shellcheck source=scripts/release/gh-read.sh
+. "$(cd "$(dirname "$0")" && pwd)/gh-read.sh"
 
 repo="${GITHUB_REPOSITORY:?GITHUB_REPOSITORY must be owner/repo}"
 branch="${1:?usage: ci-gate.sh <branch> <sha>}"
@@ -75,9 +86,9 @@ more_runs() {
     local page
     # An API error ends the script here: `exit`, since a caller's `||` would
     # otherwise switch `set -e` off and read the error as "no more runs".
-    page="$(gh api "repos/$repo/actions/workflows/ci.yml/runs?branch=$branch&event=push&per_page=100&page=$pages" \
+    page="$(gh_read api "repos/$repo/actions/workflows/ci.yml/runs?branch=$branch&event=push&per_page=100&page=$pages" \
         --jq '.workflow_runs[] | [(.id | tostring), .head_sha, .status, (.conclusion // ""), .html_url] | join("|")')" \
-        || { echo "ci-gate: could not list the push runs of $branch" >&2; exit 2; }
+        || { echo "ci-gate: could not list the push runs of $branch (page $pages), after every try" >&2; exit 2; }
     [ -n "$page" ] || { pages="$max_pages"; return 1; }
     printf '%s\n' "$page" >> "$work/runs"
 }
@@ -122,9 +133,9 @@ changed() { # <part> <from> <to>
 # not stop the script.
 fetch_jobs() {
     [ -f "$work/jobs.$1" ] && return 0
-    gh run view "$1" -R "$repo" --json jobs \
+    gh_read run view "$1" -R "$repo" --json jobs \
         --jq '.jobs[] | "\(.conclusion // "")\t\(.name)"' > "$work/jobs.tmp" \
-        || { echo "ci-gate: could not read the jobs of run $1" >&2; exit 2; }
+        || { echo "ci-gate: could not read the jobs of run $1, after every try" >&2; exit 2; }
     mv "$work/jobs.tmp" "$work/jobs.$1"
 }
 jobs_of() { cat "$work/jobs.$1"; }
@@ -184,7 +195,13 @@ while [ ${#pending[@]} -gt 0 ]; do
         fi
         fetch_jobs "$id"
         case "$(judge "$id" "$(cat "$work/$part.jobs")")" in
-            incomplete) left+=("$part") ;;
+            incomplete)
+                # The tag's own commit: every older run tested older code.
+                if [ "$run_sha" = "$(cat "$work/$part.base")" ]; then
+                    printf '%s\tuntested\t%s\n' "$part" "$url"
+                else
+                    left+=("$part")
+                fi ;;
             fail) printf '%s\tfailed\t%s\n' "$part" "$run_url" ;;
             pass)
                 if changed "$part" "$run_sha" "$sha"; then

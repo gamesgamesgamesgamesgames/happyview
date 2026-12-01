@@ -78,6 +78,7 @@ YML
     git checkout -q beta
     for b in g-head g-edge g-older g-older-red g-none g-running g-missing g-cancelled g-red \
              g-cancelled-pass g-cancelled-partial g-other-fail apierr \
+             flaky notfound g-deep \
              green gcancel red pending busy; do
         git branch "$b" beta
     done
@@ -140,6 +141,10 @@ pushrun p-ok        "$P1" completed success skipped test-oauth-client=success te
 pushrun p-ok        "$P2" completed success skipped
 for b in green gcancel busy; do pushrun "$b" "$C3" completed success success; done
 pushrun red         "$C3" completed failure failure
+pushrun flaky       "$C3" completed success success; FLAKY_RUN=$n
+pushrun g-deep      "$T"  completed success success  # older than the tag's newest run: never read
+pushrun g-deep      "$T"  completed cancelled cancelled
+pushrun g-deep      "$C3" completed success skipped
 pushrun pending     "$C3" in_progress "" ""
 for b in drafted drafted-busy; do
     echo "{\"headSha\":\"$(rev "origin/$b")\",\"status\":\"completed\",\"displayTitle\":\"Release $b\",\"url\":\"https://runs/old\"}" \
@@ -168,10 +173,17 @@ for a in "\$@"; do
     prev="\$a"
 done
 out() { if [ -n "\$jqx" ]; then jq -r "\$jqx"; else cat; fi; }
+# flaky <key>: fails the first two calls for <key>, as a dropped stream or a
+# 502 would, then succeeds.
+flaky() { local f="\$w/flaky.\$1" c; c=\$(cat "\$f" 2>/dev/null || echo 0); echo \$((c + 1)) > "\$f"; [ "\$c" -ge 2 ]; }
 case "\$1 \$2" in
   "api repos/o/r/actions/workflows/ci.yml/runs?"*)
     q="\${2#*\?}"; b="\${q#branch=}"; b="\${b%%&*}"; page="\${q##*page=}"
-    [ "\$b" = apierr ] && { echo "HTTP 502" >&2; exit 1; }
+    [ "\$b" = apierr ] && { echo "HTTP 502: Bad Gateway" >&2; exit 1; }
+    [ "\$b" = notfound ] && { echo "HTTP 404: Not Found" >&2; exit 1; }
+    if [ "\$b" = flaky ] && ! flaky "list.\$page"; then
+      echo "stream error: stream ID 5; CANCEL; received from peer" >&2; exit 1
+    fi
     size="\${PAGE_SIZE:-100}"
     { [ -f "\$w/runs/\$b" ] && cat "\$w/runs/\$b"; true; } | jq -s --argjson p "\$page" --argjson n "\$size" \
         '{workflow_runs: (reverse | .[(\$p - 1) * \$n : \$p * \$n])}' | out ;;
@@ -181,6 +193,7 @@ case "\$1 \$2" in
   "run list")
     { [ -f "\$w/dispatch/\$b" ] && cat "\$w/dispatch/\$b"; true; } | jq -s . | out ;;
   "run view")
+    if [ "\$3" = "$FLAKY_RUN" ] && ! flaky view; then echo "HTTP 502: Bad Gateway" >&2; exit 1; fi
     if [ -f "\$w/jobs/\$3" ]; then
       jq -R -s '{jobs: [split("\n")[] | select(length > 0) | split("\t") | {conclusion: .[0], name: .[1]}]}' "\$w/jobs/\$3" | out
     else
@@ -193,7 +206,7 @@ case "\$1 \$2" in
 esac
 STUB
 chmod +x "$work/bin/gh"
-export PATH="$work/bin:$PATH" GITHUB_REPOSITORY=o/r PAGE_SIZE=2
+export PATH="$work/bin:$PATH" GITHUB_REPOSITORY=o/r PAGE_SIZE=2 GH_READ_DELAYS="0 0 0"
 
 # --- ci-gate.sh ------------------------------------------------------------------------
 gate() { ( cd "$work/clone" && bash "$here/ci-gate.sh" "$1" "origin/$1" ) | awk -F'\t' -v w="$2" '$1 == w { print $2 }'; }
@@ -223,9 +236,30 @@ expect p-untested server unchanged "the server did not change"
 expect p-ok oauth-client passed "oauth-client tested green"
 expect p-ok nsid unchanged "nsid did not change"
 [ "$(gate g-running server)" = "" ] || fail "no part lines unless the head passed"
-if ( cd "$work/clone" && bash "$here/ci-gate.sh" apierr origin/apierr ) >/dev/null 2>&1; then
+if ( cd "$work/clone" && bash "$here/ci-gate.sh" apierr origin/apierr ) >/dev/null 2>"$work/err"; then
     fail "an API error must fail ci-gate.sh"
 fi
+grep -q 'try 4 of 4 failed: HTTP 502' "$work/err" || fail "the last try's error names the status: $(cat "$work/err")"
+grep -q 'could not list the push runs of apierr' "$work/err" || fail "the gate says what it could not read"
+
+# A dropped stream on the run list and a 502 on the jobs, twice each, are
+# retried; a 404 is not.
+: > "$work/gh.log"
+got="$(cd "$work/clone" && bash "$here/ci-gate.sh" flaky origin/flaky 2>/dev/null | cut -f1,2 | paste -sd' ' -)" \
+    || fail "two failed reads, then a good one, must not fail ci-gate.sh"
+case " $got " in *" head	passed "*" server	passed "*) ;; *) fail "flaky: $got" ;; esac
+[ "$(grep -c 'branch=flaky' "$work/gh.log")" = 3 ] || fail "the run list read three times: $(cat "$work/gh.log")"
+[ "$(grep -c "run view $FLAKY_RUN" "$work/gh.log")" = 3 ] || fail "the jobs read three times: $(cat "$work/gh.log")"
+: > "$work/gh.log"
+if ( cd "$work/clone" && bash "$here/ci-gate.sh" notfound origin/notfound ) >/dev/null 2>&1; then
+    fail "a 404 must fail ci-gate.sh"
+fi
+[ "$(grep -c 'branch=notfound' "$work/gh.log")" = 1 ] || fail "a 404 is not retried: $(cat "$work/gh.log")"
+
+# Reading stops at the tag's own run: the older run on page 2 is never read.
+: > "$work/gh.log"
+expect g-deep server untested "the tag's run was cancelled, and older runs do not count"
+if grep -q 'branch=g-deep.*page=2' "$work/gh.log"; then fail "read past the tag's run: $(cat "$work/gh.log")"; fi
 
 # --- nightly.sh ----------------------------------------------------------------------------
 run() {
