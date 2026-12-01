@@ -3,8 +3,9 @@
 //! Used to verify a migration and to sync a repo once it is
 //! [`native`](crate::spaces::host_mode::HostMode::Native).
 //!
-//! Everything here goes through the user's OAuth session (`repo::get_oauth_session`),
-//! which is HappyView acting as an OAuth *client* against their PDS.
+//! A read goes through one of the author's sessions, HappyView acting as an
+//! OAuth *client* against their PDS, or a space credential HappyView issues
+//! itself as the space's host (`spaces::repo_access`).
 
 use crate::AppState;
 use crate::error::AppError;
@@ -263,6 +264,69 @@ pub async fn get_verified_commit(
     space_uri: &str,
     author_did: &str,
 ) -> Result<VerifiedCommit, AppError> {
+    verified_commit_via(state, space_uri, author_did, |space, want| async move {
+        let params = [
+            ("space", space),
+            // `repo`, not `did`: ZDS answers InvalidRequest "Missing
+            // repo" without it.
+            ("repo", author_did.to_string()),
+        ];
+        let request = crate::repo::pds::pds_get_json(
+            state,
+            session,
+            "com.atproto.space.getLatestCommit",
+            &params,
+        );
+        let (body, received) = crate::http_retry::with_headers(want, request).await;
+        Ok((body?, received))
+    })
+    .await
+}
+
+/// [`get_verified_commit`], reaching the host with `access`.
+pub async fn get_verified_commit_with(
+    state: &AppState,
+    access: &crate::spaces::repo_access::RepoAccess,
+    space: &crate::spaces::types::Space,
+    space_uri: &str,
+    author_did: &str,
+) -> Result<VerifiedCommit, AppError> {
+    verified_commit_via(state, space_uri, author_did, |space_ref, want| async move {
+        let params = [("space", space_ref), ("repo", author_did.to_string())];
+        access
+            .get_json(
+                state,
+                space,
+                author_did,
+                "com.atproto.space.getLatestCommit",
+                &params,
+                want,
+            )
+            .await
+    })
+    .await
+}
+
+/// Ask for the commit with `fetch`, given the space in the form the author's
+/// host takes and the headers to send, and authenticate the answer.
+async fn verified_commit_via<F, Fut>(
+    state: &AppState,
+    space_uri: &str,
+    author_did: &str,
+    fetch: F,
+) -> Result<VerifiedCommit, AppError>
+where
+    F: Fn(
+        String,
+        Vec<(
+            atrium_xrpc::http::HeaderName,
+            atrium_xrpc::http::HeaderValue,
+        )>,
+    ) -> Fut,
+    Fut: std::future::Future<
+            Output = Result<(serde_json::Value, atrium_xrpc::http::HeaderMap), AppError>,
+        >,
+{
     let did_doc =
         crate::profile::resolve_did_document(&state.http, &state.config.plc_url, author_did)
             .await?;
@@ -274,33 +338,14 @@ pub async fn get_verified_commit(
     let pds = crate::profile::find_service_endpoint(&did_doc, "atproto_pds");
 
     // The space named in the form the author's host takes.
+    let fetch = &fetch;
     let (body, headers) = crate::spaces::pds_support::with_space_uri_form(
         state,
         pds.as_deref(),
         space_uri,
         |space| {
-            let want = want.clone();
-            async move {
-                let params = [
-                    ("space", space),
-                    // `repo`, not `did`: ZDS answers InvalidRequest "Missing
-                    // repo" without it.
-                    ("repo", author_did.to_string()),
-                ];
-                let request = crate::repo::pds::pds_get_json(
-                    state,
-                    session,
-                    "com.atproto.space.getLatestCommit",
-                    &params,
-                );
-                match want {
-                    Some(want) => {
-                        let (body, received) = crate::http_retry::with_headers(want, request).await;
-                        Ok((body?, received))
-                    }
-                    None => Ok((request.await?, axum::http::HeaderMap::new())),
-                }
-            }
+            let want = want.clone().unwrap_or_default();
+            async move { fetch(space, want).await }
         },
     )
     .await?;
@@ -422,41 +467,9 @@ pub async fn get_blob_as_host_via(
     cid: &str,
     pds: Option<&str>,
 ) -> Result<(axum::body::Bytes, String), AppError> {
-    let keyring = state
-        .config
-        .keyring()
-        .ok_or_else(|| AppError::Internal("TOKEN_ENCRYPTION_KEY not configured".into()))?;
-    let (authority_key, kid) = match crate::spaces::authority::signing_key(
-        &state.db,
-        state.db_backend,
-        &keyring,
-        &space.authority_did,
-    )
-    .await?
-    {
-        Some(key) => (key, crate::spaces::authority::SIGNING_KID),
-        None if crate::spaces::auth::is_instance_authority(
-            &state.db,
-            state.db_backend,
-            &state.config.public_url,
-            space,
-        )
-        .await =>
-        {
-            (
-                crate::spaces::service::load_signing_key(&state.db, state.db_backend, &keyring)
-                    .await?,
-                crate::spaces::authority::LEGACY_SIGNING_KID,
-            )
-        }
-        None => {
-            return Err(AppError::Auth(format!(
-                "HappyView holds no authority key for {} to issue a credential with",
-                space.authority_did
-            )));
-        }
-    };
-
+    // Settled before anything is resolved: a space with no key HappyView
+    // holds is never read this way.
+    let key = host_credential_key(state, space).await?;
     let pds = match pds {
         Some(pds) => pds.to_string(),
         None => {
@@ -464,17 +477,6 @@ pub async fn get_blob_as_host_via(
                 .await?
         }
     };
-    crate::testing::identity::refuse_forged_pds(&pds, "fetching a space blob").map_err(
-        |message| AppError::XrpcError {
-            status: axum::http::StatusCode::NOT_IMPLEMENTED,
-            code: "MethodNotImplemented",
-            message,
-        },
-    )?;
-    let url = format!(
-        "{}/xrpc/com.atproto.space.getBlob",
-        pds.trim_end_matches('/')
-    );
     let space_uri = crate::spaces::lifecycle::space_uri(space);
 
     let (bytes, content_type) = crate::spaces::pds_support::with_space_uri_form(
@@ -482,81 +484,24 @@ pub async fn get_blob_as_host_via(
         Some(&pds),
         &space_uri,
         |space_ref| {
-            let (authority_key, url) = (&authority_key, &url);
+            let (pds, key) = (&pds, &key);
             async move {
-                let bound = crate::spaces::authority::random_key()?;
-                let now = std::time::SystemTime::now()
-                    .duration_since(std::time::UNIX_EPOCH)
-                    .unwrap_or_default()
-                    .as_secs();
-                let claims = crate::spaces::credential::SpaceCredentialClaims {
-                    iss: space.authority_did.clone(),
-                    sub: space_ref.clone(),
-                    iat: now,
-                    exp: now + HOST_CREDENTIAL_TTL_SECS,
-                    jti: crate::spaces::credential::make_jti(),
-                    cnf: Some(crate::spaces::credential::Confirmation {
-                        kid: crate::spaces::http_signature::did_key(bound.verifying_key()),
-                    }),
-                };
-                let token = crate::spaces::credential::sign_credential_with_kid(
-                    &claims,
-                    authority_key,
-                    kid,
-                )?;
-                // The Nov 12 scheme first. A host from before it names the
-                // credential `Atproto-Space`, signed as simplespace syncers
-                // sign, and refuses the newer scheme by name.
-                let send = |legacy: bool| {
-                    let authorization = if legacy {
-                        format!("Atproto-Space {token}")
-                    } else {
-                        format!("Atproto-Space-Credential {token}")
-                    };
-                    let headers = if legacy {
-                        crate::spaces::http_signature::sign_legacy(
-                            &bound,
-                            &authorization,
-                            Some(author_did),
-                        )
-                    } else {
-                        crate::spaces::http_signature::sign(&bound, &authorization, author_did)
-                    };
-                    state
-                        .http
-                        .get(url)
-                        .query(&[
-                            ("space", space_ref.as_str()),
-                            ("repo", author_did),
-                            ("cid", cid),
-                        ])
-                        .headers(headers)
-                        .send()
-                };
-                let mut resp = send(false)
-                    .await
-                    .map_err(|e| AppError::BadGateway(format!("blob fetch failed: {e}")))?;
-                if resp.status().is_client_error() {
-                    let status = resp.status();
-                    let body = resp.text().await.unwrap_or_default();
-                    if !body.contains("Unsupported authorization type") {
-                        return Err(AppError::Internal(format!(
-                            "PDS query failed: {status} {body}"
-                        )));
-                    }
-                    resp = send(true)
-                        .await
-                        .map_err(|e| AppError::BadGateway(format!("blob fetch failed: {e}")))?;
-                }
-                let status = resp.status();
-                if !status.is_success() {
-                    let body = resp.text().await.unwrap_or_default();
-                    // Worded as `pds_get_json` words a refusal, so one of the
-                    // space URI's form is recognised.
-                    return Err(AppError::Internal(format!(
-                        "PDS query failed: {status} {body}"
-                    )));
-                }
+                let params = [
+                    ("space", space_ref),
+                    ("repo", author_did.to_string()),
+                    ("cid", cid.to_string()),
+                ];
+                let resp = host_get(
+                    state,
+                    space,
+                    key,
+                    author_did,
+                    pds,
+                    "com.atproto.space.getBlob",
+                    &params,
+                    axum::http::HeaderMap::new(),
+                )
+                .await?;
                 let content_type = resp
                     .headers()
                     .get(axum::http::header::CONTENT_TYPE)
@@ -576,6 +521,170 @@ pub async fn get_blob_as_host_via(
     .await?;
     check_blob_cid(&bytes, cid)?;
     Ok((bytes, content_type))
+}
+
+/// A key HappyView issues space credentials with as a space's host, and the
+/// key id it names.
+#[derive(Clone)]
+pub struct HostKey {
+    key: p256::ecdsa::SigningKey,
+    kid: &'static str,
+}
+
+#[cfg(test)]
+impl HostKey {
+    pub(crate) fn for_test() -> Self {
+        Self {
+            key: p256::ecdsa::SigningKey::from_slice(&[0x31u8; 32]).unwrap(),
+            kid: crate::spaces::authority::SIGNING_KID,
+        }
+    }
+}
+
+/// The key HappyView issues a space credential for `space` with, as its
+/// host, and the key id to name it by. Only a space HappyView holds an
+/// authority key for has one: a space on a DID of its own, or one on the
+/// instance's DID. A space anchored on its creator's DID has no key a PDS
+/// would accept.
+pub(crate) async fn host_credential_key(
+    state: &AppState,
+    space: &crate::spaces::types::Space,
+) -> Result<HostKey, AppError> {
+    let keyring = state
+        .config
+        .keyring()
+        .ok_or_else(|| AppError::Internal("TOKEN_ENCRYPTION_KEY not configured".into()))?;
+    match crate::spaces::authority::signing_key(
+        &state.db,
+        state.db_backend,
+        &keyring,
+        &space.authority_did,
+    )
+    .await?
+    {
+        Some(key) => Ok(HostKey {
+            key,
+            kid: crate::spaces::authority::SIGNING_KID,
+        }),
+        None if crate::spaces::auth::is_instance_authority(
+            &state.db,
+            state.db_backend,
+            &state.config.public_url,
+            space,
+        )
+        .await =>
+        {
+            Ok(HostKey {
+                key: crate::spaces::service::load_signing_key(
+                    &state.db,
+                    state.db_backend,
+                    &keyring,
+                )
+                .await?,
+                kid: crate::spaces::authority::LEGACY_SIGNING_KID,
+            })
+        }
+        None => Err(AppError::Auth(format!(
+            "HappyView holds no authority key for {} to issue a credential with",
+            space.authority_did
+        ))),
+    }
+}
+
+/// A GET of a space query on `pds`, authenticated with a space credential
+/// HappyView issues itself as the space's host. `params` must carry `space`,
+/// in the form `pds` takes: the credential is issued for that value. The
+/// credential is bound to a key made for this one request, and the request is
+/// signed with it, addressed to `author_did`, as Proposal 0016's repo reads
+/// require. `extra` is added to the request.
+///
+/// Answers the response when it succeeded. A refusal is an error worded as
+/// [`crate::repo::pds::pds_get_json`] words one, so a refusal of the space
+/// URI's form is recognised.
+#[allow(clippy::too_many_arguments)]
+pub(crate) async fn host_get(
+    state: &AppState,
+    space: &crate::spaces::types::Space,
+    host_key: &HostKey,
+    author_did: &str,
+    pds: &str,
+    method: &str,
+    params: &[(&str, String)],
+    extra: axum::http::HeaderMap,
+) -> Result<reqwest::Response, AppError> {
+    crate::testing::identity::refuse_forged_pds(pds, "reading a space repo").map_err(
+        |message| AppError::XrpcError {
+            status: axum::http::StatusCode::NOT_IMPLEMENTED,
+            code: "MethodNotImplemented",
+            message,
+        },
+    )?;
+    let space_ref = params
+        .iter()
+        .find(|(k, _)| *k == "space")
+        .map(|(_, v)| v.clone())
+        .ok_or_else(|| AppError::Internal("a host read names no space".into()))?;
+    let url = format!("{}/xrpc/{method}", pds.trim_end_matches('/'));
+
+    let bound = crate::spaces::authority::random_key()?;
+    let now = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .unwrap_or_default()
+        .as_secs();
+    let claims = crate::spaces::credential::SpaceCredentialClaims {
+        iss: space.authority_did.clone(),
+        sub: space_ref,
+        iat: now,
+        exp: now + HOST_CREDENTIAL_TTL_SECS,
+        jti: crate::spaces::credential::make_jti(),
+        cnf: Some(crate::spaces::credential::Confirmation {
+            kid: crate::spaces::http_signature::did_key(bound.verifying_key()),
+        }),
+    };
+    let token =
+        crate::spaces::credential::sign_credential_with_kid(&claims, &host_key.key, host_key.kid)?;
+    // The Nov 12 scheme first. A host from before it names the credential
+    // `Atproto-Space`, signed as simplespace syncers sign, and refuses the
+    // newer scheme by name.
+    let send = |legacy: bool| {
+        let authorization = if legacy {
+            format!("Atproto-Space {token}")
+        } else {
+            format!("Atproto-Space-Credential {token}")
+        };
+        let mut headers = if legacy {
+            crate::spaces::http_signature::sign_legacy(&bound, &authorization, Some(author_did))
+        } else {
+            crate::spaces::http_signature::sign(&bound, &authorization, author_did)
+        };
+        for (name, value) in &extra {
+            headers.insert(name.clone(), value.clone());
+        }
+        state.http.get(&url).query(params).headers(headers).send()
+    };
+    let mut resp = send(false)
+        .await
+        .map_err(|e| AppError::BadGateway(format!("{method} failed: {e}")))?;
+    if resp.status().is_client_error() {
+        let status = resp.status();
+        let body = resp.text().await.unwrap_or_default();
+        if !body.contains("Unsupported authorization type") {
+            return Err(AppError::Internal(format!(
+                "PDS query failed: {status} {body}"
+            )));
+        }
+        resp = send(true)
+            .await
+            .map_err(|e| AppError::BadGateway(format!("{method} failed: {e}")))?;
+    }
+    let status = resp.status();
+    if !status.is_success() {
+        let body = resp.text().await.unwrap_or_default();
+        return Err(AppError::Internal(format!(
+            "PDS query failed: {status} {body}"
+        )));
+    }
+    Ok(resp)
 }
 
 /// How long a credential HappyView issues itself lasts: one request's worth.
@@ -602,16 +711,18 @@ pub fn check_blob_cid(bytes: &[u8], cid: &str) -> Result<(), AppError> {
     Ok(())
 }
 
-/// A repo's full operation log since `since`, inlining record values.
+/// A repo's full operation log since `since`, inlining record values,
+/// reaching its host with `access`.
 pub async fn list_repo_ops(
     state: &AppState,
-    session: &crate::HappyViewOAuthSession,
+    access: &crate::spaces::repo_access::RepoAccess,
+    space: &crate::spaces::types::Space,
     space_uri: &str,
     author_did: &str,
     since: Option<&str>,
 ) -> Result<Vec<RepoOp>, AppError> {
-    // The host the session calls.
-    let pds = atrium_xrpc::XrpcClient::base_uri(session);
+    // The host the access calls.
+    let pds = access.pds();
     collect_repo_ops_in_host_form(
         state,
         Some(&pds),
@@ -619,8 +730,17 @@ pub async fn list_repo_ops(
         author_did,
         since,
         |params| async move {
-            crate::repo::pds::pds_get_json(state, session, "com.atproto.space.listRepoOps", &params)
+            access
+                .get_json(
+                    state,
+                    space,
+                    author_did,
+                    "com.atproto.space.listRepoOps",
+                    &params,
+                    Vec::new(),
+                )
                 .await
+                .map(|(body, _)| body)
         },
     )
     .await

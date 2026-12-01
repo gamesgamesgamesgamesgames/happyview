@@ -777,13 +777,7 @@ impl SpacePermission {
         skey: &str,
         target: SpaceTarget<'_>,
     ) -> bool {
-        if self.space_type != "*" && self.space_type != space_type {
-            return false;
-        }
-        if self.authority != "*" && self.authority != authority {
-            return false;
-        }
-        if self.skey != "*" && self.skey != skey {
+        if !self.names_space(space_type, authority, skey) {
             return false;
         }
 
@@ -800,6 +794,28 @@ impl SpacePermission {
                 self.action.contains(&action) && self.collection_allows(collection)
             }
         }
+    }
+
+    /// Whether this grant reaches the named space at all.
+    fn names_space(&self, space_type: &str, authority: &str, skey: &str) -> bool {
+        (self.space_type == "*" || self.space_type == space_type)
+            && (self.authority == "*" || self.authority == authority)
+            && (self.skey == "*" || self.skey == skey)
+    }
+
+    /// Whether this grant authorizes `action` on at least one collection in
+    /// the named space, whichever it is: for a write whose collection isn't
+    /// known in advance. A grant with no write targets authorizes none.
+    pub fn allows_action_somewhere(
+        &self,
+        space_type: &str,
+        authority: &str,
+        skey: &str,
+        action: SpaceAction,
+    ) -> bool {
+        self.names_space(space_type, authority, skey)
+            && self.action.contains(&action)
+            && self.has_collections()
     }
 
     fn collection_allows(&self, collection: &str) -> bool {
@@ -841,6 +857,40 @@ impl SpacePermission {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn an_action_somewhere_needs_a_write_target() {
+        let some =
+            SpacePermission::parse("space:com.example.forum?authority=*&collection=*").unwrap();
+        assert!(some.allows_action_somewhere(
+            "com.example.forum",
+            "*",
+            "main",
+            SpaceAction::Create
+        ));
+        let bare = SpacePermission::parse("space:com.example.forum?authority=*").unwrap();
+        assert!(!bare.allows_action_somewhere(
+            "com.example.forum",
+            "*",
+            "main",
+            SpaceAction::Create
+        ));
+        let read =
+            SpacePermission::parse("space:com.example.forum?authority=*&collection=*&action=read")
+                .unwrap();
+        assert!(!read.allows_action_somewhere(
+            "com.example.forum",
+            "*",
+            "main",
+            SpaceAction::Create
+        ));
+        assert!(!some.allows_action_somewhere(
+            "com.example.chat",
+            "*",
+            "main",
+            SpaceAction::Create
+        ));
+    }
 
     #[test]
     fn repo_positional_defaults_to_all_actions() {

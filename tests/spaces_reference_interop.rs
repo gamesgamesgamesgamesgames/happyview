@@ -334,6 +334,25 @@ async fn the_migration_replay_lands_on_the_reference_pds_with_the_hash_it_expect
     assert_eq!(*commit.hash(), interop_support::migration_expects(&records));
 }
 
+#[tokio::test]
+#[ignore]
+async fn the_migrations_catch_up_lands_on_the_reference_pds_with_the_hash_it_expects() {
+    let account = Account::new().await;
+    let space = account.default_space().await;
+    let (did, token) = (account.did.clone(), account.token.clone());
+
+    let records =
+        interop_support::records_awaiting_migration(&space, &did, interop_support::Sample::Full);
+    interop_support::replay_as_migration(PDS, &token, &space, &did, &records).await;
+    let after = interop_support::changed_while_migrating(&records);
+    interop_support::catch_up_as_migration(PDS, &token, &space, &did, &records, &after).await;
+
+    let disagreements = interop_support::cid_disagreements(PDS, &token, &space, &did, &after).await;
+    assert!(disagreements.is_empty(), "{disagreements:#?}");
+    let commit = account.verified_commit(&space).await;
+    assert_eq!(*commit.hash(), interop_support::migration_expects(&after));
+}
+
 // ---------------------------------------------------------------------------
 // The oplog, which native sync reads
 // ---------------------------------------------------------------------------

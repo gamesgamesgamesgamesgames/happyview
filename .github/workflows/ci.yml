@@ -293,7 +293,9 @@ jobs:
     needs: changes
     if: always() && (needs.changes.outputs.server == 'true' || (github.event_name == 'workflow_dispatch' && !inputs.release && inputs.server)) && needs.changes.outputs.draft != 'true'
     runs-on: depot-ubuntu-24.04
-    timeout-minutes: 25
+    # A passing run takes about 25 minutes, so a 25-minute limit cancelled
+    # passing runs.
+    timeout-minutes: 40
     env:
       # A test whose database, fixture or interpreter is missing fails unless
       # this is set. This job builds none of them on purpose, and e2e-tests
@@ -1369,10 +1371,16 @@ jobs:
     uses: ./.github/workflows/release-artifacts.yml
     with:
       tag: v${{ needs.release.outputs.version }}
-    # Only what it reads. The release-records environment's own secrets
-    # reach its job there without being passed.
+    # Only what it reads. The RELEASE_RECORDS_* secrets exist only in the
+    # release-records environment, but a called workflow still gets an
+    # environment secret only if its caller passes it by name; unpassed, it
+    # resolves to an empty string (v3.0.0-beta.37). Passed here, the called
+    # job that sets `environment: release-records` receives the environment's
+    # value.
     secrets:
       ATCR_NAMESPACE: ${{ secrets.ATCR_NAMESPACE }}
+      RELEASE_RECORDS_IDENTIFIER: ${{ secrets.RELEASE_RECORDS_IDENTIFIER }}
+      RELEASE_RECORDS_APP_PASSWORD: ${{ secrets.RELEASE_RECORDS_APP_PASSWORD }}
 
   # ---------------------------------------------------------------------------
   # SDK — per-package tests + releases

@@ -347,6 +347,32 @@ async fn the_migration_replay_lands_on_atproto_pds_with_the_hash_it_expects() {
     assert_eq!(*commit.hash(), interop_support::migration_expects(&records));
 }
 
+#[tokio::test]
+#[ignore]
+async fn the_migrations_catch_up_lands_on_atproto_pds_with_the_hash_it_expects() {
+    let account = Account::new().await;
+    let space = account.new_space().await;
+
+    let records = interop_support::records_awaiting_migration(&space, &account.did, Sample::Full);
+    interop_support::replay_as_migration(PDS, &account.token, &space, &account.did, &records).await;
+    let after = interop_support::changed_while_migrating(&records);
+    interop_support::catch_up_as_migration(
+        PDS,
+        &account.token,
+        &space,
+        &account.did,
+        &records,
+        &after,
+    )
+    .await;
+
+    let disagreements =
+        interop_support::cid_disagreements(PDS, &account.token, &space, &account.did, &after).await;
+    assert!(disagreements.is_empty(), "{disagreements:#?}");
+    let commit = account.verified_commit(&space).await;
+    assert_eq!(*commit.hash(), interop_support::migration_expects(&after));
+}
+
 // ---------------------------------------------------------------------------
 // The member method and the read/write policy split
 //

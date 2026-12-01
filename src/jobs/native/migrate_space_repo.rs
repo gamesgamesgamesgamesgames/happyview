@@ -44,6 +44,76 @@ fn parse_input(input: &serde_json::Value) -> Option<Input> {
     })
 }
 
+/// The session a migration job writes to the PDS with.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum MigrationVia {
+    /// The author's HappyView sign-in session (`happyview_oauth_sessions`).
+    OAuthSession,
+    /// An API client's DPoP session for the author
+    /// (`happyview_dpop_sessions`), named by its client and key.
+    ApiClient {
+        api_client_id: String,
+        dpop_key_id: String,
+    },
+}
+
+/// What [`enqueue_space_migration`] did.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum Enqueued {
+    /// A new migration job, with its id.
+    New(String),
+    /// A migration of this repo is already pending, running, pausing, paused
+    /// or cancelling; nothing was enqueued. Carries that job's id.
+    AlreadyPending(String),
+}
+
+/// The dedupe key of the migration of one repo: `space_id` and `author_did`.
+fn dedupe_key(space_id: &str, author_did: &str) -> String {
+    format!("{space_id} {author_did}")
+}
+
+/// Enqueue the migration of `author_did`'s repo in `space_id`, unless one is
+/// already active for that repo.
+///
+/// Every path that starts a migration goes through here, so two jobs never
+/// move the same repo at once. The guard is a unique index, so it holds
+/// across instances sharing one database. The caller checks the
+/// `feature.spaces_pds_migration` flag and the author's grant; this checks
+/// neither.
+///
+/// When a migration is already active, `via` is dropped: that job keeps the
+/// session it was enqueued with. Should that session no longer work, the job
+/// ends, and the next enqueue creates one with the newer session.
+pub async fn enqueue_space_migration(
+    state: &AppState,
+    space_id: &str,
+    author_did: &str,
+    via: MigrationVia,
+) -> Result<Enqueued, AppError> {
+    let input = serde_json::json!({ "space_id": space_id, "author_did": author_did });
+    let (api_client_id, dpop_key_id) = match &via {
+        MigrationVia::OAuthSession => (None, None),
+        MigrationVia::ApiClient {
+            api_client_id,
+            dpop_key_id,
+        } => (Some(api_client_id.as_str()), Some(dpop_key_id.as_str())),
+    };
+    let created = jobs_db::create_job_once(
+        state,
+        JOB_TYPE,
+        &dedupe_key(space_id, author_did),
+        &input,
+        author_did,
+        api_client_id,
+        dpop_key_id,
+    )
+    .await?;
+    Ok(match created {
+        jobs_db::CreatedOnce::Created(id) => Enqueued::New(id),
+        jobs_db::CreatedOnce::AlreadyActive(id) => Enqueued::AlreadyPending(id),
+    })
+}
+
 /// The scope string a stored OAuth session was granted.
 ///
 /// Read from the persisted session rather than from what was *requested* at
@@ -138,6 +208,64 @@ async fn set_mode(state: &AppState, input: &Input, to: HostMode) -> Result<(), A
     db::update_repo_state(&mut *conn, state.db_backend, &repo_state).await
 }
 
+/// Return the repo to polyfill after a run that did not hand off, and release
+/// any hold on its writes.
+///
+/// Only a `migrating` repo goes back, and under the space's write lock, the
+/// one the hand-off flips under: a run that failed late, after another run
+/// that took its job over finished the move, leaves the native repo alone.
+async fn revert(state: &AppState, input: &Input) -> Result<(), AppError> {
+    use crate::spaces::service;
+    let mut tx = service::begin_space_write(state, &input.space_id).await?;
+    if let Some(mut repo_state) = db::read_repo_state(
+        &mut tx,
+        state.db_backend,
+        &input.space_id,
+        &input.author_did,
+    )
+    .await?
+        && repo_state.host_mode == HostMode::Migrating
+    {
+        repo_state.host_mode = HostMode::Polyfill;
+        db::update_repo_state(&mut *tx, state.db_backend, &repo_state).await?;
+    }
+    service::release_writes(
+        &mut *tx,
+        state.db_backend,
+        &input.space_id,
+        &input.author_did,
+    )
+    .await?;
+    tx.commit()
+        .await
+        .map_err(|e| AppError::Internal(format!("failed to return the repo: {e}")))
+}
+
+/// Whether `author_did`'s repo in `space` is the space authority's own.
+pub fn is_authority_repo(space: &crate::spaces::types::Space, author_did: &str) -> bool {
+    space.authority_did == author_did || space.did == author_did
+}
+
+/// [`skipped`], with the repo returned to polyfill first: a run resumed after
+/// an interruption may have moved it to `migrating` before it found reason
+/// to skip.
+async fn skipped_after_revert(
+    state: &AppState,
+    input: &Input,
+    reason: &str,
+    detail: &str,
+) -> NativeOutcome {
+    if let Err(e) = revert(state, input).await {
+        tracing::error!(
+            space_id = %input.space_id,
+            author_did = %input.author_did,
+            error = %e,
+            "failed to return repo to polyfill before skipping its migration"
+        );
+    }
+    skipped(reason, detail)
+}
+
 fn skipped(reason: &str, detail: &str) -> NativeOutcome {
     // A skip completes the job rather than failing it. An account that has not
     // authorized HappyView is an expected state, and reporting it as an error
@@ -166,8 +294,11 @@ pub async fn run(state: &AppState, job: &Job) -> NativeOutcome {
 /// failed (a run stuck in a call to the PDS across the takeover): the run
 /// that took it may have moved the repo on already, and the mode is its.
 async fn failed(state: &AppState, job: &Job, input: &Input, e: AppError) -> NativeOutcome {
+    // A run whose job was taken over leaves the repo to the run that took
+    // it, holds included: a hold row is the repo's, likely the new run's own
+    // by now, and one this run left runs out on its own.
     if jobs_db::should_stop(state, &job.id).await != Some("lost")
-        && let Err(revert) = set_mode(state, input, HostMode::Polyfill).await
+        && let Err(revert) = revert(state, input).await
     {
         tracing::error!(
             space_id = %input.space_id,
@@ -190,6 +321,18 @@ async fn migrate(state: &AppState, job: &Job, input: &Input) -> Result<NativeOut
             .await?
             .ok_or_else(|| AppError::NotFound(format!("space {} not found", input.space_id)))?
     };
+
+    // The space's own authority repo stays on HappyView, which hosts the
+    // space: its published records are written here.
+    if is_authority_repo(&space, &input.author_did) {
+        return Ok(skipped_after_revert(
+            state,
+            input,
+            "authority_repo",
+            "a space's authority repo is not migrated automatically",
+        )
+        .await);
+    }
 
     // Idempotent: the worker resumes interrupted jobs, and a repo already moved
     // must not be moved again.
@@ -231,58 +374,36 @@ async fn migrate(state: &AppState, job: &Job, input: &Input) -> Result<NativeOut
     // Consent gate. Records written through an API client may belong to a DID
     // with no session here at all.
     let Some(scope) = granted_scope(state, &input.author_did).await? else {
-        return Ok(skipped(
+        return Ok(skipped_after_revert(
+            state,
+            input,
             "awaiting_authorization",
             "no OAuth session is held for this account",
-        ));
+        )
+        .await);
     };
     if !scope_permits_migration(&scope, &input.author_did, &space, &collections) {
-        return Ok(skipped(
+        return Ok(skipped_after_revert(
+            state,
+            input,
             "awaiting_authorization",
             "the account's session does not grant space: access for this space",
-        ));
+        )
+        .await);
     }
 
     let session = crate::repo::get_oauth_session(state, &input.author_did).await?;
 
     set_mode(state, input, HostMode::Migrating).await?;
 
-    // The blobs the records reference, which only HappyView holds: the PDS
-    // needs them before it takes the writes that reference them, and it
-    // keeps an upload only until a record does.
-    // One at a time, so only one copy is in memory.
-    for cid in crate::spaces::blob_store::referenced_cids(&records) {
-        let Some((bytes, mime)) =
-            crate::spaces::blob_store::get(&state.db, state.db_backend, &input.author_did, &cid)
-                .await?
-        else {
-            continue;
-        };
-        let resp = crate::repo::pds::pds_post_blob(state, &session, &mime, bytes).await?;
-        if !resp.status().is_success() {
-            return Err(AppError::Internal(format!(
-                "the PDS refused blob {cid} ({})",
-                resp.status()
-            )));
-        }
-    }
-
     let space_uri = format!(
         "at://{}/space/{}/{}",
         space.did, space.type_nsid, space.skey
     );
-
-    // Replay in (collection, rkey) order, which is the order
-    // `list_all_space_records` returns, so a resumed run repeats the same
-    // sequence.
-    let total = records.len();
-    let batches = replay_batches(&space_uri, &input.author_did, &records)
-        .into_iter()
-        .zip(records.chunks(BATCH_SIZE).map(<[SpaceRecord]>::len));
     // The author's host, the one the session calls, to name the space in
     // the form it takes.
     let pds = Some(atrium_xrpc::XrpcClient::base_uri(&session));
-    let replayed = replay(state, job, batches, total, |body| {
+    let send = |body: serde_json::Value| {
         let session = &session;
         let pds = pds.as_deref();
         async move {
@@ -309,70 +430,296 @@ async fn migrate(state: &AppState, job: &Job, input: &Input) -> Result<NativeOut
             })
             .await
         }
-    })
-    .await?;
+    };
+
+    upload_blobs(state, &session, &input.author_did, &records).await?;
+
+    // Replay in (collection, rkey) order, which is the order
+    // `list_all_space_records` returns, so a resumed run repeats the same
+    // sequence.
+    let total = records.len();
+    let batches = replay_batches(&space_uri, &input.author_did, &records)
+        .into_iter()
+        .zip(records.chunks(BATCH_SIZE).map(<[SpaceRecord]>::len));
+    let replayed = replay(state, job, batches, total, &send).await?;
     if let Replayed::Stopped { reason, written } = replayed {
         return Ok(stopped(state, input, reason, written, total).await);
     }
 
-    // Verify with two independent checks. Both must pass.
-    // Authenticity: the commit is signed by, or MACed under, the author's key.
-    let commit =
-        native_client::get_verified_commit(state, &session, &space_uri, &input.author_did).await?;
+    // Writes keep landing here while the repo is `migrating`. Each round
+    // checks the PDS holds what was sent, then, under the space's write lock,
+    // that nothing changed here since: if so the repo flips while no write
+    // can land; if not, the change is sent and the round repeats.
+    let mut sent = records;
+    for round in 0..=CATCH_UP_ROUNDS {
+        // Verify with two independent checks. Both must pass.
+        // Authenticity: the commit is signed by, or MACed under, the author's key.
+        let commit =
+            native_client::get_verified_commit(state, &session, &space_uri, &input.author_did)
+                .await?;
 
-    // Agreement: the authenticated hash describes the records we sent. An
-    // authentic commit can still summarise a different record set.
-    if *commit.hash() != expected_commit_hash(&records) {
-        return Err(AppError::Internal(format!(
-            "the PDS's commit does not describe the {total} records we replayed; \
-             leaving this repo on HappyView"
-        )));
+        // Agreement: the authenticated hash describes the records we sent. An
+        // authentic commit can still summarise a different record set.
+        if *commit.hash() != expected_commit_hash(&sent) {
+            return Err(AppError::Internal(format!(
+                "the PDS's commit does not describe the {} records we replayed; \
+                 leaving this repo on HappyView",
+                sent.len()
+            )));
+        }
+
+        // The first catch-up leaves writes open; from the second, a repo
+        // that keeps changing has its writes held for the round, so the
+        // next hand-off finds it as sent.
+        let hold = round >= 1;
+        let now = match hand_off(state, job, input, &sent, commit.rev(), hold).await? {
+            HandOff::Done => {
+                // Writes made on the PDS since the verified commit, and any
+                // notification of them dropped while the repo was migrating.
+                if let Err(e) =
+                    crate::spaces::native_sync::sync_repo(state, &space, &input.author_did).await
+                {
+                    tracing::warn!(
+                        space_id = %input.space_id,
+                        author_did = %input.author_did,
+                        error = %e,
+                        "first sync after a migration failed; the next one catches up"
+                    );
+                }
+                return Ok(NativeOutcome::Completed(serde_json::json!({
+                    "status": "migrated",
+                    "records": sent.len(),
+                    "rev": commit.rev(),
+                })));
+            }
+            HandOff::AlreadyNative => {
+                return Ok(NativeOutcome::Completed(serde_json::json!({
+                    "status": "already-native",
+                })));
+            }
+            HandOff::Stopped(reason) => {
+                return Ok(stopped(state, input, reason, sent.len(), sent.len()).await);
+            }
+            HandOff::Changed(now) => now,
+        };
+        if round == CATCH_UP_ROUNDS {
+            return Err(AppError::Internal(format!(
+                "the repo kept changing while it was being moved; still different after \
+                 {CATCH_UP_ROUNDS} catch-up rounds"
+            )));
+        }
+
+        let changes = delta_writes(&sent, &now);
+        let changed: Vec<SpaceRecord> = changes.iter().filter_map(|(_, r)| r.cloned()).collect();
+        upload_blobs(state, &session, &input.author_did, &changed).await?;
+        let count = changes.len();
+        let batches = delta_batches(&space_uri, &input.author_did, &changes);
+        if let Replayed::Stopped { reason, .. } = replay(state, job, batches, count, &send).await? {
+            return Ok(stopped(state, input, reason, sent.len(), now.len()).await);
+        }
+        sent = now;
     }
-
-    // Handoff confirmed.
-    if let Some(reason) = hand_off(state, job, input, commit.rev()).await? {
-        return Ok(stopped(state, input, reason, total, total).await);
-    }
-
-    Ok(NativeOutcome::Completed(serde_json::json!({
-        "status": "migrated",
-        "records": total,
-        "rev": commit.rev(),
-    })))
+    unreachable!("the last round returns")
 }
 
-/// Record where to resume syncing from, then make the PDS the repo's source
-/// of truth. The cursor goes first, so a native repo is never left without
-/// one. A run asked to stop, or whose job was taken over, while the handoff
-/// was being checked writes neither, and answers why.
+/// How many times the hand-off sends the writes that landed during the
+/// previous round before giving up. From the second round the repo's writes
+/// are held, so a round normally finds nothing new; running out means the PDS
+/// was slower than the hold several times over. The repo then stays on
+/// HappyView, and a later run tries again.
+const CATCH_UP_ROUNDS: usize = 5;
+
+/// How long a catch-up round holds the repo's writes. Taken again each round,
+/// and released by the hand-off or a failed or stopped run; a hold whose run
+/// died runs out on its own.
+const WRITE_HOLD: std::time::Duration = std::time::Duration::from_secs(30);
+
+/// Upload the blobs `records` reference, which only HappyView holds: the PDS
+/// needs them before it takes the writes that reference them, and it keeps
+/// an upload only until a record does. One at a time, so only one copy is in
+/// memory.
+async fn upload_blobs(
+    state: &AppState,
+    session: &crate::HappyViewOAuthSession,
+    author_did: &str,
+    records: &[SpaceRecord],
+) -> Result<(), AppError> {
+    for cid in crate::spaces::blob_store::referenced_cids(records) {
+        let Some((bytes, mime)) =
+            crate::spaces::blob_store::get(&state.db, state.db_backend, author_did, &cid).await?
+        else {
+            continue;
+        };
+        let resp = crate::repo::pds::pds_post_blob(state, session, &mime, bytes).await?;
+        if !resp.status().is_success() {
+            return Err(AppError::Internal(format!(
+                "the PDS refused blob {cid} ({})",
+                resp.status()
+            )));
+        }
+    }
+    Ok(())
+}
+
+/// What [`hand_off`] found under the space's write lock.
+#[derive(Debug)]
+enum HandOff {
+    /// The repo is native now.
+    Done,
+    /// The run was asked to stop, or lost its job; nothing was written.
+    Stopped(&'static str),
+    /// The repo here no longer matches what was sent; nothing was written.
+    /// Carries the records as they are now.
+    Changed(Vec<SpaceRecord>),
+    /// Already native: another run, which took this one's job over, moved it.
+    AlreadyNative,
+}
+
+/// Make the PDS the repo's source of truth, if the repo here is still exactly
+/// `sent`, the set the PDS was just verified to hold.
+///
+/// Runs under the space's write lock, the one every write takes, and the
+/// writes check the host mode again under it
+/// ([`crate::spaces::service::ensure_still_hosted_here`]). So no write lands
+/// between the comparison and the flip, and none lands here after it. The
+/// cursor and the mode are written in one transaction, so a native repo is
+/// never left without a cursor. A run asked to stop, or whose job was taken
+/// over, writes neither.
 async fn hand_off(
     state: &AppState,
     job: &Job,
     input: &Input,
+    sent: &[SpaceRecord],
     rev: &str,
-) -> Result<Option<&'static str>, AppError> {
+    hold_if_changed: bool,
+) -> Result<HandOff, AppError> {
+    use crate::spaces::service;
     if let Some(reason) = jobs_db::should_stop(state, &job.id).await {
-        return Ok(Some(reason));
+        return Ok(HandOff::Stopped(reason));
     }
-    {
-        let mut conn = state
-            .db
-            .acquire()
-            .await
-            .map_err(|e| AppError::Internal(format!("failed to acquire connection: {e}")))?;
-        let mut repo_state = db::get_or_create_repo_state(
-            &mut conn,
-            state.db_backend,
-            &input.space_id,
-            &input.author_did,
-        )
-        .await?;
-        repo_state.sync_cursor = Some(rev.to_string());
-        db::update_repo_state(&mut *conn, state.db_backend, &repo_state).await?;
+    let mut tx = service::begin_space_write(state, &input.space_id).await?;
+    let mut repo_state = db::get_or_create_repo_state(
+        &mut tx,
+        state.db_backend,
+        &input.space_id,
+        &input.author_did,
+    )
+    .await?;
+    // The mode first: a repo another run moved is not this run's to
+    // compare, hold or send to.
+    match repo_state.host_mode {
+        HostMode::Migrating => {}
+        // A run that took this one's job over finished the move.
+        HostMode::Native => return Ok(HandOff::AlreadyNative),
+        HostMode::Polyfill => {
+            return Err(AppError::Internal(
+                "the repo was returned to HappyView during its hand-off".into(),
+            ));
+        }
+    }
+    let now = db::list_all_space_records(
+        &mut *tx,
+        state.db_backend,
+        &input.space_id,
+        &input.author_did,
+    )
+    .await?;
+    if !delta_writes(sent, &now).is_empty() {
+        // Held in the transaction that read `now`, so no write lands
+        // between the two.
+        if hold_if_changed {
+            let until = chrono::Utc::now().timestamp_millis() + WRITE_HOLD.as_millis() as i64;
+            service::hold_writes(
+                &mut tx,
+                state.db_backend,
+                &input.space_id,
+                &input.author_did,
+                until,
+            )
+            .await?;
+            tx.commit()
+                .await
+                .map_err(|e| AppError::Internal(format!("failed to hold writes: {e}")))?;
+        }
+        return Ok(HandOff::Changed(now));
     }
 
-    set_mode(state, input, HostMode::Native).await?;
-    Ok(None)
+    repo_state.sync_cursor = Some(rev.to_string());
+    repo_state.host_mode = HostMode::Native;
+    db::update_repo_state(&mut *tx, state.db_backend, &repo_state).await?;
+    service::release_writes(
+        &mut *tx,
+        state.db_backend,
+        &input.space_id,
+        &input.author_did,
+    )
+    .await?;
+    tx.commit()
+        .await
+        .map_err(|e| AppError::Internal(format!("failed to commit the hand-off: {e}")))?;
+    Ok(HandOff::Done)
+}
+
+/// The writes that take a host holding `before` to `after`: each paired with
+/// the record it writes, or `None` for a delete. In (collection, rkey) order.
+fn delta_writes<'a>(
+    before: &[SpaceRecord],
+    after: &'a [SpaceRecord],
+) -> Vec<(serde_json::Value, Option<&'a SpaceRecord>)> {
+    use std::collections::BTreeMap;
+    let key = |r: &SpaceRecord| (r.collection.clone(), r.rkey.clone());
+    let before: BTreeMap<_, _> = before.iter().map(|r| (key(r), r.cid.as_str())).collect();
+    let after: BTreeMap<_, _> = after.iter().map(|r| (key(r), r)).collect();
+
+    let mut keys: Vec<&(String, String)> = before.keys().chain(after.keys()).collect();
+    keys.sort();
+    keys.dedup();
+    keys.into_iter()
+        .filter_map(|k| match (before.get(k), after.get(k)) {
+            (None, Some(r)) => Some((write_op("create", r), Some(*r))),
+            (Some(cid), Some(r)) if *cid != r.cid => Some((write_op("update", r), Some(*r))),
+            (Some(_), None) => Some((
+                serde_json::json!({
+                    "$type": "com.atproto.space.applyWrites#delete",
+                    "collection": k.0,
+                    "rkey": k.1,
+                }),
+                None,
+            )),
+            _ => None,
+        })
+        .collect()
+}
+
+fn write_op(action: &str, r: &SpaceRecord) -> serde_json::Value {
+    serde_json::json!({
+        "$type": format!("com.atproto.space.applyWrites#{action}"),
+        "collection": r.collection,
+        "rkey": r.rkey,
+        "value": r.record,
+    })
+}
+
+/// [`delta_writes`] as `(applyWrites body, writes in it)` batches.
+fn delta_batches(
+    space_uri: &str,
+    author_did: &str,
+    writes: &[(serde_json::Value, Option<&SpaceRecord>)],
+) -> Vec<(serde_json::Value, usize)> {
+    writes
+        .chunks(BATCH_SIZE)
+        .map(|chunk| {
+            let writes: Vec<serde_json::Value> = chunk.iter().map(|(w, _)| w.clone()).collect();
+            (
+                serde_json::json!({
+                    "space": space_uri,
+                    "repo": author_did,
+                    "writes": writes,
+                }),
+                chunk.len(),
+            )
+        })
+        .collect()
 }
 
 /// How far a replay got.
@@ -394,10 +741,10 @@ async fn replay<F, Fut>(
     job: &Job,
     batches: impl IntoIterator<Item = (serde_json::Value, usize)>,
     total: usize,
-    mut send: F,
+    send: F,
 ) -> Result<Replayed, AppError>
 where
-    F: FnMut(serde_json::Value) -> Fut,
+    F: Fn(serde_json::Value) -> Fut,
     Fut: std::future::Future<Output = Result<(), AppError>>,
 {
     let mut written = 0usize;
@@ -429,7 +776,7 @@ async fn stopped(
     total: usize,
 ) -> NativeOutcome {
     if reason != "lost"
-        && let Err(e) = set_mode(state, input, HostMode::Polyfill).await
+        && let Err(e) = revert(state, input).await
     {
         tracing::error!(
             space_id = %input.space_id,
@@ -458,23 +805,30 @@ pub fn replay_batches(
     records
         .chunks(BATCH_SIZE)
         .map(|chunk| {
-            let writes: Vec<serde_json::Value> = chunk
-                .iter()
-                .map(|r| {
-                    serde_json::json!({
-                        "$type": "com.atproto.space.applyWrites#create",
-                        "collection": r.collection,
-                        "rkey": r.rkey,
-                        "value": r.record,
-                    })
-                })
-                .collect();
+            let writes: Vec<serde_json::Value> =
+                chunk.iter().map(|r| write_op("create", r)).collect();
             serde_json::json!({
                 "space": space_uri,
                 "repo": author_did,
                 "writes": writes,
             })
         })
+        .collect()
+}
+
+/// The `applyWrites` bodies of a catch-up round: the writes that take a host
+/// holding `before` to `after`.
+///
+/// Pure, like [`replay_batches`], so interop tests can send them to real hosts.
+pub fn catch_up_batches(
+    space_uri: &str,
+    author_did: &str,
+    before: &[SpaceRecord],
+    after: &[SpaceRecord],
+) -> Vec<serde_json::Value> {
+    delta_batches(space_uri, author_did, &delta_writes(before, after))
+        .into_iter()
+        .map(|(body, _)| body)
         .collect()
 }
 
@@ -656,6 +1010,139 @@ mod tests {
         .unwrap()
     }
 
+    async fn set_job_status(state: &AppState, id: &str, status: &str) {
+        let sql = crate::db::adapt_sql(
+            "UPDATE happyview_jobs SET status = ? WHERE id = ?",
+            state.db_backend,
+        );
+        crate::db::query(&sql)
+            .bind(status)
+            .bind(id)
+            .execute(&state.db)
+            .await
+            .unwrap();
+    }
+
+    /// A state per backend under test, and a space id no other test uses
+    /// (the Postgres database is shared).
+    async fn enqueue_states() -> Vec<(AppState, String)> {
+        crate::test_support::test_pools()
+            .await
+            .into_iter()
+            .map(|(pool, backend)| {
+                (
+                    crate::test_support::test_state_with_pool_on(pool, backend),
+                    format!("sp-{}", uuid::Uuid::new_v4().simple()),
+                )
+            })
+            .collect()
+    }
+
+    fn api_client(client: &str, key: &str) -> MigrationVia {
+        MigrationVia::ApiClient {
+            api_client_id: client.into(),
+            dpop_key_id: key.into(),
+        }
+    }
+
+    /// One active migration per repo: a second enqueue answers the first
+    /// job, whichever state short of finished it is in.
+    #[tokio::test]
+    async fn a_repo_has_at_most_one_active_migration() {
+        for (state, space) in enqueue_states().await {
+            let backend = state.db_backend;
+            let Enqueued::New(first) =
+                enqueue_space_migration(&state, &space, USER, MigrationVia::OAuthSession)
+                    .await
+                    .unwrap()
+            else {
+                panic!("{backend:?}: the first enqueue creates a job");
+            };
+            for status in ["pending", "running", "pausing", "paused", "cancelling"] {
+                set_job_status(&state, &first, status).await;
+                let again = enqueue_space_migration(&state, &space, USER, api_client("c", "k"))
+                    .await
+                    .unwrap();
+                assert_eq!(
+                    again,
+                    Enqueued::AlreadyPending(first.clone()),
+                    "{backend:?} {status}"
+                );
+            }
+
+            // Another repo, by space or by author, is not a duplicate.
+            let other_space = format!("{space}-2");
+            assert!(matches!(
+                enqueue_space_migration(&state, &other_space, USER, MigrationVia::OAuthSession)
+                    .await
+                    .unwrap(),
+                Enqueued::New(_)
+            ));
+            assert!(matches!(
+                enqueue_space_migration(
+                    &state,
+                    &space,
+                    "did:plc:bbbbbbbbbbbbbbbbbbbbbbbb",
+                    MigrationVia::OAuthSession
+                )
+                .await
+                .unwrap(),
+                Enqueued::New(_)
+            ));
+        }
+    }
+
+    /// Once the active job finishes, however it finishes, a new one can be
+    /// enqueued, and it carries the session it was enqueued with.
+    #[tokio::test]
+    async fn a_finished_migration_does_not_block_the_next() {
+        for (state, space) in enqueue_states().await {
+            let backend = state.db_backend;
+            for status in ["completed", "failed", "cancelled"] {
+                let Enqueued::New(id) =
+                    enqueue_space_migration(&state, &space, USER, MigrationVia::OAuthSession)
+                        .await
+                        .unwrap()
+                else {
+                    panic!("{backend:?} {status}: no active job, so a new one");
+                };
+                set_job_status(&state, &id, status).await;
+            }
+            let Enqueued::New(id) =
+                enqueue_space_migration(&state, &space, USER, api_client("client", "key"))
+                    .await
+                    .unwrap()
+            else {
+                panic!("{backend:?}: no active job, so a new one");
+            };
+            let job = jobs_db::get_job(&state, &id).await.unwrap().unwrap();
+            assert_eq!(job.status, "pending");
+            assert_eq!(job.created_by, USER);
+            assert!(!job.inherit_auth);
+            assert_eq!(job.api_client_id.as_deref(), Some("client"));
+            assert_eq!(job.dpop_key_id.as_deref(), Some("key"));
+            assert_eq!(job.input["space_id"], space.as_str());
+            assert_eq!(job.input["author_did"], USER);
+        }
+    }
+
+    /// Enqueues racing on one repo create one job between them.
+    #[tokio::test]
+    async fn concurrent_enqueues_create_one_job() {
+        for (state, space) in enqueue_states().await {
+            let results = futures::future::join_all((0..8).map(|_| {
+                enqueue_space_migration(&state, &space, USER, MigrationVia::OAuthSession)
+            }))
+            .await;
+            let new = results
+                .iter()
+                .filter(|r| matches!(r, Ok(Enqueued::New(_))))
+                .count();
+            assert_eq!(new, 1, "{:?} {results:?}", state.db_backend);
+            assert!(results.iter().all(Result::is_ok), "{results:?}");
+        }
+    }
+
     /// A pause or cancel asked mid-replay sends no batch after it.
     #[tokio::test]
     async fn a_replay_asked_to_stop_sends_no_more_batches() {
@@ -695,9 +1182,11 @@ mod tests {
         let (state, job, input) = migrating().await;
         ask(&state, &job, "cancelling").await;
 
-        let stopped_for = hand_off(&state, &job, &input, "rev1").await.unwrap();
+        let stopped_for = hand_off(&state, &job, &input, &[], "rev1", false)
+            .await
+            .unwrap();
 
-        assert_eq!(stopped_for, Some("cancelling"));
+        assert!(matches!(stopped_for, HandOff::Stopped("cancelling")));
         let repo = repo(&state, &input).await;
         assert_eq!(repo.host_mode, HostMode::Migrating);
         assert_eq!(repo.sync_cursor, None);
@@ -707,10 +1196,325 @@ mod tests {
     async fn a_handoff_not_asked_to_stop_flips_the_repo() {
         let (state, job, input) = migrating().await;
 
-        assert_eq!(hand_off(&state, &job, &input, "rev1").await.unwrap(), None);
+        assert!(matches!(
+            hand_off(&state, &job, &input, &[], "rev1", false)
+                .await
+                .unwrap(),
+            HandOff::Done
+        ));
         let repo = repo(&state, &input).await;
         assert_eq!(repo.host_mode, HostMode::Native);
         assert_eq!(repo.sync_cursor.as_deref(), Some("rev1"));
+    }
+
+    fn record(collection: &str, rkey: &str, cid: &str) -> SpaceRecord {
+        SpaceRecord {
+            uri: format!("at://{USER}/space/com.example.forum/main/{USER}/{collection}/{rkey}"),
+            space_id: "sp1".into(),
+            author_did: USER.into(),
+            collection: collection.into(),
+            rkey: rkey.into(),
+            record: serde_json::json!({ "$type": collection, "v": cid }),
+            cid: cid.into(),
+            indexed_at: String::new(),
+        }
+    }
+
+    /// The catch-up sends a create for a new record, an update for a changed
+    /// one and a delete for a removed one, and nothing for the rest.
+    #[test]
+    fn the_delta_carries_creates_updates_and_deletes() {
+        let before = vec![
+            record("a.b", "1", "c1"),
+            record("a.b", "2", "c2"),
+            record("a.b", "3", "c3"),
+        ];
+        let after = vec![
+            record("a.b", "1", "c1"),
+            record("a.b", "2", "c2x"),
+            record("a.c", "9", "c9"),
+        ];
+        let writes = delta_writes(&before, &after);
+        let summary: Vec<(String, String)> = writes
+            .iter()
+            .map(|(w, _)| {
+                (
+                    w["$type"]
+                        .as_str()
+                        .unwrap()
+                        .rsplit('#')
+                        .next()
+                        .unwrap()
+                        .to_string(),
+                    format!(
+                        "{}/{}",
+                        w["collection"].as_str().unwrap(),
+                        w["rkey"].as_str().unwrap()
+                    ),
+                )
+            })
+            .collect();
+        assert_eq!(
+            summary,
+            vec![
+                ("update".to_string(), "a.b/2".to_string()),
+                ("delete".to_string(), "a.b/3".to_string()),
+                ("create".to_string(), "a.c/9".to_string()),
+            ]
+        );
+        assert!(writes[1].1.is_none());
+        assert_eq!(writes[2].0["value"], after[2].record);
+        assert!(delta_writes(&after, &after).is_empty());
+
+        let batches = delta_batches("at://s", USER, &writes);
+        assert_eq!(batches.len(), 1);
+        assert_eq!(batches[0].1, 3);
+        assert_eq!(batches[0].0["repo"], USER);
+    }
+
+    /// A write that landed after the replay's snapshot stops the hand-off:
+    /// the repo stays `migrating` without a cursor, and the run is handed
+    /// the records as they are now, to send.
+    #[tokio::test]
+    async fn a_handoff_of_a_repo_that_changed_does_not_flip_it() {
+        let (state, job, input) = migrating().await;
+        let mut conn = state.db.acquire().await.unwrap();
+        db::insert_space_record(
+            &mut conn,
+            state.db_backend,
+            &record("com.example.note", "late", "c1"),
+        )
+        .await
+        .unwrap();
+        drop(conn);
+
+        let HandOff::Changed(now) = hand_off(&state, &job, &input, &[], "rev1", false)
+            .await
+            .unwrap()
+        else {
+            panic!("the repo changed, so no hand-off");
+        };
+        assert_eq!(now.len(), 1);
+        assert_eq!(now[0].rkey, "late");
+        let repo = repo(&state, &input).await;
+        assert_eq!(repo.host_mode, HostMode::Migrating);
+        assert_eq!(repo.sync_cursor, None);
+
+        // Sent, the same set hands off.
+        assert!(matches!(
+            hand_off(&state, &job, &input, &now, "rev2", false)
+                .await
+                .unwrap(),
+            HandOff::Done
+        ));
+        assert_eq!(repo_mode(&state, &input).await, HostMode::Native);
+    }
+
+    async fn holds(state: &AppState) -> i64 {
+        let (n,): (i64,) = crate::db::query_as("SELECT COUNT(*) FROM happyview_space_write_holds")
+            .fetch_one(&state.db)
+            .await
+            .unwrap();
+        n
+    }
+
+    async fn write_check(state: &AppState) -> Result<(), AppError> {
+        let mut tx = crate::spaces::service::begin_space_write(state, "sp1")
+            .await
+            .unwrap();
+        crate::spaces::service::ensure_still_hosted_here(&mut tx, state.db_backend, "sp1", USER)
+            .await
+    }
+
+    /// From the second catch-up, a repo that changed has its writes held:
+    /// they answer 503 with Retry-After until the hand-off, which releases
+    /// the hold as it flips the repo.
+    #[tokio::test]
+    async fn a_held_catch_up_refuses_writes_until_the_handoff() {
+        let (state, job, input) = migrating().await;
+        let mut conn = state.db.acquire().await.unwrap();
+        db::insert_space_record(
+            &mut conn,
+            state.db_backend,
+            &record("com.example.note", "late", "c1"),
+        )
+        .await
+        .unwrap();
+        drop(conn);
+
+        let HandOff::Changed(now) = hand_off(&state, &job, &input, &[], "rev1", true)
+            .await
+            .unwrap()
+        else {
+            panic!("the repo changed");
+        };
+        let refused = write_check(&state).await.unwrap_err();
+        assert!(
+            matches!(refused, AppError::Unavailable { retry_after, .. } if retry_after > 0),
+            "{refused:?}"
+        );
+        let response = axum::response::IntoResponse::into_response(refused);
+        assert_eq!(
+            response.status(),
+            axum::http::StatusCode::SERVICE_UNAVAILABLE
+        );
+        assert!(response.headers().contains_key("Retry-After"));
+
+        assert!(matches!(
+            hand_off(&state, &job, &input, &now, "rev2", true)
+                .await
+                .unwrap(),
+            HandOff::Done
+        ));
+        assert_eq!(holds(&state).await, 0);
+    }
+
+    /// A run that fails or stops while holding writes releases them.
+    #[tokio::test]
+    async fn a_run_that_does_not_hand_off_releases_held_writes() {
+        for outcome in ["failed", "stopped"] {
+            let (state, job, input) = migrating().await;
+            let mut conn = state.db.acquire().await.unwrap();
+            let until = chrono::Utc::now().timestamp_millis() + 60_000;
+            crate::spaces::service::hold_writes(&mut conn, state.db_backend, "sp1", USER, until)
+                .await
+                .unwrap();
+            drop(conn);
+            assert!(write_check(&state).await.is_err(), "{outcome}");
+
+            if outcome == "failed" {
+                failed(&state, &job, &input, AppError::Internal("boom".into())).await;
+            } else {
+                stopped(&state, &input, "cancelling", 0, 0).await;
+            }
+            assert_eq!(holds(&state).await, 0, "{outcome}");
+            assert!(write_check(&state).await.is_ok(), "{outcome}");
+        }
+    }
+
+    /// A hold whose run died runs out on its own.
+    #[tokio::test]
+    async fn an_expired_hold_lets_writes_through() {
+        let (state, _, _) = migrating().await;
+        let mut conn = state.db.acquire().await.unwrap();
+        let past = chrono::Utc::now().timestamp_millis() - 1;
+        crate::spaces::service::hold_writes(&mut conn, state.db_backend, "sp1", USER, past)
+            .await
+            .unwrap();
+        drop(conn);
+        assert!(write_check(&state).await.is_ok());
+    }
+
+    async fn repo_mode(state: &AppState, input: &Input) -> HostMode {
+        repo(state, input).await.host_mode
+    }
+
+    async fn force_mode(state: &AppState, input: &Input, mode: HostMode) {
+        let mut conn = state.db.acquire().await.unwrap();
+        let mut st = db::get_or_create_repo_state(
+            &mut conn,
+            state.db_backend,
+            &input.space_id,
+            &input.author_did,
+        )
+        .await
+        .unwrap();
+        st.host_mode = mode;
+        db::update_repo_state(&mut *conn, state.db_backend, &st)
+            .await
+            .unwrap();
+    }
+
+    /// A run that failed or stopped late returns only a migrating repo: one
+    /// that another run already moved stays native.
+    #[tokio::test]
+    async fn returning_a_repo_never_undoes_a_finished_move() {
+        for (from, to) in [
+            (HostMode::Migrating, HostMode::Polyfill),
+            (HostMode::Polyfill, HostMode::Polyfill),
+            (HostMode::Native, HostMode::Native),
+        ] {
+            let (state, _, input) = migrating().await;
+            force_mode(&state, &input, from).await;
+            revert(&state, &input).await.unwrap();
+            assert_eq!(repo_mode(&state, &input).await, to, "{from}");
+        }
+    }
+
+    /// A hand-off that finds the repo already native, moved by the run that
+    /// took its job over, writes nothing and says so.
+    #[tokio::test]
+    async fn a_handoff_of_a_repo_already_native_changes_nothing() {
+        let (state, job, input) = migrating().await;
+        force_mode(&state, &input, HostMode::Native).await;
+        assert!(matches!(
+            hand_off(&state, &job, &input, &[], "rev1", false)
+                .await
+                .unwrap(),
+            HandOff::AlreadyNative
+        ));
+        let repo = repo(&state, &input).await;
+        assert_eq!(repo.host_mode, HostMode::Native);
+        assert_eq!(repo.sync_cursor, None);
+    }
+
+    /// The authority's own repo in a space never migrates.
+    #[tokio::test]
+    async fn an_authority_repo_is_skipped() {
+        let (state, job, input) = migrating().await;
+        // `a_space()`'s authority is USER, the job's author.
+        let out = migrate(&state, &job, &input).await.unwrap();
+        assert!(
+            matches!(&out, NativeOutcome::Completed(v) if v["reason"] == "authority_repo"),
+            "{:?}",
+            match &out {
+                NativeOutcome::Completed(v) => v.to_string(),
+                NativeOutcome::Failed(e) => e.clone(),
+            }
+        );
+        // `migrating()` left the repo migrating, as an interrupted run would.
+        assert_eq!(repo_mode(&state, &input).await, HostMode::Polyfill);
+        assert!(is_authority_repo(&a_space(), USER));
+        assert!(!is_authority_repo(
+            &a_space(),
+            "did:plc:bbbbbbbbbbbbbbbbbbbbbbbb"
+        ));
+    }
+
+    /// A write that read the repo as hosted here, and took the space's lock
+    /// only after the hand-off, is refused rather than committed to a copy
+    /// the PDS never sees.
+    #[tokio::test]
+    async fn a_write_that_takes_the_lock_after_the_handoff_is_refused() {
+        for mode in [HostMode::Polyfill, HostMode::Migrating, HostMode::Native] {
+            let (state, _, input) = migrating().await;
+            if mode != HostMode::Migrating {
+                let mut conn = state.db.acquire().await.unwrap();
+                let mut st = db::get_or_create_repo_state(
+                    &mut conn,
+                    state.db_backend,
+                    &input.space_id,
+                    &input.author_did,
+                )
+                .await
+                .unwrap();
+                st.host_mode = mode;
+                db::update_repo_state(&mut *conn, state.db_backend, &st)
+                    .await
+                    .unwrap();
+            }
+            let mut tx = crate::spaces::service::begin_space_write(&state, "sp1")
+                .await
+                .unwrap();
+            let checked = crate::spaces::service::ensure_still_hosted_here(
+                &mut tx,
+                state.db_backend,
+                "sp1",
+                USER,
+            )
+            .await;
+            assert_eq!(checked.is_ok(), mode != HostMode::Native, "{mode}");
+        }
     }
 
     /// Paused or cancelled, the repo goes back to polyfill; a run whose job
