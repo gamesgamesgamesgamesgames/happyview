@@ -226,6 +226,7 @@ mod tests {
             for (author, mode) in [
                 ("did:plc:native", HostMode::Native),
                 ("did:plc:polyfill", HostMode::Polyfill),
+                ("did:plc:migrating", HostMode::Migrating),
             ] {
                 let mut state = db::get_or_create_repo_state(&mut conn, backend, &space.id, author)
                     .await
@@ -233,6 +234,7 @@ mod tests {
                 state.host_mode = mode;
                 state.rev = Some("3pdsrev".into());
                 state.hash = Some(vec![1u8; 32]);
+                state.sig = Some(vec![2u8; 64]);
                 db::update_repo_state(&mut *conn, backend, &state)
                     .await
                     .unwrap();
@@ -262,12 +264,31 @@ mod tests {
                 Some([1u8; 32].as_slice()),
                 "{backend:?}"
             );
+            assert_eq!(
+                native.sig.as_deref(),
+                Some([2u8; 64].as_slice()),
+                "{backend:?}"
+            );
             assert!(
                 rebuild_repo_state(
                     &mut conn,
                     backend,
                     &space.id,
                     "did:plc:polyfill",
+                    &key,
+                    RevPolicy::Preserve
+                )
+                .await
+                .unwrap(),
+                "{backend:?}"
+            );
+            // A migrating repo is still HappyView's: rebuilt.
+            assert!(
+                rebuild_repo_state(
+                    &mut conn,
+                    backend,
+                    &space.id,
+                    "did:plc:migrating",
                     &key,
                     RevPolicy::Preserve
                 )

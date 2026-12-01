@@ -69,8 +69,15 @@ pub async fn run(
     // ---------------------------------------------------------------------
     // 1. Recompute record CIDs
     // ---------------------------------------------------------------------
+    // Not a native repo's records: their CIDs are the author's PDS's, and
+    // the repo's state, which mirrors the PDS's commit, isn't rebuilt either.
     let sql = adapt_sql(
-        "SELECT uri, space_id, author_did, collection, rkey, record, cid FROM happyview_space_records ORDER BY uri",
+        "SELECT r.uri, r.space_id, r.author_did, r.collection, r.rkey, r.record, r.cid \
+           FROM happyview_space_records r \
+          WHERE NOT EXISTS (SELECT 1 FROM happyview_space_repo_state s \
+                             WHERE s.space_id = r.space_id AND s.author_did = r.author_did \
+                               AND s.host_mode = 'native') \
+          ORDER BY r.uri",
         backend,
     );
     let rows: Vec<RecordRow> = crate::db::query_as(&sql)
