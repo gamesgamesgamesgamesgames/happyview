@@ -122,7 +122,7 @@ async fn answer(
     nsid: &str,
     authority: &str,
     space: &str,
-    credential: Option<&str>,
+    audience: Option<&str>,
 ) -> (StatusCode, String) {
     let repo = authority;
     let mut req = if verb == "GET" {
@@ -136,7 +136,7 @@ async fn answer(
             .uri(format!("/xrpc/{nsid}"))
             .header("content-type", "application/json")
     };
-    if let Some(audience) = credential {
+    if let Some(audience) = audience {
         let token = self_minted_credential(authority, space);
         let signed = happyview::spaces::http_signature::sign(
             &own_key(),
@@ -174,7 +174,16 @@ async fn answer(
         .unwrap();
     let status = resp.status();
     let body = resp.into_body().collect().await.unwrap().to_bytes();
-    (status, String::from_utf8_lossy(&body).into_owned())
+    let body = String::from_utf8_lossy(&body).into_owned();
+    // The request reached its handler: not an unrouted method, nor input
+    // refused before the handler ran.
+    assert!(
+        ![404, 405, 415, 422].contains(&status.as_u16())
+            && !body.contains("Failed to deserialize")
+            && !body.contains("missing field"),
+        "{nsid}: {status} {body}"
+    );
+    (status, body)
 }
 
 #[tokio::test]

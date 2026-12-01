@@ -468,7 +468,15 @@ async fn get_space(
     let space = resolve_space(&state, &query.space)
         .await
         .map_err(|e| match e {
-            AppError::NotFound(_) => not_found(),
+            AppError::NotFound(_) => {
+                // As much work as checking a credential for a space that exists.
+                if xrpc_claims.identity.is_none()
+                    && let Some(token) = &xrpc_claims.space_credential
+                {
+                    crate::spaces::service::check_credential_against_nothing(token);
+                }
+                not_found()
+            }
             e => e,
         })?;
     crate::spaces::lifecycle::authorize_reader(&state, &xrpc_claims, &space)

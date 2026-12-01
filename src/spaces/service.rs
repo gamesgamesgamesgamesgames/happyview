@@ -63,13 +63,32 @@ pub(crate) async fn is_super_admin(state: &AppState, did: &str) -> Result<bool, 
 /// doesn't exist, so that answer costs the same signature check as a
 /// credential that doesn't verify. The result is discarded.
 pub(crate) fn check_credential_against_nothing(token: &str) {
-    static KEY: std::sync::OnceLock<crate::spaces::commit::SpaceVerifyingKey> =
-        std::sync::OnceLock::new();
-    let key = KEY.get_or_init(|| {
-        let signing = p256::ecdsa::SigningKey::from_slice(&[0x5a; 32])
-            .expect("a fixed scalar is a valid P-256 key");
-        crate::spaces::commit::SpaceVerifyingKey::P256(*signing.verifying_key())
-    });
+    use crate::spaces::commit::SpaceVerifyingKey;
+    static P256: std::sync::OnceLock<SpaceVerifyingKey> = std::sync::OnceLock::new();
+    static K256: std::sync::OnceLock<SpaceVerifyingKey> = std::sync::OnceLock::new();
+    // The curve the token names, so its signature is checked whichever key a
+    // real space would have.
+    let es256k = token
+        .split('.')
+        .next()
+        .and_then(|h| {
+            base64::Engine::decode(&base64::engine::general_purpose::URL_SAFE_NO_PAD, h).ok()
+        })
+        .and_then(|h| serde_json::from_slice::<serde_json::Value>(&h).ok())
+        .is_some_and(|h| h["alg"] == "ES256K");
+    let key = if es256k {
+        K256.get_or_init(|| {
+            let signing = k256::ecdsa::SigningKey::from_slice(&[0x5a; 32])
+                .expect("a fixed scalar is a valid secp256k1 key");
+            SpaceVerifyingKey::K256(*signing.verifying_key())
+        })
+    } else {
+        P256.get_or_init(|| {
+            let signing = p256::ecdsa::SigningKey::from_slice(&[0x5a; 32])
+                .expect("a fixed scalar is a valid P-256 key");
+            SpaceVerifyingKey::P256(*signing.verifying_key())
+        })
+    };
     let _ = crate::spaces::credential::verify_credential_with_key(token, key);
 }
 
@@ -90,9 +109,11 @@ pub(crate) async fn verify_space_credential(
     space: &Space,
     token: &str,
 ) -> Result<crate::spaces::credential::SpaceCredentialClaims, AppError> {
-    let encryption_key = &state.config.keyring().ok_or_else(|| {
-        AppError::Internal("TOKEN_ENCRYPTION_KEY is required for space credentials".into())
-    })?;
+    let Some(encryption_key) = &state.config.keyring() else {
+        tracing::error!("TOKEN_ENCRYPTION_KEY is required to verify space credentials");
+        check_credential_against_nothing(token);
+        return Err(invalid_space_credential());
+    };
     // Until the credential's signature verifies, every failure is answered
     // alike, and as for a space that doesn't exist: the token's claims are
     // the caller's own until then. A key that can't be read is logged and
