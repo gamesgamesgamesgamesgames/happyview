@@ -204,7 +204,8 @@ pub struct LinkedAccountSummary {
     pub created_at: String,
     #[serde(serialize_with = "crate::db::serialize_timestamp")]
     pub updated_at: String,
-    #[serde(serialize_with = "crate::db::serialize_timestamp_opt")]
+    /// As the plugin or the refresh wrote it, unchanged, so it matches the
+    /// `expires_at` a refresh returns.
     pub expires_at: Option<String>,
 }
 

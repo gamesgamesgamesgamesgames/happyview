@@ -504,7 +504,7 @@ pub(super) async fn create_grant(
             "scope": grant.scope.as_str(),
             "target": grant.target,
             "reason": grant.reason,
-            "expires_at": grant.expires_at,
+            "expires_at": crate::db::rfc3339_timestamp(&grant.expires_at),
             "user_id": grant.user_id,
         }),
     };

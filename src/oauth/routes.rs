@@ -326,7 +326,9 @@ struct DeviceSessionInfo {
     id: String,
     dpop_key_id: String,
     scopes: Vec<String>,
+    #[serde(serialize_with = "crate::db::serialize_timestamp")]
     created_at: String,
+    #[serde(serialize_with = "crate::db::serialize_timestamp")]
     updated_at: String,
 }
 

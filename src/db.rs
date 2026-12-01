@@ -105,18 +105,13 @@ pub fn parse_dt(s: &str) -> DateTime<Utc> {
     })
 }
 
-/// A stored timestamp as an RFC 3339 instant with a zone, for an API
-/// response. A value that is RFC 3339 with a `T` already is returned as it is; one in
-/// another database format (see [`read_timestamp`]) is rewritten in UTC; and
-/// anything that isn't a timestamp is returned unchanged.
+/// A stored timestamp as an RFC 3339 instant in UTC, written with `Z`, for
+/// an API response, whatever form the database holds it in (see
+/// [`read_timestamp`]). Fractional seconds are kept. Anything that isn't a
+/// timestamp is returned unchanged.
 pub fn rfc3339_timestamp(s: &str) -> String {
-    // chrono reads a space for the `T` too; that form is rewritten, since not
-    // every client parses it.
-    if s.as_bytes().get(10) == Some(&b'T') && DateTime::parse_from_rfc3339(s).is_ok() {
-        return s.to_string();
-    }
     match read_timestamp(s) {
-        Some(dt) => dt.to_rfc3339(),
+        Some(dt) => dt.to_rfc3339_opts(chrono::SecondsFormat::AutoSi, true),
         None => s.to_string(),
     }
 }
@@ -1327,23 +1322,27 @@ mod tests {
         assert_eq!(dt.month(), 3);
     }
 
-    /// Every format a stored timestamp comes in leaves as RFC 3339 with a
-    /// zone; RFC 3339 is kept as written, and a non-timestamp is untouched.
+    /// Every format a stored timestamp comes in leaves as RFC 3339 in UTC
+    /// with `Z`, and a non-timestamp is untouched.
     #[test]
     fn rfc3339_timestamp_gives_every_stored_format_a_zone() {
         for (stored, want) in [
-            ("2025-03-16T12:34:56.5+00:00", "2025-03-16T12:34:56.5+00:00"),
-            ("2025-03-16T07:34:56-05:00", "2025-03-16T07:34:56-05:00"),
+            ("2025-03-16T12:34:56.5+00:00", "2025-03-16T12:34:56.500Z"),
+            ("2025-03-16T07:34:56-05:00", "2025-03-16T12:34:56Z"),
             ("2025-03-16T12:34:56Z", "2025-03-16T12:34:56Z"),
+            (
+                "2025-03-16T12:34:56.123456789+00:00",
+                "2025-03-16T12:34:56.123456789Z",
+            ),
             // SQLite datetime('now') and CURRENT_TIMESTAMP.
-            ("2025-03-16 12:34:56", "2025-03-16T12:34:56+00:00"),
+            ("2025-03-16 12:34:56", "2025-03-16T12:34:56Z"),
             // A Postgres TIMESTAMPTZ converted to TEXT.
             (
                 "2025-03-16 12:34:56.123456+00",
-                "2025-03-16T12:34:56.123456+00:00",
+                "2025-03-16T12:34:56.123456Z",
             ),
-            ("2025-03-16 18:04:56+05:30", "2025-03-16T12:34:56+00:00"),
-            ("2025-03-16T12:34:56", "2025-03-16T12:34:56+00:00"),
+            ("2025-03-16 18:04:56+05:30", "2025-03-16T12:34:56Z"),
+            ("2025-03-16T12:34:56", "2025-03-16T12:34:56Z"),
             ("not a time", "not a time"),
             ("", ""),
         ] {
