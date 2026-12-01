@@ -84,6 +84,9 @@ pub async fn migration_status(
     })))
 }
 
+/// For display only, so a rough count: any `space` grant counts, current or
+/// not, whichever space it covers.
+///
 /// Accounts that own polyfill repos but hold no session granting `space:`:
 /// neither an API-client session whose authorization server granted one,
 /// which is what triggers a migration, nor (for migrations enqueued before)

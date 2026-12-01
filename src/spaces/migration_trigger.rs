@@ -14,7 +14,8 @@
 //! - `feature.spaces_pds_migration` is on;
 //! - the repo is `polyfill`;
 //! - the session's grant, as the authorization server reported it within the
-//!   current token's lifetime (never the scopes the app registered), permits
+//!   current token's lifetime (never the scopes the app registered; a check
+//!   never refreshes a session), permits
 //!   creating the repo's records in that space, as the job itself checks. An
 //!   empty repo needs a grant to create some record there;
 //! - the user's PDS serves spaces ([`Verdict::Present`]), as last detected.
@@ -189,7 +190,8 @@ pub async fn check(state: &AppState, session: &ApiSession) -> Result<Vec<String>
         };
         let Some(space) = space else { continue };
         let collections = repo_collections(state, &space_id, &author_did).await?;
-        if may_migrate(&granted, &author_did, &space, &collections) {
+        let declared = crate::spaces::scope::declared_collections(state, &space.type_nsid).await;
+        if may_migrate(&granted, &author_did, &space, &collections, &declared) {
             covered.push(space_id);
         }
     }
@@ -227,58 +229,51 @@ pub async fn check(state: &AppState, session: &ApiSession) -> Result<Vec<String>
 }
 
 /// The session's grant, as its authorization server reported it within the
-/// current token's lifetime: the cached one while it lasts, otherwise read
-/// again with a refresh. `None` when it can't be had, which a later check
-/// tries again.
+/// current token's lifetime. `None` once that token has expired: this check
+/// never refreshes a session itself (which could race a refresh on another
+/// instance), and the app's next request through HappyView does.
 async fn granted_scope(state: &AppState, session: &ApiSession) -> Option<String> {
-    let keyring = state.config.keyring()?;
-    match crate::oauth::pds_write::verified_granted_scope(
-        &state.http,
+    let (granted, expires_at) = crate::oauth::sessions::get_granted_scope_and_expiry(
         &state.db,
         state.db_backend,
-        &keyring,
-        &state.oauth,
-        &state.config.plc_url,
         &session.api_client_id,
         &session.did,
         &session.dpop_key_id,
     )
     .await
-    {
-        Ok(granted) => Some(granted),
-        Err(e) => {
-            tracing::debug!(did = %session.did, error = %e, "no current grant for a session");
-            None
-        }
+    .ok()??;
+    let current = expires_at
+        .as_deref()
+        .and_then(|e| chrono::DateTime::parse_from_rfc3339(e).ok())
+        .is_some_and(|e| e > chrono::Utc::now());
+    if !current {
+        return None;
     }
+    granted
 }
 
 /// Whether `granted` lets the job move this repo: create each of its
 /// collections, as the job checks, or, for an empty repo, create some record
-/// in the space.
-fn may_migrate(granted: &str, author_did: &str, space: &Space, collections: &[String]) -> bool {
+/// in the space (a bare grant taking the space type's `declared` collections).
+fn may_migrate(
+    granted: &str,
+    author_did: &str,
+    space: &Space,
+    collections: &[String],
+    declared: &[String],
+) -> bool {
     if !collections.is_empty() {
         return migrate::scope_permits_migration(granted, author_did, space, collections);
     }
-    happyview_scopes::parse_scope_list(granted)
-        .iter()
-        .filter_map(|s| happyview_scopes::SpacePermission::parse(s))
-        .map(|p| p.with_resolved_authority(author_did))
-        .any(|p| {
-            p.collection.iter().any(|c| {
-                // A wildcard grant names no collection to test with.
-                let collection = if c == "*" { "app.example.any" } else { c };
-                p.matches(
-                    &space.type_nsid,
-                    &space.authority_did,
-                    &space.skey,
-                    happyview_scopes::SpaceTarget::Write {
-                        action: happyview_scopes::SpaceAction::Create,
-                        collection,
-                    },
-                )
-            })
-        })
+    crate::spaces::scope::grants_action_somewhere(
+        granted,
+        author_did,
+        declared,
+        &space.type_nsid,
+        &space.authority_did,
+        &space.skey,
+        happyview_scopes::SpaceAction::Create,
+    )
 }
 
 /// Whether the session user's PDS serves spaces, as last detected. Never
@@ -701,10 +696,10 @@ mod tests {
         }
     }
 
-    /// A grant read in an earlier token's lifetime is read again before it
-    /// counts; one that can't be is not acted on.
+    /// A grant read in an earlier token's lifetime doesn't count until the
+    /// session's tokens are refreshed.
     #[tokio::test]
-    async fn a_grant_from_an_earlier_token_is_read_again_first() {
+    async fn a_grant_from_an_earlier_token_does_not_count() {
         let (_serial, fixtures) = fixtures().await;
         for f in fixtures {
             enable_flag(&f.state).await;
@@ -732,14 +727,13 @@ mod tests {
         for f in fixtures {
             enable_flag(&f.state).await;
             seed_api_session(&f, Some(COVERING)).await;
-            // A PDS no other test has a verdict for.
+            // A PDS no other test has a verdict for, which answers nothing
+            // conclusive to the background probe.
+            let pds = wiremock::MockServer::start().await;
             exec(
                 &f.state,
                 "UPDATE happyview_dpop_sessions SET pds_url = ? WHERE dpop_key_id = ?",
-                &[
-                    &format!("https://{}.pds.invalid", f.session.dpop_key_id),
-                    &f.session.dpop_key_id,
-                ],
+                &[&pds.uri(), &f.session.dpop_key_id],
             )
             .await;
             seed_polyfill_repo(&f).await;
