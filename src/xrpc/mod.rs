@@ -257,6 +257,30 @@ pub(crate) async fn forward_query_to_caller_pds(
     crate::repo::forward_pds_response(resp).await
 }
 
+/// The protocol namespaces of atproto spaces, whose methods this instance
+/// serves on its space routes.
+const SPACE_NAMESPACES: &[&str] = &[
+    "com.atproto.space.",
+    "com.atproto.memberspace.",
+    "com.atproto.managedspace.",
+    "com.atproto.simplespace.",
+];
+
+/// A spaces method that reaches the catch-all is one this build doesn't
+/// implement. It is answered `MethodNotImplemented` rather than sent to the
+/// namespace's lexicon authority, which publishes the schema but serves none
+/// of these methods.
+fn refuse_unserved_space_method(method: &str) -> Result<(), AppError> {
+    if SPACE_NAMESPACES.iter().any(|ns| method.starts_with(ns)) {
+        return Err(AppError::XrpcError {
+            status: StatusCode::NOT_IMPLEMENTED,
+            code: "MethodNotImplemented",
+            message: format!("{method} is not implemented by this host"),
+        });
+    }
+    Ok(())
+}
+
 /// Proxy an unrecognized XRPC method to its home AppView resolved via DNS.
 pub(crate) async fn proxy_to_authority(
     state: &AppState,
@@ -531,6 +555,16 @@ pub async fn xrpc_get(
     refuse_anonymous(&state, identified, &rate_key)?;
 
     let lexicon = state.lexicons.get(&method).await;
+    // Refused before the rate limiter charges and the proxy allow-list is
+    // consulted: there is nothing to proxy to.
+    if lexicon.is_none()
+        && matches!(
+            state.proxy_config.load().routing,
+            crate::proxy_config::ProxyRouting::Authority
+        )
+    {
+        refuse_unserved_space_method(&method)?;
+    }
 
     // Determine token cost: per-NSID override → type default → 1
     let cost = if let Some(ref lex) = lexicon {
@@ -728,6 +762,16 @@ pub async fn xrpc_post(
     }
 
     let lexicon = state.lexicons.get(&method).await;
+    // Refused before the rate limiter charges and the proxy allow-list is
+    // consulted: there is nothing to proxy to.
+    if lexicon.is_none()
+        && matches!(
+            state.proxy_config.load().routing,
+            crate::proxy_config::ProxyRouting::Authority
+        )
+    {
+        refuse_unserved_space_method(&method)?;
+    }
 
     // Determine token cost: per-NSID override → type default → 1
     let cost = if let Some(ref lex) = lexicon {

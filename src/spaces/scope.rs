@@ -196,6 +196,7 @@ pub async fn require_space_scope(
         state,
         claims,
         Some(space),
+        false,
         &space.type_nsid,
         &space.authority_did,
         &space.skey,
@@ -220,15 +221,43 @@ pub async fn require_space_scope_at(
     skey: &str,
     target: SpaceTarget<'_>,
 ) -> Result<(), AppError> {
-    check_space_scope(state, claims, None, space_type, authority, skey, target).await
+    check_space_scope(
+        state, claims, None, false, space_type, authority, skey, target,
+    )
+    .await
 }
 
-/// The check behind both: `space` is the space the request resolved, or
-/// `None` for one not created yet.
+/// The grant `listSpaces` needs: `read_self` over the filter it was given,
+/// where a filter left out is `*`. An unfiltered listing therefore needs
+/// `space:*?authority=*`, as Proposal 0016 says.
+pub async fn require_space_listing_scope(
+    state: &AppState,
+    claims: &Claims,
+    space_type: Option<&str>,
+    authority: Option<&str>,
+) -> Result<(), AppError> {
+    check_space_scope(
+        state,
+        claims,
+        None,
+        true,
+        space_type.unwrap_or("*"),
+        authority.unwrap_or("*"),
+        "*",
+        SpaceTarget::ReadSelf,
+    )
+    .await
+}
+
+/// The check behind all three: `space` is the space the request resolved, or
+/// `None` for one not created yet or for a listing (`listing`), which names
+/// no one space.
+#[allow(clippy::too_many_arguments)]
 async fn check_space_scope(
     state: &AppState,
     claims: &Claims,
     space: Option<&Space>,
+    listing: bool,
     space_type: &str,
     authority: &str,
     skey: &str,
@@ -306,15 +335,27 @@ async fn check_space_scope(
 
     // The polyfill path: a repo HappyView holds, for a user whose PDS can't
     // grant `space:`, within the scopes the session registered.
-    // Only creating a space has none resolved: anything else without one
-    // fails closed.
+    // Only creating a space and listing spaces have none resolved: anything
+    // else without one fails closed.
     let creating = space.is_none()
         && authority == "*"
         && matches!(
             target,
             SpaceTarget::Manage(happyview_scopes::ManageOp::Create)
         );
-    if polyfill_path_applies(state, claims, &api_client_id, dpop_key_id, space, creating).await? {
+    // A listing on the polyfill path lists the spaces HappyView holds for the
+    // user, so it is anchored the way creating one is.
+    let unanchored = creating || (space.is_none() && listing);
+    if polyfill_path_applies(
+        state,
+        claims,
+        &api_client_id,
+        dpop_key_id,
+        space,
+        unanchored,
+    )
+    .await?
+    {
         use crate::spaces::polyfill_consent as consent;
         if !consent::client_requires_consent(state, &api_client_id).await? {
             return Ok(());
@@ -340,10 +381,10 @@ async fn polyfill_path_applies(
     api_client_id: &str,
     dpop_key_id: &str,
     space: Option<&Space>,
-    creating: bool,
+    unanchored: bool,
 ) -> Result<bool, AppError> {
     use crate::spaces::polyfill_consent as consent;
-    if !consent::repo_is_held_here(state, claims.did(), space, creating).await? {
+    if !consent::repo_is_held_here(state, claims.did(), space, unanchored).await? {
         return Ok(false);
     }
     // The PDS registration verified for the session; without one, the path
@@ -410,6 +451,49 @@ pub(crate) fn grants_cover(
                 .with_default_collections(defaults)
         })
         .any(|p| p.matches(space_type, authority, skey, target))
+}
+
+/// Whether the session's `scopes` let `user_did` take `action` on some
+/// collection in the space, with a bare grant taking `declared` as
+/// [`grants_cover`] does: for a write that names no one collection.
+pub(crate) fn grants_action_somewhere(
+    scopes: &str,
+    user_did: &str,
+    declared: &[String],
+    space_type: &str,
+    authority: &str,
+    skey: &str,
+    action: happyview_scopes::SpaceAction,
+) -> bool {
+    let declared: Vec<String> = declared
+        .iter()
+        .filter(|c| happyview_nsid::validate_nsid(c).is_ok())
+        .cloned()
+        .collect();
+    scopes
+        .split_whitespace()
+        .filter_map(happyview_scopes::SpacePermission::parse)
+        .map(|p| {
+            let defaults: &[String] = if p.space_type == space_type {
+                &declared
+            } else {
+                &[]
+            };
+            p.with_resolved_authority(user_did)
+                .with_default_collections(defaults)
+        })
+        .any(|p| p.allows_action_somewhere(space_type, authority, skey, action))
+}
+
+/// The collections a space type declares, which a bare `space:` grant for it
+/// takes as its own.
+pub(crate) async fn declared_collections(state: &crate::AppState, space_type: &str) -> Vec<String> {
+    state
+        .lexicons
+        .get_space_declaration(space_type)
+        .await
+        .and_then(|d| d.space_collections)
+        .unwrap_or_default()
 }
 
 #[cfg(test)]

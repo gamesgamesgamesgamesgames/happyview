@@ -1,93 +1,73 @@
 # HappyView's known deviations from Proposal 0016, for the spaces conformance
-# suite (https://github.com/happyproto/spaces-conformance). The suite reads this
+# suite (https://github.com/happyproto/conformance). The suite reads this
 # file at the commit each HappyView image was built from.
 #
 # Each entry states the exact failure it covers (`expect`): any other failure
 # on the same assertion fails the run, and so does a pass while the entry is
 # still listed. A PR that fixes a deviation removes its entry.
 #
-# Format: https://github.com/happyproto/spaces-conformance/blob/main/docs/catalogue.md#deviations
+# Format: https://github.com/happyproto/conformance/blob/main/docs/catalogue.md#deviations
 # Check: node cli/validate.ts --deviations <this file>   (in the suite repo)
 #
 # Recorded against the feat/spaces-sync-read-params build on 2026-11-22, graded
-# at 2026-10-29, 2026-11-12 and 2026-11-25. An entry's `revisions` says which.
+# at 2026-10-29, 2026-11-12, 2026-11-25 and 2026-11-30. An entry's `revisions` says which.
 
 
-# --- no-host-mac ----------------------------------------------------------
+# --- polyfill-repo-no-kem -------------------------------------------------
 - assertion: mac.commit-header-present
-  cause: no-host-mac
-  reason: "Reads with a space credential come back without a MAC: this release verifies MACs as a syncer but doesn't add them as a host."
+  cause: polyfill-repo-no-kem
+  reason: "The rows read a member's repo that HappyView hosts as a polyfill. HappyView doesn't hold that member's #atproto_kem key, so it can't MAC the repo, and it refuses a credential read that asks for a MAC with InvalidSpaceMac. It MACs the repos whose key it holds: a space DID's own repo."
   spec: "#commit-authenticity"
-  tracking: HAP-507
-  since: "2026-11-22"
-  revisions: ["2026-10-29", "2026-11-12", "2026-11-25"]
+  tracking: HAP-570
+  since: "2026-11-30"
+  revisions: ["2026-10-29", "2026-11-12", "2026-11-25", "2026-11-30"]
   expect:
-    message: "a read with a space credential and a MAC request came back with no MAC"
+    message: "getLatestCommit answered 400"
 - assertion: mac.commit-valid
-  cause: no-host-mac
-  reason: "Reads with a space credential come back without a MAC: this release verifies MACs as a syncer but doesn't add them as a host."
+  cause: polyfill-repo-no-kem
+  reason: "The rows read a member's repo that HappyView hosts as a polyfill. HappyView doesn't hold that member's #atproto_kem key, so it can't MAC the repo, and it refuses a credential read that asks for a MAC with InvalidSpaceMac. It MACs the repos whose key it holds: a space DID's own repo."
   spec: "#commit-authenticity"
-  tracking: HAP-507
-  since: "2026-11-22"
-  revisions: ["2026-10-29", "2026-11-12", "2026-11-25"]
+  tracking: HAP-570
+  since: "2026-11-30"
+  revisions: ["2026-10-29", "2026-11-12", "2026-11-25", "2026-11-30"]
   expect:
-    message: "a read with a space credential and a MAC request came back with no MAC"
+    message: "getLatestCommit answered 400"
 - assertion: mac.vary-header
-  cause: no-host-mac
-  reason: "Reads with a space credential come back without a MAC: this release verifies MACs as a syncer but doesn't add them as a host."
+  cause: polyfill-repo-no-kem
+  reason: "The rows read a member's repo that HappyView hosts as a polyfill. HappyView doesn't hold that member's #atproto_kem key, so it can't MAC the repo, and it refuses a credential read that asks for a MAC with InvalidSpaceMac. It MACs the repos whose key it holds: a space DID's own repo."
   spec: "#commit-authenticity"
-  tracking: HAP-507
-  since: "2026-11-22"
-  revisions: ["2026-10-29", "2026-11-12", "2026-11-25"]
+  tracking: HAP-570
+  since: "2026-11-30"
+  revisions: ["2026-10-29", "2026-11-12", "2026-11-25", "2026-11-30"]
   expect:
-    message: "a read with a space credential and a MAC request came back with no MAC"
+    message: "getLatestCommit answered 400"
 - assertion: mac.commit-bound-to-repo
-  cause: no-host-mac
-  reason: "Reads with a space credential come back without a MAC: this release verifies MACs as a syncer but doesn't add them as a host."
+  cause: polyfill-repo-no-kem
+  reason: "The rows read a member's repo that HappyView hosts as a polyfill. HappyView doesn't hold that member's #atproto_kem key, so it can't MAC the repo, and it refuses a credential read that asks for a MAC with InvalidSpaceMac. It MACs the repos whose key it holds: a space DID's own repo."
   spec: "#commit-authenticity"
-  tracking: HAP-507
-  since: "2026-11-22"
-  revisions: ["2026-10-29", "2026-11-12", "2026-11-25"]
+  tracking: HAP-570
+  since: "2026-11-30"
+  revisions: ["2026-10-29", "2026-11-12", "2026-11-25", "2026-11-30"]
   expect:
-    message: "a read with a space credential and a MAC request came back with no MAC"
+    message: "getLatestCommit with a space credential answered 400"
 - assertion: mac.list-repo-ops-every-page
-  cause: no-host-mac
-  reason: "Reads with a space credential come back without a MAC: this release verifies MACs as a syncer but doesn't add them as a host."
+  cause: polyfill-repo-no-kem
+  reason: "The rows read a member's repo that HappyView hosts as a polyfill. HappyView doesn't hold that member's #atproto_kem key, so it can't MAC the repo, and it refuses a credential read that asks for a MAC with InvalidSpaceMac. It MACs the repos whose key it holds: a space DID's own repo."
   spec: "#commit-authenticity"
-  tracking: HAP-507
-  since: "2026-11-22"
-  revisions: ["2026-11-12", "2026-11-25"]
+  tracking: HAP-570
+  since: "2026-11-30"
+  revisions: ["2026-11-12", "2026-11-25", "2026-11-30"]
   expect:
-    message: "a read with a space credential and a MAC request came back with no MAC"
+    message: "listRepoOps answered 400"
 - assertion: mac.record-valid
-  cause: no-host-mac
-  reason: "Reads with a space credential come back without a MAC: this release verifies MACs as a syncer but doesn't add them as a host."
+  cause: polyfill-repo-no-kem
+  reason: "The rows read a member's repo that HappyView hosts as a polyfill. HappyView doesn't hold that member's #atproto_kem key, so it can't MAC the repo, and it refuses a credential read that asks for a MAC with InvalidSpaceMac. It MACs the repos whose key it holds: a space DID's own repo."
   spec: "#commit-authenticity"
-  tracking: HAP-507
-  since: "2026-11-22"
-  revisions: ["2026-11-12", "2026-11-25"]
+  tracking: HAP-570
+  since: "2026-11-30"
+  revisions: ["2026-11-12", "2026-11-25", "2026-11-30"]
   expect:
-    message: "a read with a space credential and a MAC request came back with no MAC"
-
-# --- space-deleted-error ---------------------------------------------------
-- assertion: deletion.credential-error
-  cause: space-deleted-error
-  reason: "After deleteSpace, getSpaceCredential answers SpaceNotFound rather than the SpaceDeleted error 0016 asks for."
-  spec: "#space-deletion"
-  tracking: HAP-388 (PR 7)
-  since: "2026-11-13"
-  revisions: ["2026-10-29"]
-  expect:
-    message: "getSpaceCredential for a deleted space answered SpaceNotFound, not SpaceDeleted"
-- assertion: deletion.credential-error
-  cause: space-deleted-error
-  reason: "After deleteSpace, authorizeSpaceSync answers SpaceNotFound rather than the SpaceDeleted error 0016 asks for."
-  spec: "#space-deletion"
-  tracking: HAP-388 (PR 7)
-  since: "2026-11-22"
-  revisions: ["2026-11-12", "2026-11-25"]
-  expect:
-    message: "authorizeSpaceSync for a deleted space answered SpaceNotFound, not SpaceDeleted"
+    message: "getRecord answered 400"
 
 # --- unregister-notify-auth ------------------------------------------------
 - assertion: writers.register-expiry
@@ -105,7 +85,7 @@
   spec: "#registering-for-notifications"
   tracking: HAP-388 (PR 6)
   since: "2026-11-22"
-  revisions: ["2026-11-12", "2026-11-25"]
+  revisions: ["2026-11-12", "2026-11-25", "2026-11-30"]
   expect:
     message: 'authorizeSpaceSync with notify answered 400 \{"error":"InvalidRequest","message":"this host does not take notification registrations through authorizeSpaceSync yet; omit notify"\}, though it issues credentials without one'
 
@@ -120,3 +100,13 @@
   expect:
     # A run without --slow waits 120 s and pends; a --slow run waits 900 s.
     message: "after the syncer answered 503, the deletion notice was not delivered again within 900 s"
+
+# --- no-remove-writer ------------------------------------------------------
+- assertion: writers.remove-writer
+  cause: no-remove-writer
+  reason: "removeWriter isn't served yet: this release keeps no removed state in the writer set, and answers the method MethodNotImplemented."
+  spec: "#the-sync-boundary-writer-set"
+  tracking: HAP-566
+  since: "2026-11-30"
+  expect:
+    message: 'removeWriter answered 501 \{"error":"MethodNotImplemented","message":"com\.atproto\.space\.removeWriter is not implemented by this host"\}'

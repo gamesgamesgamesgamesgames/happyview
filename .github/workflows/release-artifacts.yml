@@ -47,10 +47,12 @@ on:
       records:
         type: boolean
         default: true
-    # Only what the jobs read. ci.yml passes ATCR_NAMESPACE alone; the two
-    # RELEASE_RECORDS_* are never passed, and are declared only so the
-    # workflow checks: publish-release-records reads them from its
-    # release-records environment, whose secrets a called job gets directly.
+    # Only what the jobs read. The two RELEASE_RECORDS_* live only in the
+    # release-records environment, which publish-release-records sets, yet a
+    # called workflow sees an environment secret only when the caller passes
+    # it by name; otherwise it is an empty string. So ci.yml passes all
+    # three. A dispatch of this workflow is not a call, and reads them
+    # straight from the environment.
     secrets:
       ATCR_NAMESPACE:
         required: false
@@ -333,7 +335,13 @@ jobs:
       - name: Publish the release
         run: |
           set -euo pipefail
-          draft="$(gh release view "$TAG" -R "$GITHUB_REPOSITORY" --json isDraft --jq .isDraft)"
+          # Four tries, as scripts/release/gh-read.sh does: one dropped
+          # stream or 502 should not leave a built release unpublished.
+          for try in 1 2 3 4; do
+            draft="$(gh release view "$TAG" -R "$GITHUB_REPOSITORY" --json isDraft --jq .isDraft)" && break
+            [ "$try" -lt 4 ] || { echo "could not read $TAG's draft state after 4 tries" >&2; exit 1; }
+            sleep $(( try * 3 ))
+          done
           if [ "$draft" != true ]; then
             echo "$TAG is already published."
             exit 0
@@ -505,6 +513,18 @@ jobs:
             echo "published-at=$(jq -r '."published-at"' <<<"$entry")"
             echo "channels=$(jq -r '.channels | join(",")' <<<"$entry")"
           } >> "$GITHUB_OUTPUT"
+
+      # An empty secret here fails as the action's bare "the identifier input
+      # is required"; say why instead.
+      - name: Check the release-records credentials
+        env:
+          IDENTIFIER: ${{ secrets.RELEASE_RECORDS_IDENTIFIER }}
+          PASSWORD: ${{ secrets.RELEASE_RECORDS_APP_PASSWORD }}
+        run: |
+          if [ -z "$IDENTIFIER" ] || [ -z "$PASSWORD" ]; then
+            echo "::error title=Release-records credentials are empty::RELEASE_RECORDS_IDENTIFIER or RELEASE_RECORDS_APP_PASSWORD is empty, though PUBLISH_RELEASE_RECORDS is true. When this workflow is called, the caller must pass both by name (see the artifacts job in ci.yml); otherwise check that both are set in the release-records environment."
+            exit 1
+          fi
 
       - name: Publish the release records
         uses: happyproto/actions/release-publish@v1

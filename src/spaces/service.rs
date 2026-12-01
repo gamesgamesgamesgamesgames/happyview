@@ -513,6 +513,105 @@ pub(crate) async fn begin_space_write(
     Ok(tx)
 }
 
+/// Refuse a write whose repo moved to its PDS after the write checked where
+/// it lives, or whose writes a migration is holding.
+///
+/// Writes read the repo's host mode before taking the space's lock, to
+/// forward a native repo's writes. A migration flips the repo to native under
+/// that lock, so a write that read `polyfill` or `migrating` and took the lock
+/// after the flip would commit to a copy that is no longer the source of
+/// truth, and the PDS would never see it. That write is refused with a
+/// conflict; a retry is forwarded.
+///
+/// A migration whose repo keeps changing holds its writes for the last
+/// catch-up round ([`hold_writes`]). Those answer `503` with `Retry-After`.
+///
+/// Called first thing in the write's transaction. A refused write was not
+/// applied.
+pub(crate) async fn ensure_still_hosted_here(
+    conn: &mut sqlx::AnyConnection,
+    backend: DatabaseBackend,
+    space_id: &str,
+    author_did: &str,
+) -> Result<(), AppError> {
+    let moved = db::read_repo_state(&mut *conn, backend, space_id, author_did)
+        .await?
+        .is_some_and(|s| !s.host_mode.is_authoritative_here());
+    if moved {
+        return Err(AppError::Conflict(
+            "the repo moved to its PDS while it was being written; try again".into(),
+        ));
+    }
+
+    let sql = crate::db::adapt_sql(
+        "SELECT until_ms FROM happyview_space_write_holds WHERE space_id = ? AND author_did = ?",
+        backend,
+    );
+    let held: Option<(i64,)> = crate::db::query_as(&sql)
+        .bind(space_id)
+        .bind(author_did)
+        .fetch_optional(&mut *conn)
+        .await
+        .map_err(|e| AppError::Internal(format!("failed to read write hold: {e}")))?;
+    if let Some((until,)) = held
+        && until > chrono::Utc::now().timestamp_millis()
+    {
+        return Err(AppError::Unavailable {
+            code: "RepoMoving",
+            message: "this repo is moving to its PDS; try again in a moment".into(),
+            retry_after: WRITE_HOLD_RETRY_AFTER_SECS,
+        });
+    }
+    Ok(())
+}
+
+/// The `Retry-After` a write held by a migration answers with.
+pub(crate) const WRITE_HOLD_RETRY_AFTER_SECS: u64 = 2;
+
+/// Hold one repo's writes until `until_ms` (epoch milliseconds); see
+/// [`ensure_still_hosted_here`]. Taken again, the hold is extended.
+pub(crate) async fn hold_writes(
+    conn: &mut sqlx::AnyConnection,
+    backend: DatabaseBackend,
+    space_id: &str,
+    author_did: &str,
+    until_ms: i64,
+) -> Result<(), AppError> {
+    let sql = crate::db::adapt_sql(
+        "INSERT INTO happyview_space_write_holds (space_id, author_did, until_ms) VALUES (?, ?, ?) \
+         ON CONFLICT (space_id, author_did) DO UPDATE SET until_ms = excluded.until_ms",
+        backend,
+    );
+    crate::db::query(&sql)
+        .bind(space_id)
+        .bind(author_did)
+        .bind(until_ms)
+        .execute(&mut *conn)
+        .await
+        .map_err(|e| AppError::Internal(format!("failed to hold writes: {e}")))?;
+    Ok(())
+}
+
+/// Release a [`hold_writes`] hold, if there is one.
+pub(crate) async fn release_writes(
+    executor: impl sqlx::Executor<'_, Database = sqlx::Any>,
+    backend: DatabaseBackend,
+    space_id: &str,
+    author_did: &str,
+) -> Result<(), AppError> {
+    let sql = crate::db::adapt_sql(
+        "DELETE FROM happyview_space_write_holds WHERE space_id = ? AND author_did = ?",
+        backend,
+    );
+    crate::db::query(&sql)
+        .bind(space_id)
+        .bind(author_did)
+        .execute(executor)
+        .await
+        .map_err(|e| AppError::Internal(format!("failed to release write hold: {e}")))?;
+    Ok(())
+}
+
 pub(crate) async fn commit_write(
     conn: &mut sqlx::AnyConnection,
     backend: DatabaseBackend,
@@ -692,28 +791,35 @@ pub(crate) async fn forward_write_if_native(
 
     // Without a usable session the write cannot reach the PDS, which is the
     // source of truth. Writing locally instead would fork the two copies, and
-    // the next sync would drop the record.
-    let session = crate::repo::get_oauth_session(state, author_did)
-        .await
-        .map_err(|e| {
-            AppError::Forbidden(format!(
-                "this space lives on your PDS and HappyView cannot write to it for you; \
-             re-authenticate to continue writing ({e})"
-            ))
+    // the next sync would drop the record. The write goes through the
+    // caller's own session only, and isn't retried with another, which could
+    // apply it twice.
+    let targets = crate::spaces::repo_access::write_targets(method, &body);
+    let access = crate::spaces::repo_access::writer(state, space, author_did, &targets)
+        .await?
+        .ok_or_else(|| {
+            AppError::Forbidden(
+                "this space lives on your PDS and HappyView holds no session of yours that may \
+                 make this write there; re-authenticate with access to this space to continue \
+                 writing"
+                    .into(),
+            )
         })?;
 
     // The space named in the form the author's host, the one the session
     // calls, takes.
-    let pds = Some(atrium_xrpc::XrpcClient::base_uri(&session));
-    let space = body["space"].as_str().unwrap_or_default().to_string();
-    let bytes =
-        crate::spaces::pds_support::with_space_uri_form(state, pds.as_deref(), &space, |space| {
+    let pds = Some(access.pds());
+    let space_ref = body["space"].as_str().unwrap_or_default().to_string();
+    let bytes = crate::spaces::pds_support::with_space_uri_form(
+        state,
+        pds.as_deref(),
+        &space_ref,
+        |space| {
             let mut body = body.clone();
             body["space"] = space.into();
-            let session = &session;
+            let access = &access;
             async move {
-                let resp =
-                    crate::repo::pds::pds_post_json_raw(state, session, method, &body).await?;
+                let resp = access.post_json(state, author_did, method, &body).await?;
                 if !resp.status().is_success() {
                     let detail = resp.text().await.unwrap_or_default();
                     return Err(AppError::BadGateway(format!(
@@ -724,8 +830,9 @@ pub(crate) async fn forward_write_if_native(
                     .await
                     .map_err(|e| AppError::Internal(format!("failed to read PDS response: {e}")))
             }
-        })
-        .await?;
+        },
+    )
+    .await?;
     let value: serde_json::Value = serde_json::from_slice(&bytes)
         .map_err(|e| AppError::Internal(format!("PDS returned invalid JSON: {e}")))?;
     Ok(Some(value))
@@ -839,6 +946,7 @@ pub(crate) async fn create_record_at(
     let signing_key = service_signing_key(state).await?;
 
     let mut tx = begin_space_write(state, &space.id).await?;
+    ensure_still_hosted_here(&mut tx, state.db_backend, &space.id, did).await?;
     if db::get_space_record(&mut *tx, state.db_backend, &rec.uri)
         .await?
         .is_some()
@@ -940,6 +1048,7 @@ pub(crate) async fn put_record(
     let signing_key = service_signing_key(state).await?;
 
     let mut tx = begin_space_write(state, &space.id).await?;
+    ensure_still_hosted_here(&mut tx, state.db_backend, &space.id, did).await?;
 
     let old_cid = match swap_cid.as_deref() {
         Some(swap) => Some(swap.to_string()),
@@ -1031,6 +1140,7 @@ pub(crate) async fn delete_record(
     let signing_key = service_signing_key(state).await?;
 
     let mut tx = begin_space_write(state, &space.id).await?;
+    ensure_still_hosted_here(&mut tx, state.db_backend, &space.id, did).await?;
 
     let old_cid = if let Some(swap) = swap_cid {
         db::delete_space_record_with_swap(&mut tx, state.db_backend, &record_uri, &swap).await?;
@@ -1813,14 +1923,42 @@ pub(crate) async fn delete_space(
     let registrations =
         db::list_notify_registrations(&state.db, state.db_backend, &space.id).await?;
     let backend = state.db_backend;
-    let delegated = crate::db::retry_on_busy(|| async {
+    let (delegated, remote_repos, live_jtis) = crate::db::retry_on_busy(|| async {
         let mut tx = crate::db::begin_write(&state.db, backend).await?;
         db::lock_space_for_members(&mut *tx, backend, &space.id).await?;
+        // The hosts holding the space's repos, and the credentials in force,
+        // read under the lock (so none is issued or moved in between) and
+        // before the deletion takes the rows that name them. Those hosts
+        // check the space's credentials without asking it, so they are told
+        // after the commit.
+        let remote_repos =
+            match db::list_repo_authors_on_remote_hosts(&mut *tx, backend, &space.id).await {
+                Ok(repos) => repos,
+                Err(e) => return Ok(Err(e)),
+            };
+        let live_jtis =
+            match db::list_unexpired_credential_jtis(&mut *tx, backend, &space.id, false).await {
+                Ok(jtis) => jtis,
+                Err(e) => return Ok(Err(e)),
+            };
         let before = match readers_before(&mut tx, backend, &space.id).await {
             Ok(before) => before,
             Err(e) => return Ok(Err(e)),
         };
         if let Err(e) = db::delete_space(&mut tx, backend, &space.id).await {
+            return Ok(Err(e));
+        }
+        // The space DID's row stays, marked, so a later request is told the
+        // space was deleted.
+        if let Err(e) = crate::spaces::authority::mark_deleted(
+            &mut *tx,
+            backend,
+            &space.did,
+            &space.type_nsid,
+            &space.skey,
+        )
+        .await
+        {
             return Ok(Err(e));
         }
         // Spaces that nested this one stop naming it.
@@ -1836,11 +1974,12 @@ pub(crate) async fn delete_space(
             Err(e) => return Ok(Err(e)),
         };
         tx.commit().await?;
-        Ok(Ok(delegated))
+        Ok(Ok((delegated, remote_repos, live_jtis)))
     })
     .await
     .map_err(|e: sqlx::Error| AppError::Internal(format!("failed to delete space: {e}")))??;
     notifications::announce_space_deleted(state, &space, registrations);
+    notifications::announce_deleted_space_credentials(state, &space, remote_repos, live_jtis);
     announce_all_revoked(state, delegated);
     Ok(())
 }

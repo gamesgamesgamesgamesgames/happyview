@@ -648,3 +648,60 @@ async fn an_oversized_body_is_payload_too_large() {
         .unwrap();
     assert_eq!(resp.status(), StatusCode::PAYLOAD_TOO_LARGE);
 }
+
+/// The methods HappyView doesn't implement are still forwarded for a space it
+/// doesn't host, under either routing.
+#[tokio::test]
+#[serial]
+async fn an_unserved_method_is_forwarded_for_an_unhosted_space() {
+    common::require_db!();
+    let (app, client_key, dpop_key, _issuer) = app_with_session().await;
+    set_routing(&app, ProxyRouting::Authority);
+
+    Mock::given(http_method("POST"))
+        .and(path(format!(
+            "/pds/{DID}/xrpc/com.atproto.space.removeWriter"
+        )))
+        .respond_with(ResponseTemplate::new(200).set_body_json(json!({})))
+        .expect(1)
+        .mount(&app.mock_server)
+        .await;
+    Mock::given(http_method("GET"))
+        .and(path(format!(
+            "/pds/{DID}/xrpc/com.atproto.space.exportSpaceMeta"
+        )))
+        .and(query_param("space", PERSONAL))
+        .respond_with(ResponseTemplate::new(200).set_body_json(json!({ "ok": true })))
+        .expect(1)
+        .mount(&app.mock_server)
+        .await;
+
+    let body = json!({ "space": PERSONAL, "repo": DID });
+    let resp = app
+        .router
+        .clone()
+        .oneshot(dpop_request(
+            "POST",
+            "/xrpc/com.atproto.space.removeWriter",
+            &client_key,
+            &dpop_key,
+            Some(&body),
+        ))
+        .await
+        .unwrap();
+    let status = resp.status();
+    let got = response_json(resp).await;
+    assert_eq!(status, StatusCode::OK, "{got}");
+
+    let uri = format!(
+        "/xrpc/com.atproto.space.exportSpaceMeta?space={}",
+        encode(PERSONAL)
+    );
+    let resp = app
+        .router
+        .clone()
+        .oneshot(dpop_request("GET", &uri, &client_key, &dpop_key, None))
+        .await
+        .unwrap();
+    assert_eq!(resp.status(), StatusCode::OK);
+}

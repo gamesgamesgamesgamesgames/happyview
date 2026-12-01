@@ -490,7 +490,7 @@ impl RepoUpdate {
 ///
 /// Runs in the background, so neither a write nor an inbound notification waits
 /// on syncers. Delivery is best effort: a syncer that misses one catches up
-/// through `listRepos`.
+/// through `listWriters` (G1: `listRepos`).
 pub fn forward_repo_update(state: &crate::AppState, space_id: &str, update: RepoUpdate) {
     let state = state.clone();
     let space_id = space_id.to_string();
@@ -603,7 +603,9 @@ const REVOCATION_REFUSED: &str = "RevocationRefused";
 /// How many `jti`s one `notifyCredentialRevoked` call may carry.
 const MAX_REVOKED_PER_CALL: usize = 100;
 
-/// Tell the hosts of a space's native repos that credentials were revoked.
+/// Tell the hosts that hold a space's repos, in whole or in part, that
+/// credentials were revoked: those of `native` repos, and of repos being
+/// moved to their author's PDS.
 ///
 /// Those hosts verify this instance's credentials without asking it, so until
 /// they hear, a revoked credential keeps working there until it expires. Only
@@ -629,112 +631,214 @@ async fn deliver_revocations(
     space: &crate::spaces::types::Space,
     jtis: &[String],
 ) -> Result<(), AppError> {
+    let repos =
+        db::list_repo_authors_on_remote_hosts(&state.db, state.db_backend, &space.id).await?;
+    deliver_revocations_to(state, space, &repos, jtis).await
+}
+
+/// The key a revocation from `space`'s authority is signed with, or `None`
+/// when this instance can't sign as that authority. A space on its own DID
+/// revokes as that DID. One created before space DIDs existed can sign only
+/// as this instance, so it revokes only when its authority is this instance.
+async fn revocation_signer(
+    state: &crate::AppState,
+    space: &crate::spaces::types::Space,
+) -> Result<Option<crate::plugin::encryption::Keyring>, AppError> {
     let instance = crate::auth::service_auth::instance_did(
         &state.db,
         state.db_backend,
         &state.config.public_url,
     )
     .await;
-    // A space on its own DID revokes as that DID. One created before space
-    // DIDs existed can sign only as this instance, so it revokes only when its
-    // authority is this instance.
     let own_did =
         crate::spaces::authority::holds(&state.db, state.db_backend, &space.authority_did).await?;
     if !own_did && instance.ok().as_deref() != Some(space.authority_did.as_str()) {
+        return Ok(None);
+    }
+    state.config.keyring().map(Some).ok_or_else(|| {
+        AppError::Internal("TOKEN_ENCRYPTION_KEY is required to sign revocations".into())
+    })
+}
+
+/// Tell the hosts of `repos` in `space` that `jtis` were revoked. Best
+/// effort: a host that can't be reached or refuses is logged and skipped.
+async fn deliver_revocations_to(
+    state: &crate::AppState,
+    space: &crate::spaces::types::Space,
+    repos: &[String],
+    jtis: &[String],
+) -> Result<(), AppError> {
+    if repos.is_empty() || jtis.is_empty() {
         return Ok(());
     }
-    let encryption_key = &state.config.keyring().ok_or_else(|| {
-        AppError::Internal("TOKEN_ENCRYPTION_KEY is required to sign revocations".into())
+    let Some(keyring) = revocation_signer(state, space).await? else {
+        return Ok(());
+    };
+    let space_uri = format!(
+        "at://{}/space/{}/{}",
+        space.did, space.type_nsid, space.skey
+    );
+    for repo in repos {
+        // Each host's failure is logged where it happens; the others are
+        // still told.
+        let _ = deliver_to_repo_host(state, space, &keyring, &space_uri, repo, jtis).await;
+    }
+    Ok(())
+}
+
+/// Tell `repo`'s host that `jtis` were revoked, in batches.
+async fn deliver_to_repo_host(
+    state: &crate::AppState,
+    space: &crate::spaces::types::Space,
+    encryption_key: &crate::plugin::encryption::Keyring,
+    space_uri: &str,
+    repo: &str,
+    jtis: &[String],
+) -> Result<(), String> {
+    let mut failure = None;
+    let repo = repo.to_string();
+    let space_uri = space_uri.to_string();
+    let Some(endpoint) =
+        crate::spaces::auth::resolve_service_identifier(&state.http, &state.config.plc_url, &repo)
+            .await
+    else {
+        tracing::warn!(
+            repo,
+            "could not resolve a repo's host to revoke credentials"
+        );
+        return Err(format!("{repo}'s host could not be resolved"));
+    };
+    'batches: for batch in jtis.chunks(MAX_REVOKED_PER_CALL) {
+        for (i, lxm) in NOTIFY_CREDENTIALS_REVOKED_LXMS.iter().enumerate() {
+            let url = format!("{}/xrpc/{lxm}", endpoint.trim_end_matches('/'));
+            // Addressed to the repo, which is what its host accepts service auth for.
+            let token = match crate::spaces::authority::mint_service_auth_or_instance(
+                &state.db,
+                state.db_backend,
+                encryption_key,
+                &state.config.public_url,
+                &space.authority_did,
+                &repo,
+                lxm,
+            )
+            .await
+            {
+                Ok(token) => token,
+                Err(e) => {
+                    // One repo's host is told nothing; the others still are.
+                    tracing::warn!(repo, error = %e, "could not authenticate a revocation");
+                    failure = Some(format!("could not authenticate a revocation: {e}"));
+                    break 'batches;
+                }
+            };
+            // The space named in the form the host takes; once more in the
+            // other form if it refuses that one as malformed.
+            let result = crate::spaces::pds_support::with_space_uri_form(
+                state,
+                Some(&endpoint),
+                &space_uri,
+                |space| {
+                    let request = state
+                        .http
+                        .post(&url)
+                        .bearer_auth(&token)
+                        .json(&serde_json::json!({ "space": space, "credentials": batch }));
+                    async move {
+                        let resp = request.send().await.map_err(|e| {
+                            AppError::Internal(format!("could not deliver a revocation: {e}"))
+                        })?;
+                        let status = resp.status();
+                        if status.is_success() {
+                            return Ok(());
+                        }
+                        let body = resp.text().await.unwrap_or_default();
+                        Err(AppError::XrpcError {
+                            status: axum::http::StatusCode::from_u16(status.as_u16())
+                                .unwrap_or(axum::http::StatusCode::BAD_GATEWAY),
+                            code: REVOCATION_REFUSED,
+                            message: body,
+                        })
+                    }
+                },
+            )
+            .await;
+            match result {
+                Err(e)
+                    if i + 1 < NOTIFY_CREDENTIALS_REVOKED_LXMS.len()
+                        && method_not_implemented(&e) =>
+                {
+                    continue;
+                }
+                Err(e) => {
+                    tracing::warn!(repo, error = %e, "repo host did not accept a revocation");
+                    failure = Some(format!("{repo}'s host did not accept a revocation: {e}"));
+                }
+                Ok(()) => {}
+            }
+            break;
+        }
+    }
+    failure.map_or(Ok(()), Err)
+}
+
+/// Tell the host of `author_did`'s repo in `space` every credential of the
+/// space that is revoked and not yet expired. For a host about to receive
+/// the repo, which heard none of the revocations made before.
+///
+/// Call it only once the repo's mode is `migrating` and committed: from then
+/// on a new revocation reaches this host through the fan-out, so nothing
+/// revoked between the two is missed.
+///
+/// Answers whether the host has heard: `true` when it accepted every
+/// revocation, or there was none to send; `false` when it couldn't be reached
+/// or refused one, and the caller should hold off sending it the repo. An
+/// error is HappyView's own: the database, or no key to sign with.
+pub async fn announce_revoked_to_host(
+    state: &crate::AppState,
+    space: &crate::spaces::types::Space,
+    author_did: &str,
+) -> Result<bool, AppError> {
+    let jtis =
+        db::list_unexpired_credential_jtis(&state.db, state.db_backend, &space.id, true).await?;
+    if jtis.is_empty() {
+        return Ok(true);
+    }
+    let keyring = revocation_signer(state, space).await?.ok_or_else(|| {
+        AppError::Internal(format!(
+            "this instance can't sign revocations for {}",
+            space.authority_did
+        ))
     })?;
     let space_uri = format!(
         "at://{}/space/{}/{}",
         space.did, space.type_nsid, space.skey
     );
+    Ok(
+        deliver_to_repo_host(state, space, &keyring, &space_uri, author_did, &jtis)
+            .await
+            .is_ok(),
+    )
+}
 
-    for repo in db::list_native_repo_authors(&state.db, state.db_backend, &space.id).await? {
-        let Some(endpoint) = crate::spaces::auth::resolve_service_identifier(
-            &state.http,
-            &state.config.plc_url,
-            &repo,
-        )
-        .await
-        else {
-            tracing::warn!(
-                repo,
-                "could not resolve a native repo's host to revoke credentials"
-            );
-            continue;
-        };
-        'batches: for batch in jtis.chunks(MAX_REVOKED_PER_CALL) {
-            for (i, lxm) in NOTIFY_CREDENTIALS_REVOKED_LXMS.iter().enumerate() {
-                let url = format!("{}/xrpc/{lxm}", endpoint.trim_end_matches('/'));
-                // Addressed to the repo, which is what its host accepts service auth for.
-                let token = match crate::spaces::authority::mint_service_auth_or_instance(
-                    &state.db,
-                    state.db_backend,
-                    encryption_key,
-                    &state.config.public_url,
-                    &space.authority_did,
-                    &repo,
-                    lxm,
-                )
-                .await
-                {
-                    Ok(token) => token,
-                    Err(e) => {
-                        // One repo's host is told nothing; the others still are.
-                        tracing::warn!(repo, error = %e, "could not authenticate a revocation");
-                        break 'batches;
-                    }
-                };
-                // The space named in the form the host takes; once more in the
-                // other form if it refuses that one as malformed.
-                let result = crate::spaces::pds_support::with_space_uri_form(
-                    state,
-                    Some(&endpoint),
-                    &space_uri,
-                    |space| {
-                        let request = state
-                            .http
-                            .post(&url)
-                            .bearer_auth(&token)
-                            .json(&serde_json::json!({ "space": space, "credentials": batch }));
-                        async move {
-                            let resp = request.send().await.map_err(|e| {
-                                AppError::Internal(format!("could not deliver a revocation: {e}"))
-                            })?;
-                            let status = resp.status();
-                            if status.is_success() {
-                                return Ok(());
-                            }
-                            let body = resp.text().await.unwrap_or_default();
-                            Err(AppError::XrpcError {
-                                status: axum::http::StatusCode::from_u16(status.as_u16())
-                                    .unwrap_or(axum::http::StatusCode::BAD_GATEWAY),
-                                code: REVOCATION_REFUSED,
-                                message: body,
-                            })
-                        }
-                    },
-                )
-                .await;
-                match result {
-                    Err(e)
-                        if i + 1 < NOTIFY_CREDENTIALS_REVOKED_LXMS.len()
-                            && method_not_implemented(&e) =>
-                    {
-                        continue;
-                    }
-                    Err(e) => {
-                        tracing::warn!(repo, error = %e, "repo host did not accept a revocation");
-                    }
-                    Ok(()) => {}
-                }
-                break;
-            }
-        }
+/// Tell `repos`' hosts that `jtis`, the credentials of a space that was
+/// deleted, no longer hold. Read before the deletion, which takes the rows
+/// that name them.
+pub fn announce_deleted_space_credentials(
+    state: &crate::AppState,
+    space: &crate::spaces::types::Space,
+    repos: Vec<String>,
+    jtis: Vec<String>,
+) {
+    if repos.is_empty() || jtis.is_empty() {
+        return;
     }
-    Ok(())
+    let state = state.clone();
+    let space = space.clone();
+    tokio::spawn(async move {
+        if let Err(e) = deliver_revocations_to(&state, &space, &repos, &jtis).await {
+            tracing::warn!(space_id = %space.id, error = %e, "failed to announce a deleted space's credentials");
+        }
+    });
 }
 
 /// The most `notifyRepoUpdate` calls one sender may make in an hour, and in

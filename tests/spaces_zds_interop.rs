@@ -570,3 +570,21 @@ async fn the_migration_replay_lands_on_zds_with_the_hash_it_expects() {
     let commit = interop_support::verified_latest_commit(ZDS, PLC, &token, &space, &did).await;
     assert_eq!(*commit.hash(), interop_support::migration_expects(&records));
 }
+
+#[tokio::test]
+#[ignore]
+async fn the_migrations_catch_up_lands_on_zds_with_the_hash_it_expects() {
+    let (did, token) = new_account().await;
+    let space = default_space(&token).await;
+
+    let records =
+        interop_support::records_awaiting_migration(&space, &did, interop_support::Sample::Full);
+    interop_support::replay_as_migration(ZDS, &token, &space, &did, &records).await;
+    let after = interop_support::changed_while_migrating(&records);
+    interop_support::catch_up_as_migration(ZDS, &token, &space, &did, &records, &after).await;
+
+    let disagreements = interop_support::cid_disagreements(ZDS, &token, &space, &did, &after).await;
+    assert!(disagreements.is_empty(), "{disagreements:#?}");
+    let commit = interop_support::verified_latest_commit(ZDS, PLC, &token, &space, &did).await;
+    assert_eq!(*commit.hash(), interop_support::migration_expects(&after));
+}

@@ -163,6 +163,13 @@ pub enum AppError {
         limit: u32,
         reset: u64,
     },
+    /// `503`, with `Retry-After`: the request can succeed if sent again
+    /// after `retry_after` seconds. `code` is the XRPC error name.
+    Unavailable {
+        code: &'static str,
+        message: String,
+        retry_after: u64,
+    },
     ScriptError {
         error_type: ScriptErrorType,
         message: String,
@@ -254,6 +261,11 @@ impl std::fmt::Display for AppError {
             AppError::RateLimited { retry_after, .. } => {
                 write!(f, "rate limited: retry after {retry_after}s")
             }
+            AppError::Unavailable {
+                code,
+                message,
+                retry_after,
+            } => write!(f, "{code}: {message} (retry after {retry_after}s)"),
             AppError::ScriptError {
                 error_type,
                 message,
@@ -389,6 +401,22 @@ impl IntoResponse for AppError {
                 });
                 (status, axum::Json(body)).into_response()
             }
+            AppError::Unavailable {
+                code,
+                message,
+                retry_after,
+            } => {
+                let body = serde_json::json!({
+                    "error": code,
+                    "message": message,
+                });
+                let mut response =
+                    (StatusCode::SERVICE_UNAVAILABLE, axum::Json(body)).into_response();
+                response
+                    .headers_mut()
+                    .insert("Retry-After", retry_after.into());
+                response
+            }
             AppError::Internal(msg) => {
                 // Never leak internal details (SQL/driver errors, decryption
                 // failures, crypto/config state) to clients. Log the real message
@@ -440,6 +468,7 @@ impl IntoResponse for AppError {
                     | AppError::InvalidProject { .. }
                     | AppError::RateLimited { .. }
                     | AppError::XrpcError { .. }
+                    | AppError::Unavailable { .. }
                     | AppError::ScriptError { .. } => unreachable!(),
                 };
 
