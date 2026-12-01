@@ -7,10 +7,17 @@
 //! change an operator makes. It also exports HappyView's rotation key, when
 //! an operator allows that.
 //!
-//! Every update is stored, signed, before it is submitted, and each one is
-//! recorded in the audit log. Private keys are only ever unsealed into a
-//! [`SigningKey`], whose `Debug` doesn't print them, and leave this instance
-//! only through [`export_rotation_key`].
+//! An update is built in two steps, so a caller can check everything before
+//! spending anything (a reauth token, say): [`prepare`] reads the DID's head
+//! once and signs the update against it, and [`commit`] reserves the
+//! operation under this instance's rate limit, then submits it. Every
+//! operation is stored, signed, before it is submitted, and recorded in the
+//! audit log.
+//!
+//! Private keys are unsealed only to sign or export, into a [`SigningKey`]
+//! (whose `Debug` doesn't print them) or [`Zeroizing`] buffers, and leave
+//! this instance only through [`export_rotation_key`]. Reading a DID's state
+//! takes its public keys from the stored genesis operation instead.
 
 use std::collections::BTreeSet;
 
@@ -19,9 +26,10 @@ use serde::{Deserialize, Serialize};
 use zeroize::Zeroizing;
 
 use crate::AppState;
-use crate::db::{adapt_sql, now_rfc3339};
+use crate::db::{DatabaseBackend, adapt_sql, now_rfc3339};
 use crate::error::AppError;
 use crate::event_log::{EventLog, Severity, log_event};
+use crate::plc::Submitted;
 
 /// Operations this instance signs for one DID in an hour. Below the
 /// directory's own limit of 10, so an operator who reaches it can still
@@ -30,6 +38,11 @@ pub const OPS_PER_HOUR: i64 = 5;
 
 /// Rotation key exports of one DID in a day.
 pub const EXPORTS_PER_DAY: i64 = 1;
+
+/// How long an operation stays `prepared` before another request may settle
+/// it against the directory's log. Longer than a submission can take, so a
+/// request never settles another's operation while it is still in flight.
+const SETTLE_AFTER_SECS: i64 = 120;
 
 pub const EVENT_OPERATION: &str = "space_identity.plc_operation_submitted";
 pub const EVENT_EXPORT: &str = "space_identity.rotation_key_exported";
@@ -48,21 +61,19 @@ fn not_held() -> AppError {
     )
 }
 
-/// A space DID this instance created and published, with its rotation key.
-struct Held {
-    did: String,
-    rotation_key: SigningKey,
+/// What this instance knows about a space DID it created, without unsealing
+/// anything: the public keys it published at genesis.
+struct Known {
+    /// HappyView's rotation key, the last one listed at genesis.
+    rotation_key: String,
     creator_rotation_key: Option<String>,
+    signing_key: Option<String>,
+    kem_key: Option<String>,
 }
 
-async fn held(state: &AppState, did: &str) -> Result<Held, AppError> {
-    let keyring = state.config.keyring().ok_or_else(|| {
-        AppError::ServerMisconfigured(
-            "TOKEN_ENCRYPTION_KEY is required to unseal a space's rotation key".into(),
-        )
-    })?;
-    let row: Option<(Vec<u8>, Option<String>, String)> = crate::db::query_as(&adapt_sql(
-        "SELECT rotation_key_enc, creator_rotation_key, plc_state FROM happyview_space_authorities \
+async fn known(state: &AppState, did: &str) -> Result<Known, AppError> {
+    let row: Option<(String, Option<String>, String)> = crate::db::query_as(&adapt_sql(
+        "SELECT genesis_op, creator_rotation_key, plc_state FROM happyview_space_authorities \
          WHERE did = ? AND deleted_at IS NULL",
         state.db_backend,
     ))
@@ -70,7 +81,7 @@ async fn held(state: &AppState, did: &str) -> Result<Held, AppError> {
     .fetch_optional(&state.db)
     .await
     .map_err(|e| AppError::Internal(format!("failed to look up a space DID: {e}")))?;
-    let Some((sealed, creator_rotation_key, plc_state)) = row else {
+    let Some((genesis, creator_rotation_key, plc_state)) = row else {
         return Err(not_held());
     };
     if plc_state != "published" {
@@ -78,33 +89,62 @@ async fn held(state: &AppState, did: &str) -> Result<Held, AppError> {
             "this space's DID is {plc_state}, not published to a PLC directory"
         )));
     }
-    let bytes = Zeroizing::new(keyring.decrypt(&sealed).map_err(|e| {
-        AppError::Internal(format!("failed to unseal a space's rotation key: {e}"))
-    })?);
-    let rotation_key = SigningKey::from_slice(&bytes)
-        .map_err(|e| AppError::Internal(format!("invalid space rotation key: {e}")))?;
-    Ok(Held {
-        did: did.to_string(),
+    let genesis: serde_json::Value = serde_json::from_str(&genesis).map_err(|e| {
+        AppError::Internal(format!("a stored genesis operation is unreadable: {e}"))
+    })?;
+    let rotation_key = strings(&genesis, "rotationKeys").pop().ok_or_else(|| {
+        AppError::Internal("a stored genesis operation has no rotation key".into())
+    })?;
+    let method = |name: &str| {
+        genesis["verificationMethods"][name]
+            .as_str()
+            .map(str::to_owned)
+    };
+    Ok(Known {
         rotation_key,
         creator_rotation_key,
+        signing_key: method("atproto"),
+        kem_key: method("atproto_kem"),
     })
 }
 
-fn did_key(key: &SigningKey) -> Result<String, AppError> {
-    let bytes = Zeroizing::new(key.to_bytes().to_vec());
-    Ok(happyview_plc::private_key_to_did_key(&bytes)?)
+/// HappyView's rotation key for `did`, unsealed to sign or export with.
+async fn rotation_key(state: &AppState, did: &str) -> Result<SigningKey, AppError> {
+    let keyring = state.config.keyring().ok_or_else(|| {
+        AppError::ServerMisconfigured(
+            "TOKEN_ENCRYPTION_KEY is required to unseal a space's rotation key".into(),
+        )
+    })?;
+    let row: Option<(Vec<u8>,)> = crate::db::query_as(&adapt_sql(
+        "SELECT rotation_key_enc FROM happyview_space_authorities \
+         WHERE did = ? AND deleted_at IS NULL AND plc_state = 'published'",
+        state.db_backend,
+    ))
+    .bind(did)
+    .fetch_optional(&state.db)
+    .await
+    .map_err(|e| AppError::Internal(format!("failed to look up a space DID: {e}")))?;
+    let (sealed,) = row.ok_or_else(not_held)?;
+    let bytes = Zeroizing::new(keyring.decrypt(&sealed).map_err(|e| {
+        AppError::Internal(format!("failed to unseal a space's rotation key: {e}"))
+    })?);
+    SigningKey::from_slice(&bytes)
+        .map_err(|e| AppError::Internal(format!("invalid space rotation key: {e}")))
+}
+
+/// The did:key of `key`'s public half, without copying the private half.
+fn public_did_key(key: &SigningKey) -> String {
+    let mut bytes = vec![0x80, 0x24];
+    bytes.extend_from_slice(key.verifying_key().to_sec1_point(true).as_bytes());
+    format!(
+        "did:key:{}",
+        multibase::encode(multibase::Base::Base58Btc, &bytes)
+    )
 }
 
 /// The DID's newest operation the directory hasn't nullified.
 async fn head(state: &AppState, did: &str) -> Result<crate::plc::AuditEntry, AppError> {
-    let log = crate::plc::fetch_audit_log(&state.http, &state.config.plc_url, did)
-        .await?
-        .ok_or_else(|| AppError::NotFound(format!("the PLC directory doesn't know {did}")))?;
-    let head = log
-        .into_iter()
-        .rev()
-        .find(|e| !e.nullified)
-        .ok_or_else(|| AppError::Internal(format!("{did} has no operation in effect")))?;
+    let head = crate::plc::fetch_head(&state.http, &state.config.plc_url, did).await?;
     if head.operation["type"] != "plc_operation" {
         return Err(AppError::BadRequest(format!(
             "{did}'s newest operation is a {}, which can't be updated",
@@ -178,15 +218,14 @@ pub struct IdentityView {
 }
 
 pub async fn view(state: &AppState, did: &str) -> Result<IdentityView, AppError> {
-    let held = held(state, did).await?;
-    let ours = did_key(&held.rotation_key)?;
+    let known = known(state, did).await?;
     let head = head(state, did).await?;
     let rotation_keys: Vec<RotationKey> = strings(&head.operation, "rotationKeys")
         .into_iter()
         .map(|key| {
-            let holder = if key == ours {
+            let holder = if key == known.rotation_key {
                 KeyHolder::Happyview
-            } else if held.creator_rotation_key.as_deref() == Some(key.as_str()) {
+            } else if known.creator_rotation_key.as_deref() == Some(key.as_str()) {
                 KeyHolder::Creator
             } else {
                 KeyHolder::Other
@@ -198,7 +237,7 @@ pub async fn view(state: &AppState, did: &str) -> Result<IdentityView, AppError>
         .iter()
         .any(|k| k.holder == KeyHolder::Happyview);
     Ok(IdentityView {
-        did: held.did,
+        did: did.to_string(),
         rotation_keys,
         verification_methods: object(&head.operation, "verificationMethods"),
         services: object(&head.operation, "services"),
@@ -247,8 +286,21 @@ pub struct Changes {
     pub also_known_as: Option<Vec<String>>,
 }
 
+/// An update to make, applied to the head [`prepare`] reads.
+#[derive(Debug, Clone)]
+pub enum Edit {
+    /// Add `key` at `position` (0 is the highest authority, and the
+    /// default; past the end appends).
+    AddRotationKey {
+        key: String,
+        position: Option<usize>,
+    },
+    /// Replace the fields given.
+    Replace(Changes),
+}
+
 /// What an update changes, for the operator to confirm and the audit log to
-/// keep. Public keys and service endpoints only.
+/// keep. Public keys and service names only.
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize)]
 #[serde(rename_all = "camelCase")]
 pub struct Summary {
@@ -261,6 +313,12 @@ pub struct Summary {
     /// The update drops this instance's own rotation key, after which it can
     /// sign nothing more for the DID.
     pub relinquishes: bool,
+    /// What the update takes away from this instance's hosting of the space:
+    /// its `#atproto` or `#atproto_kem` key no longer HappyView's, or its
+    /// `#atproto_pds` no longer this instance. HappyView keeps signing and
+    /// serving the space as before, so an update with warnings needs them
+    /// acknowledged.
+    pub warnings: Vec<String>,
 }
 
 impl Summary {
@@ -288,7 +346,48 @@ fn changed_keys(
         .collect()
 }
 
-fn summarize(before: &serde_json::Value, after: &serde_json::Value, ours: &str) -> Summary {
+/// The parts of this instance's hosting an update takes away. Only changes
+/// count: a DID already pointing elsewhere warns of nothing new.
+fn host_warnings(
+    before: &serde_json::Value,
+    after: &serde_json::Value,
+    known: &Known,
+    public_url: &str,
+) -> Vec<String> {
+    let mut warnings = Vec::new();
+    let mut lost_key = |name: &str, ours: &Option<String>| {
+        let at =
+            |op: &serde_json::Value| op["verificationMethods"][name].as_str().map(str::to_owned);
+        if ours.is_some() && at(before) == *ours && at(after) != *ours {
+            warnings.push(format!(
+                "#{name} would no longer be HappyView's key, but HappyView keeps using it for this space"
+            ));
+        }
+    };
+    lost_key("atproto", &known.signing_key);
+    lost_key("atproto_kem", &known.kem_key);
+    let endpoint = |op: &serde_json::Value| {
+        op["services"]["atproto_pds"]["endpoint"]
+            .as_str()
+            .map(|e| e.trim_end_matches('/').to_owned())
+    };
+    let here = Some(public_url.trim_end_matches('/').to_owned());
+    if endpoint(before) == here && endpoint(after) != here {
+        warnings.push(
+            "#atproto_pds would no longer be this instance, but HappyView keeps hosting the space"
+                .into(),
+        );
+    }
+    warnings
+}
+
+fn summarize(
+    before: &serde_json::Value,
+    after: &serde_json::Value,
+    known: &Known,
+    public_url: &str,
+) -> Summary {
+    let ours = known.rotation_key.as_str();
     let (old_keys, new_keys) = (
         strings(before, "rotationKeys"),
         strings(after, "rotationKeys"),
@@ -316,94 +415,140 @@ fn summarize(before: &serde_json::Value, after: &serde_json::Value, ours: &str) 
         ),
         services_changed: changed_keys(&object(before, "services"), &object(after, "services")),
         also_known_as_changed: strings(before, "alsoKnownAs") != strings(after, "alsoKnownAs"),
+        warnings: host_warnings(before, after, known, public_url),
     }
 }
 
-/// An update, signed, and what it changes.
+/// An update, signed against the head it was built on, and what it changes.
 pub struct Prepared {
-    pub prev: String,
-    pub signed: serde_json::Value,
+    did: String,
+    prev: String,
+    signed: serde_json::Value,
     pub summary: Summary,
 }
 
-/// Build and sign the update `changes` make to `did`, without submitting it.
-pub async fn prepare(state: &AppState, did: &str, changes: &Changes) -> Result<Prepared, AppError> {
-    let held = held(state, did).await?;
-    let ours = did_key(&held.rotation_key)?;
+/// What [`prepare`] lets through: an update that drops HappyView's own key,
+/// or one with warnings, only when confirmed.
+#[derive(Debug, Clone, Copy, Default)]
+pub struct Confirmations {
+    pub relinquish: bool,
+    pub warnings: bool,
+}
+
+/// Build and sign the update `edit` makes to `did`, against the DID's head as
+/// one read finds it, and check it: it must change something, and needs
+/// `confirm` to drop HappyView's key or set off a warning. Nothing is stored
+/// or submitted.
+pub async fn prepare(
+    state: &AppState,
+    did: &str,
+    edit: &Edit,
+    confirm: Confirmations,
+) -> Result<Prepared, AppError> {
+    let known = known(state, did).await?;
     let head = head(state, did).await?;
-    if !strings(&head.operation, "rotationKeys").contains(&ours) {
+    let current = &head.operation;
+    if !strings(current, "rotationKeys").contains(&known.rotation_key) {
         return Err(AppError::Conflict(
             "this instance's rotation key is no longer listed for this DID, so it can't sign for it"
                 .into(),
         ));
     }
-    let current = &head.operation;
+    let changes = match edit {
+        Edit::Replace(changes) => changes.clone(),
+        Edit::AddRotationKey { key, position } => {
+            let mut keys = strings(current, "rotationKeys");
+            if keys.iter().any(|k| k == key) {
+                return Err(AppError::Conflict(
+                    "that rotation key is already listed".into(),
+                ));
+            }
+            let position = position.unwrap_or(0).min(keys.len());
+            keys.insert(position, key.clone());
+            Changes {
+                rotation_keys: Some(keys),
+                ..Default::default()
+            }
+        }
+    };
     let unsigned = happyview_plc::build_update_operation(
         &head.cid,
         changes
             .rotation_keys
-            .clone()
             .unwrap_or_else(|| strings(current, "rotationKeys")),
         changes
             .verification_methods
-            .clone()
             .unwrap_or_else(|| object(current, "verificationMethods")),
         changes
             .also_known_as
-            .clone()
             .unwrap_or_else(|| strings(current, "alsoKnownAs")),
         changes
             .services
-            .clone()
             .unwrap_or_else(|| object(current, "services")),
     );
+    let summary = summarize(current, &unsigned, &known, &state.config.public_url);
+    if summary.is_empty() {
+        return Err(AppError::BadRequest("the update changes nothing".into()));
+    }
+    if summary.relinquishes && !confirm.relinquish {
+        return Err(AppError::BadRequest(
+            "this update removes HappyView's rotation key, after which HappyView can't sign for \
+             this DID again; confirm it to go ahead"
+                .into(),
+        ));
+    }
+    if !summary.warnings.is_empty() && !confirm.warnings {
+        return Err(AppError::BadRequest(format!(
+            "this update needs its warnings acknowledged: {}",
+            summary.warnings.join("; ")
+        )));
+    }
     // Checked against the directory's limits as it is signed: a key that
     // isn't a did:key, or a sixth rotation key, fails here as a bad request.
-    let signed = happyview_plc::sign_operation(&unsigned, &held.rotation_key)?;
-    let summary = summarize(current, &signed, &ours);
+    let key = rotation_key(state, did).await?;
+    let signed = happyview_plc::sign_operation(&unsigned, &key)?;
     Ok(Prepared {
+        did: did.to_string(),
         prev: head.cid,
         signed,
         summary,
     })
 }
 
-/// Settle operations left `prepared` by a submission whose answer was lost:
-/// published if the directory's log holds them, failed if not.
+/// Settle operations left `prepared` for longer than a submission takes, by
+/// a request whose answer was lost: published if the directory's log holds
+/// them, failed if the log doesn't and has moved past their `prev`, and left
+/// as they are if the log can't be read.
 async fn settle_prepared(state: &AppState, did: &str) -> Result<(), AppError> {
-    let rows: Vec<(String, String)> = crate::db::query_as(&adapt_sql(
-        "SELECT id, signed_op FROM happyview_space_plc_ops WHERE did = ? AND state = ?",
+    let before = (chrono::Utc::now() - chrono::Duration::seconds(SETTLE_AFTER_SECS)).to_rfc3339();
+    let rows: Vec<(String, String, String)> = crate::db::query_as(&adapt_sql(
+        "SELECT id, prev, signed_op FROM happyview_space_plc_ops WHERE did = ? AND state = ? AND created_at < ?",
         state.db_backend,
     ))
     .bind(did)
     .bind(OP_PREPARED)
+    .bind(before)
     .fetch_all(&state.db)
     .await
     .map_err(|e| AppError::Internal(format!("failed to list prepared operations: {e}")))?;
-    for (id, signed) in rows {
+    if rows.is_empty() {
+        return Ok(());
+    }
+    let Ok(Some(log)) = crate::plc::fetch_audit_log(&state.http, &state.config.plc_url, did).await
+    else {
+        return Ok(());
+    };
+    for (id, prev, signed) in rows {
         let signed: serde_json::Value = serde_json::from_str(&signed).unwrap_or_default();
-        let outcome = if in_directory(state, did, &signed).await? {
-            OP_PUBLISHED
-        } else {
-            OP_FAILED
-        };
-        set_op_state(state, &id, outcome).await?;
+        if log.iter().any(|e| e.operation["sig"] == signed["sig"]) {
+            set_op_state(state, &id, OP_PUBLISHED).await?;
+        } else if log.iter().any(|e| e.operation["prev"] == prev.as_str()) {
+            // Something else was chained on the same head, so this one can
+            // never be accepted.
+            set_op_state(state, &id, OP_FAILED).await?;
+        }
     }
     Ok(())
-}
-
-async fn in_directory(
-    state: &AppState,
-    did: &str,
-    signed: &serde_json::Value,
-) -> Result<bool, AppError> {
-    Ok(
-        crate::plc::fetch_audit_log(&state.http, &state.config.plc_url, did)
-            .await?
-            .unwrap_or_default()
-            .iter()
-            .any(|e| e.operation["sig"] == signed["sig"]),
-    )
 }
 
 async fn set_op_state(state: &AppState, id: &str, op_state: &str) -> Result<(), AppError> {
@@ -420,21 +565,6 @@ async fn set_op_state(state: &AppState, id: &str, op_state: &str) -> Result<(), 
     Ok(())
 }
 
-async fn ops_in_last_hour(state: &AppState, did: &str) -> Result<i64, AppError> {
-    let since = (chrono::Utc::now() - chrono::Duration::hours(1)).to_rfc3339();
-    let (count,): (i64,) = crate::db::query_as(&adapt_sql(
-        "SELECT COUNT(*) FROM happyview_space_plc_ops WHERE did = ? AND state <> ? AND created_at > ?",
-        state.db_backend,
-    ))
-    .bind(did)
-    .bind(OP_FAILED)
-    .bind(since)
-    .fetch_one(&state.db)
-    .await
-    .map_err(|e| AppError::Internal(format!("failed to count a DID's operations: {e}")))?;
-    Ok(count)
-}
-
 fn rate_limited(window_secs: u64, limit: u32) -> AppError {
     let now = chrono::Utc::now().timestamp() as u64;
     AppError::RateLimited {
@@ -444,81 +574,173 @@ fn rate_limited(window_secs: u64, limit: u32) -> AppError {
     }
 }
 
-/// Sign and submit the update `changes` make to `did`, as `actor_did`.
-///
-/// An update that drops this instance's own rotation key is refused unless
-/// `confirm_relinquish` is set: after it, nothing here can sign for the DID
-/// again.
-pub async fn submit(
-    state: &AppState,
+/// Lock `did`'s authority row for the rest of `tx`, so two requests for one
+/// DID count and reserve one after the other. SQLite's write transaction
+/// already holds the database's write lock.
+async fn lock_did(
+    tx: &mut sqlx::Transaction<'static, sqlx::Any>,
+    backend: DatabaseBackend,
     did: &str,
-    actor_did: &str,
-    changes: &Changes,
-    confirm_relinquish: bool,
-) -> Result<Summary, AppError> {
-    settle_prepared(state, did).await?;
-    if ops_in_last_hour(state, did).await? >= OPS_PER_HOUR {
+) -> Result<(), AppError> {
+    if backend == DatabaseBackend::Postgres {
+        crate::db::query(&adapt_sql(
+            "SELECT did FROM happyview_space_authorities WHERE did = ? FOR UPDATE",
+            backend,
+        ))
+        .bind(did)
+        .fetch_optional(&mut **tx)
+        .await
+        .map_err(|e| AppError::Internal(format!("failed to lock a space DID: {e}")))?;
+    }
+    Ok(())
+}
+
+async fn count(
+    tx: &mut sqlx::Transaction<'static, sqlx::Any>,
+    backend: DatabaseBackend,
+    sql: &str,
+    binds: &[&str],
+) -> Result<i64, AppError> {
+    let sql = adapt_sql(sql, backend);
+    let mut query = crate::db::query_as::<(i64,)>(&sql);
+    for bind in binds {
+        query = query.bind(*bind);
+    }
+    let (n,) = query
+        .fetch_one(&mut **tx)
+        .await
+        .map_err(|e| AppError::Internal(format!("failed to count operations: {e}")))?;
+    Ok(n)
+}
+
+/// Whether one more operation on `did` would be within this instance's
+/// limit, without reserving it. A caller checks this before spending
+/// anything on the operation; [`commit`] checks again as it reserves.
+pub async fn check_limit(state: &AppState, did: &str) -> Result<(), AppError> {
+    let since = (chrono::Utc::now() - chrono::Duration::hours(1)).to_rfc3339();
+    let (n,): (i64,) = crate::db::query_as(&adapt_sql(
+        "SELECT COUNT(*) FROM happyview_space_plc_ops WHERE did = ? AND state <> ? AND created_at > ?",
+        state.db_backend,
+    ))
+    .bind(did)
+    .bind(OP_FAILED)
+    .bind(since)
+    .fetch_one(&state.db)
+    .await
+    .map_err(|e| AppError::Internal(format!("failed to count a DID's operations: {e}")))?;
+    if n >= OPS_PER_HOUR {
         return Err(rate_limited(3600, OPS_PER_HOUR as u32));
     }
-    let prepared = prepare(state, did, changes).await?;
-    if prepared.summary.is_empty() {
-        return Err(AppError::BadRequest("the update changes nothing".into()));
-    }
-    if prepared.summary.relinquishes && !confirm_relinquish {
-        return Err(AppError::BadRequest(
-            "this update removes HappyView's rotation key, after which HappyView can't sign for \
-             this DID again; confirm it to go ahead"
-                .into(),
+    Ok(())
+}
+
+/// Reserve `prepared` as `actor_did`'s operation: refused while another
+/// operation on the DID is in flight, or once the DID has had
+/// [`OPS_PER_HOUR`] in the last hour. Counted and stored in one transaction.
+async fn reserve(
+    state: &AppState,
+    actor_did: &str,
+    prepared: &Prepared,
+) -> Result<String, AppError> {
+    let backend = state.db_backend;
+    let mut tx = crate::db::begin_write(&state.db, backend)
+        .await
+        .map_err(|e| AppError::Internal(format!("failed to start a transaction: {e}")))?;
+    lock_did(&mut tx, backend, &prepared.did).await?;
+    let in_flight = count(
+        &mut tx,
+        backend,
+        "SELECT COUNT(*) FROM happyview_space_plc_ops WHERE did = ? AND state = ?",
+        &[&prepared.did, OP_PREPARED],
+    )
+    .await?;
+    if in_flight > 0 {
+        return Err(AppError::Conflict(
+            "another operation on this DID is still being submitted".into(),
         ));
     }
-
+    let since = (chrono::Utc::now() - chrono::Duration::hours(1)).to_rfc3339();
+    let recent = count(
+        &mut tx,
+        backend,
+        "SELECT COUNT(*) FROM happyview_space_plc_ops WHERE did = ? AND state <> ? AND created_at > ?",
+        &[&prepared.did, OP_FAILED, &since],
+    )
+    .await?;
+    if recent >= OPS_PER_HOUR {
+        return Err(rate_limited(3600, OPS_PER_HOUR as u32));
+    }
     let id = uuid::Uuid::new_v4().to_string();
-    let summary_json = serde_json::to_string(&prepared.summary)
+    let summary = serde_json::to_string(&prepared.summary)
         .map_err(|e| AppError::Internal(format!("failed to encode a summary: {e}")))?;
     let now = now_rfc3339();
     crate::db::query(&adapt_sql(
         "INSERT INTO happyview_space_plc_ops (id, did, prev, signed_op, summary, state, actor_did, created_at, updated_at) \
          VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)",
-        state.db_backend,
+        backend,
     ))
     .bind(&id)
-    .bind(did)
+    .bind(&prepared.did)
     .bind(&prepared.prev)
     .bind(prepared.signed.to_string())
-    .bind(&summary_json)
+    .bind(&summary)
     .bind(OP_PREPARED)
     .bind(actor_did)
     .bind(&now)
     .bind(&now)
-    .execute(&state.db)
+    .execute(&mut *tx)
     .await
     .map_err(|e| AppError::Internal(format!("failed to store an operation: {e}")))?;
+    tx.commit()
+        .await
+        .map_err(|e| AppError::Internal(format!("failed to store an operation: {e}")))?;
+    Ok(id)
+}
+
+/// Reserve and submit `prepared` as `actor_did`.
+///
+/// The operation is recorded `published` once the directory accepts it, or
+/// its log shows it; `failed` only when the directory refuses it outright;
+/// and left `prepared` when the answer is lost, for a later call to settle.
+pub async fn commit(
+    state: &AppState,
+    actor_did: &str,
+    prepared: Prepared,
+) -> Result<Summary, AppError> {
+    settle_prepared(state, &prepared.did).await?;
+    let id = reserve(state, actor_did, &prepared).await?;
+    let did = prepared.did.as_str();
 
     let submitted =
-        crate::plc::submit_operation(&state.http, &state.config.plc_url, did, &prepared.signed)
+        crate::plc::submit_classified(&state.http, &state.config.plc_url, did, &prepared.signed)
             .await;
-    let outcome = match &submitted {
-        Ok(()) => OP_PUBLISHED,
-        // The answer may have been lost after the directory accepted it.
-        Err(_)
-            if in_directory(state, did, &prepared.signed)
-                .await
-                .unwrap_or(false) =>
-        {
-            OP_PUBLISHED
+    let (outcome, error) = match submitted {
+        Submitted::Accepted => (OP_PUBLISHED, None),
+        Submitted::Refused(e) => (OP_FAILED, Some(e)),
+        Submitted::Unknown(e) => {
+            match crate::plc::fetch_audit_log(&state.http, &state.config.plc_url, did).await {
+                Ok(Some(log))
+                    if log
+                        .iter()
+                        .any(|x| x.operation["sig"] == prepared.signed["sig"]) =>
+                {
+                    (OP_PUBLISHED, None)
+                }
+                _ => (OP_PREPARED, Some(e)),
+            }
         }
-        Err(_) => OP_FAILED,
     };
-    set_op_state(state, &id, outcome).await?;
+    if outcome != OP_PREPARED {
+        set_op_state(state, &id, outcome).await?;
+    }
 
     log_event(
         &state.db,
         EventLog {
             event_type: EVENT_OPERATION.into(),
-            severity: if outcome == OP_PUBLISHED {
-                Severity::Warn
-            } else {
-                Severity::Error
+            severity: match outcome {
+                OP_PUBLISHED => Severity::Warn,
+                _ => Severity::Error,
             },
             actor_did: Some(actor_did.to_string()),
             subject: Some(did.to_string()),
@@ -533,34 +755,10 @@ pub async fn submit(
     )
     .await;
 
-    if outcome == OP_FAILED {
-        submitted?;
+    match error {
+        None => Ok(prepared.summary),
+        Some(e) => Err(e),
     }
-    Ok(prepared.summary)
-}
-
-/// The rotation keys `did` would have with `key` added at `position` (0 is
-/// the highest authority; past the end appends). Fails if it is already
-/// listed.
-pub async fn with_rotation_key(
-    state: &AppState,
-    did: &str,
-    key: &str,
-    position: Option<usize>,
-) -> Result<Changes, AppError> {
-    let head = head(state, did).await?;
-    let mut keys = strings(&head.operation, "rotationKeys");
-    if keys.iter().any(|k| k == key) {
-        return Err(AppError::Conflict(
-            "that rotation key is already listed".into(),
-        ));
-    }
-    let position = position.unwrap_or(0).min(keys.len());
-    keys.insert(position, key.to_string());
-    Ok(Changes {
-        rotation_keys: Some(keys),
-        ..Default::default()
-    })
 }
 
 /// HappyView's rotation key for a space DID, for its holder to import.
@@ -583,9 +781,13 @@ impl std::fmt::Debug for ExportedKey {
     }
 }
 
-async fn exports_in_last_day(state: &AppState, did: &str) -> Result<i64, AppError> {
+/// Whether `did`'s rotation key may be exported now, without recording an
+/// export. A caller checks this before spending anything on the export;
+/// [`export_rotation_key`] checks again as it records one.
+pub async fn check_export(state: &AppState, did: &str) -> Result<(), AppError> {
+    known(state, did).await?;
     let since = (chrono::Utc::now() - chrono::Duration::days(1)).to_rfc3339();
-    let (count,): (i64,) = crate::db::query_as(&adapt_sql(
+    let (n,): (i64,) = crate::db::query_as(&adapt_sql(
         "SELECT COUNT(*) FROM happyview_event_logs WHERE event_type = ? AND subject = ? AND created_at > ?",
         state.db_backend,
     ))
@@ -595,23 +797,40 @@ async fn exports_in_last_day(state: &AppState, did: &str) -> Result<i64, AppErro
     .fetch_one(&state.db)
     .await
     .map_err(|e| AppError::Internal(format!("failed to count key exports: {e}")))?;
-    Ok(count)
+    if n >= EXPORTS_PER_DAY {
+        return Err(rate_limited(86_400, EXPORTS_PER_DAY as u32));
+    }
+    Ok(())
 }
 
 /// Export HappyView's rotation key for `did`, as `actor_did`. The export is
-/// recorded before the key is returned.
+/// counted and recorded in one transaction before the key is returned.
 pub async fn export_rotation_key(
     state: &AppState,
     did: &str,
     actor_did: &str,
 ) -> Result<ExportedKey, AppError> {
-    if exports_in_last_day(state, did).await? >= EXPORTS_PER_DAY {
+    let key = rotation_key(state, did).await?;
+    let public_key = public_did_key(&key);
+
+    let backend = state.db_backend;
+    let mut tx = crate::db::begin_write(&state.db, backend)
+        .await
+        .map_err(|e| AppError::Internal(format!("failed to start a transaction: {e}")))?;
+    lock_did(&mut tx, backend, did).await?;
+    let since = (chrono::Utc::now() - chrono::Duration::days(1)).to_rfc3339();
+    let exports = count(
+        &mut tx,
+        backend,
+        "SELECT COUNT(*) FROM happyview_event_logs WHERE event_type = ? AND subject = ? AND created_at > ?",
+        &[EVENT_EXPORT, did, &since],
+    )
+    .await?;
+    if exports >= EXPORTS_PER_DAY {
         return Err(rate_limited(86_400, EXPORTS_PER_DAY as u32));
     }
-    let held = held(state, did).await?;
-    let public_key = did_key(&held.rotation_key)?;
     crate::event_log::write_event(
-        &state.db,
+        &mut *tx,
         &EventLog {
             event_type: EVENT_EXPORT.into(),
             severity: Severity::Warn,
@@ -619,19 +838,27 @@ pub async fn export_rotation_key(
             subject: Some(did.to_string()),
             detail: serde_json::json!({ "publicKey": public_key }),
         },
-        state.db_backend,
+        backend,
     )
     .await
     .map_err(|e| AppError::Internal(format!("failed to record a key export: {e}")))?;
+    tx.commit()
+        .await
+        .map_err(|e| AppError::Internal(format!("failed to record a key export: {e}")))?;
 
-    let mut bytes = Zeroizing::new(P256_PRIV_MULTICODEC.to_vec());
-    bytes.extend_from_slice(&held.rotation_key.to_bytes());
+    let mut bytes = Zeroizing::new([0u8; 34]);
+    bytes[..2].copy_from_slice(&P256_PRIV_MULTICODEC);
+    {
+        let mut private = key.to_bytes();
+        bytes[2..].copy_from_slice(&private);
+        zeroize::Zeroize::zeroize(private.as_mut_slice());
+    }
     let private_key_multibase = Zeroizing::new(multibase::encode(
         multibase::Base::Base58Btc,
         bytes.as_slice(),
     ));
     Ok(ExportedKey {
-        did: held.did,
+        did: did.to_string(),
         key_type: "p256",
         public_key,
         private_key_multibase,
@@ -645,6 +872,7 @@ mod tests {
     use wiremock::{Mock, MockServer, ResponseTemplate};
 
     const GENESIS_CID: &str = "bafyreigenesis";
+    const ADMIN: &str = "did:plc:admin";
 
     struct Fixture {
         state: AppState,
@@ -653,12 +881,30 @@ mod tests {
         genesis: serde_json::Value,
     }
 
-    /// A space DID created here, whose directory log holds its genesis
-    /// operation and accepts every submission with `submit_status`.
+    /// A space DID created here, on each test backend, whose directory log
+    /// holds its genesis operation and which answers every later submission
+    /// with `submit_status`.
+    async fn fixtures(creator_key: Option<&str>, submit_status: u16) -> Vec<Fixture> {
+        let mut out = Vec::new();
+        for (pool, backend) in crate::test_support::test_pools().await {
+            let state = crate::test_support::test_state_with_pool_on(pool, backend);
+            out.push(fixture_on(state, creator_key, submit_status).await);
+        }
+        out
+    }
+
     async fn fixture(creator_key: Option<&str>, submit_status: u16) -> Fixture {
-        let mut state = crate::test_support::test_state_with_pool(
+        let state = crate::test_support::test_state_with_pool(
             crate::test_support::migrated_memory_pool().await,
         );
+        fixture_on(state, creator_key, submit_status).await
+    }
+
+    async fn fixture_on(
+        mut state: AppState,
+        creator_key: Option<&str>,
+        submit_status: u16,
+    ) -> Fixture {
         let plc = MockServer::start().await;
         state.config.plc_url = plc.uri();
         state.config.public_url = "https://hv.example".into();
@@ -686,7 +932,7 @@ mod tests {
             )
             .mount(&plc)
             .await;
-        log_is(&plc, &did, vec![(GENESIS_CID, genesis.clone())]).await;
+        log_is(&plc, &did, vec![(GENESIS_CID, genesis.clone())], 5).await;
         Fixture {
             state,
             plc,
@@ -695,12 +941,8 @@ mod tests {
         }
     }
 
-    async fn log_is(plc: &MockServer, did: &str, ops: Vec<(&str, serde_json::Value)>) {
-        log_with_priority(plc, did, ops, 5).await
-    }
-
     /// A lower `priority` answers ahead of a log mounted earlier.
-    async fn log_with_priority(
+    async fn log_is(
         plc: &MockServer,
         did: &str,
         ops: Vec<(&str, serde_json::Value)>,
@@ -742,13 +984,37 @@ mod tests {
         happyview_plc::private_key_to_did_key(&[seed; 32]).unwrap()
     }
 
-    async fn ops(state: &AppState) -> Vec<(String, String)> {
-        crate::db::query_as(
-            "SELECT state, actor_did FROM happyview_space_plc_ops ORDER BY created_at",
-        )
-        .fetch_all(&state.db)
+    fn add(key: &str) -> Edit {
+        Edit::AddRotationKey {
+            key: key.to_string(),
+            position: None,
+        }
+    }
+
+    fn aka(name: &str) -> Edit {
+        Edit::Replace(Changes {
+            also_known_as: Some(vec![format!("at://{name}")]),
+            ..Default::default()
+        })
+    }
+
+    async fn run(f: &Fixture, edit: &Edit, confirm: Confirmations) -> Result<Summary, AppError> {
+        let prepared = prepare(&f.state, &f.did, edit, confirm).await?;
+        commit(&f.state, ADMIN, prepared).await
+    }
+
+    async fn ops(f: &Fixture) -> Vec<String> {
+        crate::db::query_as::<(String,)>(&adapt_sql(
+            "SELECT state FROM happyview_space_plc_ops WHERE did = ? ORDER BY created_at",
+            f.state.db_backend,
+        ))
+        .bind(&f.did)
+        .fetch_all(&f.state.db)
         .await
         .unwrap()
+        .into_iter()
+        .map(|(s,)| s)
+        .collect()
     }
 
     #[tokio::test]
@@ -765,125 +1031,195 @@ mod tests {
 
     #[tokio::test]
     async fn an_added_rotation_key_outranks_happyviews_and_is_recorded() {
-        let f = fixture(None, 200).await;
-        let theirs = other_key(9);
-        let changes = with_rotation_key(&f.state, &f.did, &theirs, None)
+        for f in fixtures(None, 200).await {
+            let theirs = other_key(9);
+            let summary = run(&f, &add(&theirs), Confirmations::default())
+                .await
+                .unwrap();
+            assert_eq!(summary.rotation_keys_added, vec![theirs.clone()]);
+            assert!(!summary.relinquishes);
+
+            let sent = submitted(&f.plc).await;
+            assert_eq!(sent.len(), 1);
+            assert_eq!(sent[0]["prev"], GENESIS_CID);
+            let keys = strings(&sent[0], "rotationKeys");
+            assert_eq!(keys[0], theirs);
+            assert_eq!(keys[1..], strings(&f.genesis, "rotationKeys")[..]);
+            assert_eq!(sent[0]["services"], f.genesis["services"]);
+            assert_eq!(ops(&f).await, vec!["published"]);
+
+            let (event_type, detail): (String, String) = crate::db::query_as(&adapt_sql(
+                "SELECT event_type, detail FROM happyview_event_logs WHERE subject = ? AND event_type = ?",
+                f.state.db_backend,
+            ))
+            .bind(&f.did)
+            .bind(EVENT_OPERATION)
+            .fetch_one(&f.state.db)
             .await
             .unwrap();
-        let summary = submit(&f.state, &f.did, "did:plc:admin", &changes, false)
-            .await
-            .unwrap();
-        assert_eq!(summary.rotation_keys_added, vec![theirs.clone()]);
-        assert!(!summary.relinquishes);
-
-        let sent = submitted(&f.plc).await;
-        assert_eq!(sent.len(), 1);
-        assert_eq!(sent[0]["prev"], GENESIS_CID);
-        let keys = strings(&sent[0], "rotationKeys");
-        assert_eq!(keys[0], theirs);
-        assert_eq!(keys[1..], strings(&f.genesis, "rotationKeys")[..]);
-        assert_eq!(sent[0]["services"], f.genesis["services"]);
-        assert_eq!(
-            ops(&f.state).await,
-            vec![("published".to_string(), "did:plc:admin".to_string())]
-        );
-
-        let (event_type, detail): (String, String) = crate::db::query_as(
-            "SELECT event_type, detail FROM happyview_event_logs WHERE subject = ?",
-        )
-        .bind(&f.did)
-        .fetch_one(&f.state.db)
-        .await
-        .unwrap();
-        assert_eq!(event_type, EVENT_OPERATION);
-        assert!(detail.contains(&theirs));
-        assert!(
-            !detail.contains("\"sig\""),
-            "the signed operation isn't logged"
-        );
+            assert_eq!(event_type, EVENT_OPERATION);
+            assert!(detail.contains(&theirs));
+            assert!(
+                !detail.contains("\"sig\""),
+                "the signed operation isn't logged"
+            );
+        }
     }
 
     #[tokio::test]
     async fn a_key_already_listed_is_not_added_twice() {
         let creator = other_key(7);
         let f = fixture(Some(&creator), 200).await;
-        let err = with_rotation_key(&f.state, &f.did, &creator, None)
+        let err = prepare(&f.state, &f.did, &add(&creator), Confirmations::default())
             .await
-            .unwrap_err();
+            .err()
+            .unwrap();
         assert!(matches!(err, AppError::Conflict(_)), "{err:?}");
     }
 
     #[tokio::test]
     async fn dropping_happyviews_key_needs_confirmation() {
         let f = fixture(None, 200).await;
-        let changes = Changes {
+        let edit = Edit::Replace(Changes {
             rotation_keys: Some(vec![other_key(9)]),
             ..Default::default()
-        };
-        let err = submit(&f.state, &f.did, "did:plc:admin", &changes, false)
+        });
+        let err = prepare(&f.state, &f.did, &edit, Confirmations::default())
             .await
-            .unwrap_err();
-        assert!(matches!(err, AppError::BadRequest(_)), "{err:?}");
-        assert!(submitted(&f.plc).await.is_empty());
-
-        let summary = submit(&f.state, &f.did, "did:plc:admin", &changes, true)
-            .await
+            .err()
             .unwrap();
+        assert!(matches!(err, AppError::BadRequest(_)), "{err:?}");
+
+        let confirm = Confirmations {
+            relinquish: true,
+            ..Default::default()
+        };
+        let summary = run(&f, &edit, confirm).await.unwrap();
         assert!(summary.relinquishes);
         assert_eq!(submitted(&f.plc).await.len(), 1);
     }
 
     #[tokio::test]
+    async fn moving_the_host_away_needs_its_warning_acknowledged() {
+        let f = fixture(None, 200).await;
+        let mut services = object(&f.genesis, "services");
+        services.insert(
+            "atproto_pds".into(),
+            serde_json::json!({ "type": "AtprotoPersonalDataServer", "endpoint": "https://pds.example" }),
+        );
+        let edit = Edit::Replace(Changes {
+            services: Some(services),
+            ..Default::default()
+        });
+        let err = prepare(&f.state, &f.did, &edit, Confirmations::default())
+            .await
+            .err()
+            .unwrap();
+        assert!(matches!(err, AppError::BadRequest(_)), "{err:?}");
+        let confirm = Confirmations {
+            warnings: true,
+            ..Default::default()
+        };
+        let summary = run(&f, &edit, confirm).await.unwrap();
+        assert_eq!(summary.warnings.len(), 1, "{:?}", summary.warnings);
+    }
+
+    #[tokio::test]
     async fn an_update_that_changes_nothing_is_refused() {
         let f = fixture(None, 200).await;
-        let err = submit(
+        let err = prepare(
             &f.state,
             &f.did,
-            "did:plc:admin",
-            &Changes::default(),
-            false,
+            &Edit::Replace(Changes::default()),
+            Confirmations::default(),
         )
         .await
-        .unwrap_err();
+        .err()
+        .unwrap();
         assert!(matches!(err, AppError::BadRequest(_)), "{err:?}");
     }
 
     #[tokio::test]
-    async fn a_refused_submission_is_recorded_as_failed() {
+    async fn a_refused_submission_is_recorded_as_failed_and_surfaced() {
         let f = fixture(None, 400).await;
-        let changes = with_rotation_key(&f.state, &f.did, &other_key(9), None)
+        let err = run(&f, &add(&other_key(9)), Confirmations::default())
             .await
-            .unwrap();
+            .unwrap_err();
         assert!(
-            submit(&f.state, &f.did, "did:plc:admin", &changes, false)
+            matches!(&err, AppError::XrpcError { code, .. } if *code == "PlcOperationRefused"),
+            "{err:?}"
+        );
+        assert_eq!(ops(&f).await, vec!["failed"]);
+        // A failed operation doesn't count toward the limit.
+        check_limit(&f.state, &f.did).await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn a_lost_answer_leaves_the_operation_to_be_settled() {
+        let f = fixture(None, 503).await;
+        assert!(
+            run(&f, &add(&other_key(9)), Confirmations::default())
                 .await
                 .is_err()
         );
-        assert_eq!(ops(&f.state).await[0].0, "failed");
-        // A failed operation doesn't count toward the limit.
-        assert_eq!(ops_in_last_hour(&f.state, &f.did).await.unwrap(), 0);
+        assert_eq!(ops(&f).await, vec!["prepared"]);
+
+        // While it may still be in flight, nothing else is signed for the DID.
+        let err = run(&f, &aka("a.example"), Confirmations::default())
+            .await
+            .unwrap_err();
+        assert!(matches!(err, AppError::Conflict(_)), "{err:?}");
+
+        // Once it's old enough to settle, and the directory's log shows it
+        // was accepted after all, it counts as published.
+        let (signed,): (String,) = crate::db::query_as(&adapt_sql(
+            "SELECT signed_op FROM happyview_space_plc_ops WHERE did = ?",
+            f.state.db_backend,
+        ))
+        .bind(&f.did)
+        .fetch_one(&f.state.db)
+        .await
+        .unwrap();
+        crate::db::query(&adapt_sql(
+            "UPDATE happyview_space_plc_ops SET created_at = ? WHERE did = ?",
+            f.state.db_backend,
+        ))
+        .bind((chrono::Utc::now() - chrono::Duration::minutes(10)).to_rfc3339())
+        .bind(&f.did)
+        .execute(&f.state.db)
+        .await
+        .unwrap();
+        let signed: serde_json::Value = serde_json::from_str(&signed).unwrap();
+        log_is(
+            &f.plc,
+            &f.did,
+            vec![(GENESIS_CID, f.genesis.clone()), ("bafyreiadded", signed)],
+            1,
+        )
+        .await;
+        settle_prepared(&f.state, &f.did).await.unwrap();
+        assert_eq!(ops(&f).await, vec!["published"]);
     }
 
     #[tokio::test]
     async fn operations_on_one_did_are_rate_limited() {
-        let f = fixture(None, 200).await;
-        for seed in 0..OPS_PER_HOUR as u8 {
-            let changes = Changes {
-                also_known_as: Some(vec![format!("at://space{seed}.example")]),
-                ..Default::default()
-            };
-            submit(&f.state, &f.did, "did:plc:admin", &changes, false)
+        for f in fixtures(None, 200).await {
+            for n in 0..OPS_PER_HOUR {
+                run(
+                    &f,
+                    &aka(&format!("space{n}.example")),
+                    Confirmations::default(),
+                )
                 .await
                 .unwrap();
+            }
+            let err = check_limit(&f.state, &f.did).await.unwrap_err();
+            assert!(matches!(err, AppError::RateLimited { .. }), "{err:?}");
+            let err = run(&f, &aka("one-more.example"), Confirmations::default())
+                .await
+                .unwrap_err();
+            assert!(matches!(err, AppError::RateLimited { .. }), "{err:?}");
         }
-        let changes = Changes {
-            also_known_as: Some(vec!["at://one-more.example".into()]),
-            ..Default::default()
-        };
-        let err = submit(&f.state, &f.did, "did:plc:admin", &changes, false)
-            .await
-            .unwrap_err();
-        assert!(matches!(err, AppError::RateLimited { .. }), "{err:?}");
     }
 
     #[tokio::test]
@@ -891,7 +1227,7 @@ mod tests {
         let f = fixture(None, 200).await;
         let mut taken = f.genesis.clone();
         taken["rotationKeys"] = serde_json::json!([other_key(9)]);
-        log_with_priority(
+        log_is(
             &f.plc,
             &f.did,
             vec![(GENESIS_CID, f.genesis.clone()), ("bafyreitaken", taken)],
@@ -900,11 +1236,15 @@ mod tests {
         .await;
         let view = view(&f.state, &f.did).await.unwrap();
         assert!(!view.happyview_can_sign);
-        let changes = Changes {
-            also_known_as: Some(vec!["at://x.example".into()]),
-            ..Default::default()
-        };
-        let err = prepare(&f.state, &f.did, &changes).await.err().unwrap();
+        let err = prepare(
+            &f.state,
+            &f.did,
+            &aka("x.example"),
+            Confirmations::default(),
+        )
+        .await
+        .err()
+        .unwrap();
         assert!(matches!(err, AppError::Conflict(_)), "{err:?}");
     }
 
@@ -917,39 +1257,44 @@ mod tests {
 
     #[tokio::test]
     async fn an_exported_key_is_happyviews_and_exported_once_a_day() {
-        let f = fixture(None, 200).await;
-        let exported = export_rotation_key(&f.state, &f.did, "did:plc:admin")
+        for f in fixtures(None, 200).await {
+            check_export(&f.state, &f.did).await.unwrap();
+            let exported = export_rotation_key(&f.state, &f.did, ADMIN).await.unwrap();
+            let (_, bytes) = multibase::decode(exported.private_key_multibase.as_str()).unwrap();
+            assert_eq!(bytes[..2], P256_PRIV_MULTICODEC);
+            assert_eq!(
+                happyview_plc::private_key_to_did_key(&bytes[2..]).unwrap(),
+                exported.public_key
+            );
+            let view = view(&f.state, &f.did).await.unwrap();
+            assert!(
+                view.rotation_keys
+                    .iter()
+                    .any(|k| k.key == exported.public_key && k.holder == KeyHolder::Happyview)
+            );
+            assert!(
+                !format!("{exported:?}").contains(exported.private_key_multibase.as_str()),
+                "Debug must not print the key"
+            );
+
+            let (detail,): (String,) = crate::db::query_as(&adapt_sql(
+                "SELECT detail FROM happyview_event_logs WHERE event_type = ? AND subject = ?",
+                f.state.db_backend,
+            ))
+            .bind(EVENT_EXPORT)
+            .bind(&f.did)
+            .fetch_one(&f.state.db)
             .await
             .unwrap();
-        let (_, bytes) = multibase::decode(exported.private_key_multibase.as_str()).unwrap();
-        assert_eq!(bytes[..2], P256_PRIV_MULTICODEC);
-        assert_eq!(
-            happyview_plc::private_key_to_did_key(&bytes[2..]).unwrap(),
-            exported.public_key
-        );
-        let view = view(&f.state, &f.did).await.unwrap();
-        assert!(
-            view.rotation_keys
-                .iter()
-                .any(|k| k.key == exported.public_key && k.holder == KeyHolder::Happyview)
-        );
-        assert!(
-            !format!("{exported:?}").contains(exported.private_key_multibase.as_str()),
-            "Debug must not print the key"
-        );
+            assert!(!detail.contains(exported.private_key_multibase.as_str()));
 
-        let (detail,): (String,) =
-            crate::db::query_as("SELECT detail FROM happyview_event_logs WHERE event_type = ?")
-                .bind(EVENT_EXPORT)
-                .fetch_one(&f.state.db)
+            let err = check_export(&f.state, &f.did).await.unwrap_err();
+            assert!(matches!(err, AppError::RateLimited { .. }), "{err:?}");
+            let err = export_rotation_key(&f.state, &f.did, ADMIN)
                 .await
-                .unwrap();
-        assert!(!detail.contains(exported.private_key_multibase.as_str()));
-
-        let err = export_rotation_key(&f.state, &f.did, "did:plc:admin")
-            .await
-            .unwrap_err();
-        assert!(matches!(err, AppError::RateLimited { .. }), "{err:?}");
+                .unwrap_err();
+            assert!(matches!(err, AppError::RateLimited { .. }), "{err:?}");
+        }
     }
 
     /// Against a real PLC directory: `PLC_TEST_URL=http://127.0.0.1:2597`
@@ -977,35 +1322,53 @@ mod tests {
         .unwrap();
 
         let theirs = other_key(9);
-        let changes = with_rotation_key(&state, &did, &theirs, None)
+        let prepared = prepare(&state, &did, &add(&theirs), Confirmations::default())
             .await
             .unwrap();
-        submit(&state, &did, "did:plc:admin", &changes, false)
-            .await
-            .unwrap();
-        let view = view(&state, &did).await.unwrap();
-        assert_eq!(view.rotation_keys[0].key, theirs);
-        assert_eq!(view.rotation_keys[1].holder, KeyHolder::Happyview);
-        assert_eq!(ops(&state).await[0].0, "published");
+        commit(&state, ADMIN, prepared).await.unwrap();
+        let after = super::view(&state, &did).await.unwrap();
+        assert_eq!(after.rotation_keys[0].key, theirs);
+        assert_eq!(after.rotation_keys[1].holder, KeyHolder::Happyview);
 
         // A second update chains on the first.
-        let changes = Changes {
-            also_known_as: Some(vec!["at://forum.example".into()]),
-            ..Default::default()
-        };
-        submit(&state, &did, "did:plc:admin", &changes, false)
-            .await
-            .unwrap();
+        let prepared = prepare(
+            &state,
+            &did,
+            &aka("forum.example"),
+            Confirmations::default(),
+        )
+        .await
+        .unwrap();
+        commit(&state, ADMIN, prepared).await.unwrap();
         let after = super::view(&state, &did).await.unwrap();
         assert_eq!(after.also_known_as, vec!["at://forum.example"]);
+
+        // A stale operation is refused by the directory, and reported as such.
+        let stale = Prepared {
+            did: did.clone(),
+            prev: after.head_cid.clone(),
+            signed: serde_json::json!({ "type": "plc_operation", "prev": GENESIS_CID, "sig": "x" }),
+            summary: Summary::default(),
+        };
+        let err = commit(&state, ADMIN, stale).await.unwrap_err();
+        assert!(
+            matches!(&err, AppError::XrpcError { code, .. } if *code == "PlcOperationRefused"),
+            "{err:?}"
+        );
     }
 
     #[test]
     fn the_summary_names_what_changes() {
+        let known = Known {
+            rotation_key: "b".into(),
+            creator_rotation_key: None,
+            signing_key: Some("k1".into()),
+            kem_key: Some("k2".into()),
+        };
         let before = serde_json::json!({
             "rotationKeys": ["a", "b"],
             "verificationMethods": { "atproto": "k1", "atproto_kem": "k2" },
-            "services": { "atproto_pds": { "endpoint": "https://old" } },
+            "services": { "atproto_pds": { "endpoint": "https://hv.example" } },
             "alsoKnownAs": [],
         });
         let after = serde_json::json!({
@@ -1014,7 +1377,7 @@ mod tests {
             "services": { "atproto_pds": { "endpoint": "https://new" } },
             "alsoKnownAs": [],
         });
-        let s = summarize(&before, &after, "b");
+        let s = summarize(&before, &after, &known, "https://hv.example/");
         assert_eq!(s.rotation_keys_added, vec!["c"]);
         assert!(s.rotation_keys_removed.is_empty());
         assert!(s.rotation_keys_reordered);
@@ -1022,9 +1385,16 @@ mod tests {
         assert_eq!(s.services_changed, vec!["atproto_pds"]);
         assert!(!s.also_known_as_changed);
         assert!(!s.relinquishes);
-        assert!(summarize(&before, &before, "b").is_empty());
+        assert_eq!(s.warnings.len(), 2, "{:?}", s.warnings);
+        assert!(summarize(&before, &before, &known, "https://hv.example").is_empty());
         assert!(
-            summarize(&before, &serde_json::json!({ "rotationKeys": ["a"] }), "b").relinquishes
+            summarize(
+                &before,
+                &serde_json::json!({ "rotationKeys": ["a"] }),
+                &known,
+                ""
+            )
+            .relinquishes
         );
     }
 }

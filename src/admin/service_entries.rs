@@ -198,8 +198,11 @@ pub(super) async fn sync_plc(
 
     // Fetch last PLC operation to get prev CID and preserve existing fields
     let plc_url = &state.config.plc_url;
-    let last_op = crate::plc::fetch_last_operation(&state.http, plc_url, did).await?;
-    let prev_cid = happyview_plc::extract_prev_cid(&last_op)?;
+    // `log/last` returns the operation without its CID, so the head comes
+    // from the audit log, which carries it.
+    let head = crate::plc::fetch_head(&state.http, plc_url, did).await?;
+    let prev_cid = head.cid;
+    let last_op = head.operation;
 
     // Preserve existing fields from the current DID document
     let rotation_keys: Vec<String> = last_op["rotationKeys"]

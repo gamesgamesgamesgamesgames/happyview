@@ -28,30 +28,66 @@ pub async fn submit_operation(
     did: &str,
     signed_op: &serde_json::Value,
 ) -> Result<(), AppError> {
-    let url = format!("{}/{}", plc_url.trim_end_matches('/'), did);
-    let resp = http
-        .post(&url)
-        .json(signed_op)
-        .send()
-        .await
-        .map_err(|e| AppError::Internal(format!("PLC submission failed: {e}")))?;
-
-    if !resp.status().is_success() {
-        let status = resp.status();
-        let retry_after = resp
-            .headers()
-            .get(reqwest::header::RETRY_AFTER)
-            .and_then(|v| v.to_str().ok())
-            .and_then(|v| v.trim().parse::<u64>().ok());
-        let body = resp.text().await.unwrap_or_default();
-        if let Some(limited) = rate_limit(status, retry_after, &body) {
-            return Err(limited);
-        }
-        return Err(AppError::Internal(format!(
-            "PLC directory returned {status}: {body}"
-        )));
+    match submit_classified(http, plc_url, did, signed_op).await {
+        Submitted::Accepted => Ok(()),
+        Submitted::Refused(e) | Submitted::Unknown(e) => Err(e),
     }
-    Ok(())
+}
+
+/// What came of a submission.
+#[derive(Debug)]
+pub enum Submitted {
+    /// The directory accepted the operation.
+    Accepted,
+    /// The directory refused it outright: a 4xx, including its rate limits.
+    /// It won't accept the same operation by trying again.
+    Refused(AppError),
+    /// No answer, or one that doesn't say: a connection that failed, a 5xx.
+    /// The directory may have accepted the operation.
+    Unknown(AppError),
+}
+
+/// [`submit_operation`], telling a refusal apart from a lost answer.
+pub async fn submit_classified(
+    http: &reqwest::Client,
+    plc_url: &str,
+    did: &str,
+    signed_op: &serde_json::Value,
+) -> Submitted {
+    let url = format!("{}/{}", plc_url.trim_end_matches('/'), did);
+    let resp = match http.post(&url).json(signed_op).send().await {
+        Ok(resp) => resp,
+        Err(e) => {
+            return Submitted::Unknown(AppError::Internal(format!("PLC submission failed: {e}")));
+        }
+    };
+    let status = resp.status();
+    if status.is_success() {
+        return Submitted::Accepted;
+    }
+    let retry_after = resp
+        .headers()
+        .get(reqwest::header::RETRY_AFTER)
+        .and_then(|v| v.to_str().ok())
+        .and_then(|v| v.trim().parse::<u64>().ok());
+    let body = resp.text().await.unwrap_or_default();
+    if let Some(limited) = rate_limit(status, retry_after, &body) {
+        return Submitted::Refused(limited);
+    }
+    if status.is_client_error() {
+        let message = serde_json::from_str::<serde_json::Value>(&body)
+            .ok()
+            .and_then(|v| v["message"].as_str().map(str::to_owned))
+            .unwrap_or(body);
+        return Submitted::Refused(AppError::XrpcError {
+            status: axum::http::StatusCode::BAD_REQUEST,
+            code: "PlcOperationRefused",
+            message: format!("the PLC directory refused the operation ({status}): {message}"),
+        });
+    }
+    Submitted::Unknown(AppError::Internal(format!(
+        "PLC directory returned {status}: {body}"
+    )))
 }
 
 /// Read a refused submission as a rate limit, when it is one.
@@ -215,6 +251,22 @@ pub async fn fetch_audit_log(
         .map_err(|e| AppError::Internal(format!("failed to parse PLC audit log: {e}")))
 }
 
+/// The DID's newest operation the directory hasn't nullified, with its CID:
+/// what an update operation chains on as `prev`.
+pub async fn fetch_head(
+    http: &reqwest::Client,
+    plc_url: &str,
+    did: &str,
+) -> Result<AuditEntry, AppError> {
+    fetch_audit_log(http, plc_url, did)
+        .await?
+        .ok_or_else(|| AppError::NotFound(format!("the PLC directory doesn't know {did}")))?
+        .into_iter()
+        .rev()
+        .find(|e| !e.nullified)
+        .ok_or_else(|| AppError::Internal(format!("{did} has no operation in effect")))
+}
+
 /// Decrypt an encrypted key from the database and return the raw bytes.
 pub fn decrypt_key(
     enc_b64: &str,
@@ -314,6 +366,40 @@ mod tests {
         let body = serde_json::json!({ "message": "Invalid signature on op" }).to_string();
         assert!(rate_limit(bad, None, &body).is_none());
         assert!(rate_limit(reqwest::StatusCode::INTERNAL_SERVER_ERROR, None, "").is_none());
+    }
+
+    #[tokio::test]
+    async fn the_head_is_the_newest_operation_not_nullified() {
+        use wiremock::matchers::{method, path};
+        use wiremock::{Mock, MockServer, ResponseTemplate};
+        let plc = MockServer::start().await;
+        let entry = |cid: &str, nullified: bool| {
+            serde_json::json!({
+                "did": "did:plc:x",
+                "cid": cid,
+                "nullified": nullified,
+                "createdAt": "2026-12-01T00:00:00.000Z",
+                "operation": { "type": "plc_operation", "prev": null },
+            })
+        };
+        Mock::given(method("GET"))
+            .and(path("/did:plc:x/log/audit"))
+            .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!([
+                entry("bafyone", false),
+                entry("bafytwo", false),
+                entry("bafythree", true),
+            ])))
+            .mount(&plc)
+            .await;
+        let head = fetch_head(&reqwest::Client::new(), &plc.uri(), "did:plc:x")
+            .await
+            .unwrap();
+        assert_eq!(head.cid, "bafytwo");
+
+        let err = fetch_head(&reqwest::Client::new(), &plc.uri(), "did:plc:unknown")
+            .await
+            .unwrap_err();
+        assert!(matches!(err, AppError::NotFound(_)), "{err:?}");
     }
 
     /// The crate's errors have to keep reaching callers as `AppError`, since

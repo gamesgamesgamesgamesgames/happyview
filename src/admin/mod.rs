@@ -138,6 +138,10 @@ pub fn admin_routes(state: AppState) -> Router<AppState> {
         .route("/spaces/{id}", get(spaces::get_space))
         .route("/spaces/{id}/access", get(spaces::covering_grant))
         .route("/spaces/{id}/convert", post(spaces::convert_space))
+        .route(
+            "/spaces/identity-settings/{key}",
+            axum::routing::put(space_identity::put_setting),
+        )
         .route("/spaces/{id}/identity", get(space_identity::get_identity))
         .route(
             "/spaces/{id}/identity/rotation-keys",

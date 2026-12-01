@@ -188,6 +188,23 @@ async fn login(
         ));
     }
 
+    // A reauth sign-in returns only to this instance's own dashboard. Checked
+    // before anything reaches the network.
+    if query.reauth {
+        let own: Vec<String> = std::iter::once(state.config.public_url.clone())
+            .chain(domain.as_ref().map(|d| d.0.url.clone()))
+            .collect();
+        if !crate::auth::reauth::redirect_allowed(
+            query.redirect_uri.as_deref().unwrap_or(""),
+            &own,
+            state.config.base_path.as_deref(),
+        ) {
+            return Err(AppError::BadRequest(
+                "a reauth sign-in must return to this instance's dashboard".into(),
+            ));
+        }
+    }
+
     tracing::debug!(handle = %query.handle, redirect_uri = ?query.redirect_uri, scope = ?query.scope, "login request");
 
     // Use scopes from the query param if provided, otherwise fall back to the
@@ -231,19 +248,6 @@ async fn login(
     // Hold the authorize lock so that authorize() + take_last_state_key() are atomic.
     // This prevents concurrent logins from swapping each other's state keys.
     let _authorize_guard = state.oauth_state_store.authorize_lock.lock().await;
-
-    // A reauth token is handed only to this instance's own dashboard.
-    if query.reauth {
-        let own: Vec<String> = std::iter::once(state.config.public_url.clone())
-            .chain(domain_url.clone())
-            .collect();
-        if !crate::auth::reauth::redirect_allowed(query.redirect_uri.as_deref().unwrap_or(""), &own)
-        {
-            return Err(AppError::BadRequest(
-                "a reauth sign-in must return to this instance".into(),
-            ));
-        }
-    }
 
     let options = AuthorizeOptions {
         scopes,
@@ -544,8 +548,9 @@ async fn callback(
     let redirect_url = redirect_url.unwrap_or(default_redirect);
     tracing::debug!(redirect_url = %redirect_url, "redirecting after callback");
     // Minted only now, once the account is known to be a user of this
-    // instance. The token itself is never logged.
-    let redirect_url = if reauth {
+    // instance. It goes back in a cookie for the admin API alone, never in
+    // the redirect, and is never logged.
+    let reauth_cookie = if reauth {
         let token = crate::auth::reauth::mint(&state, did.as_ref()).await?;
         log_event(
             &state.db,
@@ -559,9 +564,13 @@ async fn callback(
             state.db_backend,
         )
         .await;
-        crate::auth::reauth::with_token(&redirect_url, &token)
+        Some(crate::auth::reauth::cookie(
+            token,
+            &state.config.public_url,
+            state.config.base_path.as_deref(),
+        ))
     } else {
-        redirect_url
+        None
     };
 
     // Set the session cookie. Encode did and optional client_key separated by
@@ -583,6 +592,10 @@ async fn callback(
         jar.add(session_cookie).remove(removal)
     } else {
         jar.add(session_cookie)
+    };
+    let jar = match reauth_cookie {
+        Some(cookie) => jar.add(cookie),
+        None => jar,
     };
 
     Ok((jar, Redirect::to(&redirect_url)).into_response())
