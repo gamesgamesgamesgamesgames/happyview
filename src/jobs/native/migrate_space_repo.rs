@@ -331,50 +331,56 @@ async fn migrate(state: &AppState, job: &Job, input: &Input) -> Result<NativeOut
         "at://{}/space/{}/{}",
         space.did, space.type_nsid, space.skey
     );
-    // The author's host, the one the session calls, to name the space in
-    // the form it takes.
-    let pds = Some(atrium_xrpc::XrpcClient::base_uri(&session));
-    let send = |body: serde_json::Value| {
-        let session = &session;
-        let pds = pds.as_deref();
-        async move {
-            let space = body["space"].as_str().unwrap_or_default().to_string();
-            crate::spaces::pds_support::with_space_uri_form(state, pds, &space, |space| {
-                let mut body = body.clone();
-                body["space"] = space.into();
-                async move {
-                    let resp = crate::repo::pds::pds_post_json_raw(
-                        state,
-                        session,
-                        "com.atproto.space.applyWrites",
-                        &body,
-                    )
-                    .await?;
-                    if !resp.status().is_success() {
-                        let detail = resp.text().await.unwrap_or_default();
-                        return Err(AppError::Internal(format!(
-                            "applyWrites rejected a batch: {detail}"
-                        )));
-                    }
-                    Ok(())
-                }
-            })
-            .await
-        }
+    let target = Target {
+        session: &session,
+        // The author's host, the one the session calls, to name the space in
+        // the form it takes.
+        pds: atrium_xrpc::XrpcClient::base_uri(&session),
+        space_uri: &space_uri,
+        input,
     };
 
-    upload_blobs(state, &session, &input.author_did, &records).await?;
+    // Send only what the PDS lacks. A run that ended partway (a failure, a
+    // pause, a crash, a rate limit) left part of the repo there; this one
+    // picks up from what the PDS holds, so every run converges on the same
+    // end state however many came before it.
+    let on_pds = host_records(state, &target).await?;
+    let ours = sent_ledger(state, input).await?;
+    let strangers: Vec<String> = on_pds
+        .keys()
+        .filter(|k| {
+            !ours.contains(*k) && !records.iter().any(|r| r.collection == k.0 && r.rkey == k.1)
+        })
+        .map(|(c, r)| format!("{c}/{r}"))
+        .collect();
+    if !strangers.is_empty() {
+        return Err(AppError::Internal(format!(
+            "the PDS already holds {} record(s) in this space that HappyView did not send \
+             (first: {}); leaving this repo on HappyView",
+            strangers.len(),
+            strangers[0]
+        )));
+    }
 
-    // Replay in (collection, rkey) order, which is the order
-    // `list_all_space_records` returns, so a resumed run repeats the same
-    // sequence.
-    let total = records.len();
-    let batches = replay_batches(&space_uri, &input.author_did, &records)
-        .into_iter()
-        .zip(records.chunks(BATCH_SIZE).map(<[SpaceRecord]>::len));
-    let replayed = replay(state, job, batches, total, &send).await?;
-    if let Replayed::Stopped { reason, written } = replayed {
-        return Ok(stopped(state, input, reason, written, total).await);
+    let writes = delta_writes(&on_pds, &records);
+    let total = writes.len();
+    let batches: Vec<(&[Write<'_>], usize)> = writes
+        .chunks(BATCH_SIZE)
+        .map(|chunk| (chunk, chunk.len()))
+        .collect();
+    match replay(state, job, batches, total, |chunk| {
+        target.send(state, chunk)
+    })
+    .await?
+    {
+        Replayed::All => {}
+        Replayed::Stopped { reason, written } => {
+            return Ok(stopped(state, input, reason, written, total).await);
+        }
+        Replayed::Deferred {
+            not_before_ms,
+            written,
+        } => return Ok(deferred(state, input, not_before_ms, written, total).await),
     }
 
     // Writes keep landing here while the repo is `migrating`. Each round
@@ -423,17 +429,211 @@ async fn migrate(state: &AppState, job: &Job, input: &Input) -> Result<NativeOut
             )));
         }
 
-        let changes = delta_writes(&sent, &now);
-        let changed: Vec<SpaceRecord> = changes.iter().filter_map(|(_, r)| r.cloned()).collect();
-        upload_blobs(state, &session, &input.author_did, &changed).await?;
+        let changes = delta_writes(&keyed(&sent), &now);
         let count = changes.len();
-        let batches = delta_batches(&space_uri, &input.author_did, &changes);
-        if let Replayed::Stopped { reason, .. } = replay(state, job, batches, count, &send).await? {
-            return Ok(stopped(state, input, reason, total, total).await);
+        let batches: Vec<(&[Write<'_>], usize)> = changes
+            .chunks(BATCH_SIZE)
+            .map(|chunk| (chunk, chunk.len()))
+            .collect();
+        match replay(state, job, batches, count, |chunk| {
+            target.send(state, chunk)
+        })
+        .await?
+        {
+            Replayed::All => {}
+            Replayed::Stopped { reason, .. } => {
+                return Ok(stopped(state, input, reason, total, total).await);
+            }
+            Replayed::Deferred { not_before_ms, .. } => {
+                return Ok(deferred(state, input, not_before_ms, total, total).await);
+            }
         }
         sent = now;
     }
     unreachable!("the last round returns")
+}
+
+/// A record's place in a repo: (collection, rkey).
+type Key = (String, String);
+
+/// A repo as a host holds it: each record's CID.
+type HostSet = std::collections::BTreeMap<Key, String>;
+
+fn keyed(records: &[SpaceRecord]) -> HostSet {
+    records
+        .iter()
+        .map(|r| ((r.collection.clone(), r.rkey.clone()), r.cid.clone()))
+        .collect()
+}
+
+/// The repo as the PDS holds it now, folded from its oplog. A space the PDS
+/// has never seen has an empty oplog.
+async fn host_records(state: &AppState, target: &Target<'_>) -> Result<HostSet, AppError> {
+    let ops = native_client::list_repo_ops(
+        state,
+        target.session,
+        target.space_uri,
+        &target.input.author_did,
+        None,
+    )
+    .await?;
+    Ok(native_client::latest_op_per_record(&ops)
+        .into_iter()
+        .filter_map(|op| {
+            op.cid
+                .clone()
+                .map(|cid| ((op.collection.clone(), op.rkey.clone()), cid))
+        })
+        .collect())
+}
+
+/// The records migrations of this repo have written to the PDS and not
+/// deleted since.
+async fn sent_ledger(
+    state: &AppState,
+    input: &Input,
+) -> Result<std::collections::BTreeSet<Key>, AppError> {
+    let sql = crate::db::adapt_sql(
+        "SELECT collection, rkey FROM happyview_space_migration_sent \
+          WHERE space_id = ? AND author_did = ?",
+        state.db_backend,
+    );
+    let rows: Vec<(String, String)> = crate::db::query_as(&sql)
+        .bind(&input.space_id)
+        .bind(&input.author_did)
+        .fetch_all(&state.db)
+        .await
+        .map_err(|e| AppError::Internal(format!("failed to read the migration ledger: {e}")))?;
+    Ok(rows.into_iter().collect())
+}
+
+/// Note what a batch the PDS accepted wrote: the CID of each create and
+/// update, and the removal of each delete.
+async fn record_sent(state: &AppState, input: &Input, chunk: &[Write<'_>]) -> Result<(), AppError> {
+    let upsert = crate::db::adapt_sql(
+        "INSERT INTO happyview_space_migration_sent (space_id, author_did, collection, rkey, cid) \
+         VALUES (?, ?, ?, ?, ?) \
+         ON CONFLICT (space_id, author_did, collection, rkey) DO UPDATE SET cid = excluded.cid",
+        state.db_backend,
+    );
+    let delete = crate::db::adapt_sql(
+        "DELETE FROM happyview_space_migration_sent \
+          WHERE space_id = ? AND author_did = ? AND collection = ? AND rkey = ?",
+        state.db_backend,
+    );
+    let mut tx = crate::db::begin_write(&state.db, state.db_backend)
+        .await
+        .map_err(|e| AppError::Internal(format!("failed to begin transaction: {e}")))?;
+    for w in chunk {
+        let query = match w.record {
+            Some(r) => crate::db::query(&upsert)
+                .bind(&input.space_id)
+                .bind(&input.author_did)
+                .bind(&w.key.0)
+                .bind(&w.key.1)
+                .bind(&r.cid),
+            None => crate::db::query(&delete)
+                .bind(&input.space_id)
+                .bind(&input.author_did)
+                .bind(&w.key.0)
+                .bind(&w.key.1),
+        };
+        query.execute(&mut *tx).await.map_err(|e| {
+            AppError::Internal(format!("failed to update the migration ledger: {e}"))
+        })?;
+    }
+    tx.commit()
+        .await
+        .map_err(|e| AppError::Internal(format!("failed to update the migration ledger: {e}")))
+}
+
+/// Where a run's writes go.
+struct Target<'a> {
+    session: &'a crate::HappyViewOAuthSession,
+    pds: String,
+    space_uri: &'a str,
+    input: &'a Input,
+}
+
+impl Target<'_> {
+    /// Send one batch: the blobs its records reference, then its writes, then
+    /// note them in the ledger.
+    ///
+    /// Blobs go up just before the batch that references them. A PDS keeps an
+    /// upload only until a record takes it, or a short while, so uploading
+    /// every blob first could lose the early ones on a long run.
+    async fn send(&self, state: &AppState, chunk: &[Write<'_>]) -> Result<(), AppError> {
+        let records: Vec<SpaceRecord> = chunk.iter().filter_map(|w| w.record.cloned()).collect();
+        upload_blobs(state, self.session, &self.input.author_did, &records).await?;
+
+        let writes: Vec<&serde_json::Value> = chunk.iter().map(|w| &w.op).collect();
+        crate::spaces::pds_support::with_space_uri_form(
+            state,
+            Some(&self.pds),
+            self.space_uri,
+            |space| {
+                let body = serde_json::json!({
+                    "space": space,
+                    "repo": self.input.author_did,
+                    "writes": writes,
+                });
+                async move { post(self.session, "com.atproto.space.applyWrites", body).await }
+            },
+        )
+        .await?;
+        record_sent(state, self.input, chunk).await
+    }
+}
+
+/// POST `body` to `method` on the session's host. A 429 answers
+/// [`AppError::RateLimited`] with the wait the host asked for; any other
+/// refusal, the host's error, worded as the session's other calls word it.
+async fn post(
+    session: &crate::HappyViewOAuthSession,
+    method: &str,
+    body: serde_json::Value,
+) -> Result<(), AppError> {
+    use atrium_xrpc::{InputDataOrBytes, OutputDataOrBytes, XrpcClient, XrpcRequest, http::Method};
+    let request = XrpcRequest {
+        method: Method::POST,
+        nsid: method.to_string(),
+        parameters: None::<()>,
+        input: Some(InputDataOrBytes::Data(body)),
+        encoding: Some("application/json".to_string()),
+    };
+    let (result, received): (
+        Result<OutputDataOrBytes<serde_json::Value>, atrium_xrpc::Error<serde_json::Value>>,
+        _,
+    ) = crate::http_retry::with_headers(Vec::new(), session.send_xrpc(&request)).await;
+    match result {
+        Ok(_) => Ok(()),
+        Err(atrium_xrpc::Error::XrpcResponse(e)) if e.status.as_u16() == 429 => {
+            Err(rate_limited(&received))
+        }
+        Err(e) => Err(AppError::Internal(format!("PDS request failed: {e}"))),
+    }
+}
+
+/// The wait a 429 asked for, from `Retry-After` (seconds) or
+/// `RateLimit-Reset` (epoch seconds), as [`AppError::RateLimited`]. A host
+/// that names neither is given a minute.
+fn rate_limited(headers: &atrium_xrpc::http::HeaderMap) -> AppError {
+    let header = |name: &str| {
+        headers
+            .get(name)
+            .and_then(|v| v.to_str().ok())
+            .and_then(|v| v.trim().parse::<i64>().ok())
+    };
+    let now = chrono::Utc::now().timestamp();
+    let wait = header("retry-after")
+        .or_else(|| header("ratelimit-reset").map(|reset| reset - now))
+        .unwrap_or(60)
+        .max(1) as u64;
+    AppError::RateLimited {
+        retry_after: wait,
+        limit: 0,
+        reset: (now as u64).saturating_add(wait),
+    }
 }
 
 /// How many times the hand-off sends the writes that landed during the
@@ -458,18 +658,34 @@ async fn upload_blobs(
     author_did: &str,
     records: &[SpaceRecord],
 ) -> Result<(), AppError> {
+    use atrium_xrpc::{InputDataOrBytes, OutputDataOrBytes, XrpcClient, XrpcRequest, http::Method};
     for cid in crate::spaces::blob_store::referenced_cids(records) {
         let Some((bytes, mime)) =
             crate::spaces::blob_store::get(&state.db, state.db_backend, author_did, &cid).await?
         else {
             continue;
         };
-        let resp = crate::repo::pds::pds_post_blob(state, session, &mime, bytes).await?;
-        if !resp.status().is_success() {
-            return Err(AppError::Internal(format!(
-                "the PDS refused blob {cid} ({})",
-                resp.status()
-            )));
+        let request = XrpcRequest {
+            method: Method::POST,
+            nsid: "com.atproto.repo.uploadBlob".to_string(),
+            parameters: None::<()>,
+            input: Some(InputDataOrBytes::<()>::Bytes(bytes.to_vec())),
+            encoding: Some(mime),
+        };
+        let (result, received): (
+            Result<OutputDataOrBytes<serde_json::Value>, atrium_xrpc::Error<serde_json::Value>>,
+            _,
+        ) = crate::http_retry::with_headers(Vec::new(), session.send_xrpc(&request)).await;
+        match result {
+            Ok(_) => {}
+            Err(atrium_xrpc::Error::XrpcResponse(e)) if e.status.as_u16() == 429 => {
+                return Err(rate_limited(&received));
+            }
+            Err(e) => {
+                return Err(AppError::Internal(format!(
+                    "the PDS refused blob {cid}: {e}"
+                )));
+            }
         }
     }
     Ok(())
@@ -517,7 +733,7 @@ async fn hand_off(
         &input.author_did,
     )
     .await?;
-    if !delta_writes(sent, &now).is_empty() {
+    if !delta_writes(&keyed(sent), &now).is_empty() {
         // Held in the transaction that read `now`, so no write lands
         // between the two.
         if hold_if_changed {
@@ -567,33 +783,48 @@ async fn hand_off(
     Ok(HandOff::Done)
 }
 
-/// The writes that take a host holding `before` to `after`: each paired with
-/// the record it writes, or `None` for a delete. In (collection, rkey) order.
-fn delta_writes<'a>(
-    before: &[SpaceRecord],
-    after: &'a [SpaceRecord],
-) -> Vec<(serde_json::Value, Option<&'a SpaceRecord>)> {
-    use std::collections::BTreeMap;
-    let key = |r: &SpaceRecord| (r.collection.clone(), r.rkey.clone());
-    let before: BTreeMap<_, _> = before.iter().map(|r| (key(r), r.cid.as_str())).collect();
-    let after: BTreeMap<_, _> = after.iter().map(|r| (key(r), r)).collect();
+/// One write a replay sends: the `applyWrites` op, the record's place, and
+/// the record it writes (`None` for a delete).
+#[derive(Debug)]
+struct Write<'a> {
+    op: serde_json::Value,
+    key: Key,
+    record: Option<&'a SpaceRecord>,
+}
 
-    let mut keys: Vec<&(String, String)> = before.keys().chain(after.keys()).collect();
+/// The writes that take a host holding `before` to `after`: a create for each
+/// record it lacks, an update for each it holds with another CID, a delete for
+/// each `after` lacks. In (collection, rkey) order.
+fn delta_writes<'a>(before: &HostSet, after: &'a [SpaceRecord]) -> Vec<Write<'a>> {
+    use std::collections::BTreeMap;
+    let after: BTreeMap<Key, &SpaceRecord> = after
+        .iter()
+        .map(|r| ((r.collection.clone(), r.rkey.clone()), r))
+        .collect();
+
+    let mut keys: Vec<&Key> = before.keys().chain(after.keys()).collect();
     keys.sort();
     keys.dedup();
     keys.into_iter()
-        .filter_map(|k| match (before.get(k), after.get(k)) {
-            (None, Some(r)) => Some((write_op("create", r), Some(*r))),
-            (Some(cid), Some(r)) if *cid != r.cid => Some((write_op("update", r), Some(*r))),
-            (Some(_), None) => Some((
-                serde_json::json!({
-                    "$type": "com.atproto.space.applyWrites#delete",
-                    "collection": k.0,
-                    "rkey": k.1,
-                }),
-                None,
-            )),
-            _ => None,
+        .filter_map(|k| {
+            let (op, record) = match (before.get(k), after.get(k)) {
+                (None, Some(r)) => (write_op("create", r), Some(*r)),
+                (Some(cid), Some(r)) if *cid != r.cid => (write_op("update", r), Some(*r)),
+                (Some(_), None) => (
+                    serde_json::json!({
+                        "$type": "com.atproto.space.applyWrites#delete",
+                        "collection": k.0,
+                        "rkey": k.1,
+                    }),
+                    None,
+                ),
+                _ => return None,
+            };
+            Some(Write {
+                op,
+                key: k.clone(),
+                record,
+            })
         })
         .collect()
 }
@@ -607,24 +838,21 @@ fn write_op(action: &str, r: &SpaceRecord) -> serde_json::Value {
     })
 }
 
-/// [`delta_writes`] as `(applyWrites body, writes in it)` batches.
-fn delta_batches(
+/// `writes` as `applyWrites` bodies.
+fn write_batches(
     space_uri: &str,
     author_did: &str,
-    writes: &[(serde_json::Value, Option<&SpaceRecord>)],
-) -> Vec<(serde_json::Value, usize)> {
+    writes: &[Write<'_>],
+) -> Vec<serde_json::Value> {
     writes
         .chunks(BATCH_SIZE)
         .map(|chunk| {
-            let writes: Vec<serde_json::Value> = chunk.iter().map(|(w, _)| w.clone()).collect();
-            (
-                serde_json::json!({
-                    "space": space_uri,
-                    "repo": author_did,
-                    "writes": writes,
-                }),
-                chunk.len(),
-            )
+            let writes: Vec<&serde_json::Value> = chunk.iter().map(|w| &w.op).collect();
+            serde_json::json!({
+                "space": space_uri,
+                "repo": author_did,
+                "writes": writes,
+            })
         })
         .collect()
 }
@@ -633,34 +861,78 @@ fn delta_batches(
 #[derive(Debug, PartialEq)]
 enum Replayed {
     All,
-    /// The run was asked to stop, or lost its job, after `written` records.
+    /// The run was asked to stop, or lost its job, after `written` writes.
     Stopped {
         reason: &'static str,
         written: usize,
     },
+    /// The host asked for a longer wait than a run sits out; the job is to
+    /// run again from `not_before_ms`.
+    Deferred {
+        not_before_ms: i64,
+        written: usize,
+    },
 }
 
-/// Send each `(body, records in it)` batch in order with `send`, recording
-/// progress after each, and asking before each whether the run is to stop: a
-/// paused or cancelled job, or a run whose job was taken over, sends no more.
-async fn replay<F, Fut>(
+/// The longest wait for a rate-limited host that a run sits out itself,
+/// checking every second whether to stop. A longer one ends the run, and the
+/// job is queued again for when the host is ready.
+const LONGEST_WAIT_IN_RUN: std::time::Duration = std::time::Duration::from_secs(60);
+
+/// Send each `(batch, writes in it)` in order with `send`, recording progress
+/// after each, and asking before each whether the run is to stop: a paused or
+/// cancelled job, or a run whose job was taken over, sends no more. A batch
+/// the host rate-limited is sent again after the wait it asked for, or, past
+/// [`LONGEST_WAIT_IN_RUN`], the replay ends deferred.
+async fn replay<T: Clone, F, Fut>(
     state: &AppState,
     job: &Job,
-    batches: impl IntoIterator<Item = (serde_json::Value, usize)>,
+    batches: impl IntoIterator<Item = (T, usize)>,
     total: usize,
     send: F,
 ) -> Result<Replayed, AppError>
 where
-    F: Fn(serde_json::Value) -> Fut,
+    F: Fn(T) -> Fut,
     Fut: std::future::Future<Output = Result<(), AppError>>,
 {
     let mut written = 0usize;
-    for (body, records) in batches {
-        if let Some(reason) = jobs_db::should_stop(state, &job.id).await {
-            return Ok(Replayed::Stopped { reason, written });
+    for (batch, count) in batches {
+        loop {
+            if let Some(reason) = jobs_db::should_stop(state, &job.id).await {
+                return Ok(Replayed::Stopped { reason, written });
+            }
+            match send(batch.clone()).await {
+                Ok(()) => break,
+                Err(AppError::RateLimited { retry_after, .. }) => {
+                    let wait = std::time::Duration::from_secs(retry_after);
+                    if wait > LONGEST_WAIT_IN_RUN {
+                        return Ok(Replayed::Deferred {
+                            not_before_ms: chrono::Utc::now().timestamp_millis()
+                                + wait.as_millis() as i64,
+                            written,
+                        });
+                    }
+                    let _ = jobs_db::update_progress(
+                        state,
+                        &job.id,
+                        &serde_json::json!({
+                            "records_written": written,
+                            "records_total": total,
+                            "rate_limited_for_secs": retry_after,
+                        }),
+                    )
+                    .await;
+                    for _ in 0..retry_after {
+                        if let Some(reason) = jobs_db::should_stop(state, &job.id).await {
+                            return Ok(Replayed::Stopped { reason, written });
+                        }
+                        tokio::time::sleep(std::time::Duration::from_secs(1)).await;
+                    }
+                }
+                Err(e) => return Err(e),
+            }
         }
-        send(body).await?;
-        written += records;
+        written += count;
         let _ = jobs_db::update_progress(
             state,
             &job.id,
@@ -669,6 +941,36 @@ where
         .await;
     }
     Ok(Replayed::All)
+}
+
+/// The outcome of a run a host rate-limited for longer than a run waits. The
+/// repo goes back to `polyfill` meanwhile, so it keeps working and a later
+/// trigger can find it; the job runs again from `not_before_ms` and picks up
+/// from what the PDS holds.
+async fn deferred(
+    state: &AppState,
+    input: &Input,
+    not_before_ms: i64,
+    written: usize,
+    total: usize,
+) -> NativeOutcome {
+    if let Err(e) = revert(state, input).await {
+        tracing::error!(
+            space_id = %input.space_id,
+            author_did = %input.author_did,
+            error = %e,
+            "failed to return repo to polyfill after a rate-limited migration"
+        );
+    }
+    NativeOutcome::RetryAt {
+        not_before_ms,
+        result: serde_json::json!({
+            "status": "rate_limited",
+            "records_written": written,
+            "records_total": total,
+            "not_before_ms": not_before_ms,
+        }),
+    }
 }
 
 /// The outcome of a run that stopped before the handoff. Paused or
@@ -733,10 +1035,7 @@ pub fn catch_up_batches(
     before: &[SpaceRecord],
     after: &[SpaceRecord],
 ) -> Vec<serde_json::Value> {
-    delta_batches(space_uri, author_did, &delta_writes(before, after))
-        .into_iter()
-        .map(|(body, _)| body)
-        .collect()
+    write_batches(space_uri, author_did, &delta_writes(&keyed(before), after))
 }
 
 /// The set hash a host must sign once it holds `records` and nothing else.
@@ -1127,8 +1426,27 @@ mod tests {
         }
     }
 
-    /// The catch-up sends a create for a new record, an update for a changed
-    /// one and a delete for a removed one, and nothing for the rest.
+    fn kinds(writes: &[Write<'_>]) -> Vec<(String, String)> {
+        writes
+            .iter()
+            .map(|w| {
+                (
+                    w.op["$type"]
+                        .as_str()
+                        .unwrap()
+                        .rsplit('#')
+                        .next()
+                        .unwrap()
+                        .to_string(),
+                    format!("{}/{}", w.key.0, w.key.1),
+                )
+            })
+            .collect()
+    }
+
+    /// The writes from one set to another: a create for a new record, an
+    /// update for a changed one and a delete for a removed one, and nothing
+    /// for the rest.
     #[test]
     fn the_delta_carries_creates_updates_and_deletes() {
         let before = vec![
@@ -1141,42 +1459,166 @@ mod tests {
             record("a.b", "2", "c2x"),
             record("a.c", "9", "c9"),
         ];
-        let writes = delta_writes(&before, &after);
-        let summary: Vec<(String, String)> = writes
-            .iter()
-            .map(|(w, _)| {
-                (
-                    w["$type"]
-                        .as_str()
-                        .unwrap()
-                        .rsplit('#')
-                        .next()
-                        .unwrap()
-                        .to_string(),
-                    format!(
-                        "{}/{}",
-                        w["collection"].as_str().unwrap(),
-                        w["rkey"].as_str().unwrap()
-                    ),
-                )
-            })
-            .collect();
+        let writes = delta_writes(&keyed(&before), &after);
+        let pair = |a: &str, b: &str| (a.to_string(), b.to_string());
         assert_eq!(
-            summary,
+            kinds(&writes),
             vec![
-                ("update".to_string(), "a.b/2".to_string()),
-                ("delete".to_string(), "a.b/3".to_string()),
-                ("create".to_string(), "a.c/9".to_string()),
+                pair("update", "a.b/2"),
+                pair("delete", "a.b/3"),
+                pair("create", "a.c/9"),
             ]
         );
-        assert!(writes[1].1.is_none());
-        assert_eq!(writes[2].0["value"], after[2].record);
-        assert!(delta_writes(&after, &after).is_empty());
+        assert!(writes[1].record.is_none());
+        assert_eq!(writes[2].op["value"], after[2].record);
+        assert!(delta_writes(&keyed(&after), &after).is_empty());
 
-        let batches = delta_batches("at://s", USER, &writes);
+        let batches = catch_up_batches("at://s", USER, &before, &after);
         assert_eq!(batches.len(), 1);
-        assert_eq!(batches[0].1, 3);
-        assert_eq!(batches[0].0["repo"], USER);
+        assert_eq!(batches[0]["writes"].as_array().unwrap().len(), 3);
+        assert_eq!(batches[0]["repo"], USER);
+    }
+
+    /// A run that follows one which ended partway sends only what the PDS
+    /// lacks, so it can never collide with what is already there.
+    #[test]
+    fn a_resumed_replay_sends_only_what_the_pds_lacks() {
+        let ours: Vec<SpaceRecord> = (0..120)
+            .map(|i| record("a.b", &format!("{i:03}"), &format!("c{i}")))
+            .collect();
+        // The PDS took the first two batches of an earlier run.
+        let on_pds = keyed(&ours[..2 * BATCH_SIZE]);
+        let writes = delta_writes(&on_pds, &ours);
+        assert_eq!(writes.len(), 120 - 2 * BATCH_SIZE);
+        assert!(kinds(&writes).iter().all(|(kind, _)| kind == "create"));
+        assert_eq!(writes[0].key.1, format!("{:03}", 2 * BATCH_SIZE));
+
+        // Everything sent: nothing left to send.
+        assert!(delta_writes(&keyed(&ours), &ours).is_empty());
+    }
+
+    /// The ledger notes the CID of each create and update the PDS accepted,
+    /// and drops each record a delete removed.
+    #[tokio::test]
+    async fn the_ledger_follows_what_was_sent() {
+        let (state, _, input) = migrating().await;
+        let first = vec![record("a.b", "1", "c1"), record("a.b", "2", "c2")];
+        record_sent(&state, &input, &delta_writes(&HostSet::new(), &first))
+            .await
+            .unwrap();
+        let after = vec![record("a.b", "2", "c2x")];
+        record_sent(&state, &input, &delta_writes(&keyed(&first), &after))
+            .await
+            .unwrap();
+
+        let ledger = sent_ledger(&state, &input).await.unwrap();
+        assert_eq!(
+            ledger.into_iter().collect::<Vec<_>>(),
+            vec![("a.b".to_string(), "2".to_string())]
+        );
+        let (cid,): (String,) =
+            crate::db::query_as("SELECT cid FROM happyview_space_migration_sent")
+                .fetch_one(&state.db)
+                .await
+                .unwrap();
+        assert_eq!(cid, "c2x");
+    }
+
+    /// A host that asks for a short wait is waited out and the same batch
+    /// sent again; one that asks for longer than a run waits ends the
+    /// replay deferred, with the job to run again once the wait is over.
+    #[tokio::test]
+    async fn a_rate_limited_replay_waits_or_defers() {
+        let (state, job, _) = migrating().await;
+        let tries = std::cell::Cell::new(0);
+        let batches = (0..2).map(|i| (i, 50));
+        let replayed = replay(&state, &job, batches, 100, |i| {
+            tries.set(tries.get() + 1);
+            let first_try = tries.get() == 1;
+            async move {
+                if i == 0 && first_try {
+                    return Err(AppError::RateLimited {
+                        retry_after: 1,
+                        limit: 0,
+                        reset: 0,
+                    });
+                }
+                Ok(())
+            }
+        })
+        .await
+        .unwrap();
+        assert_eq!(replayed, Replayed::All);
+        assert_eq!(
+            tries.get(),
+            3,
+            "the first batch is sent again after the wait"
+        );
+
+        let before = chrono::Utc::now().timestamp_millis();
+        let replayed = replay(&state, &job, [(0, 50), (1, 50)], 100, |i| async move {
+            if i == 1 {
+                return Err(AppError::RateLimited {
+                    retry_after: 3600,
+                    limit: 0,
+                    reset: 0,
+                });
+            }
+            Ok(())
+        })
+        .await
+        .unwrap();
+        let Replayed::Deferred {
+            not_before_ms,
+            written,
+        } = replayed
+        else {
+            panic!("an hour's wait defers the replay: {replayed:?}");
+        };
+        assert_eq!(written, 50);
+        assert!(not_before_ms >= before + 3_600_000);
+    }
+
+    /// A deferred run returns the repo to polyfill and asks to run again.
+    #[tokio::test]
+    async fn a_deferred_run_returns_the_repo_and_asks_to_run_again() {
+        let (state, _, input) = migrating().await;
+        let out = deferred(&state, &input, 1234, 50, 100).await;
+        assert!(matches!(
+            out,
+            NativeOutcome::RetryAt { not_before_ms: 1234, ref result } if result["status"] == "rate_limited"
+        ));
+        assert_eq!(repo_mode(&state, &input).await, HostMode::Polyfill);
+    }
+
+    /// A 429's wait comes from Retry-After, else RateLimit-Reset.
+    #[test]
+    fn a_rate_limit_waits_as_long_as_the_host_asked() {
+        let mut headers = atrium_xrpc::http::HeaderMap::new();
+        headers.insert("retry-after", "42".parse().unwrap());
+        assert!(matches!(
+            rate_limited(&headers),
+            AppError::RateLimited {
+                retry_after: 42,
+                ..
+            }
+        ));
+
+        let mut headers = atrium_xrpc::http::HeaderMap::new();
+        let reset = chrono::Utc::now().timestamp() + 900;
+        headers.insert("ratelimit-reset", reset.to_string().parse().unwrap());
+        let AppError::RateLimited { retry_after, .. } = rate_limited(&headers) else {
+            unreachable!()
+        };
+        assert!((899..=901).contains(&retry_after), "{retry_after}");
+
+        assert!(matches!(
+            rate_limited(&atrium_xrpc::http::HeaderMap::new()),
+            AppError::RateLimited {
+                retry_after: 60,
+                ..
+            }
+        ));
     }
 
     /// A write that landed after the replay's snapshot stops the hand-off:
