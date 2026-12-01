@@ -415,6 +415,12 @@ pub struct ServiceAuthClaims {
     pub lxm: Option<String>,
 }
 
+/// Claims a middleware already resolved for this request, so the handler's
+/// extractor reuses them rather than authenticating twice: a DPoP proof is
+/// single use, and would be refused the second time.
+#[derive(Debug, Clone)]
+pub(crate) struct ResolvedXrpcClaims(pub(crate) XrpcClaims);
+
 impl FromRequestParts<AppState> for XrpcClaims {
     type Rejection = AppError;
 
@@ -422,6 +428,9 @@ impl FromRequestParts<AppState> for XrpcClaims {
         parts: &mut Parts,
         state: &AppState,
     ) -> Result<Self, Self::Rejection> {
+        if let Some(resolved) = parts.extensions.get::<ResolvedXrpcClaims>() {
+            return Ok(resolved.0.clone());
+        }
         // A test run forges its caller the way the browser suite forges a
         // session cookie. The extension cannot arrive over a socket, and a
         // state without a harness ignores it, so neither half alone opens

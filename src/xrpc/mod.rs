@@ -487,6 +487,100 @@ fn apply_rate_limit_headers(response: &mut Response, remaining: u32, limit: u32,
     headers.insert("RateLimit-Reset", reset.into());
 }
 
+/// The space credential exchange charges its own budget, before it parses
+/// anything, and takes a bearer token that isn't an XRPC session.
+const SELF_LIMITED_SPACE_METHODS: &[&str] = &[
+    "com.atproto.space.getSpaceCredential",
+    "com.atproto.space.authorizeSpaceSync",
+];
+
+/// The XRPC rate limit, for the space routes, which are mounted beside the
+/// XRPC catch-all rather than behind it. The caller is resolved once, here,
+/// and the handler reuses it; the budget is the caller's client key, or for
+/// service auth its DID, as on every other XRPC method, and the anonymous
+/// budget otherwise. A call refused here never reaches its handler.
+pub(crate) async fn space_rate_limit(
+    State(state): State<AppState>,
+    request: axum::extract::Request,
+    next: axum::middleware::Next,
+) -> Result<Response, AppError> {
+    let method = request
+        .uri()
+        .path()
+        .strip_prefix("/xrpc/")
+        .unwrap_or_default()
+        .to_string();
+    if SELF_LIMITED_SPACE_METHODS.contains(&method.as_str()) {
+        return Ok(next.run(request).await);
+    }
+    let (mut parts, body) = request.into_parts();
+    let claims = <XrpcClaims as axum::extract::FromRequestParts<AppState>>::from_request_parts(
+        &mut parts, &state,
+    )
+    .await?;
+    let params = parse_query_params(parts.uri.query().unwrap_or_default());
+    let rate_key = if let Some(sa) = &claims.service_auth {
+        format!("service:{}", sa.did)
+    } else {
+        match resolve_client_key(
+            &state.rate_limiter,
+            claims.identity.as_ref(),
+            &parts,
+            &params,
+            |id| record_secret_use(&state, id),
+        ) {
+            Ok(key) => key,
+            // The space routes have never asked a signed-in caller for a
+            // client key; such a caller spends a budget of its own.
+            Err(_) if claims.identity.is_some() => {
+                format!(
+                    "user:{}",
+                    claims
+                        .identity
+                        .as_ref()
+                        .map(|c| c.did())
+                        .unwrap_or_default()
+                )
+            }
+            Err(e) => return Err(e),
+        }
+    };
+    let kind = if parts.method == axum::http::Method::GET {
+        "query"
+    } else {
+        "procedure"
+    };
+    let cost = state.rate_limiter.default_cost_for_type(&rate_key, kind);
+    let check = state.rate_limiter.check(&rate_key, cost);
+    if let CheckResult::Limited {
+        retry_after,
+        limit,
+        reset,
+    } = check
+    {
+        return Err(AppError::RateLimited {
+            retry_after,
+            limit,
+            reset,
+        });
+    }
+    parts
+        .extensions
+        .insert(crate::auth::middleware::ResolvedXrpcClaims(claims));
+    let mut response = next
+        .run(axum::extract::Request::from_parts(parts, body))
+        .await;
+    if let CheckResult::Allowed {
+        remaining,
+        limit,
+        reset,
+    } = check
+    {
+        apply_rate_limit_headers(&mut response, remaining, limit, reset);
+    }
+    Ok(response)
+}
+
 /// Catch-all GET handler for XRPC queries.
 pub async fn xrpc_get(
     State(state): State<AppState>,
