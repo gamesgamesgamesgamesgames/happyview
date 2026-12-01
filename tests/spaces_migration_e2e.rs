@@ -1189,6 +1189,7 @@ async fn a_cancelled_migration_leaves_nothing_on_the_pds() {
     common::require_db!();
     let (app, account, space_uri, space, scope) = space_with_records(400).await;
     sign_in(&app, &account, &scope).await;
+    start_migration(&app, &space.id, &account.did).await;
     let workers = Workers::one(&app.state);
 
     // Cancel once the PDS has taken some of the repo.
@@ -1296,6 +1297,7 @@ async fn a_failed_migration_removes_what_it_sent_and_nothing_else() {
     common::require_db!();
     let (app, account, space_uri, space, scope) = space_with_records(400).await;
     sign_in(&app, &account, &scope).await;
+    start_migration(&app, &space.id, &account.did).await;
     let workers = Workers::one(&app.state);
     pause_partway(&app).await;
     assert!(ledger_rows(&app, &space.id).await > 0);
@@ -1335,6 +1337,7 @@ async fn a_migration_cancelled_while_waiting_is_cleaned_up() {
     common::require_db!();
     let (app, account, space_uri, space, scope) = space_with_records(400).await;
     sign_in(&app, &account, &scope).await;
+    start_migration(&app, &space.id, &account.did).await;
     let workers = Workers::one(&app.state);
     pause_partway(&app).await;
     let sent = ledger_rows(&app, &space.id).await;

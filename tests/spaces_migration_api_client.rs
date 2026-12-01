@@ -432,3 +432,121 @@ async fn a_migration_for_an_account_without_a_kem_key_writes_nothing() {
         happyview::spaces::host_mode::HostMode::Polyfill
     );
 }
+
+/// A cleanup deletes from the PDS only what a migration listed and the PDS
+/// still holds at that version, with the session it names: a record changed
+/// on the PDS since, and one no migration sent, stay. Once nothing is
+/// listed, the repo's copy marker is cleared.
+#[tokio::test]
+#[serial]
+async fn a_cleanup_removes_only_what_a_migration_sent() {
+    common::require_db!();
+    let (app, named, _other, _issuers) = environment().await;
+    let space = polyfill_repo(&app).await;
+    // The PDS: the record as sent, one rewritten there since, and one no
+    // migration sent. Ahead of the empty oplog.
+    let op = |rkey: &str, cid: &str, rev: &str| json!({ "rev": rev, "collection": COLLECTION, "rkey": rkey, "cid": cid, "prev": null });
+    Mock::given(http_method("GET"))
+        .and(path(format!(
+            "/pds/{DID}/xrpc/com.atproto.space.listRepoOps"
+        )))
+        .respond_with(ResponseTemplate::new(200).set_body_json(json!({
+            "ops": [
+                op("r1", "bafysent", "3a"),
+                op("r2", "bafyrewritten", "3b"),
+                op("r3", "bafytheirs", "3c"),
+            ],
+        })))
+        .with_priority(1)
+        .mount(&app.mock_server)
+        .await;
+    for (rkey, cid) in [("r1", "bafysent"), ("r2", "bafyassent")] {
+        happyview::db::query(&adapt_sql(
+            "INSERT INTO happyview_space_migration_sent (space_id, author_did, collection, rkey, cid) \
+             VALUES (?, ?, ?, ?, ?)",
+            app.state.db_backend,
+        ))
+        .bind(&space.id)
+        .bind(DID)
+        .bind(COLLECTION)
+        .bind(rkey)
+        .bind(cid)
+        .execute(&app.state.db)
+        .await
+        .unwrap();
+    }
+    happyview::db::query(&adapt_sql(
+        "UPDATE happyview_space_repo_state SET remote_copy_at = ? WHERE space_id = ?",
+        app.state.db_backend,
+    ))
+    .bind(now_rfc3339())
+    .bind(&space.id)
+    .execute(&app.state.db)
+    .await
+    .unwrap();
+
+    let Enqueued::New(job_id) = happyview::jobs::native::migrate_space_repo::enqueue_space_cleanup(
+        &app.state,
+        &space.id,
+        DID,
+        MigrationVia::ApiClient {
+            api_client_id: named.0,
+            dpop_key_id: named.1,
+        },
+    )
+    .await
+    .unwrap() else {
+        panic!("a cleanup job");
+    };
+    let workers = Workers::one(&app.state);
+    let (status, result, error) = finished(&app, &job_id).await;
+    workers.stop().await;
+    assert_eq!(status, "completed", "{result:?} {error:?}");
+    let result: Value = serde_json::from_str(&result.unwrap()).unwrap();
+    assert_eq!(result["status"], "cleaned_up", "{result}");
+    assert_eq!(result["records_removed"], 1, "{result}");
+
+    let writes: Vec<Value> = app
+        .mock_server
+        .received_requests()
+        .await
+        .unwrap()
+        .into_iter()
+        .filter(|r| {
+            r.url
+                .path()
+                .ends_with("/xrpc/com.atproto.space.applyWrites")
+        })
+        .map(|r| {
+            assert_eq!(
+                r.headers.get("authorization").and_then(|v| v.to_str().ok()),
+                Some(format!("DPoP {TOKEN}").as_str())
+            );
+            serde_json::from_slice(&r.body).unwrap()
+        })
+        .collect();
+    assert_eq!(writes.len(), 1, "{writes:?}");
+    let ops = writes[0]["writes"].as_array().unwrap();
+    assert_eq!(ops.len(), 1, "{ops:?}");
+    assert_eq!(ops[0]["$type"], "com.atproto.space.applyWrites#delete");
+    assert_eq!(ops[0]["rkey"], "r1");
+
+    let (listed,): (i64,) = happyview::db::query_as(&adapt_sql(
+        "SELECT COUNT(*) FROM happyview_space_migration_sent WHERE space_id = ?",
+        app.state.db_backend,
+    ))
+    .bind(&space.id)
+    .fetch_one(&app.state.db)
+    .await
+    .unwrap();
+    assert_eq!(listed, 0);
+    let (marker,): (Option<String>,) = happyview::db::query_as(&adapt_sql(
+        "SELECT remote_copy_at FROM happyview_space_repo_state WHERE space_id = ?",
+        app.state.db_backend,
+    ))
+    .bind(&space.id)
+    .fetch_one(&app.state.db)
+    .await
+    .unwrap();
+    assert_eq!(marker, None);
+}
