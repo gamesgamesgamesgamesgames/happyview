@@ -299,10 +299,32 @@ async fn kem_key_ready(state: &AppState, session: &ApiSession, pds: &str) -> boo
             false
         }
         Err(e) => {
-            tracing::debug!(did = %session.did, error = %e, "could not check the account's #atproto_kem key");
+            // One account's document failing is routine; the directory
+            // failing for everyone would stall every migration in silence,
+            // so that is said, at most once per interval.
+            if warn_slot(&LAST_KEM_WARNING) {
+                tracing::warn!(error = %e, "could not read DID documents to check #atproto_kem keys; migrations wait until they can be read");
+            } else {
+                tracing::debug!(did = %session.did, error = %e, "could not check the account's #atproto_kem key");
+            }
             false
         }
     }
+}
+
+/// When a failure to read DID documents was last warned of.
+static LAST_KEM_WARNING: std::sync::Mutex<Option<Instant>> = std::sync::Mutex::new(None);
+
+/// Whether a warning last given at `slot` may be given again: at most once
+/// per [`USE_INTERVAL`]. Claims the slot when it may.
+fn warn_slot(slot: &std::sync::Mutex<Option<Instant>>) -> bool {
+    let now = Instant::now();
+    let mut last = slot.lock().unwrap_or_else(|e| e.into_inner());
+    if last.is_some_and(|at| now.duration_since(at) < USE_INTERVAL) {
+        return false;
+    }
+    *last = Some(now);
+    true
 }
 
 /// The collections a repo holds records in.
@@ -342,15 +364,6 @@ mod tests {
         plc: wiremock::MockServer,
     }
 
-    /// A P-256 public key as a DID document's multikey.
-    fn kem_multikey() -> String {
-        use p256::elliptic_curve::sec1::ToSec1Point;
-        let key = p256::SecretKey::from_slice(&[0x11u8; 32]).unwrap();
-        let mut bytes = vec![0x80, 0x24];
-        bytes.extend_from_slice(key.public_key().to_sec1_point(true).as_bytes());
-        multibase::encode(multibase::Base::Base58Btc, bytes)
-    }
-
     /// Serve the fixture user's DID document, naming `pds` as their PDS and,
     /// with `kem`, a `#atproto_kem` key.
     async fn serve_did_doc(f: &Fixture, kem: bool, pds: &str) {
@@ -360,7 +373,7 @@ mod tests {
                 "id": format!("{did}#atproto_kem"),
                 "type": "Multikey",
                 "controller": did,
-                "publicKeyMultibase": kem_multikey(),
+                "publicKeyMultibase": crate::test_support::kem_multikey(),
             }])
         } else {
             serde_json::json!([])
@@ -887,6 +900,13 @@ mod tests {
             assert!(jobs_for(&f).await.is_empty(), "{}", backend(&f));
             disable_flag(&f.state).await;
         }
+    }
+
+    #[test]
+    fn a_warning_is_given_at_most_once_per_interval() {
+        let slot = std::sync::Mutex::new(None);
+        assert!(warn_slot(&slot));
+        assert!(!warn_slot(&slot));
     }
 
     #[test]

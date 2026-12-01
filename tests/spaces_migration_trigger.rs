@@ -113,13 +113,7 @@ async fn register_session(app: &TestApp) -> (String, Value, MockServer) {
     // The user's DID document, naming their PDS and a `#atproto_kem` key, as
     // an account ready to receive its space repos. Mounted ahead of the one
     // session verification serves, which names no key.
-    let kem = {
-        use p256::elliptic_curve::sec1::ToSec1Point;
-        let key = p256::SecretKey::from_slice(&[0x11u8; 32]).unwrap();
-        let mut bytes = vec![0x80, 0x24];
-        bytes.extend_from_slice(key.public_key().to_sec1_point(true).as_bytes());
-        multibase::encode(multibase::Base::Base58Btc, bytes)
-    };
+    let kem = happyview::test_support::kem_multikey();
     Mock::given(http_method("GET"))
         .and(path(format!("/{DID}")))
         .respond_with(ResponseTemplate::new(200).set_body_json(json!({
