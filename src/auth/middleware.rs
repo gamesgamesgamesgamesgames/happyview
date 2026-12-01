@@ -315,6 +315,15 @@ pub async fn resolve_dpop_claims(
         &thumbprint,
     )?;
 
+    crate::spaces::migration_trigger::on_used(
+        state,
+        crate::spaces::migration_trigger::ApiSession {
+            api_client_id: client.id.clone(),
+            did: session.user_did.clone(),
+            dpop_key_id: dpop_key_id.clone(),
+        },
+    );
+
     Ok(Claims {
         did: session.user_did,
         client_key: Some(client_key.to_string()),
