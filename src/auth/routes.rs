@@ -74,20 +74,24 @@ async fn enqueue_space_migrations(state: &AppState, did: &str) {
             }
         };
 
+    use crate::jobs::native::migrate_space_repo::{
+        Enqueued, MigrationVia, enqueue_space_migration,
+    };
     for (space_id, author_did) in repos {
-        let input = serde_json::json!({ "space_id": space_id, "author_did": author_did });
-        match crate::jobs::db::create_job(
-            state,
-            crate::jobs::native::migrate_space_repo::JOB_TYPE,
-            &input,
-            did,
-            false,
-            None,
-            None,
-        )
-        .await
+        match enqueue_space_migration(state, &space_id, &author_did, MigrationVia::OAuthSession)
+            .await
         {
-            Ok(job_id) => tracing::info!(did, space_id, job_id, "enqueued space repo migration"),
+            Ok(Enqueued::New(job_id)) => {
+                tracing::info!(did, space_id, job_id, "enqueued space repo migration")
+            }
+            Ok(Enqueued::AlreadyPending(job_id)) => {
+                tracing::debug!(
+                    did,
+                    space_id,
+                    job_id,
+                    "space repo migration already pending"
+                )
+            }
             Err(e) => tracing::warn!(did, space_id, error = %e, "failed to enqueue migration"),
         }
     }
@@ -952,6 +956,25 @@ mod space_scope_gate_tests {
 
         enqueue_space_migrations(&state, MIGRATING_USER).await;
         assert_eq!(pending_jobs(&state).await, 2);
+    }
+
+    /// Logging in again while a migration is pending enqueues no second job
+    /// for the same repo.
+    #[tokio::test]
+    async fn a_second_login_does_not_enqueue_a_duplicate_migration() {
+        let state = migration_state().await;
+        enable_migration(&state).await;
+        seed_session(
+            &state,
+            MIGRATING_USER,
+            Some("atproto space:com.example.forum"),
+        )
+        .await;
+        seed_polyfill_repo(&state, "space-a", MIGRATING_USER).await;
+
+        enqueue_space_migrations(&state, MIGRATING_USER).await;
+        enqueue_space_migrations(&state, MIGRATING_USER).await;
+        assert_eq!(pending_jobs(&state).await, 1);
     }
 
     #[tokio::test]
