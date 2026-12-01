@@ -1494,9 +1494,10 @@ async fn post(
 /// message saying so: every run would fail at it, as this instance allows
 /// larger blobs than the PDS does, and nothing short of a smaller blob or a
 /// larger limit there changes that.
-fn blob_refused(cid: &str, size: usize, refusal: &str) -> AppError {
+fn blob_refused(cid: &str, size: usize, status: u16, refusal: &str) -> AppError {
+    // By status, or by the error name a PDS answering 400 gives.
     let lower = refusal.to_ascii_lowercase();
-    if lower.contains("413") || lower.contains("toolarge") || lower.contains("too large") {
+    if status == 413 || lower.contains("blobtoolarge") || lower.contains("payloadtoolarge") {
         return AppError::Internal(format!(
             "the PDS refused blob {cid} ({size} bytes) as too large: this instance allows \
              blobs larger than the user's PDS does, so this repo can't move there until the \
@@ -1938,7 +1939,12 @@ async fn upload_blobs(
                 }
                 if !status.is_success() {
                     let detail = resp.text().await.unwrap_or_default();
-                    return Err(blob_refused(&cid, size, &format!("{status} {detail}")));
+                    return Err(blob_refused(
+                        &cid,
+                        size,
+                        status.as_u16(),
+                        &format!("{status} {detail}"),
+                    ));
                 }
                 continue;
             }
@@ -1964,7 +1970,11 @@ async fn upload_blobs(
             Err(atrium_xrpc::Error::XrpcResponse(e)) if e.status.as_u16() == 429 => {
                 return Err(rate_limited(&received));
             }
-            Err(e) => return Err(blob_refused(&cid, size, &e.to_string())),
+            Err(atrium_xrpc::Error::XrpcResponse(e)) => {
+                let status = e.status.as_u16();
+                return Err(blob_refused(&cid, size, status, &format!("{e:?}")));
+            }
+            Err(e) => return Err(blob_refused(&cid, size, 0, &e.to_string())),
         }
     }
     Ok(())
@@ -3289,6 +3299,8 @@ mod tests {
         let repo = repo(&state, &input).await;
         assert_eq!(repo.host_mode, HostMode::Native);
         assert_eq!(repo.sync_cursor.as_deref(), Some("rev1"));
+        // A MAC'd commit carries nothing that authenticates it at rest.
+        assert_eq!((repo.ikm, repo.sig, repo.mac), (None, None, None));
         // The PDS copy is the repo now: nothing lists it as a leftover.
         assert!(sent_ledger(&state, &input).await.unwrap().is_empty());
     }
@@ -3351,19 +3363,19 @@ mod tests {
     /// A blob refused for its size says so, naming its size.
     #[test]
     fn a_blob_refused_as_too_large_says_so() {
-        for refusal in [
-            "413 Payload Too Large",
-            "BlobTooLarge: max 1000000",
-            "payload too large",
+        for (status, refusal) in [
+            (413, "413 Payload Too Large"),
+            (400, "400 {\"error\":\"BlobTooLarge\"}"),
         ] {
-            let e = blob_refused("bafyblob", 5_000_000, refusal).to_string();
+            let e = blob_refused("bafyblob", 5_000_000, status, refusal).to_string();
             assert!(
                 e.contains("too large") && e.contains("5000000 bytes"),
                 "{e}"
             );
         }
-        let other = blob_refused("bafyblob", 10, "500 boom").to_string();
-        assert!(!other.contains("too large"), "{other}");
+        // A 413 in the text of another error is not a size refusal.
+        let other = blob_refused("bafyblob", 10, 500, "500 request 4130 failed").to_string();
+        assert!(!other.contains("as too large"), "{other}");
     }
 
     /// A space deleted while its migration waited ends the job cleanly.
