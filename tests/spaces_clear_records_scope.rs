@@ -270,8 +270,14 @@ async fn a_repo_on_its_pds_is_forwarded_only_under_a_grant_for_every_collection(
         "refused by the grant check, not at the forward: {body}"
     );
 
-    // A grant for every collection reaches the forward. This run holds no
-    // OAuth session to the author's PDS, which is where the forward stops.
+    // A grant for every collection is forwarded, with the app's own session
+    // for the author.
+    let pds_clear = format!("/pds/{author}/xrpc/com.atproto.space.clearRecords");
+    wiremock::Mock::given(wiremock::matchers::method("POST"))
+        .and(wiremock::matchers::path(pds_clear.clone()))
+        .respond_with(wiremock::ResponseTemplate::new(200).set_body_json(json!({})))
+        .mount(&app.mock_server)
+        .await;
     let every = session_for(
         &app,
         &author,
@@ -284,14 +290,30 @@ async fn a_repo_on_its_pds_is_forwarded_only_under_a_grant_for_every_collection(
         .oneshot(clear_request(&every, &uri, &author))
         .await
         .unwrap();
+    let status = resp.status();
     let body = json_of(resp).await;
-    assert!(
-        body["error"]
-            .as_str()
-            .unwrap_or_default()
-            .contains("lives on your PDS"),
-        "reached the forward: {body}"
-    );
+    assert!(status.is_success(), "forwarded ({status}): {body}");
+    let forwarded: Vec<_> = app
+        .mock_server
+        .received_requests()
+        .await
+        .unwrap()
+        .into_iter()
+        .filter(|r| r.url.path() == pds_clear)
+        .collect();
+    assert!(!forwarded.is_empty(), "the clear reached the author's PDS");
+    for request in forwarded {
+        assert_eq!(
+            request
+                .headers
+                .get("authorization")
+                .unwrap()
+                .to_str()
+                .unwrap(),
+            format!("DPoP {}", every.access_token),
+            "forwarded with the calling app's session"
+        );
+    }
 }
 
 #[tokio::test]

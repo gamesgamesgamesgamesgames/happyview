@@ -217,6 +217,189 @@ pub async fn clean_up_after_cancel(state: &AppState, job: &Job) {
     }
 }
 
+/// The session a migration job writes with, and the grant its authorization
+/// server reported: the API client's DPoP session the job was enqueued with
+/// (`api_client_id` and `dpop_key_id` on the job), or else the author's
+/// HappyView sign-in session. `None` when there is none to use: no such
+/// session, a DPoP session whose grant isn't known within its current
+/// token's lifetime, its app inactive, or its PDS unverified.
+async fn migration_access(
+    state: &AppState,
+    job: &Job,
+    input: &Input,
+) -> Result<Option<(crate::spaces::repo_access::RepoAccess, String)>, AppError> {
+    use crate::spaces::repo_access::RepoAccess;
+    let (api_client_id, dpop_key_id) = match (&job.api_client_id, &job.dpop_key_id) {
+        (Some(client), Some(key)) => (client, key),
+        (None, None) => {
+            let Some(scope) = granted_scope(state, &input.author_did).await? else {
+                return Ok(None);
+            };
+            let session = crate::repo::get_oauth_session(state, &input.author_did).await?;
+            return Ok(Some((RepoAccess::OAuth(Box::new(session)), scope)));
+        }
+        // Names an app but not its key, or the reverse: never HappyView's
+        // own session in its place.
+        _ => return Ok(None),
+    };
+    {
+        // The grant as the authorization server reports it now: refreshed,
+        // under the session's refresh lock, when the token has expired or
+        // its expiry is unknown, as a forwarded write checks it. A run that
+        // resumes after a long wait finds the token lapsed, and must not
+        // skip for that.
+        let Some(keyring) = state.config.keyring() else {
+            return Ok(None);
+        };
+        let granted = match crate::oauth::pds_write::verified_granted_scope(
+            &state.http,
+            &state.db,
+            state.db_backend,
+            &keyring,
+            &state.oauth,
+            &state.config.plc_url,
+            api_client_id,
+            &input.author_did,
+            dpop_key_id,
+        )
+        .await
+        {
+            Ok(granted) => granted,
+            Err(e) => {
+                tracing::info!(
+                    author_did = %input.author_did,
+                    api_client_id,
+                    error = %e,
+                    "the job's session has no grant that can be confirmed"
+                );
+                return Ok(None);
+            }
+        };
+        let sql = crate::db::adapt_sql(
+            "SELECT s.pds_url FROM happyview_dpop_sessions s \
+             JOIN happyview_api_clients c ON c.id = s.api_client_id AND c.is_active = 1 \
+             WHERE s.api_client_id = ? AND s.user_did = ? AND s.dpop_key_id = ? \
+             AND s.verified_at IS NOT NULL",
+            state.db_backend,
+        );
+        let pds: Option<(Option<String>,)> = crate::db::query_as(&sql)
+            .bind(api_client_id)
+            .bind(&input.author_did)
+            .bind(dpop_key_id)
+            .fetch_optional(&state.db)
+            .await
+            .map_err(|e| AppError::Internal(format!("failed to read a session: {e}")))?;
+        let Some(pds) = pds.and_then(|(pds,)| pds) else {
+            return Ok(None);
+        };
+        Ok(Some((
+            RepoAccess::ApiClient {
+                api_client_id: api_client_id.clone(),
+                dpop_key_id: dpop_key_id.clone(),
+                pds,
+            },
+            granted,
+        )))
+    }
+}
+
+/// Whether `did`'s account is ready for its space repos to move to its PDS:
+/// its DID document names a P-256 `#atproto_kem` key, which MACs on space
+/// commits need, and, when `pds` is given, names that host as its
+/// `#atproto_pds`. A PDS publishes the key only once it holds it, so an
+/// account without one isn't ready yet; that is not an error.
+///
+/// Whether the PDS serves spaces at all is the probe's to decide
+/// (`spaces::pds_support`); both must pass. Answers are kept for
+/// [`KEM_READY_FOR`]; [`kem_key_ready_now`] resolves afresh.
+pub async fn kem_key_ready(
+    state: &AppState,
+    did: &str,
+    pds: Option<&str>,
+) -> Result<bool, AppError> {
+    use std::collections::HashMap;
+    use std::sync::{LazyLock, Mutex};
+    use std::time::Instant;
+    /// (DID, PDS) → when it was answered, and the answer.
+    type Answers = HashMap<(String, Option<String>), (Instant, bool)>;
+    static READY: LazyLock<Mutex<Answers>> = LazyLock::new(Default::default);
+    let key = (
+        did.to_string(),
+        pds.map(|p| p.trim_end_matches('/').to_string()),
+    );
+    if let Some((at, ready)) = READY.lock().unwrap_or_else(|e| e.into_inner()).get(&key)
+        && at.elapsed() < KEM_READY_FOR
+    {
+        return Ok(*ready);
+    }
+    let ready = kem_key_ready_now(state, did, pds).await?;
+    let mut answers = READY.lock().unwrap_or_else(|e| e.into_inner());
+    answers.retain(|_, (at, _)| at.elapsed() < KEM_READY_FOR);
+    answers.insert(key, (Instant::now(), ready));
+    Ok(ready)
+}
+
+/// How long [`kem_key_ready`] keeps an answer.
+pub const KEM_READY_FOR: std::time::Duration = std::time::Duration::from_secs(300);
+
+/// [`kem_key_ready`], resolving the DID document now.
+pub async fn kem_key_ready_now(
+    state: &AppState,
+    did: &str,
+    pds: Option<&str>,
+) -> Result<bool, AppError> {
+    let doc = crate::profile::resolve_did_document(&state.http, &state.config.plc_url, did).await?;
+    Ok(readiness(&doc, pds) == Readiness::Ready)
+}
+
+/// Whether an account is ready for its repos to move to a PDS, and if not,
+/// why: the job's skip reason.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Readiness {
+    Ready,
+    /// No usable P-256 `#atproto_kem` key in the DID document.
+    NoKey,
+    /// The document names another host than the one asked about.
+    OtherPds,
+}
+
+impl Readiness {
+    fn reason(self) -> (&'static str, &'static str) {
+        match self {
+            Self::Ready => ("ready", ""),
+            Self::NoKey => (
+                "no_kem_key",
+                "the account's DID document names no usable #atproto_kem key",
+            ),
+            Self::OtherPds => (
+                "pds_mismatch",
+                "the account's DID document names another PDS than the one the job's session writes to",
+            ),
+        }
+    }
+}
+
+/// [`Readiness`] for a resolved document.
+fn readiness(doc: &crate::profile::DidDocument, pds: Option<&str>) -> Readiness {
+    match crate::spaces::space_mac::author_kem_key(doc) {
+        Ok(Some(_)) => {}
+        Ok(None) => return Readiness::NoKey,
+        Err(e) => {
+            tracing::warn!(error = %e, "an account's #atproto_kem key is unusable");
+            return Readiness::NoKey;
+        }
+    }
+    let same_host = pds.is_none_or(|pds| {
+        crate::profile::find_service_endpoint(doc, "atproto_pds")
+            .is_some_and(|named| named.trim_end_matches('/') == pds.trim_end_matches('/'))
+    });
+    if same_host {
+        Readiness::Ready
+    } else {
+        Readiness::OtherPds
+    }
+}
+
 /// The scope string a stored OAuth session was granted.
 ///
 /// Read from the persisted session rather than from what was *requested* at
@@ -246,31 +429,37 @@ pub async fn granted_scope(state: &AppState, did: &str) -> Result<Option<String>
         .map(str::to_string))
 }
 
-/// Whether a session may write this space's records on the user's behalf.
+/// Whether a session may write this space's records on the user's behalf:
+/// the rule the job and its trigger share.
 ///
 /// Replay creates every record, so this checks create permission for each
-/// collection under the space's type.
+/// collection under the space's type. An empty repo has no collection to
+/// test: it needs a grant to create some record in the space, a bare grant
+/// taking the space type's `declared` collections. A read grant is never
+/// enough.
 pub fn scope_permits_migration(
     scope: &str,
     author_did: &str,
     space: &crate::spaces::types::Space,
     collections: &[String],
+    declared: &[String],
 ) -> bool {
-    let granted = happyview_scopes::ScopePermissions::parse(scope);
-    // An empty repo has no collection to test, so a covering read grant is
-    // enough to establish the app was given this space at all.
     if collections.is_empty() {
-        return granted.allows_space_for_user(
+        return crate::spaces::scope::grants_action_somewhere(
+            scope,
             author_did,
+            declared,
             &space.type_nsid,
             &space.authority_did,
             &space.skey,
-            happyview_scopes::SpaceTarget::Read,
+            happyview_scopes::SpaceAction::Create,
         );
     }
     collections.iter().all(|collection| {
-        granted.allows_space_for_user(
+        crate::spaces::scope::grants_cover(
+            scope,
             author_did,
+            declared,
             &space.type_nsid,
             &space.authority_did,
             &space.skey,
@@ -344,6 +533,31 @@ async fn revert(state: &AppState, input: &Input) -> Result<(), AppError> {
         .map_err(|e| AppError::Internal(format!("failed to return the repo: {e}")))
 }
 
+/// Whether `author_did`'s repo in `space` is the space authority's own.
+pub fn is_authority_repo(space: &crate::spaces::types::Space, author_did: &str) -> bool {
+    space.authority_did == author_did || space.did == author_did
+}
+
+/// [`skipped`], with the repo returned to polyfill first: a run resumed after
+/// an interruption may have moved it to `migrating` before it found reason
+/// to skip.
+async fn skipped_after_revert(
+    state: &AppState,
+    input: &Input,
+    reason: &str,
+    detail: &str,
+) -> NativeOutcome {
+    if let Err(e) = revert(state, input).await {
+        tracing::error!(
+            space_id = %input.space_id,
+            author_did = %input.author_did,
+            error = %e,
+            "failed to return repo to polyfill before skipping its migration"
+        );
+    }
+    skipped(reason, detail)
+}
+
 fn skipped(reason: &str, detail: &str) -> NativeOutcome {
     // A skip completes the job rather than failing it. An account that has not
     // authorized HappyView is an expected state, and reporting it as an error
@@ -402,6 +616,18 @@ async fn migrate(state: &AppState, job: &Job, input: &Input) -> Result<NativeOut
             .ok_or_else(|| AppError::NotFound(format!("space {} not found", input.space_id)))?
     };
 
+    // The space's own authority repo stays on HappyView, which hosts the
+    // space: its published records are written here.
+    if is_authority_repo(&space, &input.author_did) {
+        return Ok(skipped_after_revert(
+            state,
+            input,
+            "authority_repo",
+            "a space's authority repo is not migrated automatically",
+        )
+        .await);
+    }
+
     // Idempotent: the worker resumes interrupted jobs, and a repo already moved
     // must not be moved again.
     {
@@ -439,22 +665,55 @@ async fn migrate(state: &AppState, job: &Job, input: &Input) -> Result<NativeOut
         c
     };
 
-    // Consent gate. Records written through an API client may belong to a DID
-    // with no session here at all.
-    let Some(scope) = granted_scope(state, &input.author_did).await? else {
-        return Ok(skipped(
+    // Consent gate: the session the job was enqueued with, and the grant its
+    // authorization server reported. Records written through an API client
+    // may belong to a DID with no session here at all.
+    let Some((access, scope)) = migration_access(state, job, input).await? else {
+        return Ok(skipped_after_revert(
+            state,
+            input,
             "awaiting_authorization",
-            "no OAuth session is held for this account",
-        ));
+            "no session the job may write with is held for this account",
+        )
+        .await);
     };
-    if !scope_permits_migration(&scope, &input.author_did, &space, &collections) {
-        return Ok(skipped(
+    let declared = crate::spaces::scope::declared_collections(state, &space.type_nsid).await;
+    if !scope_permits_migration(&scope, &input.author_did, &space, &collections, &declared) {
+        return Ok(skipped_after_revert(
+            state,
+            input,
             "awaiting_authorization",
             "the account's session does not grant space: access for this space",
-        ));
+        )
+        .await);
     }
 
-    let session = crate::repo::get_oauth_session(state, &input.author_did).await?;
+    // The account must be ready on the host the job writes to: resolved
+    // afresh, since the key may have changed since the repo was enqueued. A
+    // document that can't be read now is a reason to wait, not a failure.
+    let ready = match crate::profile::resolve_did_document(
+        &state.http,
+        &state.config.plc_url,
+        &input.author_did,
+    )
+    .await
+    {
+        Ok(doc) => readiness(&doc, Some(&access.pds())),
+        Err(e) => {
+            tracing::info!(author_did = %input.author_did, error = %e, "DID document unreadable");
+            return Ok(skipped_after_revert(
+                state,
+                input,
+                "did_unresolved",
+                "the account's DID document could not be read",
+            )
+            .await);
+        }
+    };
+    if ready != Readiness::Ready {
+        let (reason, detail) = ready.reason();
+        return Ok(skipped_after_revert(state, input, reason, detail).await);
+    }
 
     set_mode(state, input, HostMode::Migrating).await?;
 
@@ -463,12 +722,15 @@ async fn migrate(state: &AppState, job: &Job, input: &Input) -> Result<NativeOut
         space.did, space.type_nsid, space.skey
     );
     let target = Target {
-        session: &session,
+        job_id: &job.id,
+        access: &access,
+        space: &space,
         // The author's host, the one the session calls, to name the space in
         // the form it takes.
-        pds: atrium_xrpc::XrpcClient::base_uri(&session),
+        pds: access.pds(),
         space_uri: &space_uri,
         input,
+        uploaded: Default::default(),
     };
 
     // Send only what the PDS lacks. A run that ended partway (a failure, a
@@ -479,9 +741,15 @@ async fn migrate(state: &AppState, job: &Job, input: &Input) -> Result<NativeOut
     let ours = sent_ledger(state, input).await?;
     let here = keyed(&records);
     let strangers: Vec<String> = on_pds
-        .keys()
-        .filter(|k| !ours.contains_key(*k) && !here.contains_key(*k))
-        .map(|(c, r)| format!("{c}/{r}"))
+        .iter()
+        .filter(|(k, cid)| {
+            // A record HappyView holds, or one the ledger lists at the very
+            // version the PDS holds (byte for byte what a migration sent),
+            // is the user's data as HappyView knows it. Anything else, a
+            // listed record since rewritten on the PDS included, is not.
+            !here.contains_key(*k) && !ours.get(*k).is_some_and(|cids| cids.contains(*cid))
+        })
+        .map(|((c, r), _)| format!("{c}/{r}"))
         .collect();
     if !strangers.is_empty() {
         return Err(AppError::Internal(format!(
@@ -521,9 +789,14 @@ async fn migrate(state: &AppState, job: &Job, input: &Input) -> Result<NativeOut
     for round in 0..=CATCH_UP_ROUNDS {
         // Verify with two independent checks. Both must pass.
         // Authenticity: the commit is signed by, or MACed under, the author's key.
-        let commit =
-            native_client::get_verified_commit(state, &session, &space_uri, &input.author_did)
-                .await?;
+        let commit = native_client::get_verified_commit_with(
+            state,
+            &access,
+            &space,
+            &space_uri,
+            &input.author_did,
+        )
+        .await?;
 
         // Agreement: the authenticated hash describes the records we sent. An
         // authentic commit can still summarise a different record set.
@@ -618,7 +891,8 @@ fn keyed(records: &[SpaceRecord]) -> HostSet {
 async fn host_records(state: &AppState, target: &Target<'_>) -> Result<HostSet, AppError> {
     let ops = native_client::list_repo_ops(
         state,
-        target.session,
+        target.access,
+        target.space,
         target.space_uri,
         &target.input.author_did,
         None,
@@ -634,9 +908,12 @@ async fn host_records(state: &AppState, target: &Target<'_>) -> Result<HostSet, 
         .collect())
 }
 
-/// The records migrations of this repo have written to the PDS and not
-/// deleted since.
-async fn sent_ledger(state: &AppState, input: &Input) -> Result<HostSet, AppError> {
+/// The records migrations of this repo may have put on the PDS: each one's
+/// CIDs, more than one while a change to it has been sent but not accepted.
+type Ledger = std::collections::BTreeMap<Key, std::collections::BTreeSet<String>>;
+
+/// The ledger of this repo.
+async fn sent_ledger(state: &AppState, input: &Input) -> Result<Ledger, AppError> {
     let sql = crate::db::adapt_sql(
         "SELECT collection, rkey, cid FROM happyview_space_migration_sent \
           WHERE space_id = ? AND author_did = ?",
@@ -648,22 +925,35 @@ async fn sent_ledger(state: &AppState, input: &Input) -> Result<HostSet, AppErro
         .fetch_all(&state.db)
         .await
         .map_err(|e| AppError::Internal(format!("failed to read the migration ledger: {e}")))?;
-    Ok(rows
-        .into_iter()
-        .map(|(collection, rkey, cid)| ((collection, rkey), cid))
-        .collect())
+    let mut ledger = Ledger::new();
+    for (collection, rkey, cid) in rows {
+        ledger.entry((collection, rkey)).or_default().insert(cid);
+    }
+    Ok(ledger)
 }
 
 /// Which half of a batch [`note_batch`] records.
 #[derive(Clone, Copy, PartialEq)]
 enum Noting {
-    /// Before the batch is sent: the CID of each create and update. Noted
-    /// first, so the ledger lists every record the PDS may hold even if the
-    /// run dies before the PDS answers; a listing for a write that never
-    /// landed matches nothing on the PDS, so it costs nothing.
+    /// Before the batch is sent: the CID of each create and update, beside
+    /// any CID already listed for the record. Noted first, so the ledger
+    /// lists every version the PDS may hold even if the run dies before the
+    /// PDS answers; a listing for a write that never landed matches nothing
+    /// on the PDS, so it costs nothing.
     Sending,
-    /// After the PDS accepted it: the removal of each delete.
+    /// After the PDS accepted it: each create's and update's other CIDs,
+    /// which the PDS no longer holds, and each delete's record.
     Accepted,
+}
+
+/// One change to the ledger.
+enum Entry<'a> {
+    /// List this version of the record.
+    List(&'a Key, &'a str),
+    /// The PDS holds this version and no other: unlist the rest.
+    Settle(&'a Key, &'a str),
+    /// Unlist every version.
+    UnlistAll(&'a Key),
 }
 
 /// Keep the ledger a superset of what migrations put on the PDS.
@@ -673,55 +963,66 @@ async fn note_batch(
     chunk: &[Write<'_>],
     noting: Noting,
 ) -> Result<(), AppError> {
-    let entries: Vec<(&Key, Option<&str>)> = chunk
+    let entries: Vec<Entry<'_>> = chunk
         .iter()
         .filter_map(|w| match (noting, w.record) {
-            (Noting::Sending, Some(r)) => Some((&w.key, Some(r.cid.as_str()))),
-            (Noting::Accepted, None) => Some((&w.key, None)),
-            _ => None,
+            (Noting::Sending, Some(r)) => Some(Entry::List(&w.key, r.cid.as_str())),
+            (Noting::Accepted, Some(r)) => Some(Entry::Settle(&w.key, r.cid.as_str())),
+            (Noting::Accepted, None) => Some(Entry::UnlistAll(&w.key)),
+            (Noting::Sending, None) => None,
         })
         .collect();
     note(state, input, &entries).await
 }
 
-/// Upsert each `(key, Some(cid))` into the ledger, and remove each
-/// `(key, None)`, in one transaction.
-async fn note(
-    state: &AppState,
-    input: &Input,
-    entries: &[(&Key, Option<&str>)],
-) -> Result<(), AppError> {
+/// Apply `entries` to the ledger in one transaction.
+async fn note(state: &AppState, input: &Input, entries: &[Entry<'_>]) -> Result<(), AppError> {
     if entries.is_empty() {
         return Ok(());
     }
-    let upsert = crate::db::adapt_sql(
+    let sql = |s: &str| crate::db::adapt_sql(s, state.db_backend);
+    let list = sql(
         "INSERT INTO happyview_space_migration_sent (space_id, author_did, collection, rkey, cid) \
-         VALUES (?, ?, ?, ?, ?) \
-         ON CONFLICT (space_id, author_did, collection, rkey) DO UPDATE SET cid = excluded.cid",
-        state.db_backend,
+         VALUES (?, ?, ?, ?, ?) ON CONFLICT DO NOTHING",
     );
-    let delete = crate::db::adapt_sql(
-        "DELETE FROM happyview_space_migration_sent \
-          WHERE space_id = ? AND author_did = ? AND collection = ? AND rkey = ?",
-        state.db_backend,
-    );
+    let settle = sql("DELETE FROM happyview_space_migration_sent \
+          WHERE space_id = ? AND author_did = ? AND collection = ? AND rkey = ? AND cid <> ?");
+    let unlist_all = sql("DELETE FROM happyview_space_migration_sent \
+          WHERE space_id = ? AND author_did = ? AND collection = ? AND rkey = ?");
     let mut tx = crate::db::begin_write(&state.db, state.db_backend)
         .await
         .map_err(|e| AppError::Internal(format!("failed to begin transaction: {e}")))?;
-    for (key, cid) in entries {
-        let query = match cid {
-            Some(cid) => crate::db::query(&upsert)
-                .bind(&input.space_id)
-                .bind(&input.author_did)
-                .bind(&key.0)
-                .bind(&key.1)
-                .bind(*cid),
-            None => crate::db::query(&delete)
-                .bind(&input.space_id)
-                .bind(&input.author_did)
-                .bind(&key.0)
-                .bind(&key.1),
+    // A version is listed only for a repo still migrating: once native, the
+    // PDS copy is the repo and nothing lists it, whatever a late run tries.
+    if entries.iter().any(|e| matches!(e, Entry::List(..))) {
+        let mode = db::read_repo_state(
+            &mut tx,
+            state.db_backend,
+            &input.space_id,
+            &input.author_did,
+        )
+        .await?
+        .map(|r| r.host_mode);
+        if mode != Some(HostMode::Migrating) {
+            return Err(AppError::Internal(
+                "the repo is no longer migrating; nothing more is sent".into(),
+            ));
+        }
+    }
+    for entry in entries {
+        let (statement, key, cid) = match entry {
+            Entry::List(key, cid) => (&list, key, Some(cid)),
+            Entry::Settle(key, cid) => (&settle, key, Some(cid)),
+            Entry::UnlistAll(key) => (&unlist_all, key, None),
         };
+        let mut query = crate::db::query(statement)
+            .bind(&input.space_id)
+            .bind(&input.author_did)
+            .bind(&key.0)
+            .bind(&key.1);
+        if let Some(cid) = cid {
+            query = query.bind(*cid);
+        }
         query.execute(&mut *tx).await.map_err(|e| {
             AppError::Internal(format!("failed to update the migration ledger: {e}"))
         })?;
@@ -733,10 +1034,15 @@ async fn note(
 
 /// Where a run's writes go.
 struct Target<'a> {
-    session: &'a crate::HappyViewOAuthSession,
+    job_id: &'a str,
+    access: &'a crate::spaces::repo_access::RepoAccess,
+    space: &'a crate::spaces::types::Space,
     pds: String,
     space_uri: &'a str,
     input: &'a Input,
+    /// Blobs this run uploaded, so a batch sent again after a rate limit
+    /// doesn't upload them again.
+    uploaded: std::sync::Mutex<std::collections::HashSet<String>>,
 }
 
 impl Target<'_> {
@@ -748,8 +1054,29 @@ impl Target<'_> {
     /// every blob first could lose the early ones on a long run.
     async fn send(&self, state: &AppState, chunk: &[Write<'_>]) -> Result<(), AppError> {
         let records: Vec<SpaceRecord> = chunk.iter().filter_map(|w| w.record.cloned()).collect();
-        upload_blobs(state, self.session, &self.input.author_did, &records).await?;
+        let fresh: Vec<SpaceRecord> = {
+            let uploaded = self.uploaded.lock().expect("not poisoned");
+            records
+                .into_iter()
+                .filter(|r| {
+                    crate::record_refs::extract_blob_cids(&r.record)
+                        .iter()
+                        .any(|cid| !uploaded.contains(cid))
+                })
+                .collect()
+        };
+        upload_blobs(state, self.access, &self.input.author_did, &fresh).await?;
+        self.uploaded.lock().expect("not poisoned").extend(
+            fresh
+                .iter()
+                .flat_map(|r| crate::record_refs::extract_blob_cids(&r.record)),
+        );
 
+        // Blobs can take a while. A run that lost its job meanwhile sends
+        // nothing more: the run that took it may have moved the repo.
+        if jobs_db::should_stop(state, self.job_id).await == Some("lost") {
+            return Err(AppError::Internal("the job was taken over".into()));
+        }
         note_batch(state, self.input, chunk, Noting::Sending).await?;
         let writes: Vec<&serde_json::Value> = chunk.iter().map(|w| &w.op).collect();
         crate::spaces::pds_support::with_space_uri_form(
@@ -762,7 +1089,16 @@ impl Target<'_> {
                     "repo": self.input.author_did,
                     "writes": writes,
                 });
-                async move { post(self.session, "com.atproto.space.applyWrites", body).await }
+                async move {
+                    post(
+                        state,
+                        self.access,
+                        &self.input.author_did,
+                        "com.atproto.space.applyWrites",
+                        body,
+                    )
+                    .await
+                }
             },
         )
         .await?;
@@ -770,14 +1106,34 @@ impl Target<'_> {
     }
 }
 
-/// POST `body` to `method` on the session's host. A 429 answers
-/// [`AppError::RateLimited`] with the wait the host asked for; any other
-/// refusal, the host's error, worded as the session's other calls word it.
+/// POST `body` to `method` on the author's host through `access`. A 429
+/// answers [`AppError::RateLimited`] with the wait the host asked for; any
+/// other refusal, the host's error, worded as the session's other calls word
+/// it ("PDS request failed: ...", which [`with_space_uri_form`] reads).
+///
+/// [`with_space_uri_form`]: crate::spaces::pds_support::with_space_uri_form
 async fn post(
-    session: &crate::HappyViewOAuthSession,
+    state: &AppState,
+    access: &crate::spaces::repo_access::RepoAccess,
+    author_did: &str,
     method: &str,
     body: serde_json::Value,
 ) -> Result<(), AppError> {
+    use crate::spaces::repo_access::RepoAccess;
+    let RepoAccess::OAuth(session) = access else {
+        let resp = access.post_json(state, author_did, method, &body).await?;
+        let status = resp.status();
+        if status.as_u16() == 429 {
+            return Err(rate_limited(resp.headers()));
+        }
+        if !status.is_success() {
+            let detail = resp.text().await.unwrap_or_default();
+            return Err(AppError::Internal(format!(
+                "PDS request failed: {status} {detail}"
+            )));
+        }
+        return Ok(());
+    };
     use atrium_xrpc::{InputDataOrBytes, OutputDataOrBytes, XrpcClient, XrpcRequest, http::Method};
     let request = XrpcRequest {
         method: Method::POST,
@@ -1162,16 +1518,59 @@ const WRITE_HOLD: std::time::Duration = std::time::Duration::from_secs(30);
 /// memory.
 async fn upload_blobs(
     state: &AppState,
-    session: &crate::HappyViewOAuthSession,
+    access: &crate::spaces::repo_access::RepoAccess,
     author_did: &str,
     records: &[SpaceRecord],
 ) -> Result<(), AppError> {
+    use crate::spaces::repo_access::RepoAccess;
     use atrium_xrpc::{InputDataOrBytes, OutputDataOrBytes, XrpcClient, XrpcRequest, http::Method};
     for cid in crate::spaces::blob_store::referenced_cids(records) {
         let Some((bytes, mime)) =
             crate::spaces::blob_store::get(&state.db, state.db_backend, author_did, &cid).await?
         else {
             continue;
+        };
+        let session = match access {
+            RepoAccess::OAuth(session) => session,
+            RepoAccess::ApiClient {
+                api_client_id,
+                dpop_key_id,
+                ..
+            } => {
+                let keyring = state.config.keyring().ok_or_else(|| {
+                    AppError::Internal("TOKEN_ENCRYPTION_KEY not configured".into())
+                })?;
+                let resp = crate::oauth::pds_write::dpop_pds_post_blob(
+                    &state.http,
+                    &state.db,
+                    state.db_backend,
+                    &keyring,
+                    &state.oauth,
+                    &state.config.plc_url,
+                    api_client_id,
+                    author_did,
+                    dpop_key_id,
+                    &mime,
+                    bytes,
+                )
+                .await?;
+                let status = resp.status();
+                if status.as_u16() == 429 {
+                    return Err(rate_limited(resp.headers()));
+                }
+                if !status.is_success() {
+                    let detail = resp.text().await.unwrap_or_default();
+                    return Err(AppError::Internal(format!(
+                        "the PDS refused blob {cid}: {status} {detail}"
+                    )));
+                }
+                continue;
+            }
+            RepoAccess::Host { .. } => {
+                return Err(AppError::Forbidden(
+                    "a host credential reads a repo and cannot write to it".into(),
+                ));
+            }
         };
         let request = XrpcRequest {
             method: Method::POST,
@@ -1236,6 +1635,25 @@ async fn hand_off(
         return Ok(HandOff::Stopped(reason));
     }
     let mut tx = service::begin_space_write(state, &input.space_id).await?;
+    let mut repo_state = db::get_or_create_repo_state(
+        &mut tx,
+        state.db_backend,
+        &input.space_id,
+        &input.author_did,
+    )
+    .await?;
+    // The mode first: a repo another run moved is not this run's to
+    // compare, hold or send to.
+    match repo_state.host_mode {
+        HostMode::Migrating => {}
+        // A run that took this one's job over finished the move.
+        HostMode::Native => return Ok(HandOff::AlreadyNative),
+        HostMode::Polyfill => {
+            return Err(AppError::Internal(
+                "the repo was returned to HappyView during its hand-off".into(),
+            ));
+        }
+    }
     let now = db::list_all_space_records(
         &mut *tx,
         state.db_backend,
@@ -1263,23 +1681,6 @@ async fn hand_off(
         return Ok(HandOff::Changed(now));
     }
 
-    let mut repo_state = db::get_or_create_repo_state(
-        &mut tx,
-        state.db_backend,
-        &input.space_id,
-        &input.author_did,
-    )
-    .await?;
-    match repo_state.host_mode {
-        HostMode::Migrating => {}
-        // A run that took this one's job over finished the move.
-        HostMode::Native => return Ok(HandOff::AlreadyNative),
-        HostMode::Polyfill => {
-            return Err(AppError::Internal(
-                "the repo was returned to HappyView during its hand-off".into(),
-            ));
-        }
-    }
     repo_state.sync_cursor = Some(rev.to_string());
     repo_state.host_mode = HostMode::Native;
     db::update_repo_state(&mut *tx, state.db_backend, &repo_state).await?;
@@ -1656,13 +2057,15 @@ mod tests {
             scope,
             USER,
             &a_space(),
-            &collections
+            &collections,
+            &[]
         ));
         assert!(!scope_permits_migration(
             scope,
             "did:plc:bbbbbbbbbbbbbbbbbbbbbbbb",
             &a_space(),
-            &collections
+            &collections,
+            &[]
         ));
     }
 
@@ -1676,7 +2079,8 @@ mod tests {
             &scope,
             USER,
             &a_space(),
-            &collections
+            &collections,
+            &[]
         ));
     }
 
@@ -1690,7 +2094,8 @@ mod tests {
             &scope,
             USER,
             &a_space(),
-            &collections
+            &collections,
+            &[]
         ));
     }
 
@@ -1704,17 +2109,148 @@ mod tests {
             &scope,
             USER,
             &a_space(),
-            &collections
+            &collections,
+            &[]
         ));
     }
 
+    /// A bare grant takes the space type's declared collections, for a repo
+    /// with records as for an empty one.
     #[test]
-    fn an_empty_repo_needs_only_a_covering_grant() {
-        let scope = format!("space:com.example.forum?authority={USER}");
-        assert!(scope_permits_migration(&scope, USER, &a_space(), &[]));
+    fn a_bare_grant_covers_a_repo_of_declared_collections() {
+        let declared = vec!["com.example.a".to_string()];
+        let bare = format!("space:com.example.forum?authority={USER}");
+        let collections = vec!["com.example.a".to_string()];
+        assert!(scope_permits_migration(
+            &bare,
+            USER,
+            &a_space(),
+            &collections,
+            &declared
+        ));
+        let undeclared = vec!["com.example.b".to_string()];
+        assert!(!scope_permits_migration(
+            &bare,
+            USER,
+            &a_space(),
+            &undeclared,
+            &declared
+        ));
+    }
+
+    fn did_doc(kem: bool, pds: &str) -> crate::profile::DidDocument {
+        let mut raw = [7u8; 32];
+        raw[0] = 1;
+        let did_key = happyview_plc::private_key_to_did_key(&raw).unwrap();
+        let multibase = did_key.trim_start_matches("did:key:").to_string();
+        serde_json::from_value(serde_json::json!({
+            "id": USER,
+            "verificationMethod": if kem {
+                serde_json::json!([{
+                    "id": format!("{USER}#atproto_kem"),
+                    "type": "Multikey",
+                    "publicKeyMultibase": multibase,
+                }])
+            } else {
+                serde_json::json!([])
+            },
+            "service": [{
+                "id": "#atproto_pds",
+                "type": "AtprotoPersonalDataServer",
+                "serviceEndpoint": pds,
+            }],
+        }))
+        .unwrap()
+    }
+
+    /// An account is ready with a P-256 `#atproto_kem` key, at the PDS its
+    /// document names; not without one, or at another host.
+    #[test]
+    fn an_account_is_ready_with_a_kem_key_at_its_pds() {
+        let pds = "https://pds.example";
+        let ready = |doc, pds| readiness(&doc, pds);
+        assert_eq!(ready(did_doc(true, pds), Some(pds)), Readiness::Ready);
+        assert_eq!(
+            ready(did_doc(true, "https://pds.example/"), Some(pds)),
+            Readiness::Ready
+        );
+        assert_eq!(ready(did_doc(true, pds), None), Readiness::Ready);
+        assert_eq!(ready(did_doc(false, pds), Some(pds)), Readiness::NoKey);
+        assert_eq!(ready(did_doc(false, pds), None), Readiness::NoKey);
+        assert_eq!(
+            ready(did_doc(true, "https://other.example"), Some(pds)),
+            Readiness::OtherPds
+        );
+    }
+
+    /// A relative `#atproto_kem` id counts; a key that isn't usable P-256
+    /// (secp256k1, bad multibase, none given) is no key.
+    #[test]
+    fn only_a_usable_p256_kem_key_counts() {
+        let doc = |vm: serde_json::Value| -> crate::profile::DidDocument {
+            serde_json::from_value(serde_json::json!({ "id": USER, "verificationMethod": [vm] }))
+                .unwrap()
+        };
+        let p256 = happyview_plc::private_key_to_did_key(&[7u8; 32]).unwrap();
+        let p256 = p256.trim_start_matches("did:key:");
+        let relative = doc(serde_json::json!({
+            "id": "#atproto_kem", "type": "Multikey", "publicKeyMultibase": p256,
+        }));
+        assert_eq!(readiness(&relative, None), Readiness::Ready);
+        for vm in [
+            // secp256k1 multicodec (0xe7 0x01) with junk after it.
+            serde_json::json!({ "id": "#atproto_kem", "type": "Multikey",
+                                "publicKeyMultibase": "zQ3shokFTS3brHcDQrn82RUDfCZESWL1ZdCEJwekUDPQiYBme" }),
+            serde_json::json!({ "id": "#atproto_kem", "type": "Multikey", "publicKeyMultibase": "not-multibase" }),
+            serde_json::json!({ "id": "#atproto_kem", "type": "Multikey" }),
+            serde_json::json!({ "id": "#atproto", "type": "Multikey", "publicKeyMultibase": p256 }),
+        ] {
+            assert_eq!(readiness(&doc(vm.clone()), None), Readiness::NoKey, "{vm}");
+        }
+    }
+    /// An empty repo needs a grant to create some record in the space: a
+    /// read grant, or one for another space type, is not enough. A bare
+    /// grant takes the type's declared collections.
+    #[test]
+    fn an_empty_repo_needs_a_grant_to_create_in_its_space() {
+        let declared = vec!["com.example.a".to_string()];
+        let create = format!("space:com.example.forum?authority={USER}&collection=com.example.a");
+        assert!(scope_permits_migration(
+            &create,
+            USER,
+            &a_space(),
+            &[],
+            &declared
+        ));
+
+        let bare = format!("space:com.example.forum?authority={USER}");
+        assert!(scope_permits_migration(
+            &bare,
+            USER,
+            &a_space(),
+            &[],
+            &declared
+        ));
+
+        let read = format!(
+            "space:com.example.forum?authority={USER}&collection=com.example.a&action=read"
+        );
+        assert!(!scope_permits_migration(
+            &read,
+            USER,
+            &a_space(),
+            &[],
+            &declared
+        ));
 
         let other = format!("space:com.example.other?authority={USER}");
-        assert!(!scope_permits_migration(&other, USER, &a_space(), &[]));
+        assert!(!scope_permits_migration(
+            &other,
+            USER,
+            &a_space(),
+            &[],
+            &declared
+        ));
     }
 
     #[test]
@@ -1725,7 +2261,8 @@ mod tests {
             scope,
             USER,
             &a_space(),
-            &collections
+            &collections,
+            &[]
         ));
     }
 
@@ -2076,9 +2613,24 @@ mod tests {
         note_batch(state, input, chunk, Noting::Accepted).await
     }
 
+    fn listed(ledger: Ledger) -> Vec<(String, Vec<String>)> {
+        ledger
+            .into_iter()
+            .map(|((_, rkey), cids)| (rkey, cids.into_iter().collect()))
+            .collect()
+    }
+
+    fn entry(rkey: &str, cids: &[&str]) -> (String, Vec<String>) {
+        (
+            rkey.to_string(),
+            cids.iter().map(|c| c.to_string()).collect(),
+        )
+    }
+
     /// A batch noted as sending but never accepted (the run died, or the
-    /// PDS refused it) keeps its records listed, deletes included: the
-    /// ledger never lists less than the PDS may hold.
+    /// PDS refused it) keeps every version it may have left listed: the one
+    /// the PDS held before, and the one sent. The ledger never lists less
+    /// than the PDS may hold.
     #[tokio::test]
     async fn the_ledger_lists_a_batch_before_it_is_sent() {
         let (state, _, input) = migrating().await;
@@ -2086,7 +2638,7 @@ mod tests {
         sent_ok(&state, &input, &delta_writes(&HostSet::new(), &first))
             .await
             .unwrap();
-        let after = vec![record("a.b", "2", "c2"), record("a.b", "3", "c3")];
+        let after = vec![record("a.b", "2", "c2x"), record("a.b", "3", "c3")];
         note_batch(
             &state,
             &input,
@@ -2095,13 +2647,14 @@ mod tests {
         )
         .await
         .unwrap();
-        let listed: Vec<Key> = sent_ledger(&state, &input)
-            .await
-            .unwrap()
-            .into_keys()
-            .collect();
-        let key = |r: &str| ("a.b".to_string(), r.to_string());
-        assert_eq!(listed, vec![key("1"), key("2"), key("3")]);
+        assert_eq!(
+            listed(sent_ledger(&state, &input).await.unwrap()),
+            vec![
+                entry("1", &["c1"]),
+                entry("2", &["c2", "c2x"]),
+                entry("3", &["c3"])
+            ]
+        );
     }
 
     /// Cleanup removes only what the ledger lists and the PDS still holds as
@@ -2190,6 +2743,29 @@ mod tests {
 
     /// The ledger notes the CID of each create and update the PDS accepted,
     /// and drops each record a delete removed.
+    /// A run that carries on after another moved the repo can list nothing:
+    /// the PDS copy is the repo now.
+    #[tokio::test]
+    async fn nothing_is_listed_for_a_repo_no_longer_migrating() {
+        let (state, job, input) = migrating().await;
+        assert!(matches!(
+            hand_off(&state, &job, &input, &[], "rev1", false)
+                .await
+                .unwrap(),
+            HandOff::Done
+        ));
+        let records = [record("a.b", "1", "c1")];
+        let late = delta_writes(&HostSet::new(), &records);
+        assert!(
+            note_batch(&state, &input, &late, Noting::Sending)
+                .await
+                .is_err()
+        );
+        assert!(sent_ledger(&state, &input).await.unwrap().is_empty());
+    }
+
+    /// Once the PDS accepts a batch, an updated record keeps only the
+    /// version sent, and a deleted one is unlisted.
     #[tokio::test]
     async fn the_ledger_follows_what_was_sent() {
         let (state, _, input) = migrating().await;
@@ -2201,18 +2777,10 @@ mod tests {
         sent_ok(&state, &input, &delta_writes(&keyed(&first), &after))
             .await
             .unwrap();
-
-        let ledger = sent_ledger(&state, &input).await.unwrap();
         assert_eq!(
-            ledger.into_iter().collect::<Vec<_>>(),
-            vec![(("a.b".to_string(), "2".to_string()), "c2x".to_string())]
+            listed(sent_ledger(&state, &input).await.unwrap()),
+            vec![entry("2", &["c2x"])]
         );
-        let (cid,): (String,) =
-            crate::db::query_as("SELECT cid FROM happyview_space_migration_sent")
-                .fetch_one(&state.db)
-                .await
-                .unwrap();
-        assert_eq!(cid, "c2x");
     }
 
     /// A host that asks for a short wait is waited out and the same batch
@@ -2545,6 +3113,22 @@ mod tests {
         let repo = repo(&state, &input).await;
         assert_eq!(repo.host_mode, HostMode::Native);
         assert_eq!(repo.sync_cursor, None);
+    }
+
+    /// The authority's own repo in a space never migrates.
+    #[tokio::test]
+    async fn an_authority_repo_is_skipped() {
+        let (state, job, input) = migrating().await;
+        // `a_space()`'s authority is USER, the job's author.
+        let out = migrate(&state, &job, &input).await.unwrap();
+        assert!(matches!(&out, NativeOutcome::Completed(v) if v["reason"] == "authority_repo"));
+        // `migrating()` left the repo migrating, as an interrupted run would.
+        assert_eq!(repo_mode(&state, &input).await, HostMode::Polyfill);
+        assert!(is_authority_repo(&a_space(), USER));
+        assert!(!is_authority_repo(
+            &a_space(),
+            "did:plc:bbbbbbbbbbbbbbbbbbbbbbbb"
+        ));
     }
 
     /// A write that read the repo as hosted here, and took the space's lock

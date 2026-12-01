@@ -3,7 +3,8 @@
 //! Every step runs against real servers: HappyView's own `/auth/login` and
 //! `/auth/callback`, a real OAuth grant with DPoP from pds.js, the migration job
 //! run by the job worker, then sync and write forwarding over the resulting
-//! session.
+//! session. The job is enqueued directly: what starts one in production, an
+//! API-client session, is tested in `spaces_migration_trigger`.
 //!
 //! Ignored by default; it needs the pds.js stack and a test database:
 //!
@@ -198,7 +199,7 @@ fn query_param(url: &str, key: &str) -> String {
 #[tokio::test]
 #[ignore]
 #[serial]
-async fn signing_in_moves_a_users_space_to_their_pds_and_keeps_it_in_sync() {
+async fn a_users_space_moves_to_their_pds_and_keeps_it_in_sync() {
     common::require_db!();
     // Server-side errors surface only in logs; `--nocapture` shows them.
     let _ = tracing_subscriber::fmt()
@@ -340,6 +341,22 @@ async fn signing_in_moves_a_users_space_to_their_pds_and_keeps_it_in_sync() {
     );
 
     // --- The migration job moves the repo ---------------------------------
+
+    // HappyView's own sign-in doesn't start a migration: an API-client
+    // session does (`spaces::migration_trigger`, tested on its own). The job
+    // is enqueued here as one started for this session would be.
+    let enqueued = happyview::jobs::native::migrate_space_repo::enqueue_space_migration(
+        &app.state,
+        &space.id,
+        &account.did,
+        happyview::jobs::native::migrate_space_repo::MigrationVia::OAuthSession,
+    )
+    .await
+    .expect("the migration is enqueued");
+    assert!(matches!(
+        enqueued,
+        happyview::jobs::native::migrate_space_repo::Enqueued::New(_)
+    ));
 
     let workers = Workers::one(&app.state);
     let (status, result) = wait_for_migration(&app).await;
@@ -708,6 +725,7 @@ async fn writes_accepted_while_a_repo_migrates_reach_the_pds() {
         .try_init();
     let (app, account, space_uri, space, scope) = space_with_records(300).await;
     sign_in(&app, &account, &scope).await;
+    start_migration(&app, &space.id, &account.did).await;
     let workers = Workers::one(&app.state);
 
     // rkey → text after each acknowledged write; `None` once deleted.
@@ -794,6 +812,11 @@ async fn writes_accepted_while_a_repo_migrates_reach_the_pds() {
             "an acknowledged write to {rkey} is not on the PDS"
         );
     }
+    // A write acknowledged after the hand-off was forwarded to the PDS, and
+    // reaches HappyView's index by sync, as for any native repo.
+    sync_repo(&app.state, &space, &account.did)
+        .await
+        .expect("sync after the hand-off");
     let here: std::collections::BTreeMap<String, String> =
         happyview::spaces::db::list_all_space_records(
             &app.state.db,
@@ -887,6 +910,7 @@ async fn a_migration_that_ended_partway_can_be_run_again() {
     common::require_db!();
     let (app, account, space_uri, space, scope) = space_with_records(60).await;
     sign_in(&app, &account, &scope).await;
+    start_migration(&app, &space.id, &account.did).await;
     let workers = Workers::one(&app.state);
     let (status, result) = latest_migration(&app).await;
     assert_eq!(status, "completed", "{result}");
@@ -1064,6 +1088,7 @@ async fn a_paused_migration_resumes_from_what_the_pds_holds() {
     common::require_db!();
     let (app, account, space_uri, space, scope) = space_with_records(400).await;
     sign_in(&app, &account, &scope).await;
+    start_migration(&app, &space.id, &account.did).await;
     let workers = Workers::one(&app.state);
 
     let sql = happyview::db::adapt_sql(
@@ -1347,4 +1372,23 @@ async fn a_migration_cancelled_while_waiting_is_cleaned_up() {
     assert_eq!(result["records_removed"], sent, "{result}");
     assert!(pds_texts(&account, &space_uri).await.is_empty());
     assert_eq!(ledger_rows(&app, &space.id).await, 0);
+}
+/// Enqueue the repo's migration, as the trigger does for a session that may
+/// write it.
+async fn start_migration(app: &TestApp, space_id: &str, did: &str) {
+    let enqueued = happyview::jobs::native::migrate_space_repo::enqueue_space_migration(
+        &app.state,
+        space_id,
+        did,
+        happyview::jobs::native::migrate_space_repo::MigrationVia::OAuthSession,
+    )
+    .await
+    .expect("the migration is enqueued");
+    assert!(
+        matches!(
+            enqueued,
+            happyview::jobs::native::migrate_space_repo::Enqueued::New(_)
+        ),
+        "{enqueued:?}"
+    );
 }

@@ -1,12 +1,12 @@
 # HappyView's known deviations from Proposal 0016, for the spaces conformance
-# suite (https://github.com/happyproto/spaces-conformance). The suite reads this
+# suite (https://github.com/happyproto/conformance). The suite reads this
 # file at the commit each HappyView image was built from.
 #
 # Each entry states the exact failure it covers (`expect`): any other failure
 # on the same assertion fails the run, and so does a pass while the entry is
 # still listed. A PR that fixes a deviation removes its entry.
 #
-# Format: https://github.com/happyproto/spaces-conformance/blob/main/docs/catalogue.md#deviations
+# Format: https://github.com/happyproto/conformance/blob/main/docs/catalogue.md#deviations
 # Check: node cli/validate.ts --deviations <this file>   (in the suite repo)
 #
 # Recorded against the feat/spaces-sync-read-params build on 2026-11-22, graded
