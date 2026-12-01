@@ -171,6 +171,78 @@ impl RepoAccess {
     }
 }
 
+impl RepoAccess {
+    /// Upload a blob to the author's PDS (`com.atproto.repo.uploadBlob`),
+    /// with `content_type` as its media type, and answer the PDS's JSON
+    /// (the blob ref). A refusal is an error carrying its status and body. A
+    /// host credential uploads nothing.
+    pub async fn post_blob(
+        &self,
+        state: &AppState,
+        author_did: &str,
+        content_type: &str,
+        blob: axum::body::Bytes,
+    ) -> Result<serde_json::Value, AppError> {
+        let refused = |status: u16, body: &[u8]| {
+            AppError::Internal(format!(
+                "the PDS refused a blob upload: {status} {}",
+                String::from_utf8_lossy(body)
+            ))
+        };
+        match self {
+            Self::OAuth(session) => {
+                let resp =
+                    crate::repo::pds::pds_post_blob(state, session, content_type, blob).await?;
+                let status = resp.status();
+                let body = axum::body::to_bytes(resp.into_body(), usize::MAX)
+                    .await
+                    .map_err(|e| AppError::Internal(format!("failed to read PDS response: {e}")))?;
+                if !status.is_success() {
+                    return Err(refused(status.as_u16(), &body));
+                }
+                serde_json::from_slice(&body)
+                    .map_err(|e| AppError::Internal(format!("PDS returned invalid JSON: {e}")))
+            }
+            Self::ApiClient {
+                api_client_id,
+                dpop_key_id,
+                ..
+            } => {
+                let keyring = state.config.keyring().ok_or_else(|| {
+                    AppError::Internal("TOKEN_ENCRYPTION_KEY not configured".into())
+                })?;
+                let resp = crate::oauth::pds_write::dpop_pds_post_blob(
+                    &state.http,
+                    &state.db,
+                    state.db_backend,
+                    &keyring,
+                    &state.oauth,
+                    &state.config.plc_url,
+                    api_client_id,
+                    author_did,
+                    dpop_key_id,
+                    content_type,
+                    blob,
+                )
+                .await?;
+                let status = resp.status();
+                let body = resp
+                    .bytes()
+                    .await
+                    .map_err(|e| AppError::Internal(format!("failed to read PDS response: {e}")))?;
+                if !status.is_success() {
+                    return Err(refused(status.as_u16(), &body));
+                }
+                serde_json::from_slice(&body)
+                    .map_err(|e| AppError::Internal(format!("PDS returned invalid JSON: {e}")))
+            }
+            Self::Host { .. } => Err(AppError::Forbidden(
+                "a host credential reads a repo and cannot write to it".into(),
+            )),
+        }
+    }
+}
+
 async fn json_answer(resp: reqwest::Response) -> Result<(serde_json::Value, HeaderMap), AppError> {
     let status = resp.status();
     let headers = resp.headers().clone();
@@ -385,6 +457,26 @@ mod tests {
             let found = sessions(&state, &space(&did), &did).await;
             assert_eq!(kinds(&found), vec![format!("c-{n}a")], "{backend:?}");
         }
+    }
+
+    #[tokio::test]
+    async fn a_host_credential_uploads_no_blob() {
+        let state = crate::test_support::test_state_with_pool(
+            crate::test_support::migrated_memory_pool().await,
+        );
+        let host = RepoAccess::Host {
+            pds: "https://pds.example".into(),
+        };
+        let err = host
+            .post_blob(
+                &state,
+                "did:plc:a",
+                "image/png",
+                axum::body::Bytes::from_static(b"x"),
+            )
+            .await
+            .expect_err("a host credential is read-only");
+        assert!(matches!(err, AppError::Forbidden(_)), "{err:?}");
     }
 
     /// HappyView's own session counts only when its grant covers the space:
