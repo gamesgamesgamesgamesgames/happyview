@@ -22,6 +22,9 @@ pub struct Claims {
     /// Set when the request authenticated with a service-auth JWT, to the
     /// method the token is bound to (`None` inside when it names none).
     service_auth_lxm: Option<Option<String>>,
+    /// Signed in to HappyView directly, with its own session cookie, rather
+    /// than through an app's session, service auth or an internal call.
+    first_party: bool,
 }
 
 /// Separator used to encode `did` and `client_key` in a single cookie value.
@@ -38,6 +41,7 @@ impl Claims {
             client_key: client_key.map(str::to_string),
             dpop_key_id: dpop_key_id.map(str::to_string),
             service_auth_lxm: None,
+            first_party: false,
         }
     }
 
@@ -56,6 +60,13 @@ impl Claims {
         self.dpop_key_id.as_deref()
     }
 
+    /// Whether the caller signed in to HappyView directly, with its session
+    /// cookie: not through an app's session, service auth, an API key or an
+    /// internal call.
+    pub fn is_first_party(&self) -> bool {
+        self.first_party
+    }
+
     /// For a request authenticated with a service-auth JWT, the method the
     /// token is bound to (`Some(None)` when it names none); `None` otherwise.
     pub fn service_auth_lxm(&self) -> Option<Option<&str>> {
@@ -69,6 +80,7 @@ impl Claims {
             client_key: None,
             dpop_key_id: None,
             service_auth_lxm: None,
+            first_party: false,
         }
     }
 
@@ -85,6 +97,7 @@ impl Claims {
             client_key: Some(client_key),
             dpop_key_id: None,
             service_auth_lxm: None,
+            first_party: false,
         }
     }
 
@@ -96,6 +109,7 @@ impl Claims {
             client_key: None,
             dpop_key_id: None,
             service_auth_lxm: Some(lxm),
+            first_party: false,
         }
     }
 }
@@ -162,6 +176,7 @@ async fn claims_from_parts(
             client_key,
             dpop_key_id: None,
             service_auth_lxm: None,
+            first_party: true,
         });
     }
 
@@ -184,6 +199,7 @@ async fn claims_from_parts(
                 client_key: None,
                 dpop_key_id: None,
                 service_auth_lxm: None,
+                first_party: false,
             });
         }
 
@@ -202,6 +218,7 @@ async fn claims_from_parts(
             client_key: None,
             dpop_key_id: None,
             service_auth_lxm: Some(service_claims.lxm),
+            first_party: false,
         });
     }
 
@@ -329,6 +346,7 @@ pub async fn resolve_dpop_claims(
         client_key: Some(client_key.to_string()),
         dpop_key_id: Some(dpop_key_id),
         service_auth_lxm: None,
+        first_party: false,
     })
 }
 
@@ -413,8 +431,12 @@ impl FromRequestParts<AppState> for XrpcClaims {
         if state.test.is_some()
             && let Some(forged) = parts.extensions.get::<crate::testing::ForgedCaller>()
         {
+            // A forged caller stands in for a signed-in user, as the browser
+            // suite's forged session cookie does.
+            let mut identity = Claims::internal(forged.did().to_string());
+            identity.first_party = true;
             return Ok(XrpcClaims {
-                identity: Some(Claims::internal(forged.did().to_string())),
+                identity: Some(identity),
                 space_credential: None,
                 space_audience: None,
                 service_auth: None,
@@ -549,6 +571,7 @@ impl FromRequestParts<AppState> for XrpcClaims {
                             client_key,
                             dpop_key_id: None,
                             service_auth_lxm: None,
+                            first_party: true,
                         }),
                         space_credential: None,
                         space_audience: None,
