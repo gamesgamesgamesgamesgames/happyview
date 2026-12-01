@@ -388,8 +388,13 @@ async fn callback(
         iss: query.iss,
     };
 
-    let (session, _app_state) = crate::auth::atrium_panic::catch(oauth_client.callback(params))
-        .await
+    // A sign-in that grants fewer space scopes than the stored session keeps
+    // that session (`keep_wider_session`), and with it the key it is pinned to.
+    let (exchanged, kept_wider) = crate::auth::oauth_store::keep_wider_session(
+        crate::auth::atrium_panic::catch(oauth_client.callback(params)),
+    )
+    .await;
+    let (session, _app_state) = exchanged
         .map_err(|panic| {
             tracing::warn!(panic = %panic, "OAuth token exchange failed");
             AppError::BadGateway(crate::auth::atrium_panic::EXCHANGE_REFUSED.into())
@@ -402,15 +407,16 @@ async fn callback(
         .await
         .ok_or_else(|| AppError::Internal("no DID in OAuth session".into()))?;
 
-    if let Err(e) = crate::auth::oauth_store::repin_signing_kid(
-        &state.db,
-        state.db_backend,
-        "happyview_oauth_sessions",
-        "did",
-        did.as_ref(),
-        exchange_kid.as_deref(),
-    )
-    .await
+    if !kept_wider
+        && let Err(e) = crate::auth::oauth_store::repin_signing_kid(
+            &state.db,
+            state.db_backend,
+            "happyview_oauth_sessions",
+            "did",
+            did.as_ref(),
+            exchange_kid.as_deref(),
+        )
+        .await
     {
         tracing::error!(
             did = %did.as_ref(),

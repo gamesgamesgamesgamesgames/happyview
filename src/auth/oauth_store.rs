@@ -241,6 +241,56 @@ impl fmt::Debug for StoredJson {
     }
 }
 
+tokio::task_local! {
+    /// Set while a sign-in's code exchange stores its session; holds whether
+    /// the earlier session was kept.
+    static NEW_AUTHORIZATION: std::cell::Cell<bool>;
+}
+
+/// Run a sign-in's code exchange, keeping the account's stored session when
+/// the new one would drop `space:` scopes it holds. Answers whether it was
+/// kept.
+///
+/// HappyView keeps one session per account, which its native-space sync and
+/// write bridge use. A later sign-in asking for less, such as the dashboard's
+/// `atproto`-only one, would otherwise take away the space access the earlier
+/// one was granted. A refresh never runs in here: its tokens replace the old
+/// ones whatever their scope, or the session would keep a spent refresh token.
+pub async fn keep_wider_session<F: std::future::Future>(fut: F) -> (F::Output, bool) {
+    NEW_AUTHORIZATION
+        .scope(std::cell::Cell::new(false), async {
+            let out = fut.await;
+            (out, NEW_AUTHORIZATION.with(std::cell::Cell::get))
+        })
+        .await
+}
+
+/// The `space` scopes a stored session's JSON was granted.
+fn granted_space_scopes(json: &str) -> std::collections::BTreeSet<String> {
+    serde_json::from_str::<serde_json::Value>(json)
+        .ok()
+        .and_then(|v| {
+            v.get("token_set")?
+                .get("scope")?
+                .as_str()
+                .map(str::to_string)
+        })
+        .map(|scope| {
+            scope
+                .split_whitespace()
+                .filter(|s| happyview_scopes::is_space_scope(s))
+                .map(str::to_string)
+                .collect()
+        })
+        .unwrap_or_default()
+}
+
+/// Whether `new` drops a `space` scope `old` was granted.
+fn narrows_space_scopes(old: &str, new: &str) -> bool {
+    let new = granted_space_scopes(new);
+    granted_space_scopes(old).iter().any(|s| !new.contains(s))
+}
+
 impl Store<Did, Session> for DbSessionStore {
     type Error = StoreError;
 
@@ -258,6 +308,18 @@ impl Store<Did, Session> for DbSessionStore {
 
     async fn set(&self, key: Did, value: Session) -> Result<(), Self::Error> {
         let json = serde_json::to_string(&value)?;
+        if self.table == SESSIONS_TABLE
+            && NEW_AUTHORIZATION.try_with(|_| ()).is_ok()
+            && let Some(old) = self.read_json(key.as_ref()).await?
+            && narrows_space_scopes(&old.json, &json)
+        {
+            tracing::info!(
+                did = %key.as_ref(),
+                "kept the stored session: the new sign-in grants fewer space scopes"
+            );
+            NEW_AUTHORIZATION.with(|kept| kept.set(true));
+            return Ok(());
+        }
         let sealed = seal(self.encryption_key.as_ref(), &json).map_err(StoreError::Seal)?;
         // `updated_at` is TEXT, and `adapt_sql` turns `datetime('now')` into
         // Postgres's `NOW()`, whose assignment cast stores a space-separated
@@ -693,6 +755,111 @@ pub(crate) mod tests {
             dpop_key,
             token_set,
         }
+    }
+
+    fn session_with_scope(access_token: &str, scope: &str) -> Session {
+        let mut session = sample_session(access_token);
+        let mut token_set = serde_json::to_value(&session.token_set).unwrap();
+        token_set["scope"] = scope.into();
+        session.token_set = serde_json::from_value(token_set).unwrap();
+        session
+    }
+
+    async fn stored_access_token(store: &DbSessionStore, did: &Did) -> String {
+        store
+            .get(did)
+            .await
+            .unwrap()
+            .unwrap()
+            .token_set
+            .access_token
+    }
+
+    const SPACES: &str = "atproto space:com.example.forum?collection=com.example.forum.post";
+
+    /// A sign-in granting fewer space scopes keeps the stored session; one
+    /// granting the same or more replaces it.
+    #[tokio::test]
+    async fn a_narrower_sign_in_keeps_the_space_scoped_session() {
+        for (pool, backend) in crate::test_support::test_pools().await {
+            let did = Did::new(format!(
+                "did:plc:{}",
+                &uuid::Uuid::new_v4().simple().to_string()[..24]
+            ))
+            .unwrap();
+            let store = DbSessionStore::new(pool.clone(), backend, Some(KEY.into()));
+            store
+                .set(did.clone(), session_with_scope("wide", SPACES))
+                .await
+                .unwrap();
+
+            let ((), kept) = keep_wider_session(async {
+                store
+                    .set(did.clone(), session_with_scope("narrow", "atproto"))
+                    .await
+                    .unwrap();
+            })
+            .await;
+            assert!(kept, "{backend:?}");
+            assert_eq!(stored_access_token(&store, &did).await, "wide");
+
+            let ((), kept) = keep_wider_session(async {
+                store
+                    .set(
+                        did.clone(),
+                        session_with_scope("wider", &format!("{SPACES} space:com.example.chat")),
+                    )
+                    .await
+                    .unwrap();
+            })
+            .await;
+            assert!(!kept, "{backend:?}");
+            assert_eq!(stored_access_token(&store, &did).await, "wider");
+        }
+    }
+
+    /// A refresh runs outside a sign-in, and its tokens replace the stored
+    /// ones whatever their scope.
+    #[tokio::test]
+    async fn a_refresh_replaces_the_session_whatever_its_scope() {
+        for (pool, backend) in crate::test_support::test_pools().await {
+            let did = Did::new(format!(
+                "did:plc:{}",
+                &uuid::Uuid::new_v4().simple().to_string()[..24]
+            ))
+            .unwrap();
+            let store = DbSessionStore::new(pool.clone(), backend, Some(KEY.into()));
+            store
+                .set(did.clone(), session_with_scope("wide", SPACES))
+                .await
+                .unwrap();
+            store
+                .set(did.clone(), session_with_scope("refreshed", "atproto"))
+                .await
+                .unwrap();
+            assert_eq!(
+                stored_access_token(&store, &did).await,
+                "refreshed",
+                "{backend:?}"
+            );
+        }
+    }
+
+    /// A first sign-in has nothing to keep.
+    #[tokio::test]
+    async fn a_first_sign_in_is_stored() {
+        let pool = sessions_pool().await;
+        let did = Did::new("did:plc:firstsignin".to_string()).unwrap();
+        let store = DbSessionStore::new(pool, DatabaseBackend::Sqlite, None);
+        let ((), kept) = keep_wider_session(async {
+            store
+                .set(did.clone(), session_with_scope("first", "atproto"))
+                .await
+                .unwrap();
+        })
+        .await;
+        assert!(!kept);
+        assert_eq!(stored_access_token(&store, &did).await, "first");
     }
 
     async fn stored_signing_kid(pool: &AnyPool, did: &str) -> Option<String> {
