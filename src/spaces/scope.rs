@@ -453,6 +453,49 @@ pub(crate) fn grants_cover(
         .any(|p| p.matches(space_type, authority, skey, target))
 }
 
+/// Whether the session's `scopes` let `user_did` take `action` on some
+/// collection in the space, with a bare grant taking `declared` as
+/// [`grants_cover`] does: for a write that names no one collection.
+pub(crate) fn grants_action_somewhere(
+    scopes: &str,
+    user_did: &str,
+    declared: &[String],
+    space_type: &str,
+    authority: &str,
+    skey: &str,
+    action: happyview_scopes::SpaceAction,
+) -> bool {
+    let declared: Vec<String> = declared
+        .iter()
+        .filter(|c| happyview_nsid::validate_nsid(c).is_ok())
+        .cloned()
+        .collect();
+    scopes
+        .split_whitespace()
+        .filter_map(happyview_scopes::SpacePermission::parse)
+        .map(|p| {
+            let defaults: &[String] = if p.space_type == space_type {
+                &declared
+            } else {
+                &[]
+            };
+            p.with_resolved_authority(user_did)
+                .with_default_collections(defaults)
+        })
+        .any(|p| p.allows_action_somewhere(space_type, authority, skey, action))
+}
+
+/// The collections a space type declares, which a bare `space:` grant for it
+/// takes as its own.
+pub(crate) async fn declared_collections(state: &crate::AppState, space_type: &str) -> Vec<String> {
+    state
+        .lexicons
+        .get_space_declaration(space_type)
+        .await
+        .and_then(|d| d.space_collections)
+        .unwrap_or_default()
+}
+
 #[cfg(test)]
 mod grant_tests {
     use super::grants_cover;
