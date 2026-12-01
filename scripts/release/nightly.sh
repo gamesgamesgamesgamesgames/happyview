@@ -27,13 +27,19 @@
 # a branch is a failed row too, after every other branch has been handled:
 # a gate that cannot be read every night is broken, not waiting. Each read
 # is tried up to four times first (gh-read.sh); the dispatch is a write and
-# is not.
+# is not. When GitHub kept failing a read (a 5xx or a dropped stream on
+# every try), the row says so and to try again later, since nothing is
+# wrong with the branch.
+#
+# DRY_RUN=true reads everything and dispatches nothing: each branch that
+# would be released gets a `would release` row instead, and the run is
+# judged as usual. Nothing it does writes to GitHub.
 #
 # Nothing here depends on the time of day, so a scheduled run that starts
 # hours late, or two runs back to back, do the same as one on time.
 #
-# Env: GITHUB_REPOSITORY (owner/repo), GH_TOKEN (actions: write),
-# BRANCHES, POLL_SECONDS (300), MAX_WAIT_SECONDS (7200),
+# Env: GITHUB_REPOSITORY (owner/repo), GH_TOKEN (actions: write, checks:
+# read), BRANCHES, DRY_RUN (false), POLL_SECONDS (300), MAX_WAIT_SECONDS (7200),
 # GITHUB_STEP_SUMMARY (stdout when unset).
 set -euo pipefail
 
@@ -45,6 +51,7 @@ branches="${BRANCHES:-main beta alpha}"
 poll="${POLL_SECONDS:-300}"
 max_wait="${MAX_WAIT_SECONDS:-7200}"
 summary="${GITHUB_STEP_SUMMARY:-/dev/stdout}"
+dry_run="${DRY_RUN:-false}"
 marker=NIGHTLY_RELEASE_CONTRACT
 
 rows=()
@@ -68,7 +75,7 @@ write_summary() {
 }
 trap write_summary EXIT
 
-branch() { # <branch>: handles one branch; returns non-zero on a GitHub API error
+branch() { # <branch>: handles one branch; returns non-zero on a GitHub API error, 3 if GitHub kept failing
     local b="$1" head short tag draft running gate what state url any_passed resp id
     if ! head="$(git rev-parse -q --verify "refs/remotes/origin/$b^{commit}")"; then
         note "$b" skipped "no such branch"
@@ -86,14 +93,14 @@ branch() { # <branch>: handles one branch; returns non-zero on a GitHub API erro
         --limit 50 --json headSha,status,displayTitle,url \
         --jq "[.[] | select(.headSha == \"$head\" and .status != \"completed\"
                            and (.displayTitle | startswith(\"Release \")))]
-              | first // empty | .url")" || return 1
+              | first // empty | .url")" || return $?
     if [ -n "$running" ]; then
         note "$b" running "a release run for $short is still running: $running"
         return 0
     fi
 
     if tag="$(git describe --tags --exact-match --match 'v[0-9]*' "$head" 2>/dev/null)"; then
-        draft="$(gh_read release view "$tag" -R "$repo" --json isDraft --jq .isDraft)" || return 1
+        draft="$(gh_read release view "$tag" -R "$repo" --json isDraft --jq .isDraft)" || return $?
         case "$draft" in
             false) note "$b" skipped "$short is already released as $tag" ;;
             true) note "$b" "**failed**" "$tag is still a draft: its build failed. Rebuild it with \`gh workflow run release-artifacts.yml --ref $b -f tag=$tag\`" ;;
@@ -102,7 +109,7 @@ branch() { # <branch>: handles one branch; returns non-zero on a GitHub API erro
         return 0
     fi
 
-    gate="$(bash "$here/ci-gate.sh" "$b" "$head")" || return 1
+    gate="$(bash "$here/ci-gate.sh" "$b" "$head")" || return $?
     any_passed=false
     while IFS=$'\t' read -r what state url; do
         case "$what:$state" in
@@ -122,6 +129,11 @@ branch() { # <branch>: handles one branch; returns non-zero on a GitHub API erro
     done <<<"$gate"
     [ "$any_passed" = true ] || return 0
 
+    if [ "$dry_run" = true ]; then
+        note "$b" "would release" "dry run: $short passed its gate, and no release run was started"
+        return 0
+    fi
+
     # Only `release`: a release run releases what changed since the last
     # release, and only the parts its own gate passes.
     resp="$(gh api -X POST "repos/$repo/actions/workflows/ci.yml/dispatches" \
@@ -134,7 +146,13 @@ branch() { # <branch>: handles one branch; returns non-zero on a GitHub API erro
 }
 
 for b in $branches; do
-    branch "$b" || note "$b" "**error**" "a GitHub API call failed; see this run's log"
+    rc=0
+    branch "$b" || rc=$?
+    case "$rc" in
+        0) ;;
+        3) note "$b" "**error**" "GitHub's API failed every try (a 5xx or a dropped connection; see this run's log), so nothing was released. That is GitHub, not the branch: try again later" ;;
+        *) note "$b" "**error**" "a GitHub API call failed; see this run's log" ;;
+    esac
 done
 
 deadline=$(( $(date +%s) + max_wait ))
