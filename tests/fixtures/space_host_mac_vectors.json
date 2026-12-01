@@ -1,0 +1,44 @@
+{
+  "secret_hex": "0909090909090909090909090909090909090909090909090909090909090909",
+  "legacy_secret_hex": "0707070707070707070707070707070707070707070707070707070707070707",
+  "commit": {
+    "ver": 1,
+    "repo": "did:example:alice",
+    "space": "at:space/did:example:space/app.bsky.group/test",
+    "rev": "3kbcq3p7ad400",
+    "data_hex": "0101010101010101010101010101010101010101010101010101010101010101"
+  },
+  "record": {
+    "uri": "at:space/did:example:space/app.bsky.group/test/did:example:alice/app.bsky.feed.post/1",
+    "cid": "bafyreidefdycgbfy3oglcb6ism3eqhyp5llsrpzxjsuac2gsy4mtrtx244"
+  },
+  "commit_answers": [
+    {
+      "request": "mac=(\"atproto-space-commit\";sf);keyid=\"did:key:zDnaExample\";tag=\"atproto-space-commit\"",
+      "covered": "ver=1, repo=\"did:example:alice\", space=\"at:space/did:example:space/app.bsky.group/test\", rev=\"3kbcq3p7ad400\", data=:AQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQE=:",
+      "signature_input": "mac=(\"atproto-space-commit\";sf);keyid=\"did:key:zDnaExample\";tag=\"atproto-space-commit\"",
+      "signature": "mac=:DASUOSwPtDqr50vw2jMhTdeecI5RdU3XoEtYM0zwFko=:"
+    },
+    {
+      "request": "sig1=(\"atproto-space-commit\";sf);alg=\"hmac-sha256\";tag=\"atproto-space-commit\";keyid=\"did:key:zDnaExample\"",
+      "covered": "ver=1, repo=\"did:example:alice\", space=\"at:space/did:example:space/app.bsky.group/test\", rev=\"3kbcq3p7ad400\", data=:AQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQE=:",
+      "signature_input": "sig1=(\"atproto-space-commit\";sf);alg=\"hmac-sha256\";tag=\"atproto-space-commit\";keyid=\"did:key:zDnaExample\"",
+      "signature": "sig1=:yIBso1Z4eZt5MzYmI5hOG3rcbRuofMIhaNQtmDXj0PA=:"
+    }
+  ],
+  "record_answers": [
+    {
+      "request": "mac=(\"atproto-space-record\";sf);keyid=\"did:key:zDnaExample\";tag=\"atproto-space-record\"",
+      "covered": "uri=\"at:space/did:example:space/app.bsky.group/test/did:example:alice/app.bsky.feed.post/1\", cid=\"bafyreidefdycgbfy3oglcb6ism3eqhyp5llsrpzxjsuac2gsy4mtrtx244\"",
+      "signature_input": "mac=(\"atproto-space-record\";sf);keyid=\"did:key:zDnaExample\";tag=\"atproto-space-record\"",
+      "signature": "mac=:CBhCKLiVyTaKXaWPii2m3QwhYBbZkCMNVRPJL9gZTqw=:"
+    },
+    {
+      "request": "r=(\"atproto-space-record\";sf);tag=\"atproto-space-record\";keyid=\"did:key:zDnaExample\";alg=\"hmac-sha256\"",
+      "covered": "uri=\"at:space/did:example:space/app.bsky.group/test/did:example:alice/app.bsky.feed.post/1\", cid=\"bafyreidefdycgbfy3oglcb6ism3eqhyp5llsrpzxjsuac2gsy4mtrtx244\"",
+      "signature_input": "r=(\"atproto-space-record\";sf);tag=\"atproto-space-record\";keyid=\"did:key:zDnaExample\";alg=\"hmac-sha256\"",
+      "signature": "r=:pEtQt/mTZESiSA+6ipKefXii4Z9rz1imCSC0JlisSXY=:"
+    }
+  ],
+  "legacy_record_mac_header": "type=\"atproto-space-record\", ver=1, mac=:9FKa/QV8i/WLFDeh8ey9//zzckhKBa8hP5i/A2EFTTM=:"
+}
