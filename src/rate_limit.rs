@@ -112,6 +112,30 @@ impl RateLimiter {
             Some(cfg) => (cfg.capacity, cfg.refill_rate),
             None => return CheckResult::Disabled,
         };
+        self.spend(key, cost, capacity, refill_rate)
+    }
+
+    /// [`check`](Self::check), for a key that has no registered limit of its
+    /// own taking `capacity` and `refill_rate`: a budget created on first
+    /// use, per caller, rather than none.
+    pub fn check_or_default(
+        &self,
+        key: &str,
+        cost: u32,
+        capacity: u32,
+        refill_rate: f64,
+    ) -> CheckResult {
+        match self.client_configs.get(key) {
+            Some(cfg) => {
+                let (capacity, refill_rate) = (cfg.capacity, cfg.refill_rate);
+                drop(cfg);
+                self.spend(key, cost, capacity, refill_rate)
+            }
+            None => self.spend(key, cost, capacity, refill_rate),
+        }
+    }
+
+    fn spend(&self, key: &str, cost: u32, capacity: u32, refill_rate: f64) -> CheckResult {
         let cost_f64 = cost as f64;
 
         let now = Instant::now();
@@ -300,8 +324,53 @@ impl RateLimiter {
     }
 }
 
+/// The address a request came from: the connection's peer, or, when that
+/// peer is a trusted proxy, the nearest address in `X-Forwarded-For` that
+/// isn't one. `None` when the connection's address isn't known.
+pub fn client_ip(
+    peer: Option<std::net::IpAddr>,
+    forwarded_for: Option<&str>,
+    trusted: &[ipnet::IpNet],
+) -> Option<std::net::IpAddr> {
+    let peer = peer?;
+    let is_trusted = |ip: &std::net::IpAddr| trusted.iter().any(|net| net.contains(ip));
+    if !is_trusted(&peer) {
+        return Some(peer);
+    }
+    let mut client = peer;
+    for hop in forwarded_for.unwrap_or_default().rsplit(',') {
+        let Ok(ip) = hop.trim().parse::<std::net::IpAddr>() else {
+            break;
+        };
+        client = ip;
+        if !is_trusted(&ip) {
+            break;
+        }
+    }
+    Some(client)
+}
+
 #[cfg(test)]
 mod tests {
+
+    #[test]
+    fn the_client_address_is_the_nearest_untrusted_hop() {
+        let trusted: Vec<ipnet::IpNet> = vec!["10.0.0.0/8".parse().unwrap()];
+        let ip = |s: &str| s.parse::<std::net::IpAddr>().unwrap();
+        assert_eq!(
+            super::client_ip(Some(ip("203.0.113.1")), Some("1.2.3.4"), &trusted),
+            Some(ip("203.0.113.1"))
+        );
+        assert_eq!(
+            super::client_ip(Some(ip("10.0.0.2")), Some("1.2.3.4, 10.0.0.3"), &trusted),
+            Some(ip("1.2.3.4"))
+        );
+        assert_eq!(
+            super::client_ip(Some(ip("10.0.0.2")), None, &trusted),
+            Some(ip("10.0.0.2"))
+        );
+        assert_eq!(super::client_ip(None, Some("1.2.3.4"), &trusted), None);
+    }
     use super::*;
 
     fn defaults() -> RateLimitDefaults {
