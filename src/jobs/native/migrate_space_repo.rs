@@ -241,6 +241,33 @@ async fn revert(state: &AppState, input: &Input) -> Result<(), AppError> {
         .map_err(|e| AppError::Internal(format!("failed to return the repo: {e}")))
 }
 
+/// A run whose job was taken over leaves the repo's mode to the run that
+/// took it, but not a hold on its writes it may have taken: writes would
+/// wait out the hold for nothing. Should the new run be in a held round
+/// itself, its next hand-off finds the change and holds again.
+async fn release_after_takeover(state: &AppState, input: &Input) {
+    if let Err(e) = crate::spaces::service::release_writes(
+        &state.db,
+        state.db_backend,
+        &input.space_id,
+        &input.author_did,
+    )
+    .await
+    {
+        tracing::warn!(
+            space_id = %input.space_id,
+            author_did = %input.author_did,
+            error = %e,
+            "could not release a write hold after a takeover; it runs out on its own"
+        );
+    }
+}
+
+/// Whether `author_did`'s repo in `space` is the space authority's own.
+pub fn is_authority_repo(space: &crate::spaces::types::Space, author_did: &str) -> bool {
+    space.authority_did == author_did || space.did == author_did
+}
+
 fn skipped(reason: &str, detail: &str) -> NativeOutcome {
     // A skip completes the job rather than failing it. An account that has not
     // authorized HappyView is an expected state, and reporting it as an error
@@ -269,9 +296,9 @@ pub async fn run(state: &AppState, job: &Job) -> NativeOutcome {
 /// failed (a run stuck in a call to the PDS across the takeover): the run
 /// that took it may have moved the repo on already, and the mode is its.
 async fn failed(state: &AppState, job: &Job, input: &Input, e: AppError) -> NativeOutcome {
-    if jobs_db::should_stop(state, &job.id).await != Some("lost")
-        && let Err(revert) = revert(state, input).await
-    {
+    if jobs_db::should_stop(state, &job.id).await == Some("lost") {
+        release_after_takeover(state, input).await;
+    } else if let Err(revert) = revert(state, input).await {
         tracing::error!(
             space_id = %input.space_id,
             author_did = %input.author_did,
@@ -293,6 +320,15 @@ async fn migrate(state: &AppState, job: &Job, input: &Input) -> Result<NativeOut
             .await?
             .ok_or_else(|| AppError::NotFound(format!("space {} not found", input.space_id)))?
     };
+
+    // The space's own authority repo stays on HappyView, which hosts the
+    // space: its published records are written here.
+    if is_authority_repo(&space, &input.author_did) {
+        return Ok(skipped(
+            "authority_repo",
+            "a space's authority repo is not migrated automatically",
+        ));
+    }
 
     // Idempotent: the worker resumes interrupted jobs, and a repo already moved
     // must not be moved again.
@@ -361,6 +397,7 @@ async fn migrate(state: &AppState, job: &Job, input: &Input) -> Result<NativeOut
         pds: atrium_xrpc::XrpcClient::base_uri(&session),
         space_uri: &space_uri,
         input,
+        uploaded: Default::default(),
     };
 
     // Send only what the PDS lacks. A run that ended partway (a failure, a
@@ -639,6 +676,9 @@ struct Target<'a> {
     pds: String,
     space_uri: &'a str,
     input: &'a Input,
+    /// Blobs this run uploaded, so a batch sent again after a rate limit
+    /// doesn't upload them again.
+    uploaded: std::sync::Mutex<std::collections::HashSet<String>>,
 }
 
 impl Target<'_> {
@@ -650,7 +690,23 @@ impl Target<'_> {
     /// every blob first could lose the early ones on a long run.
     async fn send(&self, state: &AppState, chunk: &[Write<'_>]) -> Result<(), AppError> {
         let records: Vec<SpaceRecord> = chunk.iter().filter_map(|w| w.record.cloned()).collect();
-        upload_blobs(state, self.session, &self.input.author_did, &records).await?;
+        let fresh: Vec<SpaceRecord> = {
+            let uploaded = self.uploaded.lock().expect("not poisoned");
+            records
+                .into_iter()
+                .filter(|r| {
+                    crate::record_refs::extract_blob_cids(&r.record)
+                        .iter()
+                        .any(|cid| !uploaded.contains(cid))
+                })
+                .collect()
+        };
+        upload_blobs(state, self.session, &self.input.author_did, &fresh).await?;
+        self.uploaded.lock().expect("not poisoned").extend(
+            fresh
+                .iter()
+                .flat_map(|r| crate::record_refs::extract_blob_cids(&r.record)),
+        );
 
         note_batch(state, self.input, chunk, Noting::Sending).await?;
         let writes: Vec<&serde_json::Value> = chunk.iter().map(|w| &w.op).collect();
@@ -1122,9 +1178,9 @@ async fn stopped(
     written: usize,
     total: usize,
 ) -> NativeOutcome {
-    if reason != "lost"
-        && let Err(e) = revert(state, input).await
-    {
+    if reason == "lost" {
+        release_after_takeover(state, input).await;
+    } else if let Err(e) = revert(state, input).await {
         tracing::error!(
             space_id = %input.space_id,
             author_did = %input.author_did,
@@ -2043,6 +2099,36 @@ mod tests {
         let repo = repo(&state, &input).await;
         assert_eq!(repo.host_mode, HostMode::Native);
         assert_eq!(repo.sync_cursor, None);
+    }
+
+    /// The authority's own repo in a space never migrates.
+    #[tokio::test]
+    async fn an_authority_repo_is_skipped() {
+        let (state, job, input) = migrating().await;
+        // `a_space()`'s authority is USER, the job's author.
+        let out = migrate(&state, &job, &input).await.unwrap();
+        assert!(matches!(&out, NativeOutcome::Completed(v) if v["reason"] == "authority_repo"));
+        assert!(is_authority_repo(&a_space(), USER));
+        assert!(!is_authority_repo(
+            &a_space(),
+            "did:plc:bbbbbbbbbbbbbbbbbbbbbbbb"
+        ));
+    }
+
+    /// A run that lost its job releases a hold on the repo's writes, and
+    /// leaves the mode alone.
+    #[tokio::test]
+    async fn a_run_that_lost_its_job_releases_held_writes() {
+        let (state, _, input) = migrating().await;
+        let mut conn = state.db.acquire().await.unwrap();
+        let until = chrono::Utc::now().timestamp_millis() + 60_000;
+        crate::spaces::service::hold_writes(&mut conn, state.db_backend, "sp1", USER, until)
+            .await
+            .unwrap();
+        drop(conn);
+        stopped(&state, &input, "lost", 0, 0).await;
+        assert_eq!(holds(&state).await, 0);
+        assert_eq!(repo_mode(&state, &input).await, HostMode::Migrating);
     }
 
     /// A write that read the repo as hosted here, and took the space's lock

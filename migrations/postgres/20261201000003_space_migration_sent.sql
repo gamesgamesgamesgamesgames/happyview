@@ -11,7 +11,7 @@ ALTER TABLE happyview_jobs ADD COLUMN not_before BIGINT;
 -- did not write. A failed or stopped migration reads it to find the copy it
 -- left behind. The hand-off clears a repo's rows: the PDS copy is the repo.
 CREATE TABLE happyview_space_migration_sent (
-    space_id   TEXT NOT NULL,
+    space_id   TEXT NOT NULL REFERENCES happyview_spaces(id) ON DELETE CASCADE,
     author_did TEXT NOT NULL,
     collection TEXT NOT NULL,
     rkey       TEXT NOT NULL,
