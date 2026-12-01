@@ -320,6 +320,11 @@ grep -q '| `apierr` | \*\*error\*\* |' "$work/summary" || fail "the summary is w
 if run "g-older-red"; then fail "a failed server test must fail the nightly run"; fi
 says '^g-older-red: \*\*failed\*\*: `server`' "failed part reported"
 
+rm -f "$work"/flaky.*
+run "flaky" || fail "two failed reads, then a good one, must not fail the nightly run: $(cat "$work/out")"
+[ "$(dispatches)" = 1 ] || fail "flaky is dispatched once its reads go through"
+says 'try 2 of 4 failed: stream error' "the failed tries are logged"
+
 run "green" || fail "green: $(cat "$work/out")"
 [ "$(dispatches)" = 1 ] || fail "green is dispatched (a plain CI dispatch is not a release run)"
 grep -q 'ref=green -f inputs\[release\]=true -F return_run_details=true' "$work/gh.log" \
