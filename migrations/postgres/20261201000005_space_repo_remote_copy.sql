@@ -5,7 +5,9 @@
 ALTER TABLE happyview_space_repo_state ADD COLUMN remote_copy_at TEXT;
 
 -- Repos a migration may already have given data: being moved now, or with
--- records listed as sent.
+-- records listed as sent. A run that failed before the migration ledger
+-- existed may have left records on a PDS that nothing here recorded; those
+-- repos can't be found now, and stay unmarked.
 UPDATE happyview_space_repo_state SET remote_copy_at = updated_at
 WHERE remote_copy_at IS NULL
   AND (host_mode = 'migrating'

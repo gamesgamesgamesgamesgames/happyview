@@ -269,6 +269,15 @@ async fn environment_with(
         .respond_with(ResponseTemplate::new(200).set_body_json(json!({ "ops": [] })))
         .mount(&app.mock_server)
         .await;
+    // The PDS serves spaces: a space query wants auth, a made-up one isn't
+    // there.
+    Mock::given(http_method("GET"))
+        .and(path(format!(
+            "/pds/{DID}/xrpc/com.atproto.space.listSpaces"
+        )))
+        .respond_with(ResponseTemplate::new(401))
+        .mount(&app.mock_server)
+        .await;
     Mock::given(http_method("POST"))
         .and(path(format!(
             "/pds/{DID}/xrpc/com.atproto.space.applyWrites"
@@ -344,7 +353,14 @@ async fn a_migration_writes_with_the_session_it_was_enqueued_for() {
         "{requests:?}"
     );
     for (p, auth) in &requests {
-        assert_eq!(auth, &format!("DPoP {TOKEN}"), "{p}");
+        // The spaces probe asks anonymously, with no session at all.
+        let anonymous = p.ends_with("listSpaces") || p.ends_with("zzzProbeControlDoesNotExist");
+        let expected = if anonymous {
+            String::new()
+        } else {
+            format!("DPoP {TOKEN}")
+        };
+        assert_eq!(auth, &expected, "{p}");
     }
     let writes: Vec<_> = app
         .mock_server

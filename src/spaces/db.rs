@@ -2511,10 +2511,11 @@ mod remote_host_tests {
     use super::*;
     use crate::spaces::host_mode::HostMode;
 
-    /// Native and migrating repos are held on their author's PDS; a polyfill
-    /// one isn't.
+    /// Native and migrating repos are held on their author's PDS, and so,
+    /// in part, is a polyfill one a migration left a copy of; another
+    /// polyfill one isn't.
     #[tokio::test]
-    async fn repos_on_remote_hosts_are_native_and_migrating_ones() {
+    async fn repos_on_remote_hosts_are_native_migrating_and_marked_ones() {
         for (pool, backend) in crate::test_support::test_pools().await {
             let n = uuid::Uuid::new_v4().simple().to_string();
             let space = Space {
@@ -2540,6 +2541,7 @@ mod remote_host_tests {
                 ("did:plc:anative", HostMode::Native),
                 ("did:plc:bmigrating", HostMode::Migrating),
                 ("did:plc:cpolyfill", HostMode::Polyfill),
+                ("did:plc:dpolyfillcopy", HostMode::Polyfill),
             ] {
                 let mut repo = get_or_create_repo_state(&mut conn, backend, &space.id, author)
                     .await
@@ -2547,13 +2549,29 @@ mod remote_host_tests {
                 repo.host_mode = mode;
                 update_repo_state(&mut *conn, backend, &repo).await.unwrap();
             }
+            // A polyfill repo a migration left a copy of on its PDS.
+            crate::db::query(&adapt_sql(
+                "UPDATE happyview_space_repo_state SET remote_copy_at = ? \
+                  WHERE space_id = ? AND author_did = ?",
+                backend,
+            ))
+            .bind(now_rfc3339())
+            .bind(&space.id)
+            .bind("did:plc:dpolyfillcopy")
+            .execute(&mut *conn)
+            .await
+            .unwrap();
             drop(conn);
 
             assert_eq!(
                 list_repo_authors_on_remote_hosts(&pool, backend, &space.id)
                     .await
                     .unwrap(),
-                vec!["did:plc:anative", "did:plc:bmigrating"],
+                vec![
+                    "did:plc:anative",
+                    "did:plc:bmigrating",
+                    "did:plc:dpolyfillcopy"
+                ],
                 "{backend:?}"
             );
         }
