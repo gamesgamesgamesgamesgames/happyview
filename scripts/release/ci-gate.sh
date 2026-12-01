@@ -7,7 +7,9 @@
 #
 # Prints tab-separated lines, `<what>\t<state>\t<url>`, and exits 0 unless
 # it cannot ask GitHub or git. Both checks read push runs of ci.yml on
-# <branch>.
+# <branch>. Exit 3 means GitHub kept failing a read (a 5xx or a dropped
+# stream, every try), so the same command is likely to work later; 2 means
+# GitHub refused a read (a 4xx); 1 is anything else.
 #
 # 1. `head`: the newest push run for <sha>. Only its overall conclusion
 #    counts, so a job its path filter skipped passes only because the run as
@@ -49,10 +51,17 @@
 # only the newest is read: when that one is incomplete and an older one
 # failed, the part reads `untested` rather than `failed`. Neither releases.
 #
+# A run's job results are read from its check suite's check runs, not from
+# the Actions jobs API (`gh run view --json jobs`). Both list the same names
+# and conclusions, but the jobs API also loads every job's steps, and for
+# some of this repository's runs it takes ten seconds or more and GitHub
+# answers 502, on every try (HAP-589). The check runs come back in about a
+# second.
+#
 # Each GitHub read is tried up to four times (gh-read.sh), and only a read
 # that fails every time stops the gate.
 #
-# Env: GITHUB_REPOSITORY (owner/repo), GH_TOKEN (actions: read),
+# Env: GITHUB_REPOSITORY (owner/repo), GH_TOKEN (actions: read, checks: read),
 # CI_GATE_MAX_PAGES (5: push runs are read 100 at a time, newest first).
 set -euo pipefail
 
@@ -68,6 +77,18 @@ max_pages="${CI_GATE_MAX_PAGES:-5}"
 work="$(mktemp -d)"
 trap 'rm -rf "$work"' EXIT
 
+# read_failed <gh_read's status> <what>: says what could not be read, and
+# exits 3 if GitHub is the trouble, 2 otherwise. `exit`, since a caller's
+# `||` would otherwise switch `set -e` off and carry on.
+read_failed() {
+    if [ "$1" = 3 ]; then
+        echo "ci-gate: could not read $2: GitHub's API failed every try (see the errors above). That is GitHub, not this commit: try again later." >&2
+        exit 3
+    fi
+    echo "ci-gate: could not read $2: GitHub refused the read (see the error above)." >&2
+    exit 2
+}
+
 # part | filter in ci.yml | its last release tag | its test jobs (a trailing
 # `*` matches a matrix job's name prefix)
 parts='server|server|v[0-9]*|unit-tests e2e-tests e2e-tests-sqlite lua-differential frontend playwright lint portability*
@@ -78,19 +99,21 @@ lex-agent|lex-agent|@happyview/lex-agent-v[0-9]*|test-lex-agent
 nsid|nsid|@happyview/nsid-v[0-9]*|test-nsid'
 
 # --- push runs, newest first, one page at a time -------------------------------------
-# One per line, `id|sha|status|conclusion|url`: `|`, not a tab, since `read`
-# folds the empty conclusion of a run in progress into the next field.
+# One per line, `id|sha|status|conclusion|url|check suite id`: `|`, not a
+# tab, since `read` folds the empty conclusion of a run in progress into the
+# next field.
 : > "$work/runs"
 pages=0
 more_runs() {
     [ "$pages" -lt "$max_pages" ] || return 1
     pages=$((pages + 1))
-    local page
-    # An API error ends the script here: `exit`, since a caller's `||` would
-    # otherwise switch `set -e` off and read the error as "no more runs".
+    local page rc=0
+    # An API error ends the script here (read_failed), rather than reading as
+    # "no more runs".
     page="$(gh_read api "repos/$repo/actions/workflows/ci.yml/runs?branch=$branch&event=push&per_page=100&page=$pages" \
-        --jq '.workflow_runs[] | [(.id | tostring), .head_sha, .status, (.conclusion // ""), .html_url] | join("|")')" \
-        || { echo "ci-gate: could not list the push runs of $branch (page $pages), after every try" >&2; exit 2; }
+        --jq '.workflow_runs[] | [(.id | tostring), .head_sha, .status, (.conclusion // ""), .html_url, (.check_suite_id | tostring)] | join("|")')" \
+        || rc=$?
+    [ "$rc" = 0 ] || read_failed "$rc" "the push runs of $branch (page $pages)"
     [ -n "$page" ] || { pages="$max_pages"; return 1; }
     printf '%s\n' "$page" >> "$work/runs"
 }
@@ -106,7 +129,7 @@ if [ -z "$head_line" ]; then
     printf 'head\tmissing\t\n'
     exit 0
 fi
-IFS='|' read -r _ _ status conclusion url <<<"$head_line"
+IFS='|' read -r _ _ status conclusion url _ <<<"$head_line"
 if [ "$status" != completed ]; then
     printf 'head\trunning\t%s\n' "$url"
     exit 0
@@ -130,14 +153,17 @@ changed() { # <part> <from> <to>
     while IFS= read -r g; do spec+=(":(glob)$g"); done < "$work/$1.globs"
     [ -n "$(git diff --name-only "$2" "$3" -- "${spec[@]}")" ]
 }
-# job conclusions of a run, "<conclusion>\t<name>", fetched once per run.
-# Fetched outside judge(): a failure inside its command substitution would
-# not stop the script.
-fetch_jobs() {
+# job conclusions of a run, "<conclusion>\t<name>", fetched once per run:
+# the latest check run of each job in the run's check suite (a re-run's
+# jobs replace the first attempt's). Fetched outside judge(): a failure
+# inside its command substitution would not stop the script.
+fetch_jobs() { # <run id> <check suite id>
+    local rc=0
     [ -f "$work/jobs.$1" ] && return 0
-    gh_read run view "$1" -R "$repo" --json jobs \
-        --jq '.jobs[] | "\(.conclusion // "")\t\(.name)"' > "$work/jobs.tmp" \
-        || { echo "ci-gate: could not read the jobs of run $1, after every try" >&2; exit 2; }
+    gh_read api --paginate "repos/$repo/check-suites/$2/check-runs?filter=latest&per_page=100" \
+        --jq '.check_runs[] | "\(.conclusion // "")\t\(.name)"' > "$work/jobs.tmp" \
+        || rc=$?
+    [ "$rc" = 0 ] || read_failed "$rc" "the jobs of run $1 (check suite $2)"
     mv "$work/jobs.tmp" "$work/jobs.$1"
 }
 jobs_of() { cat "$work/jobs.$1"; }
@@ -187,7 +213,7 @@ while [ ${#pending[@]} -gt 0 ]; do
         continue
     fi
     seen=$((seen + 1))
-    IFS='|' read -r id run_sha status _ run_url < <(sed -n "${seen}p" "$work/runs")
+    IFS='|' read -r id run_sha status _ run_url suite < <(sed -n "${seen}p" "$work/runs")
     [ "$status" = completed ] || continue
     left=()
     for part in "${pending[@]}"; do
@@ -195,7 +221,7 @@ while [ ${#pending[@]} -gt 0 ]; do
             left+=("$part")
             continue
         fi
-        fetch_jobs "$id"
+        fetch_jobs "$id" "$suite"
         case "$(judge "$id" "$(cat "$work/$part.jobs")")" in
             incomplete)
                 # The tag's own commit: every older run tested older code
