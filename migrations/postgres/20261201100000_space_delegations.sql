@@ -4,7 +4,7 @@
 -- member list and policy still stored on the space. No row: HappyView hosts
 -- the space itself and answers no checkAccess for it.
 CREATE TABLE happyview_space_delegations (
-    space_id     TEXT PRIMARY KEY,
+    space_id     TEXT PRIMARY KEY REFERENCES happyview_spaces(id) ON DELETE CASCADE,
     host         TEXT NOT NULL,
     managing_app TEXT NOT NULL,
     delegated_at TEXT NOT NULL

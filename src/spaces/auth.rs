@@ -355,10 +355,18 @@ pub(crate) async fn writer_admitted(
 /// `repo`'s read and write access to `space` under the policy stored here, as
 /// a managing app answers `checkAccess` for a space another host now serves.
 ///
-/// `None` is a read with no user, which only a public read policy allows.
-/// Read also needs `client_id` to pass the space's app access. A stored
-/// policy that is itself delegated to a managing app is refused rather than
-/// passed on: HappyView answers only for spaces whose access it decides.
+/// - The space authority's own account may read and write, as Proposal 0016
+///   has under every policy. The creator, who stands in for the authority
+///   while HappyView hosts the space, keeps the same access.
+/// - `None` asks about a read with no user, which only a public read policy
+///   allows. Write is false for it: with no account, there is no writer to
+///   track, whatever the write policy.
+/// - Read also needs `client_id` to pass the space's app access. Write
+///   doesn't, since a write check names no client.
+///
+/// A stored policy that is itself delegated to a managing app is refused
+/// rather than passed on: HappyView answers only for spaces whose access it
+/// decides.
 pub(crate) async fn managed_access(
     state: &crate::AppState,
     space: &Space,
@@ -384,6 +392,10 @@ pub(crate) async fn managed_access(
         public_url: &state.config.public_url,
         plc_url: &state.config.plc_url,
     };
+    let app_allowed = check_app_access(space, client_id).is_ok();
+    if repo == Some(space.authority_did.as_str()) {
+        return Ok((app_allowed, true));
+    }
     let subject = repo.unwrap_or_default();
     let check = |policy, access| {
         policy_allows(
@@ -397,9 +409,8 @@ pub(crate) async fn managed_access(
             access,
         )
     };
-    let read = check(&space.read_policy, AccessKind::Read).await?
-        && check_app_access(space, client_id).is_ok();
-    let write = check(&space.write_policy, AccessKind::Write).await?;
+    let read = check(&space.read_policy, AccessKind::Read).await? && app_allowed;
+    let write = repo.is_some() && check(&space.write_policy, AccessKind::Write).await?;
     Ok((read, write))
 }
 
