@@ -100,15 +100,7 @@ impl RepoAccess {
                 let keyring = state.config.keyring().ok_or_else(|| {
                     AppError::Internal("TOKEN_ENCRYPTION_KEY not configured".into())
                 })?;
-                let query = params
-                    .iter()
-                    .map(|(k, v)| format!("{}={}", urlencoding::encode(k), urlencoding::encode(v)))
-                    .collect::<Vec<_>>()
-                    .join("&");
-                let extra: Vec<(String, String)> = send
-                    .iter()
-                    .filter_map(|(k, v)| Some((k.to_string(), v.to_str().ok()?.to_string())))
-                    .collect();
+                let (query, extra) = (query_of(params), header_pairs(&send));
                 let resp = crate::oauth::pds_write::dpop_pds_get_unrefreshed(
                     &state.http,
                     &state.db,
@@ -137,6 +129,66 @@ impl RepoAccess {
                 json_answer(resp).await
             }
         }
+    }
+
+    /// [`Self::get_json`], refreshing an API-client session's tokens as a
+    /// write does: first when the access token has expired or its expiry
+    /// isn't known, and again if the PDS refuses it as invalid or expired.
+    /// For a caller that holds this session to act with, such as a migration
+    /// job, whose reads must not fail when a token lapses mid-run. Never for
+    /// a session from [`readers`], which may be another app's.
+    #[allow(clippy::too_many_arguments)]
+    pub async fn get_json_refreshing(
+        &self,
+        state: &AppState,
+        space: &Space,
+        author_did: &str,
+        method: &str,
+        params: &[(&str, String)],
+        send: Vec<(HeaderName, HeaderValue)>,
+    ) -> Result<(serde_json::Value, HeaderMap), AppError> {
+        let Self::ApiClient {
+            api_client_id,
+            dpop_key_id,
+            ..
+        } = self
+        else {
+            return self
+                .get_json(state, space, author_did, method, params, send)
+                .await;
+        };
+        let keyring = state
+            .config
+            .keyring()
+            .ok_or_else(|| AppError::Internal("TOKEN_ENCRYPTION_KEY not configured".into()))?;
+        crate::oauth::pds_write::refresh_if_expired(
+            &state.http,
+            &state.db,
+            state.db_backend,
+            &keyring,
+            &state.oauth,
+            &state.config.plc_url,
+            api_client_id,
+            author_did,
+            dpop_key_id,
+        )
+        .await?;
+        let resp = crate::oauth::pds_write::dpop_pds_get(
+            &state.http,
+            &state.db,
+            state.db_backend,
+            &keyring,
+            &state.oauth,
+            &state.config.plc_url,
+            api_client_id,
+            author_did,
+            dpop_key_id,
+            method,
+            &query_of(params),
+            &header_pairs(&send),
+        )
+        .await?;
+        json_answer(resp).await
     }
 
     /// POST a space procedure. A host credential grants reads only, so it
@@ -254,6 +306,23 @@ impl RepoAccess {
         serde_json::from_slice(&body)
             .map_err(|e| AppError::Internal(format!("PDS returned invalid JSON: {e}")))
     }
+}
+
+/// `params` as a query string.
+fn query_of(params: &[(&str, String)]) -> String {
+    params
+        .iter()
+        .map(|(k, v)| format!("{}={}", urlencoding::encode(k), urlencoding::encode(v)))
+        .collect::<Vec<_>>()
+        .join("&")
+}
+
+/// Headers as the DPoP request functions take them.
+fn header_pairs(headers: &[(HeaderName, HeaderValue)]) -> Vec<(String, String)> {
+    headers
+        .iter()
+        .filter_map(|(k, v)| Some((k.to_string(), v.to_str().ok()?.to_string())))
+        .collect()
 }
 
 async fn json_answer(resp: reqwest::Response) -> Result<(serde_json::Value, HeaderMap), AppError> {

@@ -722,6 +722,50 @@ pub(crate) async fn dpop_pds_get_once(
     Ok(Some((buffered.status.as_u16(), buffered.body)))
 }
 
+/// Refresh the session's access token first when it has expired, or its
+/// expiry isn't known, under the session's refresh lock: a request already
+/// refreshing it is waited for, and its token used. A token still current is
+/// left as it is.
+#[allow(clippy::too_many_arguments)]
+pub async fn refresh_if_expired(
+    http: &reqwest::Client,
+    pool: &sqlx::AnyPool,
+    backend: DatabaseBackend,
+    encryption_key: &crate::plugin::encryption::Keyring,
+    oauth_registry: &Arc<OAuthClientRegistry>,
+    plc_url: &str,
+    api_client_id: &str,
+    user_did: &str,
+    dpop_key_id: &str,
+) -> Result<(), AppError> {
+    let slot = refresh_lock(api_client_id, user_did, dpop_key_id);
+    let _guard = slot.lock().await;
+    // Read under the lock, so a refresh that just finished is seen.
+    let mut creds = resolve_credentials(
+        http,
+        pool,
+        backend,
+        encryption_key,
+        plc_url,
+        api_client_id,
+        user_did,
+        dpop_key_id,
+    )
+    .await?;
+    if !token_expired(creds.session.token_expires_at.as_deref()) {
+        return Ok(());
+    }
+    refresh_and_record_grant(
+        http,
+        pool,
+        backend,
+        encryption_key,
+        oauth_registry,
+        &mut creds,
+    )
+    .await
+}
+
 /// [`dpop_pds_get`] with the session's current access token, never
 /// refreshing it: for background reads that must not rotate an app's tokens.
 /// An expired or refused token comes back as the PDS's answer.
