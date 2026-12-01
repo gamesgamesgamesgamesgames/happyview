@@ -92,6 +92,20 @@ pub(crate) fn check_credential_against_nothing(token: &str) {
     let _ = crate::spaces::credential::verify_credential_with_key(token, key);
 }
 
+/// Whether an internal error from looking up a space's key says the stored
+/// key can't be used (unsealed, parsed), as opposed to the database failing.
+fn key_is_unreadable(detail: &str) -> bool {
+    [
+        "failed to decrypt",
+        "failed to unseal",
+        "failed to parse signing key",
+        "missing d parameter",
+        "invalid space signing key",
+    ]
+    .iter()
+    .any(|marker| detail.contains(marker))
+}
+
 /// The one answer to a space credential that doesn't verify, whatever the
 /// reason, including that the space it names doesn't exist.
 pub(crate) fn invalid_space_credential() -> AppError {
@@ -128,6 +142,11 @@ pub(crate) async fn verify_space_credential(
     .await
     {
         Ok(key) => key,
+        // A database that can't be read is the instance's failure, not the
+        // credential's.
+        Err(AppError::Internal(detail)) if !key_is_unreadable(&detail) => {
+            return Err(AppError::Internal(detail));
+        }
         Err(e) => {
             if let AppError::Internal(detail) = &e {
                 tracing::error!(space = %space.id, error = %detail, "a space's credential key is unreadable");
@@ -2495,6 +2514,17 @@ pub(crate) async fn accept_invite(
 
 #[cfg(test)]
 mod tests {
+
+    #[test]
+    fn an_unusable_stored_key_is_told_from_a_failing_database() {
+        assert!(super::key_is_unreadable(
+            "failed to decrypt signing key: bad tag"
+        ));
+        assert!(super::key_is_unreadable("invalid space signing key: x"));
+        assert!(!super::key_is_unreadable(
+            "failed to look up space signing key: pool timed out"
+        ));
+    }
     use super::*;
     use crate::db::DatabaseBackend;
 

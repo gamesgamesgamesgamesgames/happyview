@@ -299,6 +299,7 @@ async fn an_anonymous_request_gets_one_answer_whether_the_space_exists() {
                     credential,
                 )
                 .await;
+                expect_refusal(nsid, credential.is_some(), &here);
                 if here != gone {
                     differ.push(format!(
                         "{authority} {} {verb} {nsid}: {} {} | {} {}",
@@ -313,4 +314,52 @@ async fn an_anonymous_request_gets_one_answer_whether_the_space_exists() {
         }
     }
     assert!(differ.is_empty(), "\n{}", differ.join("\n"));
+}
+
+/// The methods a credential reads with: a credential this instance never
+/// issued is refused as one that doesn't verify.
+const CREDENTIAL_READS: &[&str] = &[
+    "com.atproto.space.getRecord",
+    "com.atproto.space.listRecords",
+    "com.atproto.space.getLatestCommit",
+    "com.atproto.space.getRepoState",
+    "com.atproto.space.getRepo",
+    "com.atproto.space.listRepoOps",
+    "com.atproto.space.listWriters",
+    "com.atproto.space.listRepos",
+    "com.atproto.space.getBlob",
+    "com.atproto.space.listBlobs",
+    "com.atproto.space.getSpace",
+];
+
+/// Each answer is a refusal that says nothing about the space: the caller
+/// isn't signed in, its credential doesn't verify or isn't taken there, the
+/// method needs service auth or isn't implemented, or the method answers
+/// every refusal as a space that doesn't exist.
+fn expect_refusal(nsid: &str, with_credential: bool, (status, body): &(StatusCode, String)) {
+    let error = serde_json::from_str::<serde_json::Value>(body).unwrap()["error"]
+        .as_str()
+        .unwrap_or_default()
+        .to_string();
+    if with_credential && CREDENTIAL_READS.contains(&nsid) {
+        assert_eq!(
+            (status.as_u16(), error.as_str()),
+            (401, "invalid space credential"),
+            "{nsid}"
+        );
+        return;
+    }
+    let allowed = match status.as_u16() {
+        401 => {
+            error == "This endpoint requires authentication"
+                || error.starts_with("service auth from the")
+                || (with_credential
+                    && (error == "invalid space credential"
+                        || error == "space credentials are only accepted on space routes"))
+        }
+        400 => error == "SpaceNotFound",
+        501 => error == "MethodNotImplemented",
+        _ => false,
+    };
+    assert!(allowed, "{nsid}: {status} {body}");
 }
