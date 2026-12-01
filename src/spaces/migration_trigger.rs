@@ -252,9 +252,8 @@ async fn granted_scope(state: &AppState, session: &ApiSession) -> Option<String>
     granted
 }
 
-/// Whether `granted` lets the job move this repo: create each of its
-/// collections, as the job checks, or, for an empty repo, create some record
-/// in the space (a bare grant taking the space type's `declared` collections).
+/// Whether `granted` lets the job move this repo, by the rule the job itself
+/// applies ([`migrate::scope_permits_migration`]).
 fn may_migrate(
     granted: &str,
     author_did: &str,
@@ -262,18 +261,7 @@ fn may_migrate(
     collections: &[String],
     declared: &[String],
 ) -> bool {
-    if !collections.is_empty() {
-        return migrate::scope_permits_migration(granted, author_did, space, collections);
-    }
-    crate::spaces::scope::grants_action_somewhere(
-        granted,
-        author_did,
-        declared,
-        &space.type_nsid,
-        &space.authority_did,
-        &space.skey,
-        happyview_scopes::SpaceAction::Create,
-    )
+    migrate::scope_permits_migration(granted, author_did, space, collections, declared)
 }
 
 /// Whether the session user's PDS serves spaces, as last detected. Never

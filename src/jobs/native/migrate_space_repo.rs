@@ -114,6 +114,72 @@ pub async fn enqueue_space_migration(
     })
 }
 
+/// The session a migration job writes with, and the grant its authorization
+/// server reported: the API client's DPoP session the job was enqueued with
+/// (`api_client_id` and `dpop_key_id` on the job), or else the author's
+/// HappyView sign-in session. `None` when there is none to use: no such
+/// session, a DPoP session whose grant isn't known within its current
+/// token's lifetime, its app inactive, or its PDS unverified.
+async fn migration_access(
+    state: &AppState,
+    job: &Job,
+    input: &Input,
+) -> Result<Option<(crate::spaces::repo_access::RepoAccess, String)>, AppError> {
+    use crate::spaces::repo_access::RepoAccess;
+    if let (Some(api_client_id), Some(dpop_key_id)) = (&job.api_client_id, &job.dpop_key_id) {
+        let Some((Some(granted), expires_at)) =
+            crate::oauth::sessions::get_granted_scope_and_expiry(
+                &state.db,
+                state.db_backend,
+                api_client_id,
+                &input.author_did,
+                dpop_key_id,
+            )
+            .await?
+        else {
+            return Ok(None);
+        };
+        // Reported for a token that has since expired: not known to hold.
+        let expired = expires_at
+            .as_deref()
+            .and_then(|at| chrono::DateTime::parse_from_rfc3339(at).ok())
+            .is_some_and(|at| at < chrono::Utc::now());
+        if expired {
+            return Ok(None);
+        }
+        let sql = crate::db::adapt_sql(
+            "SELECT s.pds_url FROM happyview_dpop_sessions s \
+             JOIN happyview_api_clients c ON c.id = s.api_client_id AND c.is_active = 1 \
+             WHERE s.api_client_id = ? AND s.user_did = ? AND s.dpop_key_id = ? \
+             AND s.verified_at IS NOT NULL",
+            state.db_backend,
+        );
+        let pds: Option<(Option<String>,)> = crate::db::query_as(&sql)
+            .bind(api_client_id)
+            .bind(&input.author_did)
+            .bind(dpop_key_id)
+            .fetch_optional(&state.db)
+            .await
+            .map_err(|e| AppError::Internal(format!("failed to read a session: {e}")))?;
+        let Some(pds) = pds.and_then(|(pds,)| pds) else {
+            return Ok(None);
+        };
+        return Ok(Some((
+            RepoAccess::ApiClient {
+                api_client_id: api_client_id.clone(),
+                dpop_key_id: dpop_key_id.clone(),
+                pds,
+            },
+            granted,
+        )));
+    }
+    let Some(scope) = granted_scope(state, &input.author_did).await? else {
+        return Ok(None);
+    };
+    let session = crate::repo::get_oauth_session(state, &input.author_did).await?;
+    Ok(Some((RepoAccess::OAuth(Box::new(session)), scope)))
+}
+
 /// The scope string a stored OAuth session was granted.
 ///
 /// Read from the persisted session rather than from what was *requested* at
@@ -143,28 +209,33 @@ pub async fn granted_scope(state: &AppState, did: &str) -> Result<Option<String>
         .map(str::to_string))
 }
 
-/// Whether a session may write this space's records on the user's behalf.
+/// Whether a session may write this space's records on the user's behalf:
+/// the rule the job and its trigger share.
 ///
 /// Replay creates every record, so this checks create permission for each
-/// collection under the space's type.
+/// collection under the space's type. An empty repo has no collection to
+/// test: it needs a grant to create some record in the space, a bare grant
+/// taking the space type's `declared` collections. A read grant is never
+/// enough.
 pub fn scope_permits_migration(
     scope: &str,
     author_did: &str,
     space: &crate::spaces::types::Space,
     collections: &[String],
+    declared: &[String],
 ) -> bool {
-    let granted = happyview_scopes::ScopePermissions::parse(scope);
-    // An empty repo has no collection to test, so a covering read grant is
-    // enough to establish the app was given this space at all.
     if collections.is_empty() {
-        return granted.allows_space_for_user(
+        return crate::spaces::scope::grants_action_somewhere(
+            scope,
             author_did,
+            declared,
             &space.type_nsid,
             &space.authority_did,
             &space.skey,
-            happyview_scopes::SpaceTarget::Read,
+            happyview_scopes::SpaceAction::Create,
         );
     }
+    let granted = happyview_scopes::ScopePermissions::parse(scope);
     collections.iter().all(|collection| {
         granted.allows_space_for_user(
             author_did,
@@ -371,18 +442,20 @@ async fn migrate(state: &AppState, job: &Job, input: &Input) -> Result<NativeOut
         c
     };
 
-    // Consent gate. Records written through an API client may belong to a DID
-    // with no session here at all.
-    let Some(scope) = granted_scope(state, &input.author_did).await? else {
+    // Consent gate: the session the job was enqueued with, and the grant its
+    // authorization server reported. Records written through an API client
+    // may belong to a DID with no session here at all.
+    let Some((access, scope)) = migration_access(state, job, input).await? else {
         return Ok(skipped_after_revert(
             state,
             input,
             "awaiting_authorization",
-            "no OAuth session is held for this account",
+            "no session the job may write with is held for this account",
         )
         .await);
     };
-    if !scope_permits_migration(&scope, &input.author_did, &space, &collections) {
+    let declared = crate::spaces::scope::declared_collections(state, &space.type_nsid).await;
+    if !scope_permits_migration(&scope, &input.author_did, &space, &collections, &declared) {
         return Ok(skipped_after_revert(
             state,
             input,
@@ -392,8 +465,6 @@ async fn migrate(state: &AppState, job: &Job, input: &Input) -> Result<NativeOut
         .await);
     }
 
-    let session = crate::repo::get_oauth_session(state, &input.author_did).await?;
-
     set_mode(state, input, HostMode::Migrating).await?;
 
     let space_uri = format!(
@@ -402,10 +473,11 @@ async fn migrate(state: &AppState, job: &Job, input: &Input) -> Result<NativeOut
     );
     let target = Target {
         job_id: &job.id,
-        session: &session,
+        access: &access,
+        space: &space,
         // The author's host, the one the session calls, to name the space in
         // the form it takes.
-        pds: atrium_xrpc::XrpcClient::base_uri(&session),
+        pds: access.pds(),
         space_uri: &space_uri,
         input,
         uploaded: Default::default(),
@@ -467,9 +539,14 @@ async fn migrate(state: &AppState, job: &Job, input: &Input) -> Result<NativeOut
     for round in 0..=CATCH_UP_ROUNDS {
         // Verify with two independent checks. Both must pass.
         // Authenticity: the commit is signed by, or MACed under, the author's key.
-        let commit =
-            native_client::get_verified_commit(state, &session, &space_uri, &input.author_did)
-                .await?;
+        let commit = native_client::get_verified_commit_with(
+            state,
+            &access,
+            &space,
+            &space_uri,
+            &input.author_did,
+        )
+        .await?;
 
         // Agreement: the authenticated hash describes the records we sent. An
         // authentic commit can still summarise a different record set.
@@ -564,7 +641,8 @@ fn keyed(records: &[SpaceRecord]) -> HostSet {
 async fn host_records(state: &AppState, target: &Target<'_>) -> Result<HostSet, AppError> {
     let ops = native_client::list_repo_ops(
         state,
-        target.session,
+        target.access,
+        target.space,
         target.space_uri,
         &target.input.author_did,
         None,
@@ -707,7 +785,8 @@ async fn note(state: &AppState, input: &Input, entries: &[Entry<'_>]) -> Result<
 /// Where a run's writes go.
 struct Target<'a> {
     job_id: &'a str,
-    session: &'a crate::HappyViewOAuthSession,
+    access: &'a crate::spaces::repo_access::RepoAccess,
+    space: &'a crate::spaces::types::Space,
     pds: String,
     space_uri: &'a str,
     input: &'a Input,
@@ -736,7 +815,7 @@ impl Target<'_> {
                 })
                 .collect()
         };
-        upload_blobs(state, self.session, &self.input.author_did, &fresh).await?;
+        upload_blobs(state, self.access, &self.input.author_did, &fresh).await?;
         self.uploaded.lock().expect("not poisoned").extend(
             fresh
                 .iter()
@@ -760,7 +839,16 @@ impl Target<'_> {
                     "repo": self.input.author_did,
                     "writes": writes,
                 });
-                async move { post(self.session, "com.atproto.space.applyWrites", body).await }
+                async move {
+                    post(
+                        state,
+                        self.access,
+                        &self.input.author_did,
+                        "com.atproto.space.applyWrites",
+                        body,
+                    )
+                    .await
+                }
             },
         )
         .await?;
@@ -768,14 +856,34 @@ impl Target<'_> {
     }
 }
 
-/// POST `body` to `method` on the session's host. A 429 answers
-/// [`AppError::RateLimited`] with the wait the host asked for; any other
-/// refusal, the host's error, worded as the session's other calls word it.
+/// POST `body` to `method` on the author's host through `access`. A 429
+/// answers [`AppError::RateLimited`] with the wait the host asked for; any
+/// other refusal, the host's error, worded as the session's other calls word
+/// it ("PDS request failed: ...", which [`with_space_uri_form`] reads).
+///
+/// [`with_space_uri_form`]: crate::spaces::pds_support::with_space_uri_form
 async fn post(
-    session: &crate::HappyViewOAuthSession,
+    state: &AppState,
+    access: &crate::spaces::repo_access::RepoAccess,
+    author_did: &str,
     method: &str,
     body: serde_json::Value,
 ) -> Result<(), AppError> {
+    use crate::spaces::repo_access::RepoAccess;
+    let RepoAccess::OAuth(session) = access else {
+        let resp = access.post_json(state, author_did, method, &body).await?;
+        let status = resp.status();
+        if status.as_u16() == 429 {
+            return Err(rate_limited(resp.headers()));
+        }
+        if !status.is_success() {
+            let detail = resp.text().await.unwrap_or_default();
+            return Err(AppError::Internal(format!(
+                "PDS request failed: {status} {detail}"
+            )));
+        }
+        return Ok(());
+    };
     use atrium_xrpc::{InputDataOrBytes, OutputDataOrBytes, XrpcClient, XrpcRequest, http::Method};
     let request = XrpcRequest {
         method: Method::POST,
@@ -851,16 +959,28 @@ const WRITE_HOLD: std::time::Duration = std::time::Duration::from_secs(30);
 /// memory.
 async fn upload_blobs(
     state: &AppState,
-    session: &crate::HappyViewOAuthSession,
+    access: &crate::spaces::repo_access::RepoAccess,
     author_did: &str,
     records: &[SpaceRecord],
 ) -> Result<(), AppError> {
+    use crate::spaces::repo_access::RepoAccess;
     use atrium_xrpc::{InputDataOrBytes, OutputDataOrBytes, XrpcClient, XrpcRequest, http::Method};
     for cid in crate::spaces::blob_store::referenced_cids(records) {
         let Some((bytes, mime)) =
             crate::spaces::blob_store::get(&state.db, state.db_backend, author_did, &cid).await?
         else {
             continue;
+        };
+        let RepoAccess::OAuth(session) = access else {
+            match access.post_blob(state, author_did, &mime, bytes).await {
+                Ok(_) => continue,
+                // `post_blob` words a refusal with its status; a 429 there
+                // carries no headers, so the host gets the default wait.
+                Err(AppError::Internal(e)) if e.contains("refused a blob upload: 429") => {
+                    return Err(rate_limited(&Default::default()));
+                }
+                Err(e) => return Err(e),
+            }
         };
         let request = XrpcRequest {
             method: Method::POST,
@@ -1329,13 +1449,15 @@ mod tests {
             scope,
             USER,
             &a_space(),
-            &collections
+            &collections,
+            &[]
         ));
         assert!(!scope_permits_migration(
             scope,
             "did:plc:bbbbbbbbbbbbbbbbbbbbbbbb",
             &a_space(),
-            &collections
+            &collections,
+            &[]
         ));
     }
 
@@ -1349,7 +1471,8 @@ mod tests {
             &scope,
             USER,
             &a_space(),
-            &collections
+            &collections,
+            &[]
         ));
     }
 
@@ -1363,7 +1486,8 @@ mod tests {
             &scope,
             USER,
             &a_space(),
-            &collections
+            &collections,
+            &[]
         ));
     }
 
@@ -1377,17 +1501,54 @@ mod tests {
             &scope,
             USER,
             &a_space(),
-            &collections
+            &collections,
+            &[]
         ));
     }
 
+    /// An empty repo needs a grant to create some record in the space: a
+    /// read grant, or one for another space type, is not enough. A bare
+    /// grant takes the type's declared collections.
     #[test]
-    fn an_empty_repo_needs_only_a_covering_grant() {
-        let scope = format!("space:com.example.forum?authority={USER}");
-        assert!(scope_permits_migration(&scope, USER, &a_space(), &[]));
+    fn an_empty_repo_needs_a_grant_to_create_in_its_space() {
+        let declared = vec!["com.example.a".to_string()];
+        let create = format!("space:com.example.forum?authority={USER}&collection=com.example.a");
+        assert!(scope_permits_migration(
+            &create,
+            USER,
+            &a_space(),
+            &[],
+            &declared
+        ));
+
+        let bare = format!("space:com.example.forum?authority={USER}");
+        assert!(scope_permits_migration(
+            &bare,
+            USER,
+            &a_space(),
+            &[],
+            &declared
+        ));
+
+        let read = format!(
+            "space:com.example.forum?authority={USER}&collection=com.example.a&action=read"
+        );
+        assert!(!scope_permits_migration(
+            &read,
+            USER,
+            &a_space(),
+            &[],
+            &declared
+        ));
 
         let other = format!("space:com.example.other?authority={USER}");
-        assert!(!scope_permits_migration(&other, USER, &a_space(), &[]));
+        assert!(!scope_permits_migration(
+            &other,
+            USER,
+            &a_space(),
+            &[],
+            &declared
+        ));
     }
 
     #[test]
@@ -1398,7 +1559,8 @@ mod tests {
             scope,
             USER,
             &a_space(),
-            &collections
+            &collections,
+            &[]
         ));
     }
 
