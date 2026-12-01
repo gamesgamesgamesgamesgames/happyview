@@ -502,7 +502,7 @@ async fn removing_a_member_notifies_the_hosts_of_native_repos() {
 /// A repo being moved to its author's PDS has its host told too.
 #[tokio::test]
 #[serial]
-async fn revoking_a_credential_notifies_the_host_of_a_migrating_repo() {
+async fn removing_a_member_notifies_the_host_of_a_migrating_repo() {
     revocation_reaches_the_repo_host(happyview::spaces::host_mode::HostMode::Migrating, |space| {
         (
             "com.atproto.memberspace.removeMembers",

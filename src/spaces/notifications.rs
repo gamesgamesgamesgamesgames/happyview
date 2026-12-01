@@ -665,7 +665,7 @@ async fn deliver_revocations(
         else {
             tracing::warn!(
                 repo,
-                "could not resolve a native repo's host to revoke credentials"
+                "could not resolve a repo's host to revoke credentials"
             );
             continue;
         };
