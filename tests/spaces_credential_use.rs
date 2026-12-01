@@ -582,9 +582,12 @@ async fn a_host_is_sent_nothing_when_nothing_was_revoked() {
     .unwrap()
     .unwrap();
 
-    happyview::spaces::notifications::announce_revoked_to_host(&app.state, &space_row, MEMBER)
-        .await
-        .unwrap();
+    assert!(
+        happyview::spaces::notifications::announce_revoked_to_host(&app.state, &space_row, MEMBER)
+            .await
+            .unwrap(),
+        "nothing to send counts as heard"
+    );
     assert!(pds.received_requests().await.unwrap_or_default().is_empty());
 }
 
@@ -617,15 +620,21 @@ async fn revocation_reaches_the_repo_host(
 /// [`revocation_reaches_the_repo_host`]; with `announce`, the revocation
 /// reaches no host itself, and `MEMBER`'s host is then told with
 /// `announce_revoked_to_host`.
-async fn revocation_reaches_the_repo_host_then(
-    mode: happyview::spaces::host_mode::HostMode,
-    revoke: impl Fn(&str) -> (&'static str, Value),
-    announce: bool,
-) {
+/// A space whose `MEMBER` holds a credential, with `MEMBER`'s repo in `mode`
+/// and their PDS a mock that accepts revocations.
+struct HostFixture {
+    app: TestApp,
+    space: String,
+    credential: String,
+    space_row: happyview::spaces::types::Space,
+    pds: wiremock::MockServer,
+    authority: String,
+}
+
+async fn host_fixture(mode: happyview::spaces::host_mode::HostMode) -> HostFixture {
     use wiremock::matchers::{method, path};
     use wiremock::{Mock, MockServer, ResponseTemplate};
 
-    common::require_db!();
     let mut app = TestApp::new_with_encryption().await;
     let key = key();
     let (space, credential) = setup(&mut app, &key).await;
@@ -648,7 +657,7 @@ async fn revocation_reaches_the_repo_host_then(
 
     let mut parts = space.strip_prefix("at://").unwrap().split('/');
     let (authority, _, space_type, skey) = (
-        parts.next().unwrap(),
+        parts.next().unwrap().to_string(),
         parts.next().unwrap(),
         parts.next().unwrap(),
         parts.next().unwrap(),
@@ -656,18 +665,30 @@ async fn revocation_reaches_the_repo_host_then(
     let space_row = happyview::spaces::db::get_space_by_address(
         &app.state.db,
         app.state.db_backend,
-        authority,
+        &authority,
         space_type,
         skey,
     )
     .await
     .unwrap()
     .unwrap();
+    set_mode(&app, &space_row.id, mode).await;
+    HostFixture {
+        app,
+        space,
+        credential,
+        space_row,
+        pds,
+        authority,
+    }
+}
+
+async fn set_mode(app: &TestApp, space_id: &str, mode: happyview::spaces::host_mode::HostMode) {
     let mut conn = app.state.db.acquire().await.unwrap();
     let mut repo_state = happyview::spaces::db::get_or_create_repo_state(
         &mut conn,
         app.state.db_backend,
-        &space_row.id,
+        space_id,
         MEMBER,
     )
     .await
@@ -676,19 +697,274 @@ async fn revocation_reaches_the_repo_host_then(
     happyview::spaces::db::update_repo_state(&mut *conn, app.state.db_backend, &repo_state)
         .await
         .unwrap();
-    drop(conn);
+}
 
-    let (nsid, body) = revoke(&space);
-    space_admin(&app, nsid, body).await;
+/// Store a credential of the space for `MEMBER`, revoked or not, expiring at
+/// `expires_at`.
+async fn seed_credential(
+    app: &TestApp,
+    space_id: &str,
+    jti: &str,
+    expires_at: &str,
+    revoked: bool,
+) {
+    happyview::db::query(&happyview::db::adapt_sql(
+        "INSERT INTO happyview_space_credentials (id, space_id, issued_to, token_hash, jti, expires_at, created_at, revoked_at) VALUES (?, ?, ?, ?, ?, ?, ?, ?)",
+        app.state.db_backend,
+    ))
+    .bind(Uuid::new_v4().to_string())
+    .bind(space_id)
+    .bind(MEMBER)
+    .bind(Uuid::new_v4().to_string())
+    .bind(jti)
+    .bind(expires_at)
+    .bind(happyview::db::now_rfc3339())
+    .bind(revoked.then(happyview::db::now_rfc3339))
+    .execute(&app.state.db)
+    .await
+    .unwrap();
+}
+
+fn in_ten_minutes() -> String {
+    (chrono::Utc::now() + chrono::Duration::minutes(10)).to_rfc3339()
+}
+
+/// Deleting a space tells hosts only of its credentials still in force: not
+/// ones already revoked, nor expired ones.
+#[tokio::test]
+#[serial]
+async fn deleting_a_space_announces_only_credentials_in_force() {
+    common::require_db!();
+    let host = host_fixture(happyview::spaces::host_mode::HostMode::Native).await;
+    seed_credential(
+        &host.app,
+        &host.space_row.id,
+        "already-revoked",
+        &in_ten_minutes(),
+        true,
+    )
+    .await;
+    seed_credential(
+        &host.app,
+        &host.space_row.id,
+        "expired",
+        "2020-01-01T00:00:00+00:00",
+        false,
+    )
+    .await;
+
+    space_admin(
+        &host.app,
+        "com.atproto.space.deleteSpace",
+        json!({ "space": host.space }),
+    )
+    .await;
+    for _ in 0..50 {
+        if !host
+            .pds
+            .received_requests()
+            .await
+            .unwrap_or_default()
+            .is_empty()
+        {
+            break;
+        }
+        tokio::time::sleep(std::time::Duration::from_millis(100)).await;
+    }
+    tokio::time::sleep(std::time::Duration::from_millis(300)).await;
+    let received = host.pds.received_requests().await.unwrap_or_default();
+    assert_eq!(received.len(), 1);
+    let body: Value = serde_json::from_slice(&received[0].body).unwrap();
+    let sent = body["credentials"].as_array().unwrap();
+    assert_eq!(sent.len(), 1, "only the credential in force: {body}");
+    assert!(!sent.contains(&json!("already-revoked")) && !sent.contains(&json!("expired")));
+}
+
+/// More revocations than one call carries go out in several, and the host
+/// hears every one.
+#[tokio::test]
+#[serial]
+async fn a_host_hears_every_earlier_revocation_in_batches() {
+    common::require_db!();
+    let host = host_fixture(happyview::spaces::host_mode::HostMode::Polyfill).await;
+    for i in 0..150 {
+        seed_credential(
+            &host.app,
+            &host.space_row.id,
+            &format!("r{i:03}"),
+            &in_ten_minutes(),
+            true,
+        )
+        .await;
+    }
+
+    assert!(
+        happyview::spaces::notifications::announce_revoked_to_host(
+            &host.app.state,
+            &host.space_row,
+            MEMBER
+        )
+        .await
+        .unwrap()
+    );
+    let received = host.pds.received_requests().await.unwrap_or_default();
+    assert_eq!(received.len(), 2, "100 to a call");
+    let mut sent: Vec<String> = received
+        .iter()
+        .flat_map(|r| {
+            let body: Value = serde_json::from_slice(&r.body).unwrap();
+            body["credentials"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .map(|j| j.as_str().unwrap().to_string())
+                .collect::<Vec<_>>()
+        })
+        .collect();
+    sent.sort();
+    sent.dedup();
+    assert_eq!(sent.len(), 150);
+}
+
+/// A host that refuses is reported as not having heard.
+#[tokio::test]
+#[serial]
+async fn a_host_that_refuses_has_not_heard() {
+    use wiremock::{Mock, ResponseTemplate};
+    common::require_db!();
+    let host = host_fixture(happyview::spaces::host_mode::HostMode::Polyfill).await;
+    host.pds.reset().await;
+    Mock::given(wiremock::matchers::method("POST"))
+        .respond_with(ResponseTemplate::new(500))
+        .mount(&host.pds)
+        .await;
+    seed_credential(
+        &host.app,
+        &host.space_row.id,
+        "revoked",
+        &in_ten_minutes(),
+        true,
+    )
+    .await;
+
+    assert!(
+        !happyview::spaces::notifications::announce_revoked_to_host(
+            &host.app.state,
+            &host.space_row,
+            MEMBER
+        )
+        .await
+        .unwrap()
+    );
+}
+
+/// A space from before space DIDs, on this instance's DID, revokes as the
+/// instance.
+#[tokio::test]
+#[serial]
+async fn a_space_on_the_instances_did_revokes_as_the_instance() {
+    common::require_db!();
+    let host = host_fixture(happyview::spaces::host_mode::HostMode::Polyfill).await;
+    let instance = happyview::auth::service_auth::instance_did(
+        &host.app.state.db,
+        host.app.state.db_backend,
+        &host.app.state.config.public_url,
+    )
+    .await
+    .unwrap();
+    let now = happyview::db::now_rfc3339();
+    let legacy = happyview::spaces::types::Space {
+        id: Uuid::new_v4().to_string(),
+        did: instance.clone(),
+        authority_did: instance.clone(),
+        creator_did: CREATOR.into(),
+        type_nsid: "com.example.creduse".into(),
+        skey: format!("legacy{}", Uuid::new_v4().simple()),
+        display_name: None,
+        description: None,
+        read_policy: happyview::spaces::types::Policy::MemberList,
+        write_policy: happyview::spaces::types::Policy::MemberList,
+        app_access: happyview::spaces::types::AppAccess::Open,
+        config: Default::default(),
+        revision: None,
+        created_at: now.clone(),
+        updated_at: now,
+    };
+    happyview::spaces::db::create_space(&host.app.state.db, host.app.state.db_backend, &legacy)
+        .await
+        .unwrap();
+    seed_credential(
+        &host.app,
+        &legacy.id,
+        "legacy-revoked",
+        &in_ten_minutes(),
+        true,
+    )
+    .await;
+
+    assert!(
+        happyview::spaces::notifications::announce_revoked_to_host(
+            &host.app.state,
+            &legacy,
+            MEMBER
+        )
+        .await
+        .unwrap()
+    );
+    let received = host.pds.received_requests().await.unwrap_or_default();
+    assert_eq!(received.len(), 1);
+    let body: Value = serde_json::from_slice(&received[0].body).unwrap();
+    assert_eq!(body["credentials"], json!(["legacy-revoked"]));
+    assert!(
+        received[0]
+            .headers
+            .get("authorization")
+            .and_then(|v| v.to_str().ok())
+            .is_some_and(|v| v.starts_with("Bearer ")),
+        "revocations carry service auth"
+    );
+}
+
+async fn revocation_reaches_the_repo_host_then(
+    mode: happyview::spaces::host_mode::HostMode,
+    revoke: impl Fn(&str) -> (&'static str, Value),
+    announce: bool,
+) {
+    common::require_db!();
+    let host = host_fixture(mode).await;
+    let HostFixture {
+        app,
+        space,
+        credential,
+        space_row,
+        pds,
+        authority,
+    } = &host;
+    let (app, space, credential, space_row, pds, authority) = (
+        app,
+        space.as_str(),
+        credential.as_str(),
+        space_row,
+        pds,
+        authority.as_str(),
+    );
+
+    let (nsid, body) = revoke(space);
+    space_admin(app, nsid, body).await;
     if announce {
         tokio::time::sleep(std::time::Duration::from_millis(500)).await;
         assert!(
             pds.received_requests().await.unwrap_or_default().is_empty(),
             "a {mode} repo's host isn't told at revocation"
         );
-        happyview::spaces::notifications::announce_revoked_to_host(&app.state, &space_row, MEMBER)
+        assert!(
+            happyview::spaces::notifications::announce_revoked_to_host(
+                &app.state, space_row, MEMBER
+            )
             .await
-            .unwrap();
+            .unwrap(),
+            "the host accepts"
+        );
     }
 
     for _ in 0..50 {
@@ -716,7 +992,7 @@ async fn revocation_reaches_the_repo_host_then(
     // Sent in the current form, `at:space/`.
     assert_eq!(
         body["space"],
-        json!(happyview::spaces::UriForm::AtSpace.write(&space))
+        json!(happyview::spaces::UriForm::AtSpace.write(space))
     );
     assert_eq!(body["credentials"], json!([jti]));
     // The space has a DID of its own, and revokes as it.

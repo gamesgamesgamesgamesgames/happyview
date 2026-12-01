@@ -787,17 +787,21 @@ async fn deliver_to_repo_host(
 ///
 /// Call it only once the repo's mode is `migrating` and committed: from then
 /// on a new revocation reaches this host through the fan-out, so nothing
-/// revoked between the two is missed. An error means the host may not have
-/// heard, and the caller should hold off sending it the repo.
+/// revoked between the two is missed.
+///
+/// Answers whether the host has heard: `true` when it accepted every
+/// revocation, or there was none to send; `false` when it couldn't be reached
+/// or refused one, and the caller should hold off sending it the repo. An
+/// error is HappyView's own: the database, or no key to sign with.
 pub async fn announce_revoked_to_host(
     state: &crate::AppState,
     space: &crate::spaces::types::Space,
     author_did: &str,
-) -> Result<(), AppError> {
+) -> Result<bool, AppError> {
     let jtis =
         db::list_unexpired_credential_jtis(&state.db, state.db_backend, &space.id, true).await?;
     if jtis.is_empty() {
-        return Ok(());
+        return Ok(true);
     }
     let keyring = revocation_signer(state, space).await?.ok_or_else(|| {
         AppError::Internal(format!(
@@ -809,9 +813,11 @@ pub async fn announce_revoked_to_host(
         "at://{}/space/{}/{}",
         space.did, space.type_nsid, space.skey
     );
-    deliver_to_repo_host(state, space, &keyring, &space_uri, author_did, &jtis)
-        .await
-        .map_err(AppError::BadGateway)
+    Ok(
+        deliver_to_repo_host(state, space, &keyring, &space_uri, author_did, &jtis)
+            .await
+            .is_ok(),
+    )
 }
 
 /// Tell `repos`' hosts that `jtis`, the credentials of a space that was

@@ -909,24 +909,26 @@ pub async fn list_repo_authors_on_remote_hosts(
 /// The `jti`s of a space's credentials that haven't expired: the revoked
 /// ones, or (`revoked` false) the ones still in force.
 ///
-/// Reads every such row and compares expiry as times, since `expires_at` is
-/// text in more than one shape. Credentials are short-lived and the expired
-/// ones are swept, so a space holds few.
+/// `expires_at` is text in more than one shape, so expiry is decided by
+/// comparing times, after a loose cut in SQL.
 pub async fn list_unexpired_credential_jtis(
     executor: impl sqlx::Executor<'_, Database = sqlx::Any>,
     backend: DatabaseBackend,
     space_id: &str,
     revoked: bool,
 ) -> Result<Vec<String>, AppError> {
+    // A loose cut in SQL, a day early, so a shape that sorts differently is
+    // still read; the comparison as times below decides.
     let sql = if revoked {
         "SELECT jti, expires_at FROM happyview_space_credentials \
-         WHERE space_id = ? AND jti IS NOT NULL AND revoked_at IS NOT NULL"
+         WHERE space_id = ? AND jti IS NOT NULL AND revoked_at IS NOT NULL AND expires_at > ?"
     } else {
         "SELECT jti, expires_at FROM happyview_space_credentials \
-         WHERE space_id = ? AND jti IS NOT NULL AND revoked_at IS NULL"
+         WHERE space_id = ? AND jti IS NOT NULL AND revoked_at IS NULL AND expires_at > ?"
     };
     let rows: Vec<(String, String)> = crate::db::query_as(&adapt_sql(sql, backend))
         .bind(space_id)
+        .bind((chrono::Utc::now() - chrono::Duration::days(1)).to_rfc3339())
         .fetch_all(executor)
         .await
         .map_err(|e| AppError::Internal(format!("failed to list space credentials: {e}")))?;
