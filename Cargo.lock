@@ -2010,6 +2010,7 @@ dependencies = [
  "wat",
  "webpki-roots",
  "wiremock",
+ "zeroize",
  "zstd",
 ]
 

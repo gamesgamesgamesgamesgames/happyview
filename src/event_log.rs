@@ -41,6 +41,9 @@ pub const PROTECTED_EVENT_TYPES: &[&str] = &[
     "space_inspector.disabled",
     "event_logs.purged",
     "event_logs.retention_changed",
+    "auth.reauthenticated",
+    crate::spaces::identity::EVENT_OPERATION,
+    crate::spaces::identity::EVENT_EXPORT,
 ];
 
 /// Setting key for how long protected events are kept before retention

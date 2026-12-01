@@ -52,6 +52,18 @@ const ENV_FALLBACKS: &[(&str, &str)] = &[
         "SPACE_INSPECTOR_MAX_GRANT_MINUTES",
     ),
     ("verbose_event_logging", "VERBOSE_EVENT_LOGGING"),
+    (
+        super::space_identity::ROTATION_KEYS_SETTING,
+        "SPACE_HANDOFF_ROTATION_KEYS",
+    ),
+    (
+        super::space_identity::PLC_OPERATIONS_SETTING,
+        "SPACE_HANDOFF_PLC_OPERATIONS",
+    ),
+    (
+        super::space_identity::KEY_EXPORT_SETTING,
+        "SPACE_HANDOFF_KEY_EXPORT",
+    ),
 ];
 
 /// Keys the settings routes neither show nor change. Each is owned by code that

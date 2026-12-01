@@ -13,6 +13,7 @@ pub mod forward;
 pub mod host_mac;
 pub mod host_mode;
 pub mod http_signature;
+pub mod identity;
 pub mod lifecycle;
 pub mod lthash;
 pub mod members;

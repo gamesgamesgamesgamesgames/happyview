@@ -117,6 +117,8 @@ pub enum Permission {
     SpacesManageCredentials,
     #[serde(rename = "spaces:inspect")]
     SpacesInspect,
+    #[serde(rename = "spaces:manage-identity")]
+    SpacesManageIdentity,
 
     #[serde(rename = "scripts:read")]
     ScriptsRead,
@@ -190,6 +192,7 @@ impl Permission {
             Self::SpacesManageRecords => "spaces:manage-records",
             Self::SpacesManageCredentials => "spaces:manage-credentials",
             Self::SpacesInspect => "spaces:inspect",
+            Self::SpacesManageIdentity => "spaces:manage-identity",
             Self::ScriptsRead => "scripts:read",
             Self::ScriptsManage => "scripts:manage",
             Self::JobsRead => "jobs:read",
@@ -474,6 +477,12 @@ impl Permission {
                 description: "Request time-limited access to read records and blobs in private spaces",
                 category: "Spaces",
             },
+            Self::SpacesManageIdentity => PermissionInfo {
+                key: "spaces:manage-identity",
+                name: "Manage Space Identities",
+                description: "Add rotation keys to a space's DID and sign PLC operations for it, where the operator allows",
+                category: "Spaces",
+            },
             Self::ScriptsRead => PermissionInfo {
                 key: "scripts:read",
                 name: "View Scripts",
@@ -579,6 +588,7 @@ impl Permission {
             Self::SpacesManageRecords,
             Self::SpacesManageCredentials,
             Self::SpacesInspect,
+            Self::SpacesManageIdentity,
             Self::ScriptsRead,
             Self::ScriptsManage,
             Self::JobsRead,
@@ -643,6 +653,7 @@ pub fn catalog() -> Vec<PermissionInfo> {
         SpacesManageRecords,
         SpacesManageCredentials,
         SpacesInspect,
+        SpacesManageIdentity,
         JobsRead,
         JobsCreate,
         JobsManage,
@@ -926,6 +937,20 @@ mod tests {
             assert!(
                 !template.permissions().contains(&Permission::SpacesInspect),
                 "reading private space contents is granted deliberately, not by template"
+            );
+        }
+    }
+
+    #[test]
+    fn managing_space_identities_is_opt_in() {
+        assert!(is_valid("spaces:manage-identity"));
+        assert!(Permission::all().contains(&Permission::SpacesManageIdentity));
+        for template in [Template::Viewer, Template::Maintainer, Template::Manager] {
+            assert!(
+                !template
+                    .permissions()
+                    .contains(&Permission::SpacesManageIdentity),
+                "signing for a space's DID is granted deliberately, not by template"
             );
         }
     }

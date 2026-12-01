@@ -2,6 +2,7 @@ use crate::AppState;
 use crate::auth::COOKIE_NAME;
 use crate::db::{adapt_sql, now_rfc3339};
 use crate::error::AppError;
+use crate::event_log::{EventLog, Severity, log_event};
 use atrium_oauth::{AuthorizeOptions, KnownScope, Scope};
 use axum::{
     Json, Router,
@@ -26,6 +27,10 @@ pub struct LoginQuery {
     redirect_uri: Option<String>,
     scope: Option<String>,
     client_id: Option<String>,
+    /// Sign in again to confirm a sensitive action: the PDS is asked to
+    /// prompt for a fresh login, and the callback mints a reauth token.
+    #[serde(default)]
+    reauth: bool,
 }
 
 /// Whether the account's stored session still works: it is pinned to a key
@@ -227,8 +232,24 @@ async fn login(
     // This prevents concurrent logins from swapping each other's state keys.
     let _authorize_guard = state.oauth_state_store.authorize_lock.lock().await;
 
+    // A reauth token is handed only to this instance's own dashboard.
+    if query.reauth {
+        let own: Vec<String> = std::iter::once(state.config.public_url.clone())
+            .chain(domain_url.clone())
+            .collect();
+        if !crate::auth::reauth::redirect_allowed(query.redirect_uri.as_deref().unwrap_or(""), &own)
+        {
+            return Err(AppError::BadRequest(
+                "a reauth sign-in must return to this instance".into(),
+            ));
+        }
+    }
+
     let options = AuthorizeOptions {
         scopes,
+        prompt: query
+            .reauth
+            .then_some(atrium_oauth::AuthorizeOptionPrompt::Login),
         ..Default::default()
     };
 
@@ -252,7 +273,11 @@ async fn login(
     // Store the redirect URI in the database, keyed by the OAuth state parameter.
     // This avoids third-party cookie issues when Pentaract (cross-origin) calls this endpoint.
     // Store redirect URI and client_id for the callback to use
-    if query.redirect_uri.is_some() || effective_client_id.is_some() || authorize_kid.is_some() {
+    if query.redirect_uri.is_some()
+        || effective_client_id.is_some()
+        || authorize_kid.is_some()
+        || query.reauth
+    {
         let redirect_uri = query.redirect_uri.as_deref().unwrap_or("");
         tracing::debug!(oauth_state = ?oauth_state, redirect_uri = %redirect_uri, client_id = ?effective_client_id, "storing redirect for state");
 
@@ -260,7 +285,7 @@ async fn login(
             let now = now_rfc3339();
             let expires_at = (chrono::Utc::now() + chrono::Duration::minutes(10)).to_rfc3339();
             let sql = adapt_sql(
-                "INSERT INTO happyview_auth_login_redirects (state, redirect_uri, client_id, kid, created_at, expires_at) VALUES (?, ?, ?, ?, ?, ?)",
+                "INSERT INTO happyview_auth_login_redirects (state, redirect_uri, client_id, kid, reauth, created_at, expires_at) VALUES (?, ?, ?, ?, ?, ?, ?)",
                 state.db_backend,
             );
             let _ = crate::db::query(&sql)
@@ -268,6 +293,7 @@ async fn login(
                 .bind(redirect_uri)
                 .bind(effective_client_id.as_deref())
                 .bind(authorize_kid.as_deref())
+                .bind(i64::from(query.reauth))
                 .bind(&now)
                 .bind(&expires_at)
                 .execute(&state.db)
@@ -320,13 +346,13 @@ async fn callback(
     }
 
     // Look up the redirect URI and client_id from the database before the OAuth library consumes the state
-    let (redirect_url, client_id, authorize_kid) = if let Some(oauth_state) = &query.state {
+    let (redirect_url, client_id, authorize_kid, reauth) = if let Some(oauth_state) = &query.state {
         let sql = adapt_sql(
-            "SELECT redirect_uri, client_id, kid FROM happyview_auth_login_redirects WHERE state = ? AND expires_at > ?",
+            "SELECT redirect_uri, client_id, kid, reauth FROM happyview_auth_login_redirects WHERE state = ? AND expires_at > ?",
             state.db_backend,
         );
         let now = now_rfc3339();
-        let row: Option<(String, Option<String>, Option<String>)> = crate::db::query_as(&sql)
+        let row: Option<(String, Option<String>, Option<String>, i64)> = crate::db::query_as(&sql)
             .bind(oauth_state)
             .bind(&now)
             .fetch_optional(&state.db)
@@ -347,15 +373,15 @@ async fn callback(
 
         tracing::debug!(found_redirect = ?row, "redirect lookup result");
         match row {
-            Some((uri, cid, kid)) => {
+            Some((uri, cid, kid, reauth)) => {
                 let uri = if uri.is_empty() { None } else { Some(uri) };
-                (uri, cid, kid)
+                (uri, cid, kid, reauth != 0)
             }
-            None => (None, None, None),
+            None => (None, None, None, false),
         }
     } else {
         tracing::debug!("no state in callback query");
-        (None, None, None)
+        (None, None, None, false)
     };
 
     // Use the same OAuth client that was used for authorize, and the same
@@ -517,6 +543,26 @@ async fn callback(
         .unwrap_or_else(|| "/dashboard/".into());
     let redirect_url = redirect_url.unwrap_or(default_redirect);
     tracing::debug!(redirect_url = %redirect_url, "redirecting after callback");
+    // Minted only now, once the account is known to be a user of this
+    // instance. The token itself is never logged.
+    let redirect_url = if reauth {
+        let token = crate::auth::reauth::mint(&state, did.as_ref()).await?;
+        log_event(
+            &state.db,
+            EventLog {
+                event_type: "auth.reauthenticated".into(),
+                severity: Severity::Info,
+                actor_did: Some(did.as_ref().to_string()),
+                subject: None,
+                detail: serde_json::json!({}),
+            },
+            state.db_backend,
+        )
+        .await;
+        crate::auth::reauth::with_token(&redirect_url, &token)
+    } else {
+        redirect_url
+    };
 
     // Set the session cookie. Encode did and optional client_key separated by
     // newline.

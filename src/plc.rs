@@ -173,6 +173,48 @@ pub async fn fetch_operation_log(
         .map_err(|e| AppError::Internal(format!("failed to parse PLC log: {e}")))
 }
 
+/// One entry of a DID's audit log, as the directory records it.
+#[derive(Debug, Clone, serde::Deserialize, serde::Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct AuditEntry {
+    pub cid: String,
+    pub nullified: bool,
+    pub created_at: String,
+    pub operation: serde_json::Value,
+}
+
+/// A DID's audit log, oldest first, or `None` when the directory knows no
+/// such DID. Unlike `log/last`, each entry carries its CID, which an update
+/// operation names as `prev`, and whether it was nullified.
+///
+/// GET `{plc_url}/{did}/log/audit`.
+pub async fn fetch_audit_log(
+    http: &reqwest::Client,
+    plc_url: &str,
+    did: &str,
+) -> Result<Option<Vec<AuditEntry>>, AppError> {
+    let url = format!("{}/{}/log/audit", plc_url.trim_end_matches('/'), did);
+    let resp = http
+        .get(&url)
+        .send()
+        .await
+        .map_err(|e| AppError::Internal(format!("failed to fetch PLC audit log: {e}")))?;
+    if resp.status() == reqwest::StatusCode::NOT_FOUND {
+        return Ok(None);
+    }
+    if !resp.status().is_success() {
+        let status = resp.status();
+        let body = resp.text().await.unwrap_or_default();
+        return Err(AppError::Internal(format!(
+            "PLC directory returned {status} for log/audit: {body}"
+        )));
+    }
+    resp.json()
+        .await
+        .map(Some)
+        .map_err(|e| AppError::Internal(format!("failed to parse PLC audit log: {e}")))
+}
+
 /// Decrypt an encrypted key from the database and return the raw bytes.
 pub fn decrypt_key(
     enc_b64: &str,
