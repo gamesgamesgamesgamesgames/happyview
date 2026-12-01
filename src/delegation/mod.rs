@@ -14,6 +14,7 @@ use serde::Serialize;
 pub struct DelegatedAccountView {
     pub did: String,
     pub role: String,
+    #[serde(serialize_with = "crate::db::serialize_timestamp")]
     pub created_at: String,
 }
 
@@ -23,6 +24,7 @@ pub struct DelegateView {
     pub user_did: String,
     pub role: String,
     pub granted_by: String,
+    #[serde(serialize_with = "crate::db::serialize_timestamp")]
     pub created_at: String,
 }
 

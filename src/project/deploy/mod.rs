@@ -73,6 +73,7 @@ pub struct DeployReport {
     pub sha256: String,
     pub dry_run: bool,
     /// When the bundle now being served was deployed; `None` on a dry run.
+    #[serde(serialize_with = "crate::db::serialize_timestamp_opt")]
     pub deployed_at: Option<String>,
     pub changes: Changes,
     /// Backfills started, or on a dry run, the ones that would start.

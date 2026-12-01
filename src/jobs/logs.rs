@@ -11,6 +11,7 @@ pub struct JobLog {
     pub job_id: String,
     pub level: String,
     pub message: String,
+    #[serde(serialize_with = "crate::db::serialize_timestamp")]
     pub created_at: String,
 }
 

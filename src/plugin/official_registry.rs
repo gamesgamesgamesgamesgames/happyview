@@ -18,6 +18,7 @@ pub const OFFICIAL_PUBLISHER_DID: &str = "did:plc:mo7vq4jbioxwafy5zkcc3eux";
 pub struct ReleaseEntry {
     pub version: String,
     pub name: String,
+    #[serde(serialize_with = "crate::db::serialize_timestamp_opt")]
     pub published_at: Option<String>,
     /// The version's changelog, as markdown.
     pub body: Option<String>,

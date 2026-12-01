@@ -119,12 +119,12 @@ pub(super) async fn get_project(
         .map_err(|e| AppError::Internal(format!("could not read the last deploy: {e}")))?;
     let mut body = json!({
         "sha256": current.sha256,
-        "deployed_at": current.deployed_at,
+        "deployed_at": crate::db::rfc3339_timestamp(&current.deployed_at),
         "deployed_by": current.deployed_by,
         "origin": current.origin.as_str(),
         "base": base.map(|b| json!({
             "sha256": b.sha256,
-            "deployed_at": b.deployed_at,
+            "deployed_at": crate::db::rfc3339_timestamp(&b.deployed_at),
             "deployed_by": b.deployed_by,
         })),
         "drift": current.edited,

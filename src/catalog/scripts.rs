@@ -50,7 +50,9 @@ pub struct ManualScript {
     pub body: String,
     pub description: Option<String>,
     pub outbound_xrpcs: Option<Vec<String>>,
+    #[serde(serialize_with = "crate::db::serialize_timestamp")]
     pub created_at: String,
+    #[serde(serialize_with = "crate::db::serialize_timestamp")]
     pub updated_at: String,
 }
 

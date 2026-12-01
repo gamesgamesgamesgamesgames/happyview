@@ -15,7 +15,9 @@ pub struct ServiceEntry {
     pub fragment_id: String,
     pub service_type: String,
     pub access_mode: String,
+    #[serde(serialize_with = "crate::db::serialize_timestamp")]
     pub created_at: String,
+    #[serde(serialize_with = "crate::db::serialize_timestamp")]
     pub updated_at: String,
 }
 

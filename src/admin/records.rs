@@ -39,6 +39,7 @@ pub(super) struct RecordEntry {
     pub collection: String,
     pub rkey: String,
     pub cid: String,
+    #[serde(serialize_with = "crate::db::serialize_timestamp_opt")]
     pub indexed_at: Option<String>,
     pub record: Value,
     pub labels: Vec<RecordLabel>,

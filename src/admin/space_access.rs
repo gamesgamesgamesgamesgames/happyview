@@ -126,8 +126,11 @@ pub struct Grant {
     pub scope: GrantScope,
     pub target: String,
     pub reason: String,
+    #[serde(serialize_with = "crate::db::serialize_timestamp")]
     pub created_at: String,
+    #[serde(serialize_with = "crate::db::serialize_timestamp")]
     pub expires_at: String,
+    #[serde(serialize_with = "crate::db::serialize_timestamp_opt")]
     pub revoked_at: Option<String>,
     pub revoked_by: Option<String>,
 }

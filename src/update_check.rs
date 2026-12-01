@@ -168,6 +168,7 @@ pub struct UpdateStatus {
     /// upgrade offer, since lines can't be compared by version.
     pub other_line: Option<Offer>,
     /// When the last successful check finished, as RFC 3339.
+    #[serde(serialize_with = "crate::db::serialize_timestamp_opt")]
     pub checked_at: Option<String>,
     /// Why the last check failed, when it did. What was known before stays.
     pub last_error: Option<String>,
