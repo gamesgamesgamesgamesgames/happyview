@@ -25,7 +25,9 @@
 #
 # Failed rows turn this run red; waiting rows do not. A GitHub API error for
 # a branch is a failed row too, after every other branch has been handled:
-# a gate that cannot be read every night is broken, not waiting.
+# a gate that cannot be read every night is broken, not waiting. Each read
+# is tried up to four times first (gh-read.sh); the dispatch is a write and
+# is not.
 #
 # Nothing here depends on the time of day, so a scheduled run that starts
 # hours late, or two runs back to back, do the same as one on time.
@@ -36,6 +38,8 @@
 set -euo pipefail
 
 here="$(cd "$(dirname "$0")" && pwd)"
+# shellcheck source=scripts/release/gh-read.sh
+. "$here/gh-read.sh"
 repo="${GITHUB_REPOSITORY:?GITHUB_REPOSITORY must be owner/repo}"
 branches="${BRANCHES:-main beta alpha}"
 poll="${POLL_SECONDS:-300}"
@@ -78,7 +82,7 @@ branch() { # <branch>: handles one branch; returns non-zero on a GitHub API erro
 
     # ci.yml names a release run "Release <branch>"; a plain dispatch of it
     # keeps GitHub's own name, so it is not mistaken for one.
-    running="$(gh run list -R "$repo" --workflow ci.yml --branch "$b" --event workflow_dispatch \
+    running="$(gh_read run list -R "$repo" --workflow ci.yml --branch "$b" --event workflow_dispatch \
         --limit 50 --json headSha,status,displayTitle,url \
         --jq "[.[] | select(.headSha == \"$head\" and .status != \"completed\"
                            and (.displayTitle | startswith(\"Release \")))]
@@ -89,7 +93,7 @@ branch() { # <branch>: handles one branch; returns non-zero on a GitHub API erro
     fi
 
     if tag="$(git describe --tags --exact-match --match 'v[0-9]*' "$head" 2>/dev/null)"; then
-        draft="$(gh release view "$tag" -R "$repo" --json isDraft --jq .isDraft)" || return 1
+        draft="$(gh_read release view "$tag" -R "$repo" --json isDraft --jq .isDraft)" || return 1
         case "$draft" in
             false) note "$b" skipped "$short is already released as $tag" ;;
             true) note "$b" "**failed**" "$tag is still a draft: its build failed. Rebuild it with \`gh workflow run release-artifacts.yml --ref $b -f tag=$tag\`" ;;
