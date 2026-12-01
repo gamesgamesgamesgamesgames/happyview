@@ -8,8 +8,7 @@ ALTER TABLE happyview_jobs ADD COLUMN not_before INTEGER;
 -- a write, the record's other versions are unlisted, and a delete unlists the
 -- record. A retry compares the PDS against HappyView's copy, and deletes from
 -- the PDS only records listed here, so it never removes a record HappyView
--- did not write. A failed or stopped migration reads it to find the copy it
--- left behind. The hand-off clears a repo's rows: the PDS copy is the repo.
+-- did not write. The hand-off clears a repo's rows: the PDS copy is the repo.
 CREATE TABLE happyview_space_migration_sent (
     space_id   TEXT NOT NULL REFERENCES happyview_spaces(id) ON DELETE CASCADE,
     author_did TEXT NOT NULL,
