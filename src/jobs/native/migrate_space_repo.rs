@@ -80,6 +80,10 @@ fn dedupe_key(space_id: &str, author_did: &str) -> String {
 /// across instances sharing one database. The caller checks the
 /// `feature.spaces_pds_migration` flag and the author's grant; this checks
 /// neither.
+///
+/// When a migration is already active, `via` is dropped: that job keeps the
+/// session it was enqueued with. Should that session no longer work, the job
+/// ends, and the next enqueue creates one with the newer session.
 pub async fn enqueue_space_migration(
     state: &AppState,
     space_id: &str,
@@ -206,16 +210,35 @@ async fn set_mode(state: &AppState, input: &Input, to: HostMode) -> Result<(), A
 
 /// Return the repo to polyfill after a run that did not hand off, and release
 /// any hold on its writes.
+///
+/// Only a `migrating` repo goes back, and under the space's write lock, the
+/// one the hand-off flips under: a run that failed late, after another run
+/// that took its job over finished the move, leaves the native repo alone.
 async fn revert(state: &AppState, input: &Input) -> Result<(), AppError> {
-    let mode = set_mode(state, input, HostMode::Polyfill).await;
-    let released = crate::spaces::service::release_writes(
-        &state.db,
+    use crate::spaces::service;
+    let mut tx = service::begin_space_write(state, &input.space_id).await?;
+    if let Some(mut repo_state) = db::read_repo_state(
+        &mut tx,
         state.db_backend,
         &input.space_id,
         &input.author_did,
     )
-    .await;
-    mode.and(released)
+    .await?
+        && repo_state.host_mode == HostMode::Migrating
+    {
+        repo_state.host_mode = HostMode::Polyfill;
+        db::update_repo_state(&mut *tx, state.db_backend, &repo_state).await?;
+    }
+    service::release_writes(
+        &mut *tx,
+        state.db_backend,
+        &input.space_id,
+        &input.author_did,
+    )
+    .await?;
+    tx.commit()
+        .await
+        .map_err(|e| AppError::Internal(format!("failed to return the repo: {e}")))
 }
 
 fn skipped(reason: &str, detail: &str) -> NativeOutcome {
@@ -346,11 +369,10 @@ async fn migrate(state: &AppState, job: &Job, input: &Input) -> Result<NativeOut
     // end state however many came before it.
     let on_pds = host_records(state, &target).await?;
     let ours = sent_ledger(state, input).await?;
+    let here = keyed(&records);
     let strangers: Vec<String> = on_pds
         .keys()
-        .filter(|k| {
-            !ours.contains(*k) && !records.iter().any(|r| r.collection == k.0 && r.rkey == k.1)
-        })
+        .filter(|k| !ours.contains(*k) && !here.contains_key(*k))
         .map(|(c, r)| format!("{c}/{r}"))
         .collect();
     if !strangers.is_empty() {
@@ -361,6 +383,16 @@ async fn migrate(state: &AppState, job: &Job, input: &Input) -> Result<NativeOut
             strangers[0]
         )));
     }
+    // What the PDS holds of this repo's records is the user's data as
+    // HappyView holds it, whichever run (or a native sync, before a fall
+    // back to polyfill) put it there: list it, so a record HappyView later
+    // deletes is deleted there too rather than taken for a stranger.
+    let adopted: Vec<(&Key, Option<&str>)> = on_pds
+        .iter()
+        .filter(|(k, _)| here.contains_key(*k) && !ours.contains(*k))
+        .map(|(k, cid)| (k, Some(cid.as_str())))
+        .collect();
+    note(state, input, &adopted).await?;
 
     let writes = delta_writes(&on_pds, &records);
     let total = writes.len();
@@ -380,7 +412,7 @@ async fn migrate(state: &AppState, job: &Job, input: &Input) -> Result<NativeOut
         Replayed::Deferred {
             not_before_ms,
             written,
-        } => return Ok(deferred(state, input, not_before_ms, written, total).await),
+        } => return Ok(deferred(state, job, input, not_before_ms, written, total).await),
     }
 
     // Writes keep landing here while the repo is `migrating`. Each round
@@ -411,14 +443,31 @@ async fn migrate(state: &AppState, job: &Job, input: &Input) -> Result<NativeOut
         let hold = round >= 1;
         let now = match hand_off(state, job, input, &sent, commit.rev(), hold).await? {
             HandOff::Done => {
+                // Writes made on the PDS since the verified commit, and any
+                // notification of them dropped while the repo was migrating.
+                if let Err(e) =
+                    crate::spaces::native_sync::sync_repo(state, &space, &input.author_did).await
+                {
+                    tracing::warn!(
+                        space_id = %input.space_id,
+                        author_did = %input.author_did,
+                        error = %e,
+                        "first sync after a migration failed; the next one catches up"
+                    );
+                }
                 return Ok(NativeOutcome::Completed(serde_json::json!({
                     "status": "migrated",
                     "records": sent.len(),
                     "rev": commit.rev(),
                 })));
             }
+            HandOff::AlreadyNative => {
+                return Ok(NativeOutcome::Completed(serde_json::json!({
+                    "status": "already-native",
+                })));
+            }
             HandOff::Stopped(reason) => {
-                return Ok(stopped(state, input, reason, total, total).await);
+                return Ok(stopped(state, input, reason, sent.len(), sent.len()).await);
             }
             HandOff::Changed(now) => now,
         };
@@ -442,10 +491,10 @@ async fn migrate(state: &AppState, job: &Job, input: &Input) -> Result<NativeOut
         {
             Replayed::All => {}
             Replayed::Stopped { reason, .. } => {
-                return Ok(stopped(state, input, reason, total, total).await);
+                return Ok(stopped(state, input, reason, sent.len(), now.len()).await);
             }
             Replayed::Deferred { not_before_ms, .. } => {
-                return Ok(deferred(state, input, not_before_ms, total, total).await);
+                return Ok(deferred(state, job, input, not_before_ms, sent.len(), now.len()).await);
             }
         }
         sent = now;
@@ -507,9 +556,46 @@ async fn sent_ledger(
     Ok(rows.into_iter().collect())
 }
 
-/// Note what a batch the PDS accepted wrote: the CID of each create and
-/// update, and the removal of each delete.
-async fn record_sent(state: &AppState, input: &Input, chunk: &[Write<'_>]) -> Result<(), AppError> {
+/// Which half of a batch [`note_batch`] records.
+#[derive(Clone, Copy, PartialEq)]
+enum Noting {
+    /// Before the batch is sent: the CID of each create and update. Noted
+    /// first, so the ledger lists every record the PDS may hold even if the
+    /// run dies before the PDS answers; a listing for a write that never
+    /// landed matches nothing on the PDS, so it costs nothing.
+    Sending,
+    /// After the PDS accepted it: the removal of each delete.
+    Accepted,
+}
+
+/// Keep the ledger a superset of what migrations put on the PDS.
+async fn note_batch(
+    state: &AppState,
+    input: &Input,
+    chunk: &[Write<'_>],
+    noting: Noting,
+) -> Result<(), AppError> {
+    let entries: Vec<(&Key, Option<&str>)> = chunk
+        .iter()
+        .filter_map(|w| match (noting, w.record) {
+            (Noting::Sending, Some(r)) => Some((&w.key, Some(r.cid.as_str()))),
+            (Noting::Accepted, None) => Some((&w.key, None)),
+            _ => None,
+        })
+        .collect();
+    note(state, input, &entries).await
+}
+
+/// Upsert each `(key, Some(cid))` into the ledger, and remove each
+/// `(key, None)`, in one transaction.
+async fn note(
+    state: &AppState,
+    input: &Input,
+    entries: &[(&Key, Option<&str>)],
+) -> Result<(), AppError> {
+    if entries.is_empty() {
+        return Ok(());
+    }
     let upsert = crate::db::adapt_sql(
         "INSERT INTO happyview_space_migration_sent (space_id, author_did, collection, rkey, cid) \
          VALUES (?, ?, ?, ?, ?) \
@@ -524,19 +610,19 @@ async fn record_sent(state: &AppState, input: &Input, chunk: &[Write<'_>]) -> Re
     let mut tx = crate::db::begin_write(&state.db, state.db_backend)
         .await
         .map_err(|e| AppError::Internal(format!("failed to begin transaction: {e}")))?;
-    for w in chunk {
-        let query = match w.record {
-            Some(r) => crate::db::query(&upsert)
+    for (key, cid) in entries {
+        let query = match cid {
+            Some(cid) => crate::db::query(&upsert)
                 .bind(&input.space_id)
                 .bind(&input.author_did)
-                .bind(&w.key.0)
-                .bind(&w.key.1)
-                .bind(&r.cid),
+                .bind(&key.0)
+                .bind(&key.1)
+                .bind(*cid),
             None => crate::db::query(&delete)
                 .bind(&input.space_id)
                 .bind(&input.author_did)
-                .bind(&w.key.0)
-                .bind(&w.key.1),
+                .bind(&key.0)
+                .bind(&key.1),
         };
         query.execute(&mut *tx).await.map_err(|e| {
             AppError::Internal(format!("failed to update the migration ledger: {e}"))
@@ -566,6 +652,7 @@ impl Target<'_> {
         let records: Vec<SpaceRecord> = chunk.iter().filter_map(|w| w.record.cloned()).collect();
         upload_blobs(state, self.session, &self.input.author_did, &records).await?;
 
+        note_batch(state, self.input, chunk, Noting::Sending).await?;
         let writes: Vec<&serde_json::Value> = chunk.iter().map(|w| &w.op).collect();
         crate::spaces::pds_support::with_space_uri_form(
             state,
@@ -581,7 +668,7 @@ impl Target<'_> {
             },
         )
         .await?;
-        record_sent(state, self.input, chunk).await
+        note_batch(state, self.input, chunk, Noting::Accepted).await
     }
 }
 
@@ -614,21 +701,35 @@ async fn post(
     }
 }
 
-/// The wait a 429 asked for, from `Retry-After` (seconds) or
-/// `RateLimit-Reset` (epoch seconds), as [`AppError::RateLimited`]. A host
-/// that names neither is given a minute.
+/// The wait a 429 asked for, as [`AppError::RateLimited`]: `Retry-After` as
+/// seconds or an HTTP date, else `RateLimit-Reset` as epoch seconds (or, as
+/// some hosts send it, seconds to wait). A host that names neither is given a
+/// minute. At most [`LONGEST_WAIT`].
 fn rate_limited(headers: &atrium_xrpc::http::HeaderMap) -> AppError {
-    let header = |name: &str| {
+    let now = chrono::Utc::now().timestamp();
+    let text = |name: &str| {
         headers
             .get(name)
             .and_then(|v| v.to_str().ok())
-            .and_then(|v| v.trim().parse::<i64>().ok())
+            .map(|v| v.trim().to_string())
     };
-    let now = chrono::Utc::now().timestamp();
-    let wait = header("retry-after")
-        .or_else(|| header("ratelimit-reset").map(|reset| reset - now))
+    let retry_after = text("retry-after").and_then(|v| {
+        v.parse::<i64>().ok().or_else(|| {
+            chrono::DateTime::parse_from_rfc2822(&v)
+                .ok()
+                .map(|at| at.timestamp() - now)
+        })
+    });
+    let reset = || {
+        text("ratelimit-reset")
+            .and_then(|v| v.parse::<i64>().ok())
+            // Epoch seconds are past 2001; anything smaller is a delay.
+            .map(|v| if v > 1_000_000_000 { v - now } else { v })
+    };
+    let wait = retry_after
+        .or_else(reset)
         .unwrap_or(60)
-        .max(1) as u64;
+        .clamp(1, LONGEST_WAIT as i64) as u64;
     AppError::RateLimited {
         retry_after: wait,
         limit: 0,
@@ -701,6 +802,8 @@ enum HandOff {
     /// The repo here no longer matches what was sent; nothing was written.
     /// Carries the records as they are now.
     Changed(Vec<SpaceRecord>),
+    /// Already native: another run, which took this one's job over, moved it.
+    AlreadyNative,
 }
 
 /// Make the PDS the repo's source of truth, if the repo here is still exactly
@@ -760,12 +863,15 @@ async fn hand_off(
         &input.author_did,
     )
     .await?;
-    if !can_transition(repo_state.host_mode, HostMode::Native) {
-        return Err(AppError::Internal(format!(
-            "illegal host mode transition {} -> {}",
-            repo_state.host_mode,
-            HostMode::Native
-        )));
+    match repo_state.host_mode {
+        HostMode::Migrating => {}
+        // A run that took this one's job over finished the move.
+        HostMode::Native => return Ok(HandOff::AlreadyNative),
+        HostMode::Polyfill => {
+            return Err(AppError::Internal(
+                "the repo was returned to HappyView during its hand-off".into(),
+            ));
+        }
     }
     repo_state.sync_cursor = Some(rev.to_string());
     repo_state.host_mode = HostMode::Native;
@@ -879,6 +985,15 @@ enum Replayed {
 /// job is queued again for when the host is ready.
 const LONGEST_WAIT_IN_RUN: std::time::Duration = std::time::Duration::from_secs(60);
 
+/// The most a run waits on rate limits in all. A host that keeps asking for
+/// short waits gets the rest of its wait from a deferral instead, so a worker
+/// is not tied up resending to it.
+const WAITING_IN_RUN: std::time::Duration = std::time::Duration::from_secs(300);
+
+/// The longest wait a host's answer is taken at. Past it, a bad header would
+/// defer a job for good, or overflow.
+const LONGEST_WAIT: u64 = 7 * 24 * 60 * 60;
+
 /// Send each `(batch, writes in it)` in order with `send`, recording progress
 /// after each, and asking before each whether the run is to stop: a paused or
 /// cancelled job, or a run whose job was taken over, sends no more. A batch
@@ -896,6 +1011,7 @@ where
     Fut: std::future::Future<Output = Result<(), AppError>>,
 {
     let mut written = 0usize;
+    let mut waited = std::time::Duration::ZERO;
     for (batch, count) in batches {
         loop {
             if let Some(reason) = jobs_db::should_stop(state, &job.id).await {
@@ -905,7 +1021,8 @@ where
                 Ok(()) => break,
                 Err(AppError::RateLimited { retry_after, .. }) => {
                     let wait = std::time::Duration::from_secs(retry_after);
-                    if wait > LONGEST_WAIT_IN_RUN {
+                    waited += wait;
+                    if wait > LONGEST_WAIT_IN_RUN || waited > WAITING_IN_RUN {
                         return Ok(Replayed::Deferred {
                             not_before_ms: chrono::Utc::now().timestamp_millis()
                                 + wait.as_millis() as i64,
@@ -949,12 +1066,16 @@ where
 /// from what the PDS holds.
 async fn deferred(
     state: &AppState,
+    job: &Job,
     input: &Input,
     not_before_ms: i64,
     written: usize,
     total: usize,
 ) -> NativeOutcome {
-    if let Err(e) = revert(state, input).await {
+    // A run whose job was taken over leaves the repo to the run that took it.
+    if jobs_db::should_stop(state, &job.id).await != Some("lost")
+        && let Err(e) = revert(state, input).await
+    {
         tracing::error!(
             space_id = %input.space_id,
             author_did = %input.author_did,
@@ -1497,17 +1618,51 @@ mod tests {
         assert!(delta_writes(&keyed(&ours), &ours).is_empty());
     }
 
+    /// The ledger as a batch the PDS accepted leaves it.
+    async fn sent_ok(state: &AppState, input: &Input, chunk: &[Write<'_>]) -> Result<(), AppError> {
+        note_batch(state, input, chunk, Noting::Sending).await?;
+        note_batch(state, input, chunk, Noting::Accepted).await
+    }
+
+    /// A batch noted as sending but never accepted (the run died, or the
+    /// PDS refused it) keeps its records listed, deletes included: the
+    /// ledger never lists less than the PDS may hold.
+    #[tokio::test]
+    async fn the_ledger_lists_a_batch_before_it_is_sent() {
+        let (state, _, input) = migrating().await;
+        let first = vec![record("a.b", "1", "c1"), record("a.b", "2", "c2")];
+        sent_ok(&state, &input, &delta_writes(&HostSet::new(), &first))
+            .await
+            .unwrap();
+        let after = vec![record("a.b", "2", "c2"), record("a.b", "3", "c3")];
+        note_batch(
+            &state,
+            &input,
+            &delta_writes(&keyed(&first), &after),
+            Noting::Sending,
+        )
+        .await
+        .unwrap();
+        let listed: Vec<Key> = sent_ledger(&state, &input)
+            .await
+            .unwrap()
+            .into_iter()
+            .collect();
+        let key = |r: &str| ("a.b".to_string(), r.to_string());
+        assert_eq!(listed, vec![key("1"), key("2"), key("3")]);
+    }
+
     /// The ledger notes the CID of each create and update the PDS accepted,
     /// and drops each record a delete removed.
     #[tokio::test]
     async fn the_ledger_follows_what_was_sent() {
         let (state, _, input) = migrating().await;
         let first = vec![record("a.b", "1", "c1"), record("a.b", "2", "c2")];
-        record_sent(&state, &input, &delta_writes(&HostSet::new(), &first))
+        sent_ok(&state, &input, &delta_writes(&HostSet::new(), &first))
             .await
             .unwrap();
         let after = vec![record("a.b", "2", "c2x")];
-        record_sent(&state, &input, &delta_writes(&keyed(&first), &after))
+        sent_ok(&state, &input, &delta_writes(&keyed(&first), &after))
             .await
             .unwrap();
 
@@ -1579,11 +1734,60 @@ mod tests {
         assert!(not_before_ms >= before + 3_600_000);
     }
 
+    /// A 429's wait read from a delay-style RateLimit-Reset, an HTTP-date
+    /// Retry-After, and an absurd one, capped.
+    #[test]
+    fn a_rate_limit_reads_every_form_of_wait() {
+        let mut headers = atrium_xrpc::http::HeaderMap::new();
+        headers.insert("ratelimit-reset", "30".parse().unwrap());
+        let AppError::RateLimited { retry_after, .. } = rate_limited(&headers) else {
+            unreachable!()
+        };
+        assert_eq!(retry_after, 30);
+
+        let mut headers = atrium_xrpc::http::HeaderMap::new();
+        let at = chrono::Utc::now() + chrono::Duration::seconds(120);
+        headers.insert("retry-after", at.to_rfc2822().parse().unwrap());
+        let AppError::RateLimited { retry_after, .. } = rate_limited(&headers) else {
+            unreachable!()
+        };
+        assert!((118..=121).contains(&retry_after), "{retry_after}");
+
+        let mut headers = atrium_xrpc::http::HeaderMap::new();
+        headers.insert("retry-after", "99999999999".parse().unwrap());
+        let AppError::RateLimited { retry_after, .. } = rate_limited(&headers) else {
+            unreachable!()
+        };
+        assert_eq!(retry_after, LONGEST_WAIT);
+    }
+
+    /// A host that keeps asking for short waits is waited on only so long,
+    /// then the replay defers.
+    #[tokio::test]
+    async fn a_host_that_keeps_rate_limiting_defers_the_replay() {
+        let (state, job, _) = migrating().await;
+        // The waits pass at once; the database is already open.
+        tokio::time::pause();
+        let replayed = replay(&state, &job, [(0, 50)], 50, |_| async {
+            Err(AppError::RateLimited {
+                retry_after: 30,
+                limit: 0,
+                reset: 0,
+            })
+        })
+        .await
+        .unwrap();
+        assert!(
+            matches!(replayed, Replayed::Deferred { written: 0, .. }),
+            "{replayed:?}"
+        );
+    }
+
     /// A deferred run returns the repo to polyfill and asks to run again.
     #[tokio::test]
     async fn a_deferred_run_returns_the_repo_and_asks_to_run_again() {
-        let (state, _, input) = migrating().await;
-        let out = deferred(&state, &input, 1234, 50, 100).await;
+        let (state, job, input) = migrating().await;
+        let out = deferred(&state, &job, &input, 1234, 50, 100).await;
         assert!(matches!(
             out,
             NativeOutcome::RetryAt { not_before_ms: 1234, ref result } if result["status"] == "rate_limited"
@@ -1756,6 +1960,55 @@ mod tests {
 
     async fn repo_mode(state: &AppState, input: &Input) -> HostMode {
         repo(state, input).await.host_mode
+    }
+
+    async fn force_mode(state: &AppState, input: &Input, mode: HostMode) {
+        let mut conn = state.db.acquire().await.unwrap();
+        let mut st = db::get_or_create_repo_state(
+            &mut conn,
+            state.db_backend,
+            &input.space_id,
+            &input.author_did,
+        )
+        .await
+        .unwrap();
+        st.host_mode = mode;
+        db::update_repo_state(&mut *conn, state.db_backend, &st)
+            .await
+            .unwrap();
+    }
+
+    /// A run that failed or stopped late returns only a migrating repo: one
+    /// that another run already moved stays native.
+    #[tokio::test]
+    async fn returning_a_repo_never_undoes_a_finished_move() {
+        for (from, to) in [
+            (HostMode::Migrating, HostMode::Polyfill),
+            (HostMode::Polyfill, HostMode::Polyfill),
+            (HostMode::Native, HostMode::Native),
+        ] {
+            let (state, _, input) = migrating().await;
+            force_mode(&state, &input, from).await;
+            revert(&state, &input).await.unwrap();
+            assert_eq!(repo_mode(&state, &input).await, to, "{from}");
+        }
+    }
+
+    /// A hand-off that finds the repo already native, moved by the run that
+    /// took its job over, writes nothing and says so.
+    #[tokio::test]
+    async fn a_handoff_of_a_repo_already_native_changes_nothing() {
+        let (state, job, input) = migrating().await;
+        force_mode(&state, &input, HostMode::Native).await;
+        assert!(matches!(
+            hand_off(&state, &job, &input, &[], "rev1", false)
+                .await
+                .unwrap(),
+            HandOff::AlreadyNative
+        ));
+        let repo = repo(&state, &input).await;
+        assert_eq!(repo.host_mode, HostMode::Native);
+        assert_eq!(repo.sync_cursor, None);
     }
 
     /// A write that read the repo as hosted here, and took the space's lock
