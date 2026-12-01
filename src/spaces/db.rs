@@ -1678,7 +1678,7 @@ pub async fn list_author_spaces(
 }
 
 pub async fn list_all_space_records(
-    pool: &sqlx::AnyPool,
+    executor: impl sqlx::Executor<'_, Database = sqlx::Any>,
     backend: DatabaseBackend,
     space_id: &str,
     author_did: &str,
@@ -1691,7 +1691,7 @@ pub async fn list_all_space_records(
     let rows: Vec<RecordRow> = crate::db::query_as(&sql)
         .bind(space_id)
         .bind(author_did)
-        .fetch_all(pool)
+        .fetch_all(executor)
         .await
         .map_err(|e| AppError::Internal(format!("failed to list all space records: {e}")))?;
 

@@ -553,3 +553,324 @@ async fn pds_record_text(account: &PdsAccount, space_uri: &str, rkey: &str) -> O
         .and_then(|r| r["value"]["text"].as_str())
         .map(str::to_string)
 }
+
+/// Every record on the PDS in `COLLECTION`, as rkey → text, paged.
+async fn pds_texts(
+    account: &PdsAccount,
+    space_uri: &str,
+) -> std::collections::BTreeMap<String, String> {
+    let mut out = std::collections::BTreeMap::new();
+    let mut cursor: Option<String> = None;
+    loop {
+        let mut params = vec![
+            ("space", space_uri.to_string()),
+            ("repo", account.did.clone()),
+            ("collection", COLLECTION.to_string()),
+            ("limit", "100".to_string()),
+        ];
+        if let Some(c) = &cursor {
+            params.push(("cursor", c.clone()));
+        }
+        let params: Vec<(&str, &str)> = params.iter().map(|(k, v)| (*k, v.as_str())).collect();
+        let (status, listed) =
+            pds_get(&account.token, "com.atproto.space.listRecords", &params).await;
+        assert_eq!(status, 200, "listRecords on the PDS failed: {listed}");
+        let records = listed["records"].as_array().expect("records");
+        for r in records {
+            let rkey = r["rkey"]
+                .as_str()
+                .map(str::to_string)
+                .or_else(|| {
+                    r["uri"]
+                        .as_str()
+                        .and_then(|u| u.rsplit('/').next())
+                        .map(str::to_string)
+                })
+                .expect("rkey");
+            out.insert(
+                rkey,
+                r["value"]["text"].as_str().unwrap_or_default().to_string(),
+            );
+        }
+        match listed["cursor"].as_str() {
+            Some(c) if !records.is_empty() && cursor.as_deref() != Some(c) => {
+                cursor = Some(c.to_string())
+            }
+            _ => break,
+        }
+    }
+    out
+}
+
+/// Sign in through HappyView with `scope` and return once the callback ran.
+async fn sign_in(app: &TestApp, account: &PdsAccount, scope: &str) {
+    let (status, body) = as_user(
+        app,
+        &account.did,
+        Request::builder().uri(format!(
+            "/auth/login?handle={}&scope={}",
+            urlencoding::encode(&account.did),
+            urlencoding::encode(&format!("atproto {scope}")),
+        )),
+        Body::empty(),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "login failed: {body}");
+    let authorize_url = body["url"].as_str().expect("authorize url");
+    let resp = reqwest::Client::new()
+        .post(format!("{PDS}/oauth/authorize"))
+        .header("accept", "application/json")
+        .form(&[
+            ("request_uri", query_param(authorize_url, "request_uri")),
+            ("client_id", query_param(authorize_url, "client_id")),
+            ("password", PASSWORD.to_string()),
+            ("action", "approve".to_string()),
+        ])
+        .send()
+        .await
+        .expect("authorize request");
+    let approval: Value = resp.json().await.unwrap_or(Value::Null);
+    let redirect = approval["redirect"].as_str().expect("redirect");
+    let (status, body) = as_user(
+        app,
+        &account.did,
+        Request::builder().uri(format!(
+            "/auth/callback?code={}&state={}&iss={}",
+            urlencoding::encode(&query_param(redirect, "code")),
+            urlencoding::encode(&query_param(redirect, "state")),
+            urlencoding::encode(&query_param(redirect, "iss")),
+        )),
+        Body::empty(),
+    )
+    .await;
+    assert!(
+        status.is_redirection() || status.is_success(),
+        "callback failed ({status}): {body}"
+    );
+}
+
+/// A HappyView app with the flags on, and a space of the pds.js account's
+/// holding `n` records (`pre00000`…), still on HappyView.
+async fn space_with_records(
+    n: usize,
+) -> (
+    TestApp,
+    PdsAccount,
+    String,
+    happyview::spaces::types::Space,
+    String,
+) {
+    let account = pds_account().await;
+    let scope = format!("space:{SPACE_TYPE}?authority=*&collection={COLLECTION}");
+    let mut app = TestApp::new().await;
+    app.point_at_real_identity(PLC, &["atproto", &scope]);
+    enable_flags(&app).await;
+    let skey = format!("mw{}", &Uuid::new_v4().simple().to_string()[..10]);
+    let (status, body) = hv_post(
+        &app,
+        &account.did,
+        "com.atproto.space.createSpace",
+        json!({ "spaceType": SPACE_TYPE, "skey": skey, "policy": { "$type": "com.atproto.memberspace.policy" } }),
+    )
+    .await;
+    assert!(status.is_success(), "createSpace failed ({status}): {body}");
+    let space_uri = body["uri"].as_str().expect("space uri").to_string();
+    for i in 0..n {
+        let (status, body) = hv_post(
+            &app,
+            &account.did,
+            "com.atproto.space.createRecord",
+            json!({ "space": space_uri, "collection": COLLECTION, "rkey": format!("pre{i:05}"),
+                    "record": { "$type": COLLECTION, "text": format!("pre {i}") } }),
+        )
+        .await;
+        assert!(
+            status.is_success(),
+            "createRecord failed ({status}): {body}"
+        );
+    }
+    let space_did = space_uri
+        .trim_start_matches("at://")
+        .trim_start_matches("at:space/")
+        .split('/')
+        .next()
+        .expect("a space did")
+        .to_string();
+    let space = happyview::spaces::db::get_space_by_address(
+        &app.state.db,
+        app.state.db_backend,
+        &space_did,
+        SPACE_TYPE,
+        &skey,
+    )
+    .await
+    .unwrap()
+    .expect("space");
+    (app, account, space_uri, space, scope)
+}
+
+/// Writes HappyView accepts while the repo is `migrating` reach the PDS, and
+/// the PDS ends up holding exactly what HappyView does. Creates, updates and
+/// deletes are sent throughout the move, as a user active at sign-in would.
+/// A write may be turned away (a held catch-up, or the repo flipping under
+/// it), but none is acknowledged and then lost.
+#[tokio::test]
+#[ignore]
+#[serial]
+async fn writes_accepted_while_a_repo_migrates_reach_the_pds() {
+    common::require_db!();
+    let _ = tracing_subscriber::fmt()
+        .with_test_writer()
+        .with_env_filter("happyview=info,warn")
+        .try_init();
+    let (app, account, space_uri, space, scope) = space_with_records(300).await;
+    sign_in(&app, &account, &scope).await;
+    start_migration(&app, &space.id, &account.did).await;
+    let workers = Workers::one(&app.state);
+
+    // rkey → text after each acknowledged write; `None` once deleted.
+    let mut acknowledged: std::collections::BTreeMap<String, Option<String>> = Default::default();
+    let mut refused = 0usize;
+    let mut seen_migrating = false;
+    for i in 0..5000 {
+        let mode = repo_host_mode(&app, &space.id, &account.did).await;
+        if mode == HostMode::Migrating {
+            seen_migrating = true;
+        } else if seen_migrating {
+            break;
+        } else {
+            tokio::time::sleep(Duration::from_millis(10)).await;
+            continue;
+        }
+        let (method, rkey, body) = match i % 3 {
+            0 => {
+                let rkey = format!("during{i:05}");
+                let text = format!("created while migrating {i}");
+                (
+                    "com.atproto.space.createRecord",
+                    (rkey.clone(), Some(text.clone())),
+                    json!({ "space": space_uri, "collection": COLLECTION, "rkey": rkey,
+                            "record": { "$type": COLLECTION, "text": text } }),
+                )
+            }
+            1 => {
+                let rkey = format!("pre{:05}", (i * 7) % 300);
+                let text = format!("updated while migrating {i}");
+                (
+                    "com.atproto.space.putRecord",
+                    (rkey.clone(), Some(text.clone())),
+                    json!({ "space": space_uri, "collection": COLLECTION, "rkey": rkey,
+                            "record": { "$type": COLLECTION, "text": text } }),
+                )
+            }
+            _ => {
+                let rkey = format!("pre{:05}", (i * 13) % 300);
+                (
+                    "com.atproto.space.deleteRecord",
+                    (rkey.clone(), None),
+                    json!({ "space": space_uri, "collection": COLLECTION, "rkey": rkey }),
+                )
+            }
+        };
+        let (status, resp) = hv_post(&app, &account.did, method, body).await;
+        // Acknowledged, whichever path served it, the write must be on the
+        // PDS at the end.
+        if status.is_success() {
+            acknowledged.insert(rkey.0, rkey.1);
+        } else if status == StatusCode::SERVICE_UNAVAILABLE || status == StatusCode::CONFLICT {
+            refused += 1;
+        } else if status == StatusCode::NOT_FOUND || status == StatusCode::BAD_REQUEST {
+            // A delete of a record already deleted, or the like.
+        } else {
+            panic!("{method} {} answered {status}: {resp}", rkey.0);
+        }
+    }
+    assert!(seen_migrating, "the repo never reached migrating");
+
+    let (status, result) = wait_for_migration(&app).await;
+    workers.stop().await;
+    assert_eq!(status, "completed", "{result}");
+    assert_eq!(result["status"], "migrated", "{result}");
+    assert_eq!(
+        repo_host_mode(&app, &space.id, &account.did).await,
+        HostMode::Native
+    );
+    println!(
+        "writes acknowledged while migrating: {}, turned away: {refused}",
+        acknowledged.len()
+    );
+    assert!(
+        !acknowledged.is_empty(),
+        "no write landed during the migration, so this test showed nothing"
+    );
+
+    let on_pds = pds_texts(&account, &space_uri).await;
+    for (rkey, text) in &acknowledged {
+        assert_eq!(
+            on_pds.get(rkey),
+            text.as_ref(),
+            "an acknowledged write to {rkey} is not on the PDS"
+        );
+    }
+    // A write acknowledged after the hand-off was forwarded to the PDS, and
+    // reaches HappyView's index by sync, as for any native repo.
+    sync_repo(&app.state, &space, &account.did)
+        .await
+        .expect("sync after the hand-off");
+    let here: std::collections::BTreeMap<String, String> =
+        happyview::spaces::db::list_all_space_records(
+            &app.state.db,
+            app.state.db_backend,
+            &space.id,
+            &account.did,
+        )
+        .await
+        .unwrap()
+        .into_iter()
+        .map(|r| {
+            (
+                r.rkey,
+                r.record["text"].as_str().unwrap_or_default().to_string(),
+            )
+        })
+        .collect();
+    assert_eq!(
+        on_pds, here,
+        "the PDS and HappyView disagree after the hand-off"
+    );
+
+    // Native sync carries on from the hand-off.
+    let (s, w) = pds_post(
+        Some(&account.token),
+        "com.atproto.space.createRecord",
+        json!({ "space": space_uri, "repo": account.did, "collection": COLLECTION,
+                "record": { "$type": COLLECTION, "text": "later on PDS" } }),
+    )
+    .await;
+    assert!(s < 300, "a later PDS write failed: {w}");
+    let outcome = sync_repo(&app.state, &space, &account.did).await;
+    assert!(
+        matches!(outcome, Ok(SyncOutcome::Applied { .. })),
+        "{outcome:?}"
+    );
+}
+
+/// Enqueue the repo's migration, as the trigger does for a session that may
+/// write it.
+async fn start_migration(app: &TestApp, space_id: &str, did: &str) {
+    let enqueued = happyview::jobs::native::migrate_space_repo::enqueue_space_migration(
+        &app.state,
+        space_id,
+        did,
+        happyview::jobs::native::migrate_space_repo::MigrationVia::OAuthSession,
+    )
+    .await
+    .expect("the migration is enqueued");
+    assert!(
+        matches!(
+            enqueued,
+            happyview::jobs::native::migrate_space_repo::Enqueued::New(_)
+        ),
+        "{enqueued:?}"
+    );
+}
