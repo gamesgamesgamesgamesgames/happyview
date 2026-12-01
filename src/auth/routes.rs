@@ -116,12 +116,38 @@ async fn kept_session_usable(state: &AppState, did: &str) -> bool {
     if !key_held {
         return false;
     }
-    let Ok(session) = crate::repo::get_oauth_session(state, did).await else {
-        return false;
+    // Only a definite refusal of the session's tokens counts against it. A
+    // timeout, a server error or an unreachable PDS says nothing about them,
+    // and losing the session over one is what keeping it avoids.
+    let check = async {
+        let session = crate::repo::get_oauth_session(state, did).await?;
+        crate::repo::pds::pds_get_json(state, &session, "com.atproto.server.getSession", &[])
+            .await
+            .map(|_| ())
     };
-    crate::repo::pds::pds_get_json(state, &session, "com.atproto.server.getSession", &[])
-        .await
-        .is_ok()
+    match tokio::time::timeout(KEPT_SESSION_CHECK_TIMEOUT, check).await {
+        Ok(Ok(())) | Err(_) => true,
+        Ok(Err(e)) => !refuses_the_session(&e),
+    }
+}
+
+/// How long a sign-in waits to learn whether a kept session still works.
+const KEPT_SESSION_CHECK_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(3);
+
+/// Whether an error resuming or using a session says its tokens are refused:
+/// a refresh the authorization server turned down, or a token the PDS
+/// rejects.
+fn refuses_the_session(e: &AppError) -> bool {
+    let text = e.to_string();
+    [
+        "invalid_grant",
+        "invalid_token",
+        "InvalidToken",
+        "ExpiredToken",
+        "401",
+    ]
+    .iter()
+    .any(|marker| text.contains(marker))
 }
 
 /// Remove `space:` scopes when the user's PDS cannot serve spaces.
@@ -1082,8 +1108,7 @@ mod space_scope_gate_tests {
     }
 
     /// A session pinned to a key this instance no longer holds can't be
-    /// resumed, and one its PDS doesn't accept doesn't work: a sign-in keeps
-    /// neither.
+    /// resumed, so a sign-in doesn't keep it.
     #[tokio::test]
     async fn a_kept_session_must_be_pinned_to_a_held_key() {
         let state = crate::test_support::test_state_with_pool(
@@ -1103,8 +1128,27 @@ mod space_scope_gate_tests {
             .unwrap();
         }
         assert!(!kept_session_usable(&state, "did:plc:keptgonekid").await);
-        // Pinned to no key, but its PDS can't be reached to accept it.
-        assert!(!kept_session_usable(&state, "did:plc:keptnokid").await);
+    }
+
+    /// Only a refusal of the session's tokens makes it unusable; a PDS that
+    /// can't be reached or fails says nothing about them.
+    #[test]
+    fn only_a_refusal_of_its_tokens_makes_a_session_unusable() {
+        for refused in [
+            AppError::Auth("no OAuth session for did:plc:a: invalid_grant".into()),
+            AppError::Internal("PDS query failed: 401 InvalidToken".into()),
+            AppError::Internal("PDS query failed: ExpiredToken".into()),
+        ] {
+            assert!(refuses_the_session(&refused), "{refused}");
+        }
+        for transient in [
+            AppError::Internal(
+                "PDS query failed: error sending request: connection refused".into(),
+            ),
+            AppError::Internal("PDS query failed: 502 Bad Gateway".into()),
+        ] {
+            assert!(!refuses_the_session(&transient), "{transient}");
+        }
     }
 
     #[tokio::test]

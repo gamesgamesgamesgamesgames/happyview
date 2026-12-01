@@ -304,11 +304,15 @@ fn current_caller() -> WriteCaller {
         .unwrap_or(WriteCaller::Unknown)
 }
 
-/// The caller a plugin's write is made for: the request it runs for, by the
-/// session that request authenticated with. A plugin with no request behind
-/// it writes through no session.
+/// The caller a plugin's write is made for. A plugin running for a request
+/// writes for that request's caller, by the session it authenticated with.
+/// One with no request behind it (a job, a schedule) is code the operator
+/// configured, acting as HappyView, and writes with HappyView's session.
 pub fn caller_of_plugin(session: Option<&crate::plugin::caller::CallerSession>) -> WriteCaller {
-    match session.map(|s| s.pds_auth.as_ref()) {
+    let Some(session) = session else {
+        return WriteCaller::HappyView;
+    };
+    match Some(session.pds_auth.as_ref()) {
         Some(crate::repo::pds::PdsAuth::Dpop {
             api_client_id,
             dpop_key_id,
@@ -318,6 +322,7 @@ pub fn caller_of_plugin(session: Option<&crate::plugin::caller::CallerSession>) 
             dpop_key_id: dpop_key_id.clone(),
         },
         Some(crate::repo::pds::PdsAuth::OAuth(_)) => WriteCaller::HappyView,
+        // The in-process PDS of a test run, which forwards no write.
         Some(crate::repo::pds::PdsAuth::Fake(_)) | None => WriteCaller::Unknown,
     }
 }
@@ -1069,8 +1074,9 @@ mod tests {
         );
     }
 
-    /// A plugin writes for the request it runs for, and with none, through no
-    /// session; so does any write path that names no caller.
+    /// A plugin writes for the request it runs for, and with none (a job, a
+    /// schedule) as HappyView; a write path that names no caller writes
+    /// through no session.
     #[tokio::test]
     async fn a_plugin_writes_for_the_request_it_runs_for() {
         let state = crate::test_support::test_state_with_pool(
@@ -1096,7 +1102,8 @@ mod tests {
                 dpop_key_id: "k-app".into(),
             }
         );
-        assert_eq!(caller_of_plugin(None), WriteCaller::Unknown);
+        // A plugin with no request behind it acts as HappyView.
+        assert_eq!(caller_of_plugin(None), WriteCaller::HappyView);
         assert_eq!(current_caller(), WriteCaller::Unknown);
     }
 
