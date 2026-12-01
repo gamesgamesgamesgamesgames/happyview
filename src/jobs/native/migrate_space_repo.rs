@@ -35,12 +35,19 @@ const BATCH_SIZE: usize = 50;
 struct Input {
     space_id: String,
     author_did: String,
+    /// Remove what earlier runs left on the PDS, rather than migrate. Set by
+    /// [`enqueue_space_cleanup`].
+    clean_up: bool,
 }
 
 fn parse_input(input: &serde_json::Value) -> Option<Input> {
     Some(Input {
         space_id: input.get("space_id")?.as_str()?.to_string(),
         author_did: input.get("author_did")?.as_str()?.to_string(),
+        clean_up: input
+            .get("clean_up")
+            .and_then(serde_json::Value::as_bool)
+            .unwrap_or(false),
     })
 }
 
@@ -108,6 +115,73 @@ pub async fn enqueue_space_migration(
         jobs_db::CreatedOnce::Created(id) => Enqueued::New(id),
         jobs_db::CreatedOnce::AlreadyActive(id) => Enqueued::AlreadyPending(id),
     })
+}
+
+/// Enqueue a run that removes from the author's PDS what earlier migration
+/// runs of this repo wrote there, for a migration cancelled before it ran
+/// again (a pending or paused job is cancelled without running).
+///
+/// Shares the migration's dedupe key, so it never runs beside a migration of
+/// the same repo; if one is active, nothing is enqueued, and that run cleans
+/// up after itself should it not finish.
+pub async fn enqueue_space_cleanup(
+    state: &AppState,
+    space_id: &str,
+    author_did: &str,
+) -> Result<Enqueued, AppError> {
+    let input = serde_json::json!({
+        "space_id": space_id,
+        "author_did": author_did,
+        "clean_up": true,
+    });
+    let created = jobs_db::create_job_once(
+        state,
+        JOB_TYPE,
+        &dedupe_key(space_id, author_did),
+        &input,
+        author_did,
+        None,
+        None,
+    )
+    .await?;
+    Ok(match created {
+        jobs_db::CreatedOnce::Created(id) => Enqueued::New(id),
+        jobs_db::CreatedOnce::AlreadyActive(id) => Enqueued::AlreadyPending(id),
+    })
+}
+
+/// For a migration job cancelled while pending or paused: enqueue the run
+/// that removes what earlier runs left on the PDS. A cleanup job cancelled
+/// so enqueues nothing. Failures are logged; the ledger keeps the copy listed.
+pub async fn clean_up_after_cancel(state: &AppState, job: &Job) {
+    let Some(input) = parse_input(&job.input) else {
+        return;
+    };
+    if input.clean_up {
+        return;
+    }
+    // A pause or a deferral stops only at a batch boundary, after the
+    // ledger noted the batch, so an empty ledger means nothing was left.
+    match sent_ledger(state, &input).await {
+        Ok(listed) if listed.is_empty() => return,
+        Ok(_) => {}
+        Err(e) => tracing::warn!(error = %e, "could not read the migration ledger"),
+    }
+    match enqueue_space_cleanup(state, &input.space_id, &input.author_did).await {
+        Ok(Enqueued::New(id)) => tracing::info!(
+            space_id = %input.space_id,
+            author_did = %input.author_did,
+            job_id = %id,
+            "enqueued cleanup after a cancelled migration"
+        ),
+        Ok(Enqueued::AlreadyPending(_)) => {}
+        Err(e) => tracing::warn!(
+            space_id = %input.space_id,
+            author_did = %input.author_did,
+            error = %e,
+            "could not enqueue cleanup after a cancelled migration"
+        ),
+    }
 }
 
 /// The scope string a stored OAuth session was granted.
@@ -234,6 +308,9 @@ pub async fn run(state: &AppState, job: &Job) -> NativeOutcome {
         return NativeOutcome::Failed("input must carry space_id and author_did".to_string());
     };
 
+    if input.clean_up {
+        return clean_up_run(state, job, &input).await;
+    }
     match migrate(state, job, &input).await {
         Ok(outcome) => outcome,
         Err(e) => failed(state, job, &input, e).await,
@@ -246,9 +323,10 @@ pub async fn run(state: &AppState, job: &Job) -> NativeOutcome {
 /// failed (a run stuck in a call to the PDS across the takeover): the run
 /// that took it may have moved the repo on already, and the mode is its.
 async fn failed(state: &AppState, job: &Job, input: &Input, e: AppError) -> NativeOutcome {
-    if jobs_db::should_stop(state, &job.id).await != Some("lost")
-        && let Err(revert) = revert(state, input).await
-    {
+    if jobs_db::should_stop(state, &job.id).await == Some("lost") {
+        return NativeOutcome::Failed(format!("{e}"));
+    }
+    if let Err(revert) = revert(state, input).await {
         tracing::error!(
             space_id = %input.space_id,
             author_did = %input.author_did,
@@ -256,7 +334,8 @@ async fn failed(state: &AppState, job: &Job, input: &Input, e: AppError) -> Nati
             "failed to return repo to polyfill after a failed migration"
         );
     }
-    NativeOutcome::Failed(format!("{e}"))
+    let cleaned = remove_partial_copy(state, job, input).await;
+    NativeOutcome::Failed(format!("{e}{}", cleaned.note()))
 }
 
 async fn migrate(state: &AppState, job: &Job, input: &Input) -> Result<NativeOutcome, AppError> {
@@ -375,7 +454,7 @@ async fn migrate(state: &AppState, job: &Job, input: &Input) -> Result<NativeOut
     {
         Replayed::All => {}
         Replayed::Stopped { reason, written } => {
-            return Ok(stopped(state, input, reason, written, total).await);
+            return Ok(stopped(state, job, input, reason, written, total).await);
         }
         Replayed::Deferred {
             not_before_ms,
@@ -418,7 +497,7 @@ async fn migrate(state: &AppState, job: &Job, input: &Input) -> Result<NativeOut
                 })));
             }
             HandOff::Stopped(reason) => {
-                return Ok(stopped(state, input, reason, total, total).await);
+                return Ok(stopped(state, job, input, reason, total, total).await);
             }
             HandOff::Changed(now) => now,
         };
@@ -442,7 +521,7 @@ async fn migrate(state: &AppState, job: &Job, input: &Input) -> Result<NativeOut
         {
             Replayed::All => {}
             Replayed::Stopped { reason, .. } => {
-                return Ok(stopped(state, input, reason, total, total).await);
+                return Ok(stopped(state, job, input, reason, total, total).await);
             }
             Replayed::Deferred { not_before_ms, .. } => {
                 return Ok(deferred(state, input, not_before_ms, total, total).await);
@@ -633,6 +712,221 @@ fn rate_limited(headers: &atrium_xrpc::http::HeaderMap) -> AppError {
         retry_after: wait,
         limit: 0,
         reset: (now as u64).saturating_add(wait),
+    }
+}
+
+/// What [`remove_partial_copy`] did.
+#[derive(Debug, Default)]
+struct Cleaned {
+    removed: usize,
+    error: Option<String>,
+}
+
+impl Cleaned {
+    /// A note for a failed run's error.
+    fn note(&self) -> String {
+        match (&self.error, self.removed) {
+            (Some(e), _) => format!(" (the records sent to the PDS are still there: {e})"),
+            (None, 0) => String::new(),
+            (None, n) => format!(" (removed the {n} record(s) sent to the PDS)"),
+        }
+    }
+}
+
+/// After a run that will not hand off, remove from the author's PDS what
+/// migrations of this repo wrote there, so no copy is left that HappyView no
+/// longer keeps up to date.
+///
+/// Never on a repo that is native (another run finished the move) or whose
+/// job was taken over. What cannot be removed now (no session, the PDS
+/// unreachable, a long rate limit) stays listed in the ledger for a later run.
+async fn remove_partial_copy(state: &AppState, job: &Job, input: &Input) -> Cleaned {
+    match clean_up(state, job, input).await {
+        Ok(CleanUp::Removed(removed)) => Cleaned {
+            removed,
+            error: None,
+        },
+        Ok(CleanUp::Deferred { .. }) => Cleaned {
+            removed: 0,
+            error: Some("the PDS asked HappyView to wait".into()),
+        },
+        Err(e) => {
+            tracing::warn!(
+                space_id = %input.space_id,
+                author_did = %input.author_did,
+                error = %e,
+                "could not remove a migration's records from the PDS; they stay listed"
+            );
+            Cleaned {
+                removed: 0,
+                error: Some(e.to_string()),
+            }
+        }
+    }
+}
+
+/// How a cleanup ended.
+#[derive(Debug, PartialEq)]
+enum CleanUp {
+    Removed(usize),
+    /// The PDS asked for a longer wait than a run sits out.
+    Deferred {
+        not_before_ms: i64,
+    },
+}
+
+/// Delete from the PDS every record of this repo a migration put there: the
+/// ones in the ledger, and any the PDS holds that match HappyView's copy (a
+/// batch the PDS took from a run that died before noting it).
+async fn clean_up(state: &AppState, job: &Job, input: &Input) -> Result<CleanUp, AppError> {
+    let (space, mode) = {
+        let mut conn = state
+            .db
+            .acquire()
+            .await
+            .map_err(|e| AppError::Internal(format!("failed to acquire connection: {e}")))?;
+        let space = db::get_space(&mut *conn, state.db_backend, &input.space_id)
+            .await?
+            .ok_or_else(|| AppError::NotFound(format!("space {} not found", input.space_id)))?;
+        let mode = db::read_repo_state(
+            &mut conn,
+            state.db_backend,
+            &input.space_id,
+            &input.author_did,
+        )
+        .await?
+        .map_or(HostMode::Polyfill, |s| s.host_mode);
+        (space, mode)
+    };
+    if mode != HostMode::Polyfill {
+        return Err(AppError::Internal(format!(
+            "the repo is {mode}, so its PDS copy is not a leftover"
+        )));
+    }
+    let ledger = sent_ledger(state, input).await?;
+    let session = crate::repo::get_oauth_session(state, &input.author_did).await?;
+    let space_uri = format!(
+        "at://{}/space/{}/{}",
+        space.did, space.type_nsid, space.skey
+    );
+    let target = Target {
+        session: &session,
+        pds: atrium_xrpc::XrpcClient::base_uri(&session),
+        space_uri: &space_uri,
+        input,
+    };
+    let ours = keyed(
+        &db::list_all_space_records(
+            &state.db,
+            state.db_backend,
+            &input.space_id,
+            &input.author_did,
+        )
+        .await?,
+    );
+    let on_pds = host_records(state, &target).await?;
+
+    let writes: Vec<Write<'_>> = on_pds
+        .keys()
+        .filter(|k| ledger.contains(*k) || ours.contains_key(*k))
+        .map(|k| Write {
+            op: serde_json::json!({
+                "$type": "com.atproto.space.applyWrites#delete",
+                "collection": k.0,
+                "rkey": k.1,
+            }),
+            key: k.clone(),
+            record: None,
+        })
+        .collect();
+    let mut removed = 0usize;
+    for chunk in writes.chunks(BATCH_SIZE) {
+        loop {
+            // A stop asked of the run doesn't stop its cleanup; only losing
+            // the job does, as the run that took it owns the repo now.
+            if jobs_db::should_stop(state, &job.id).await == Some("lost") {
+                return Err(AppError::Internal("the job was taken over".into()));
+            }
+            match target.send(state, chunk).await {
+                Ok(()) => break,
+                Err(AppError::RateLimited { retry_after, .. })
+                    if std::time::Duration::from_secs(retry_after) <= LONGEST_WAIT_IN_RUN =>
+                {
+                    tokio::time::sleep(std::time::Duration::from_secs(retry_after)).await;
+                }
+                Err(AppError::RateLimited { retry_after, .. }) => {
+                    return Ok(CleanUp::Deferred {
+                        not_before_ms: chrono::Utc::now().timestamp_millis()
+                            + retry_after as i64 * 1000,
+                    });
+                }
+                Err(e) => return Err(e),
+            }
+        }
+        removed += chunk.len();
+    }
+    // Listed, but no longer on the PDS: nothing left to remove.
+    forget_sent(state, input).await?;
+    Ok(CleanUp::Removed(removed))
+}
+
+/// Clear the ledger for this repo.
+async fn forget_sent(state: &AppState, input: &Input) -> Result<(), AppError> {
+    let sql = crate::db::adapt_sql(
+        "DELETE FROM happyview_space_migration_sent WHERE space_id = ? AND author_did = ?",
+        state.db_backend,
+    );
+    crate::db::query(&sql)
+        .bind(&input.space_id)
+        .bind(&input.author_did)
+        .execute(&state.db)
+        .await
+        .map_err(|e| AppError::Internal(format!("failed to clear the migration ledger: {e}")))?;
+    Ok(())
+}
+
+/// A run enqueued by [`enqueue_space_cleanup`].
+async fn clean_up_run(state: &AppState, job: &Job, input: &Input) -> NativeOutcome {
+    let mode = {
+        let Ok(mut conn) = state.db.acquire().await else {
+            return NativeOutcome::Failed("failed to acquire connection".into());
+        };
+        match db::read_repo_state(
+            &mut conn,
+            state.db_backend,
+            &input.space_id,
+            &input.author_did,
+        )
+        .await
+        {
+            Ok(s) => s.map_or(HostMode::Polyfill, |s| s.host_mode),
+            Err(e) => return NativeOutcome::Failed(e.to_string()),
+        }
+    };
+    match mode {
+        // Moved since: the PDS copy is the repo.
+        HostMode::Native => {
+            return NativeOutcome::Completed(serde_json::json!({ "status": "already-native" }));
+        }
+        // Left migrating by a run that never finished; no migration of this
+        // repo is active, or this job could not have been created.
+        HostMode::Migrating => {
+            if let Err(e) = revert(state, input).await {
+                return NativeOutcome::Failed(e.to_string());
+            }
+        }
+        HostMode::Polyfill => {}
+    }
+    match clean_up(state, job, input).await {
+        Ok(CleanUp::Removed(removed)) => NativeOutcome::Completed(serde_json::json!({
+            "status": "cleaned_up",
+            "records_removed": removed,
+        })),
+        Ok(CleanUp::Deferred { not_before_ms }) => NativeOutcome::RetryAt {
+            not_before_ms,
+            result: serde_json::json!({ "status": "rate_limited", "not_before_ms": not_before_ms }),
+        },
+        Err(e) => NativeOutcome::Failed(e.to_string()),
     }
 }
 
@@ -979,6 +1273,7 @@ async fn deferred(
 /// whose job was taken over leaves the mode to the run that took it.
 async fn stopped(
     state: &AppState,
+    job: &Job,
     input: &Input,
     reason: &'static str,
     written: usize,
@@ -994,12 +1289,22 @@ async fn stopped(
             "failed to return repo to polyfill after a stopped migration"
         );
     }
-    NativeOutcome::Completed(serde_json::json!({
+    let mut result = serde_json::json!({
         "status": "stopped",
         "stopped": reason,
         "records_written": written,
         "records_total": total,
-    }))
+    });
+    // A cancelled run removes what it sent. A paused one keeps it: the job
+    // resumes from what the PDS holds, and the ledger tracks it meanwhile.
+    if reason == "cancelling" {
+        let cleaned = remove_partial_copy(state, job, input).await;
+        result["records_removed"] = cleaned.removed.into();
+        if let Some(e) = cleaned.error {
+            result["cleanup_error"] = e.into();
+        }
+    }
+    NativeOutcome::Completed(result)
 }
 
 /// The `applyWrites` bodies that replay a repo's records onto its new host.
@@ -1081,7 +1386,14 @@ mod tests {
     fn input_requires_both_fields() {
         assert!(parse_input(&serde_json::json!({ "space_id": "s" })).is_none());
         assert!(parse_input(&serde_json::json!({ "author_did": "d" })).is_none());
-        assert!(parse_input(&serde_json::json!({ "space_id": "s", "author_did": "d" })).is_some());
+        let plain =
+            parse_input(&serde_json::json!({ "space_id": "s", "author_did": "d" })).unwrap();
+        assert!(!plain.clean_up);
+        let cleanup = parse_input(
+            &serde_json::json!({ "space_id": "s", "author_did": "d", "clean_up": true }),
+        )
+        .unwrap();
+        assert!(cleanup.clean_up);
     }
 
     #[test]
@@ -1190,6 +1502,7 @@ mod tests {
         let input = Input {
             space_id: "sp1".into(),
             author_did: USER.into(),
+            clean_up: false,
         };
         set_mode(&state, &input, HostMode::Migrating).await.unwrap();
         (state, job, input)
@@ -1734,7 +2047,7 @@ mod tests {
             if outcome == "failed" {
                 failed(&state, &job, &input, AppError::Internal("boom".into())).await;
             } else {
-                stopped(&state, &input, "cancelling", 0, 0).await;
+                stopped(&state, &job, &input, "cancelling", 0, 0).await;
             }
             assert_eq!(holds(&state).await, 0, "{outcome}");
             assert!(write_check(&state).await.is_ok(), "{outcome}");
@@ -1803,8 +2116,8 @@ mod tests {
             ("pausing", HostMode::Polyfill),
             ("lost", HostMode::Migrating),
         ] {
-            let (state, _, input) = migrating().await;
-            let out = stopped(&state, &input, reason, 50, 200).await;
+            let (state, job, input) = migrating().await;
+            let out = stopped(&state, &job, &input, reason, 50, 200).await;
             assert!(
                 matches!(&out, NativeOutcome::Completed(v) if v["stopped"] == reason),
                 "{reason}"
