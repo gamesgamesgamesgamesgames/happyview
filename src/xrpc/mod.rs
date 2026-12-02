@@ -344,11 +344,13 @@ pub(crate) async fn proxy_to_authority(
 
     tracing::debug!(%method, %pds_endpoint, "XRPC proxy: resolved authority");
 
-    Ok(Response::builder()
+    let mut response = Response::builder()
         .status(status)
         .header("content-type", content_type)
         .body(Body::from(bytes))
-        .unwrap())
+        .unwrap();
+    crate::repo::guard_relayed_body(response.headers_mut());
+    Ok(response)
 }
 
 /// The rate key of a request that names no client.

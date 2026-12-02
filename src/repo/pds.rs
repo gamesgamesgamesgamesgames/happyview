@@ -423,14 +423,73 @@ pub(crate) async fn pds_auth_for_claims(
 }
 
 /// Forward a PDS response back to the client, preserving status and body.
+/// Headers for a body relayed from another server, whose content type that
+/// server chose, served from this instance's origin.
+///
+/// JSON keeps its type. Bytes the atproto and blob methods legitimately
+/// answer with (CBOR, CAR, STAR, images other than SVG, audio, video, opaque
+/// bytes) keep theirs. Anything else, HTML and SVG among them, is relabelled
+/// `application/octet-stream`. Every relayed body is marked `nosniff` and
+/// given a sandboxing CSP, and anything but JSON is an attachment, so none is
+/// rendered as a page or run as script here.
+pub(crate) fn guard_relayed_body(headers: &mut axum::http::HeaderMap) {
+    use axum::http::{HeaderValue, header};
+    let mime = headers
+        .get(header::CONTENT_TYPE)
+        .and_then(|v| v.to_str().ok())
+        .and_then(|v| v.split(';').next())
+        .map(|v| v.trim().to_ascii_lowercase())
+        .unwrap_or_default();
+    let json = mime == "application/json" || mime.ends_with("+json");
+    let bytes = matches!(
+        mime.as_str(),
+        "application/cbor"
+            | "application/vnd.ipld.car"
+            | "application/vnd.dasl.star"
+            | "application/octet-stream"
+    ) || (mime.starts_with("image/") && mime != "image/svg+xml")
+        || mime.starts_with("audio/")
+        || mime.starts_with("video/");
+    if !json && !bytes {
+        headers.insert(
+            header::CONTENT_TYPE,
+            HeaderValue::from_static("application/octet-stream"),
+        );
+    }
+    headers.insert(
+        header::X_CONTENT_TYPE_OPTIONS,
+        HeaderValue::from_static("nosniff"),
+    );
+    headers.insert(
+        header::CONTENT_SECURITY_POLICY,
+        HeaderValue::from_static("default-src 'none'; sandbox"),
+    );
+    if !json {
+        let attachment = headers
+            .get(header::CONTENT_DISPOSITION)
+            .and_then(|v| v.to_str().ok())
+            .is_some_and(|v| {
+                v.trim_start()
+                    .to_ascii_lowercase()
+                    .starts_with("attachment")
+            });
+        if !attachment {
+            headers.insert(
+                header::CONTENT_DISPOSITION,
+                HeaderValue::from_static("attachment"),
+            );
+        }
+    }
+}
+
 pub(crate) async fn forward_pds_response(resp: reqwest::Response) -> Result<Response, AppError> {
     use axum::http::{HeaderValue, header};
 
     let status = resp.status();
     // The type the PDS gave its answer, so a forwarded query that answers with
     // bytes, such as `space.getBlob`, isn't relabelled as JSON. The guards a PDS
-    // puts on a blob travel with it, since dropping them here would let the
-    // uploader's content type be sniffed or rendered.
+    // puts on a blob travel with it; `guard_relayed_body` then makes sure
+    // whatever came back is never sniffed, rendered or run on this origin.
     let content_type = resp
         .headers()
         .get(header::CONTENT_TYPE)
@@ -452,31 +511,10 @@ pub(crate) async fn forward_pds_response(resp: reqwest::Response) -> Result<Resp
     let axum_status = StatusCode::from_u16(status.as_u16()).unwrap();
 
     if status.is_success() {
-        let is_json = content_type
-            .to_str()
-            .ok()
-            .and_then(|v| v.split(';').next())
-            .is_some_and(|mime| {
-                let mime = mime.trim().to_ascii_lowercase();
-                mime == "application/json" || mime.ends_with("+json")
-            });
         let mut response =
             (axum_status, [(header::CONTENT_TYPE, content_type)], body).into_response();
         response.headers_mut().extend(guards);
-        // Anything else is content its uploader chose the type of, served
-        // from HappyView's origin: whatever the PDS sent, it is never sniffed
-        // or run.
-        if !is_json {
-            let h = response.headers_mut();
-            h.insert(
-                header::X_CONTENT_TYPE_OPTIONS,
-                HeaderValue::from_static("nosniff"),
-            );
-            h.insert(
-                header::CONTENT_SECURITY_POLICY,
-                HeaderValue::from_static("default-src 'none'; sandbox"),
-            );
-        }
+        guard_relayed_body(response.headers_mut());
         Ok(response)
     } else {
         let body_str = String::from_utf8_lossy(&body);
@@ -622,6 +660,100 @@ pub(crate) async fn pds_post_blob(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn relayed(content_type: Option<&str>, disposition: Option<&str>) -> axum::http::HeaderMap {
+        let mut headers = axum::http::HeaderMap::new();
+        if let Some(ct) = content_type {
+            headers.insert(axum::http::header::CONTENT_TYPE, ct.parse().unwrap());
+        }
+        if let Some(cd) = disposition {
+            headers.insert(axum::http::header::CONTENT_DISPOSITION, cd.parse().unwrap());
+        }
+        guard_relayed_body(&mut headers);
+        headers
+    }
+
+    #[test]
+    fn a_relayed_page_is_opaque_bytes() {
+        for ct in [
+            "text/html",
+            "text/html; charset=utf-8",
+            "image/svg+xml",
+            "application/xhtml+xml",
+            "text/javascript",
+            "text/plain",
+        ] {
+            let h = relayed(Some(ct), None);
+            assert_eq!(h["content-type"], "application/octet-stream", "{ct}");
+            assert_eq!(h["x-content-type-options"], "nosniff", "{ct}");
+            assert_eq!(
+                h["content-security-policy"], "default-src 'none'; sandbox",
+                "{ct}"
+            );
+            assert_eq!(h["content-disposition"], "attachment", "{ct}");
+        }
+    }
+
+    #[test]
+    fn relayed_json_keeps_its_type_and_isnt_an_attachment() {
+        for ct in [
+            "application/json",
+            "application/json; charset=utf-8",
+            "application/did+json",
+        ] {
+            let h = relayed(Some(ct), None);
+            assert_eq!(h["content-type"], ct);
+            assert_eq!(h["x-content-type-options"], "nosniff");
+            assert!(h.get("content-disposition").is_none(), "{ct}");
+        }
+    }
+
+    #[test]
+    fn relayed_bytes_keep_their_type_as_attachments() {
+        for ct in [
+            "image/png",
+            "video/mp4",
+            "application/vnd.ipld.car",
+            "application/cbor",
+            "application/octet-stream",
+        ] {
+            let h = relayed(Some(ct), None);
+            assert_eq!(h["content-type"], ct);
+            assert_eq!(h["content-disposition"], "attachment", "{ct}");
+            assert_eq!(h["content-security-policy"], "default-src 'none'; sandbox");
+        }
+        // An inline disposition is overridden; an attachment's filename is kept.
+        assert_eq!(
+            relayed(Some("image/png"), Some("inline"))["content-disposition"],
+            "attachment"
+        );
+        assert_eq!(
+            relayed(Some("image/png"), Some("attachment; filename=\"a.png\""))["content-disposition"],
+            "attachment; filename=\"a.png\""
+        );
+        // No type at all is opaque bytes.
+        assert_eq!(
+            relayed(None, None)["content-type"],
+            "application/octet-stream"
+        );
+    }
+
+    #[tokio::test]
+    async fn a_forwarded_html_answer_is_not_served_as_a_page() {
+        let upstream = axum::http::Response::builder()
+            .status(200)
+            .header("content-type", "text/html")
+            .body(b"<script>alert(1)</script>".to_vec())
+            .unwrap();
+        let response = forward_pds_response(reqwest::Response::from(upstream))
+            .await
+            .unwrap();
+        let h = response.headers();
+        assert_eq!(h["content-type"], "application/octet-stream");
+        assert_eq!(h["x-content-type-options"], "nosniff");
+        assert_eq!(h["content-security-policy"], "default-src 'none'; sandbox");
+        assert_eq!(h["content-disposition"], "attachment");
+    }
 
     struct MockPds(String);
 

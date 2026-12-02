@@ -765,9 +765,15 @@ pub(crate) async fn serve_logo(
             let bytes = base64::engine::general_purpose::STANDARD
                 .decode(encoded)
                 .map_err(|e| AppError::Internal(format!("failed to decode logo: {e}")))?;
+            // An image an admin uploaded, served from this origin: never
+            // sniffed, and an SVG's script never runs. It keeps its type, so
+            // the dashboard can show it.
             Ok(axum::response::Response::builder()
                 .header("content-type", content_type)
                 .header("cache-control", "public, max-age=3600")
+                .header("x-content-type-options", "nosniff")
+                .header("content-security-policy", "default-src 'none'; sandbox")
+                .header("content-disposition", "attachment")
                 .body(axum::body::Body::from(bytes))
                 .unwrap())
         }
