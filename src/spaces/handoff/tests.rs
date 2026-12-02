@@ -513,3 +513,258 @@ mod cancel {
         );
     }
 }
+
+/// Write access taken from a member of a space that isn't hosted here: while
+/// it hands off, the change is refused; once delegated, the change commits
+/// and the writer is queued for the new host to drop.
+mod write_loss {
+    use super::*;
+    use crate::spaces::service::{self, MemberEntry};
+    use crate::spaces::types::{MemberAccess, SpaceMember};
+
+    const ADMIN: &str = "did:plc:creator";
+
+    fn uri(space: &Space) -> String {
+        crate::spaces::handoff::job::space_ref(space)
+    }
+
+    /// The fixture space with `MEMBER` a writer, then put in `hosting`.
+    async fn with_writer(hosting: Hosting) -> (AppState, Space) {
+        let (state, space) = space_in(Hosting::Hosted).await;
+        crate::spaces::db::add_member(
+            &state.db,
+            state.db_backend,
+            &SpaceMember {
+                id: uuid::Uuid::new_v4().to_string(),
+                space_id: space.id.clone(),
+                did: MEMBER.into(),
+                access: MemberAccess::WRITE,
+                is_delegation: false,
+                granted_by: Some(ADMIN.into()),
+                created_at: crate::db::now_rfc3339(),
+            },
+        )
+        .await
+        .unwrap();
+        set_hosting(&state, hosting).await;
+        (state, space)
+    }
+
+    async fn queued(state: &AppState, space: &Space) -> Vec<String> {
+        crate::db::query_as::<(String,)>(
+            "SELECT did FROM happyview_space_writer_revocations WHERE space_id = ?",
+        )
+        .bind(&space.id)
+        .fetch_all(&state.db)
+        .await
+        .unwrap()
+        .into_iter()
+        .map(|(d,)| d)
+        .collect()
+    }
+
+    async fn access(state: &AppState, space: &Space) -> Option<MemberAccess> {
+        crate::spaces::db::get_member(&state.db, state.db_backend, &space.id, MEMBER)
+            .await
+            .unwrap()
+            .map(|m| m.access)
+    }
+
+    fn moving(e: &crate::error::AppError) -> bool {
+        matches!(
+            e,
+            crate::error::AppError::XrpcError {
+                code: "SpaceMoving",
+                ..
+            }
+        )
+    }
+
+    #[tokio::test]
+    async fn put_member_dropping_write() {
+        let (state, space) = with_writer(Hosting::HandingOff).await;
+        let e = service::put_member(
+            &state,
+            ADMIN,
+            &uri(&space),
+            MEMBER,
+            Some(MemberAccess::READ),
+            None,
+        )
+        .await
+        .unwrap_err();
+        assert!(moving(&e), "{e:?}");
+        assert!(access(&state, &space).await.unwrap().write);
+
+        set_hosting(&state, Hosting::Delegated).await;
+        service::put_member(
+            &state,
+            ADMIN,
+            &uri(&space),
+            MEMBER,
+            Some(MemberAccess::READ),
+            None,
+        )
+        .await
+        .unwrap();
+        assert!(!access(&state, &space).await.unwrap().write);
+        assert_eq!(queued(&state, &space).await, vec![MEMBER]);
+    }
+
+    #[tokio::test]
+    async fn put_members_dropping_write() {
+        let (state, space) = with_writer(Hosting::HandingOff).await;
+        let entry = || {
+            vec![MemberEntry {
+                did: MEMBER.into(),
+                read: true,
+                write: false,
+            }]
+        };
+        let e = service::put_members(&state, ADMIN, &space, entry())
+            .await
+            .unwrap_err();
+        assert!(moving(&e), "{e:?}");
+        assert!(access(&state, &space).await.unwrap().write);
+
+        set_hosting(&state, Hosting::Delegated).await;
+        service::put_members(&state, ADMIN, &space, entry())
+            .await
+            .unwrap();
+        assert_eq!(queued(&state, &space).await, vec![MEMBER]);
+    }
+
+    #[tokio::test]
+    async fn remove_member() {
+        let (state, space) = with_writer(Hosting::HandingOff).await;
+        let e = service::remove_member(&state, ADMIN, &uri(&space), MEMBER)
+            .await
+            .unwrap_err();
+        assert!(moving(&e), "{e:?}");
+        assert!(access(&state, &space).await.is_some());
+
+        set_hosting(&state, Hosting::Delegated).await;
+        service::remove_member(&state, ADMIN, &uri(&space), MEMBER)
+            .await
+            .unwrap();
+        assert!(access(&state, &space).await.is_none());
+        assert_eq!(queued(&state, &space).await, vec![MEMBER]);
+    }
+
+    #[tokio::test]
+    async fn remove_members() {
+        let (state, space) = with_writer(Hosting::HandingOff).await;
+        let e = service::remove_members(&state, &space, vec![MEMBER.into()])
+            .await
+            .unwrap_err();
+        assert!(moving(&e), "{e:?}");
+
+        set_hosting(&state, Hosting::Delegated).await;
+        service::remove_members(&state, &space, vec![MEMBER.into()])
+            .await
+            .unwrap();
+        assert_eq!(queued(&state, &space).await, vec![MEMBER]);
+    }
+
+    /// A change that takes no write access goes through while handing off.
+    #[tokio::test]
+    async fn a_change_that_keeps_every_writer_goes_through() {
+        let (state, space) = with_writer(Hosting::HandingOff).await;
+        service::add_member(
+            &state,
+            ADMIN,
+            &uri(&space),
+            "did:plc:newcomer",
+            Some(MemberAccess::WRITE),
+            None,
+        )
+        .await
+        .unwrap();
+        service::put_member(
+            &state,
+            ADMIN,
+            &uri(&space),
+            MEMBER,
+            Some(MemberAccess::WRITE),
+            None,
+        )
+        .await
+        .unwrap();
+        assert!(queued(&state, &space).await.is_empty());
+    }
+
+    /// A member who writes to the space through another space's member list
+    /// loses write when that list drops them: the change to the other space,
+    /// hosted here, is refused while this one hands off.
+    #[tokio::test]
+    async fn a_nested_member_dropped_from_the_space_it_comes_through() {
+        let (state, moving_space) = space_in(Hosting::HandingOff).await;
+        let now = crate::db::now_rfc3339();
+        let inner = Space {
+            id: uuid::Uuid::new_v4().to_string(),
+            did: ADMIN.into(),
+            authority_did: ADMIN.into(),
+            skey: "inner".into(),
+            config: SpaceConfig::default(),
+            created_at: now.clone(),
+            updated_at: now.clone(),
+            ..moving_space.clone()
+        };
+        crate::spaces::db::create_space(&state.db, state.db_backend, &inner)
+            .await
+            .unwrap();
+        let member = |space_id: &str, did: String, access, is_delegation| SpaceMember {
+            id: uuid::Uuid::new_v4().to_string(),
+            space_id: space_id.to_string(),
+            did,
+            access,
+            is_delegation,
+            granted_by: Some(ADMIN.into()),
+            created_at: now.clone(),
+        };
+        crate::spaces::db::add_member(
+            &state.db,
+            state.db_backend,
+            &member(&inner.id, MEMBER.into(), MemberAccess::WRITE, false),
+        )
+        .await
+        .unwrap();
+        crate::spaces::db::upsert_member(
+            &state.db,
+            state.db_backend,
+            &member(&moving_space.id, uri(&inner), MemberAccess::WRITE, true),
+            crate::spaces::db::DelegationConsent::Granted(&inner.id),
+        )
+        .await
+        .unwrap();
+        let e = service::remove_member(&state, ADMIN, &uri(&inner), MEMBER)
+            .await
+            .unwrap_err();
+        assert!(moving(&e), "{e:?}");
+
+        set_hosting(&state, Hosting::Delegated).await;
+        service::remove_member(&state, ADMIN, &uri(&inner), MEMBER)
+            .await
+            .unwrap();
+        assert_eq!(queued(&state, &moving_space).await, vec![MEMBER]);
+    }
+
+    /// A space moving or moved elsewhere isn't deleted here.
+    #[tokio::test]
+    async fn deleting_a_space_not_hosted_here_is_refused() {
+        for hosting in [Hosting::HandingOff, Hosting::Delegated] {
+            let (state, space) = with_writer(hosting).await;
+            assert!(
+                service::delete_space(&state, ADMIN, &uri(&space))
+                    .await
+                    .is_err()
+            );
+            assert!(
+                crate::spaces::db::get_space(&state.db, state.db_backend, &space.id)
+                    .await
+                    .unwrap()
+                    .is_some()
+            );
+        }
+    }
+}

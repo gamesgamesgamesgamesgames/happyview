@@ -385,7 +385,7 @@ impl Hosting {
         }
     }
 
-    fn parse(value: &str) -> Self {
+    pub fn parse(value: &str) -> Self {
         match value {
             "handing_off" => Self::HandingOff,
             "delegated" => Self::Delegated,
