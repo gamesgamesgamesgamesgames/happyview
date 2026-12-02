@@ -753,6 +753,28 @@ mod tests {
         }
     }
 
+    /// No two migration files share a version. The migrator records each one
+    /// by version, so a second file at the same version fails every fresh
+    /// database's first boot on the unique constraint. Two branches that pick
+    /// one version are reconciled through `migrations/renumbered.tsv`.
+    #[test]
+    fn every_migration_has_a_version_of_its_own() {
+        for (dir, migrator) in [
+            ("migrations/sqlite", &super::SQLITE_MIGRATIONS),
+            ("migrations/postgres", &super::POSTGRES_MIGRATIONS),
+        ] {
+            let mut seen = std::collections::HashMap::new();
+            for m in migrator.iter() {
+                if let Some(other) = seen.insert(m.version, m.description.to_string()) {
+                    panic!(
+                        "{dir}: version {} is used by both '{other}' and '{}'",
+                        m.version, m.description
+                    );
+                }
+            }
+        }
+    }
+
     const CAST_ON_READ: &[&str] = &[
         "service_identity.setup_complete",
         "happyview_jobs.inherit_auth",
