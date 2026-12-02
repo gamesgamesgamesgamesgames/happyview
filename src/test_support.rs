@@ -241,6 +241,7 @@ pub fn test_config(backend: crate::db::DatabaseBackend) -> Config {
         database_backend: backend,
         sqlite_journal_size_limit: crate::db::DEFAULT_JOURNAL_SIZE_LIMIT,
         space_blob_max_bytes: crate::spaces::blob_store::DEFAULT_MAX_BYTES,
+        space_handoff_mailbox: None,
         public_url: String::new(),
         user_agent: String::new(),
         session_secret: "test-secret".into(),

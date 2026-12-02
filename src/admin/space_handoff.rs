@@ -1,0 +1,144 @@
+//! Admin routes that move a space to another PDS and bring it back. See
+//! [`crate::spaces::handoff`].
+//!
+//! Gated as the identity routes are ([`super::space_identity`]): a dashboard
+//! user holding `spaces:manage-identity`, the `space_handoff.migrate`
+//! setting, a reauth token for the action, and the space's DID typed in.
+//! Everything that can be checked is checked before the token is spent.
+
+use axum::Json;
+use axum::extract::{Path, State};
+use axum::http::{HeaderMap, StatusCode};
+use axum_extra::extract::cookie::Key;
+use serde::Deserialize;
+
+use crate::AppState;
+use crate::error::AppError;
+use crate::spaces::handoff::{control, store};
+
+use super::auth::UserAuth;
+use super::space_identity::{MIGRATE_SETTING, action, authorize_caller, load_space};
+
+/// POST /admin/spaces/{id}/handoff
+pub(super) async fn start(
+    State(state): State<AppState>,
+    State(key): State<Key>,
+    auth: UserAuth,
+    headers: HeaderMap,
+    Path(id): Path<String>,
+    Json(body): Json<control::StartRequest>,
+) -> Result<(StatusCode, Json<serde_json::Value>), AppError> {
+    authorize_caller(&state, &auth, &headers, MIGRATE_SETTING).await?;
+    let space = load_space(&state, &id).await?;
+    let checked = control::check_start(&state, &space, &body).await?;
+    crate::auth::reauth::consume(
+        &state,
+        &key,
+        &auth.did,
+        &action("handoff", &space.id),
+        &headers,
+    )
+    .await?;
+    let handoff = control::start(&state, &auth.did, &space, &body, checked).await?;
+    Ok((
+        StatusCode::ACCEPTED,
+        Json(serde_json::json!({ "id": handoff })),
+    ))
+}
+
+/// GET /admin/spaces/{id}/handoff: the newest hand-off of the space, and
+/// where the space is hosted.
+pub(super) async fn status(
+    State(state): State<AppState>,
+    auth: UserAuth,
+    Path(id): Path<String>,
+) -> Result<Json<serde_json::Value>, AppError> {
+    auth.require(super::permissions::Permission::SpacesManageIdentity)
+        .await?;
+    let space = load_space(&state, &id).await?;
+    let hosting =
+        crate::spaces::authority::space_hosting(&state.db, state.db_backend, &space).await?;
+    let handoff = store::latest(&state, &space.id).await?;
+    Ok(Json(serde_json::json!({
+        "hosting": hosting.as_str(),
+        "handoff": handoff,
+    })))
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub(super) struct ConfirmBody {
+    confirm_did: Option<String>,
+}
+
+fn confirm(space: &crate::spaces::types::Space, body: &ConfirmBody) -> Result<(), AppError> {
+    if body.confirm_did.as_deref() == Some(space.did.as_str()) {
+        Ok(())
+    } else {
+        Err(AppError::BadRequest(
+            "confirmDid must be the space's DID".into(),
+        ))
+    }
+}
+
+/// POST /admin/spaces/{id}/handoff/{handoff}/cancel
+pub(super) async fn cancel(
+    State(state): State<AppState>,
+    State(key): State<Key>,
+    auth: UserAuth,
+    headers: HeaderMap,
+    Path((id, handoff)): Path<(String, String)>,
+    Json(body): Json<ConfirmBody>,
+) -> Result<StatusCode, AppError> {
+    authorize_caller(&state, &auth, &headers, MIGRATE_SETTING).await?;
+    let space = load_space(&state, &id).await?;
+    confirm(&space, &body)?;
+    match store::get(&state, &handoff).await? {
+        Some(h) if h.space_id == space.id && h.state == store::ACTIVE => {}
+        Some(h) if h.space_id == space.id => {
+            return Err(AppError::Conflict("this hand-off has already ended".into()));
+        }
+        _ => return Err(AppError::NotFound("hand-off not found".into())),
+    }
+    crate::auth::reauth::consume(
+        &state,
+        &key,
+        &auth.did,
+        &action("handoff-cancel", &handoff),
+        &headers,
+    )
+    .await?;
+    control::cancel(&state, &auth.did, &space, &handoff).await?;
+    Ok(StatusCode::NO_CONTENT)
+}
+
+/// POST /admin/spaces/{id}/undelegate
+pub(super) async fn undelegate(
+    State(state): State<AppState>,
+    State(key): State<Key>,
+    auth: UserAuth,
+    headers: HeaderMap,
+    Path(id): Path<String>,
+    Json(body): Json<ConfirmBody>,
+) -> Result<StatusCode, AppError> {
+    authorize_caller(&state, &auth, &headers, MIGRATE_SETTING).await?;
+    let space = load_space(&state, &id).await?;
+    confirm(&space, &body)?;
+    if crate::spaces::authority::space_hosting(&state.db, state.db_backend, &space).await?
+        != crate::spaces::authority::Hosting::Delegated
+    {
+        return Err(AppError::Conflict(
+            "this space isn't hosted elsewhere".into(),
+        ));
+    }
+    crate::auth::reauth::consume(
+        &state,
+        &key,
+        &auth.did,
+        &action("undelegate", &space.id),
+        &headers,
+    )
+    .await?;
+    control::undelegate(&state, &auth.did, &space).await?;
+    Ok(StatusCode::NO_CONTENT)
+}

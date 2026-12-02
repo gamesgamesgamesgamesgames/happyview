@@ -70,6 +70,15 @@ fn unreachable(method: &str, e: reqwest::Error) -> AppError {
 
 /// The URL an operator named, normalized: `https`, or `http` only for a
 /// loopback host (a local test stack), with no path, query or credentials.
+/// A password for a space's account: 32 random bytes, base64url.
+pub fn random_password() -> zeroize::Zeroizing<String> {
+    use base64::Engine;
+    use rand::Rng;
+    let mut bytes = zeroize::Zeroizing::new([0u8; 32]);
+    rand::rng().fill_bytes(bytes.as_mut());
+    zeroize::Zeroizing::new(base64::engine::general_purpose::URL_SAFE_NO_PAD.encode(bytes.as_ref()))
+}
+
 pub fn normalize_url(raw: &str) -> Result<url::Url, AppError> {
     let bad = |why: &str| AppError::BadRequest(format!("targetPds {why}"));
     let url = url::Url::parse(raw.trim()).map_err(|_| bad("isn't a URL"))?;

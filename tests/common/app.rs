@@ -139,6 +139,7 @@ impl TestApp {
             database_backend: backend,
             sqlite_journal_size_limit: happyview::db::DEFAULT_JOURNAL_SIZE_LIMIT,
             space_blob_max_bytes: happyview::spaces::blob_store::DEFAULT_MAX_BYTES,
+            space_handoff_mailbox: None,
             public_url: "http://127.0.0.1:0".into(),
             user_agent: String::new(),
             session_secret: "test-session-secret-0123456789abcdef".into(),

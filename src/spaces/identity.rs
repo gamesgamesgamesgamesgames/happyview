@@ -1054,6 +1054,22 @@ pub async fn current_operation(state: &AppState, did: &str) -> Result<serde_json
     Ok(head(state, did).await?.operation)
 }
 
+/// Whether an operation for `did` was submitted and its answer lost, so the
+/// DID may still change under a caller. Settles what can be settled first.
+pub async fn operation_pending(state: &AppState, did: &str) -> Result<bool, AppError> {
+    settle_prepared(state, did).await?;
+    let (count,): (i64,) = crate::db::query_as(&adapt_sql(
+        "SELECT COUNT(*) FROM happyview_space_plc_ops WHERE did = ? AND state = ?",
+        state.db_backend,
+    ))
+    .bind(did)
+    .bind(OP_PREPARED)
+    .fetch_one(&state.db)
+    .await
+    .map_err(|e| AppError::Internal(format!("failed to list prepared operations: {e}")))?;
+    Ok(count > 0)
+}
+
 /// HappyView's own rotation key for `did`, and the `#atproto` and
 /// `#atproto_kem` keys it published at genesis: what an undelegate restores.
 pub async fn genesis_keys(

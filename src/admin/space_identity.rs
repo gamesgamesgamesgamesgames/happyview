@@ -31,11 +31,15 @@ pub const PLC_OPERATIONS_SETTING: &str = "space_handoff.plc_operations";
 /// Who may export HappyView's rotation key for a space's DID.
 pub const KEY_EXPORT_SETTING: &str = "space_handoff.key_export";
 
+/// Who may move a space to another PDS, and bring it back.
+pub const MIGRATE_SETTING: &str = "space_handoff.migrate";
+
 /// The settings above, which only [`put_setting`] changes.
 pub const SETTINGS: &[&str] = &[
     ROTATION_KEYS_SETTING,
     PLC_OPERATIONS_SETTING,
     KEY_EXPORT_SETTING,
+    MIGRATE_SETTING,
 ];
 
 /// The protected audit event a change to one of [`SETTINGS`] writes.
@@ -79,7 +83,7 @@ async fn require_mode(state: &AppState, key: &str) -> Result<(), AppError> {
     }
 }
 
-async fn load_space(state: &AppState, id: &str) -> Result<Space, AppError> {
+pub(super) async fn load_space(state: &AppState, id: &str) -> Result<Space, AppError> {
     crate::spaces::db::get_space(&state.db, state.db_backend, id)
         .await?
         .ok_or_else(|| AppError::NotFound("Space not found".into()))
@@ -88,7 +92,7 @@ async fn load_space(state: &AppState, id: &str) -> Result<Space, AppError> {
 /// Who may sign or export, before anything about the space is looked up:
 /// a dashboard user (not the hosting platform, an API key, or another
 /// token) holding `spaces:manage-identity`, where the operator allows it.
-async fn authorize_caller(
+pub(super) async fn authorize_caller(
     state: &AppState,
     auth: &UserAuth,
     headers: &HeaderMap,

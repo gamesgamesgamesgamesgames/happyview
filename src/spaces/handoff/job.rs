@@ -69,10 +69,16 @@ pub async fn run(state: &AppState, job: &Job) -> NativeOutcome {
         Ok(step) => NativeOutcome::Completed(serde_json::json!({ "step": step.as_str() })),
         Err(e) => {
             let message = e.to_string();
-            let step = match store::get(state, id).await {
-                Ok(Some(h)) => Step::parse(&h.step),
-                _ => Step::Start,
+            let (step, active) = match store::get(state, id).await {
+                Ok(Some(h)) => (Step::parse(&h.step), h.state == store::ACTIVE),
+                _ => (Step::Start, true),
             };
+            if !active {
+                // Cancelled while running; the cancel has already undone it.
+                return NativeOutcome::Completed(
+                    serde_json::json!({ "step": step.as_str(), "cancelled": true }),
+                );
+            }
             if transient(&e) || step >= Step::Switched {
                 let _ = store::set_error(state, id, &message).await;
                 return retry(serde_json::json!({ "step": step.as_str(), "error": message }));
@@ -138,7 +144,7 @@ pub async fn advance(
         {
             crate::spaces::publish::withdraw_and_freeze(state, &space.id).await?;
         }
-        store::set_step(state, id, Step::Frozen).await?;
+        super::control::record_step(state, &handoff, &space, Step::Frozen).await?;
         step = Step::Frozen;
     }
 
@@ -174,7 +180,7 @@ pub async fn advance(
                 )
                 .await?;
         }
-        store::set_step(state, id, Step::Account).await?;
+        super::control::record_step(state, &handoff, &space, Step::Account).await?;
         step = Step::Account;
     }
 
@@ -182,7 +188,7 @@ pub async fn advance(
 
     if step == Step::Account {
         import_meta(state, &target, &session, &space).await?;
-        store::set_step(state, id, Step::Meta).await?;
+        super::control::record_step(state, &handoff, &space, Step::Meta).await?;
         step = Step::Meta;
     }
 
@@ -196,7 +202,7 @@ pub async fn advance(
             AppError::XrpcError { message, .. } if message.contains("already") => Ok(()),
             _ => Err(e),
         })?;
-        store::set_step(state, id, Step::Active).await?;
+        super::control::record_step(state, &handoff, &space, Step::Active).await?;
         step = Step::Active;
     }
 
@@ -222,8 +228,16 @@ pub async fn advance(
             return Err(AppError::Internal(format!("not synced yet: {e}")));
         }
         crate::spaces::handoff::expire_registrations(state, &space).await;
-        store::set_step(state, id, Step::Done).await?;
+        super::control::record_step(state, &handoff, &space, Step::Done).await?;
         store::finish(state, id, store::COMPLETED, None).await?;
+        super::control::audit(
+            state,
+            super::control::EVENT_COMPLETED,
+            None,
+            &space,
+            serde_json::json!({ "handoff": id }),
+        )
+        .await;
         step = Step::Done;
     }
     Ok(step)
@@ -401,7 +415,7 @@ pub fn handoff_changes(
 }
 
 /// Whether the DID's operation in effect already points at the target.
-fn points_at(current: &serde_json::Value, target_url: &str) -> bool {
+pub fn points_at(current: &serde_json::Value, target_url: &str) -> bool {
     current["services"]["atproto_pds"]["endpoint"]
         .as_str()
         .is_some_and(|e| {
@@ -420,18 +434,18 @@ async fn switch(
     space: &Space,
     handoff: &store::Handoff,
 ) -> Result<(), AppError> {
+    // A cancel or an undelegate decides from the DID's operation in effect;
+    // holding the space's lock from before reading it until the space is
+    // marked delegated means it never decides from a head this changes.
+    let _guard = super::control::lock(&space.id).await;
+    match store::get(state, &handoff.id).await? {
+        Some(h) if h.state == store::ACTIVE => {}
+        _ => return Err(AppError::Conflict("this hand-off was cancelled".into())),
+    }
     let current = crate::spaces::identity::current_operation(state, &space.did).await?;
     if !points_at(&current, &target.url) {
         // Re-checked just before signing: no member repo may be hosted here.
-        let (hosted,): (i64,) = crate::db::query_as(&crate::db::adapt_sql(
-            "SELECT COUNT(*) FROM happyview_space_repo_state WHERE space_id = ? AND author_did <> ? AND host_mode IN ('polyfill', 'migrating')",
-            state.db_backend,
-        ))
-        .bind(&space.id)
-        .bind(&space.did)
-        .fetch_one(&state.db)
-        .await
-        .map_err(|e| AppError::Internal(format!("failed to count hosted repos: {e}")))?;
+        let hosted = super::control::hosted_member_repos(state, space).await?;
         if hosted > 0 {
             return Err(AppError::Conflict(
                 "a member repo is hosted here again; it moves to its member's PDS first".into(),
