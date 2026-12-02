@@ -237,13 +237,7 @@ async fn login(
     // carrying `space:` scopes, which fails the whole login. So unsupported
     // scopes are removed before the request is built.
     let scopes = drop_space_scopes_if_unsupported(&state, &query.handle, scopes).await;
-    // A reauth sign-in only proves the user is present, and its session is
-    // never stored, so it asks for nothing more than `atproto`.
-    let scopes = if query.reauth {
-        vec![Scope::Known(KnownScope::Atproto)]
-    } else {
-        scopes
-    };
+    let scopes = login_scopes(scopes, query.reauth);
 
     tracing::debug!(scopes = ?scopes, client_id = ?query.client_id, "resolved oauth scopes");
 
@@ -273,6 +267,13 @@ async fn login(
         prompt: query
             .reauth
             .then_some(atrium_oauth::AuthorizeOptionPrompt::Login),
+        // Carried in the sign-in's own state, which has no expiry of its own:
+        // the callback knows a reauth for what it is even if the redirect row
+        // has lapsed.
+        state: query
+            .reauth
+            .then(|| query.reauth_for.as_deref().map(reauth_state))
+            .flatten(),
         ..Default::default()
     };
 
@@ -333,6 +334,81 @@ async fn login(
     }
 
     Ok((jar, Json(serde_json::json!({ "url": url }))))
+}
+
+/// What a sign-in leaves of the account's stored session once its exchange
+/// is done. A reauth sign-in stored nothing, so it has nothing to keep or
+/// re-pin. Otherwise a kept wider session must still be usable (one pinned
+/// to a key no longer held can't be resumed, so the new session is stored
+/// after all), and a session that was replaced is re-pinned to the key the
+/// exchange used.
+async fn settle_signed_in_session(
+    state: &AppState,
+    did: &str,
+    kept_wider: Option<String>,
+    reauthenticating: bool,
+    exchange_kid: Option<&str>,
+) {
+    if reauthenticating {
+        return;
+    }
+    let kept_wider = match kept_wider {
+        Some(new_json) if !kept_session_usable(state, did).await => {
+            let store = crate::auth::oauth_store::DbSessionStore::new(
+                state.db.clone(),
+                state.db_backend,
+                state.config.keyring(),
+            );
+            if let Err(e) = store.set_json(did, &new_json).await {
+                tracing::error!(did, error = %e, "failed to store the new session");
+            }
+            false
+        }
+        kept => kept.is_some(),
+    };
+    if !kept_wider
+        && let Err(e) = crate::auth::oauth_store::repin_signing_kid(
+            &state.db,
+            state.db_backend,
+            "happyview_oauth_sessions",
+            "did",
+            did,
+            exchange_kid,
+        )
+        .await
+    {
+        tracing::error!(
+            did,
+            error = %e,
+            "failed to re-pin OAuth session signing_kid after re-authorization"
+        );
+    }
+}
+
+/// The prefix a reauth sign-in's OAuth `state` carries its action under.
+const REAUTH_STATE_PREFIX: &str = "happyview-reauth:";
+
+fn reauth_state(action: &str) -> String {
+    format!("{REAUTH_STATE_PREFIX}{action}")
+}
+
+/// The action a sign-in's OAuth `state` says it re-authenticates for.
+fn reauth_from_state(app_state: Option<&str>) -> Option<String> {
+    app_state
+        .and_then(|s| s.strip_prefix(REAUTH_STATE_PREFIX))
+        .filter(|a| crate::auth::reauth::valid_action(a))
+        .map(str::to_owned)
+}
+
+/// The scopes a sign-in asks for. A reauth sign-in only proves the user is
+/// present, and its session is never stored, so it asks for nothing more
+/// than `atproto`.
+fn login_scopes(requested: Vec<Scope>, reauth: bool) -> Vec<Scope> {
+    if reauth {
+        vec![Scope::Known(KnownScope::Atproto)]
+    } else {
+        requested
+    }
 }
 
 /// Record where the sign-in started under `oauth_state` returns to, and, for
@@ -462,6 +538,24 @@ async fn callback(
         })
         .unwrap_or_else(|| state.oauth.get_or_default_with_kid(client_id.as_deref()));
 
+    // Whether this sign-in re-authenticates, and for what, comes from its
+    // OAuth state, which atrium consumes in the exchange below: a lapsed
+    // redirect row must not turn a reauth into an ordinary sign-in.
+    let reauth_for = match &query.state {
+        Some(key) => {
+            use atrium_common::store::Store;
+            let app_state = state
+                .oauth_state_store
+                .get(key)
+                .await
+                .ok()
+                .flatten()
+                .and_then(|s| s.app_state);
+            reauth_from_state(app_state.as_deref()).or(reauth_for)
+        }
+        None => reauth_for,
+    };
+
     let params = atrium_oauth::CallbackParams {
         code: query.code,
         state: query.state,
@@ -473,14 +567,33 @@ async fn callback(
     // that grants fewer space scopes than the stored session keeps that
     // session (`keep_wider_session`), and with it the key it is pinned to.
     let reauthenticating = reauth_for.is_some();
-    let exchange = crate::auth::atrium_panic::catch(oauth_client.callback(params));
     let (exchanged, kept_wider) = if reauthenticating {
+        let exchange = async {
+            let out = crate::auth::atrium_panic::catch(oauth_client.callback(params)).await;
+            // Its tokens aren't needed past this point, so they're revoked
+            // at the PDS, best effort. This runs inside the scope, where the
+            // session atrium reads and deletes is the reauth's own, never the
+            // stored one.
+            if let Ok(Ok((session, _))) = &out {
+                use atrium_api::agent::SessionManager;
+                if let Some(sub) = session.did().await {
+                    match crate::auth::atrium_panic::catch(oauth_client.revoke(&sub)).await {
+                        Ok(Ok(())) => {}
+                        _ => tracing::debug!("could not revoke a reauth sign-in's tokens"),
+                    }
+                }
+            }
+            out
+        };
         (
             crate::auth::oauth_store::without_storing_session(exchange).await,
             None,
         )
     } else {
-        crate::auth::oauth_store::keep_wider_session(exchange).await
+        crate::auth::oauth_store::keep_wider_session(crate::auth::atrium_panic::catch(
+            oauth_client.callback(params),
+        ))
+        .await
     };
     let (session, _app_state) = exchanged
         .map_err(|panic| {
@@ -495,42 +608,14 @@ async fn callback(
         .await
         .ok_or_else(|| AppError::Internal("no DID in OAuth session".into()))?;
 
-    // The kept session must still be usable: one pinned to a key no longer
-    // held can't be resumed, so the new sign-in's session is stored after all.
-    // A reauth sign-in stored nothing, so it has nothing to keep or re-pin.
-    let kept_wider = match kept_wider {
-        _ if reauthenticating => true,
-        Some(new_json) if !kept_session_usable(&state, did.as_ref()).await => {
-            let store = crate::auth::oauth_store::DbSessionStore::new(
-                state.db.clone(),
-                state.db_backend,
-                state.config.keyring(),
-            );
-            if let Err(e) = store.set_json(did.as_ref(), &new_json).await {
-                tracing::error!(did = %did.as_ref(), error = %e, "failed to store the new session");
-            }
-            false
-        }
-        kept => kept.is_some(),
-    };
-
-    if !kept_wider
-        && let Err(e) = crate::auth::oauth_store::repin_signing_kid(
-            &state.db,
-            state.db_backend,
-            "happyview_oauth_sessions",
-            "did",
-            did.as_ref(),
-            exchange_kid.as_deref(),
-        )
-        .await
-    {
-        tracing::error!(
-            did = %did.as_ref(),
-            error = %e,
-            "failed to re-pin OAuth session signing_kid after re-authorization"
-        );
-    }
+    settle_signed_in_session(
+        &state,
+        did.as_ref(),
+        kept_wider,
+        reauthenticating,
+        exchange_kid.as_deref(),
+    )
+    .await;
 
     // Check if the user is authorized to access the dashboard.
     // Allow login when no users exist yet (first user will be bootstrapped as admin).
@@ -963,6 +1048,65 @@ mod space_scope_gate_tests {
             "repo:com.example.post".into()
         )));
         assert!(!is_space_scope(&Scope::Known(KnownScope::Atproto)));
+    }
+
+    #[test]
+    fn a_reauth_sign_in_asks_only_for_atproto() {
+        let requested = vec![
+            Scope::Known(KnownScope::Atproto),
+            Scope::Unknown("repo:*".into()),
+        ];
+        assert_eq!(
+            super::login_scopes(requested.clone(), true),
+            vec![Scope::Known(KnownScope::Atproto)]
+        );
+        assert_eq!(super::login_scopes(requested.clone(), false), requested);
+    }
+
+    #[test]
+    fn a_reauth_is_known_from_the_sign_ins_own_state() {
+        let state = super::reauth_state("export:space-1");
+        assert_eq!(
+            super::reauth_from_state(Some(&state)).as_deref(),
+            Some("export:space-1")
+        );
+        assert_eq!(super::reauth_from_state(None), None);
+        assert_eq!(super::reauth_from_state(Some("something-else")), None);
+        assert_eq!(
+            super::reauth_from_state(Some(&super::reauth_state("not an action"))),
+            None
+        );
+    }
+
+    #[tokio::test]
+    async fn a_reauth_sign_in_leaves_the_sessions_pin_alone() {
+        let state = crate::test_support::test_state_with_pool(
+            crate::test_support::migrated_memory_pool().await,
+        );
+        crate::db::query(
+            "INSERT INTO happyview_oauth_sessions (did, session_data, encrypted, signing_kid, updated_at) \
+             VALUES ('did:plc:admin', '{}', 0, 'kid-old', '2026-12-01T00:00:00+00:00')",
+        )
+        .execute(&state.db)
+        .await
+        .unwrap();
+        let kid = || async {
+            let (kid,): (Option<String>,) = crate::db::query_as(
+                "SELECT signing_kid FROM happyview_oauth_sessions WHERE did = 'did:plc:admin'",
+            )
+            .fetch_one(&state.db)
+            .await
+            .unwrap();
+            kid
+        };
+
+        super::settle_signed_in_session(&state, "did:plc:admin", None, true, Some("kid-new")).await;
+        assert_eq!(kid().await.as_deref(), Some("kid-old"));
+
+        // An ordinary sign-in that replaced the session re-pins it.
+        super::settle_signed_in_session(&state, "did:plc:admin", None, false, Some("kid-new"))
+            .await;
+        assert_eq!(kid().await.as_deref(), Some("kid-new"));
     }
 
     #[tokio::test]

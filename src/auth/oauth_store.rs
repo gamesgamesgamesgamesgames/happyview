@@ -649,34 +649,26 @@ pub(crate) mod tests {
         assert_eq!(session.token_set.access_token, "tok-secret");
     }
 
-    /// A reauth sign-in's exchange leaves the account's stored session, and
-    /// the key it is pinned to, exactly as they were.
+    /// A reauth sign-in's exchange leaves the account's stored session exactly
+    /// as it was. (That its pin is left alone is the callback's to show: see
+    /// `a_reauth_sign_in_leaves_the_sessions_pin_alone` in auth::routes.)
     #[tokio::test]
     async fn a_reauth_exchange_leaves_the_stored_session_alone() {
         let pool = sessions_pool().await;
         let did = Did::new("did:plc:admin".to_string()).unwrap();
-        let store = DbSessionStore::new(pool.clone(), DatabaseBackend::Sqlite, Some(KEY.into()))
-            .with_signing_kid(Some("kid-wide".into()));
+        let store = DbSessionStore::new(pool.clone(), DatabaseBackend::Sqlite, Some(KEY.into()));
         store
             .set(did.clone(), sample_session("tok-wide"))
             .await
             .unwrap();
         let before = raw_row(&pool, did.as_ref()).await;
 
-        let narrower = DbSessionStore::new(pool.clone(), DatabaseBackend::Sqlite, Some(KEY.into()))
-            .with_signing_kid(Some("kid-other".into()));
+        let narrower = DbSessionStore::new(pool.clone(), DatabaseBackend::Sqlite, Some(KEY.into()));
         super::without_storing_session(narrower.set(did.clone(), sample_session("tok-reauth")))
             .await
             .unwrap();
 
         assert_eq!(raw_row(&pool, did.as_ref()).await, before);
-        let (kid,): (Option<String>,) =
-            crate::db::query_as("SELECT signing_kid FROM happyview_oauth_sessions WHERE did = ?")
-                .bind(did.as_ref())
-                .fetch_one(&pool)
-                .await
-                .unwrap();
-        assert_eq!(kid.as_deref(), Some("kid-wide"));
         assert_eq!(
             store
                 .get(&did)
