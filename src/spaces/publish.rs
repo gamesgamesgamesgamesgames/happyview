@@ -154,10 +154,23 @@ pub(crate) async fn sync_in(
     scope: Scope<'_>,
     signing_key: &p256::ecdsa::SigningKey,
 ) -> Result<Option<Published>, AppError> {
+    sync_in_as(conn, backend, space, scope, signing_key, flags(space)).await
+}
+
+/// [`sync_in`] as if the policy set `publish` (`publishPolicy`,
+/// `publishMembers`): `(false, false)` withdraws everything published.
+async fn sync_in_as(
+    conn: &mut sqlx::AnyConnection,
+    backend: DatabaseBackend,
+    space: &Space,
+    scope: Scope<'_>,
+    signing_key: &p256::ecdsa::SigningKey,
+    publish: (bool, bool),
+) -> Result<Option<Published>, AppError> {
     let Ok(policy) = SpacePolicy::of(space) else {
         return Ok(None);
     };
-    let (publish_policy, publish_members) = flags(space);
+    let (publish_policy, publish_members) = publish;
     let author = space.authority_did.as_str();
 
     // What should be published, and what is, keyed by (collection, rkey).
@@ -303,6 +316,66 @@ pub(crate) async fn sync(
         return Ok(());
     };
     let published = sync_in(&mut tx, state.db_backend, &space, scope, &signing_key).await?;
+    tx.commit()
+        .await
+        .map_err(|e| AppError::Internal(format!("failed to commit transaction: {e}")))?;
+    if let Some(published) = published {
+        published.announce(state, &space).await;
+    }
+    Ok(())
+}
+
+/// Withdraw everything `space` publishes, as a commit to the authority's
+/// repo, and mark the space as handing off, in one transaction under the
+/// space's lock. From then on nothing publishes for it, and no repo can be
+/// hosted for it here. Done once, at the start of a hand-off, while the
+/// space is still hosted. Fails if the space isn't hosted here, or if it
+/// still holds a repo other than its authority's.
+pub(crate) async fn withdraw_and_freeze(state: &AppState, space_id: &str) -> Result<(), AppError> {
+    // Before the transaction; see `service_signing_key`.
+    let signing_key = service::service_signing_key(state).await?;
+    let mut tx = service::begin_space_write(state, space_id).await?;
+    let Some(space) = db::lock_space(&mut *tx, state.db_backend, space_id)
+        .await
+        .map_err(|e| AppError::Internal(format!("failed to lock space: {e}")))?
+    else {
+        return Err(AppError::NotFound("Space not found".into()));
+    };
+    let (hosted_repos,): (i64,) = crate::db::query_as(&crate::db::adapt_sql(
+        "SELECT COUNT(*) FROM happyview_space_repo_state WHERE space_id = ? AND author_did <> ? AND host_mode IN ('polyfill', 'migrating')",
+        state.db_backend,
+    ))
+    .bind(space_id)
+    .bind(&space.authority_did)
+    .fetch_one(&mut *tx)
+    .await
+    .map_err(|e| AppError::Internal(format!("failed to count hosted repos: {e}")))?;
+    if hosted_repos > 0 {
+        return Err(AppError::Conflict(format!(
+            "this instance still hosts {hosted_repos} member repo(s) in the space; they move to their members' PDSes first"
+        )));
+    }
+    let published = sync_in_as(
+        &mut tx,
+        state.db_backend,
+        &space,
+        Scope::All,
+        &signing_key,
+        (false, false),
+    )
+    .await?;
+    let frozen = crate::db::query(&crate::db::adapt_sql(
+        "UPDATE happyview_space_authorities SET hosting = 'handing_off', updated_at = ? WHERE did = ? AND hosting = 'hosted'",
+        state.db_backend,
+    ))
+    .bind(now_rfc3339())
+    .bind(&space.authority_did)
+    .execute(&mut *tx)
+    .await
+    .map_err(|e| AppError::Internal(format!("failed to freeze the space: {e}")))?;
+    if frozen.rows_affected() != 1 {
+        return Err(AppError::Conflict("this space isn't hosted here".into()));
+    }
     tx.commit()
         .await
         .map_err(|e| AppError::Internal(format!("failed to commit transaction: {e}")))?;

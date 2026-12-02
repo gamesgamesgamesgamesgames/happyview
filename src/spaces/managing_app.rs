@@ -142,6 +142,10 @@ pub struct Delegation {
     pub host: String,
     pub managing_app: String,
     pub delegated_at: String,
+    /// The client id this instance attests as when it syncs the space, which
+    /// its checkAccess grants read with no repo. `None` for a delegation
+    /// recorded before it was pinned.
+    pub client_id: Option<String>,
 }
 
 /// The delegation of `space_id`, if it has moved.
@@ -150,22 +154,23 @@ pub async fn delegation(
     backend: DatabaseBackend,
     space_id: &str,
 ) -> Result<Option<Delegation>, AppError> {
-    let row: Option<(String, String, String, String)> = crate::db::query_as(&adapt_sql(
-        "SELECT space_id, host, managing_app, delegated_at FROM happyview_space_delegations WHERE space_id = ?",
+    let row: Option<(String, String, String, String, Option<String>)> = crate::db::query_as(&adapt_sql(
+        "SELECT space_id, host, managing_app, delegated_at, client_id FROM happyview_space_delegations WHERE space_id = ?",
         backend,
     ))
     .bind(space_id)
     .fetch_optional(pool)
     .await
     .map_err(|e| AppError::Internal(format!("failed to look up a space's delegation: {e}")))?;
-    Ok(
-        row.map(|(space_id, host, managing_app, delegated_at)| Delegation {
+    Ok(row.map(
+        |(space_id, host, managing_app, delegated_at, client_id)| Delegation {
             space_id,
             host,
             managing_app,
             delegated_at,
-        }),
-    )
+            client_id,
+        },
+    ))
 }
 
 /// Record that `space_id` is now served by `host`, with `managing_app` as its
@@ -177,16 +182,30 @@ pub async fn record_delegation(
     host: &str,
     managing_app: &str,
 ) -> Result<(), AppError> {
+    record_delegation_for(executor, backend, space_id, host, managing_app, None).await
+}
+
+/// [`record_delegation`], pinning the client id this instance syncs the
+/// space as.
+pub async fn record_delegation_for(
+    executor: impl sqlx::Executor<'_, Database = sqlx::Any>,
+    backend: DatabaseBackend,
+    space_id: &str,
+    host: &str,
+    managing_app: &str,
+    client_id: Option<&str>,
+) -> Result<(), AppError> {
     crate::db::query(&adapt_sql(
-        "INSERT INTO happyview_space_delegations (space_id, host, managing_app, delegated_at) VALUES (?, ?, ?, ?) \
+        "INSERT INTO happyview_space_delegations (space_id, host, managing_app, delegated_at, client_id) VALUES (?, ?, ?, ?, ?) \
          ON CONFLICT (space_id) DO UPDATE SET host = excluded.host, managing_app = excluded.managing_app, \
-         delegated_at = excluded.delegated_at",
+         delegated_at = excluded.delegated_at, client_id = excluded.client_id",
         backend,
     ))
     .bind(space_id)
     .bind(host)
     .bind(managing_app)
     .bind(crate::db::now_rfc3339())
+    .bind(client_id)
     .execute(executor)
     .await
     .map_err(|e| AppError::Internal(format!("failed to record a space's delegation: {e}")))?;
@@ -309,6 +328,18 @@ async fn answer(
         return Err(AppError::Forbidden(format!(
             "this instance doesn't publish {fragment} as a managing app"
         )));
+    }
+    // This instance itself, syncing the space it handed away: read, before
+    // the space's app access is consulted, so an allow-list can't lock it out.
+    if params.repo.is_none()
+        && let (Some(asked), Some(pinned)) =
+            (params.client_id.as_deref(), delegation.client_id.as_deref())
+        && asked == pinned
+    {
+        return Ok(CheckAccessOutput {
+            read: true,
+            write: false,
+        });
     }
     let (read, write) = crate::spaces::auth::managed_access(
         state,
@@ -576,6 +607,38 @@ mod tests {
             // The allow list holds for the authority's own reads too.
             let authority = params(&space, Some(AUTHORITY), None);
             assert_eq!(ask(&state, &authority).await.unwrap(), rw(false, true));
+        }
+    }
+
+    #[tokio::test]
+    async fn the_pinned_client_reads_with_no_repo_whatever_the_app_access() {
+        for state in states().await {
+            let apps = AppAccess::AllowList {
+                allowed: vec!["https://someone-else.example/client.json".into()],
+            };
+            let space = space(&state, Policy::MemberList, Policy::MemberList, apps).await;
+            record_delegation_for(
+                &state.db,
+                state.db_backend,
+                &space.id,
+                "https://pds.example",
+                &aud(),
+                Some(CLIENT),
+            )
+            .await
+            .unwrap();
+            let ours = params(&space, None, Some(CLIENT));
+            assert_eq!(ask(&state, &ours).await.unwrap(), rw(true, false));
+            // Anyone else asking with no repo gets the policy's answer.
+            let other = params(
+                &space,
+                None,
+                Some("https://someone-else.example/client.json"),
+            );
+            assert_eq!(ask(&state, &other).await.unwrap(), rw(false, false));
+            // And the pinned client asking about a member gets no extra.
+            let member = params(&space, Some(STRANGER), Some(CLIENT));
+            assert_eq!(ask(&state, &member).await.unwrap(), rw(false, false));
         }
     }
 

@@ -1,0 +1,412 @@
+//! Hand-off rows: one per attempt to move a space to another PDS.
+
+use zeroize::Zeroizing;
+
+use crate::AppState;
+use crate::db::{adapt_sql, now_rfc3339};
+use crate::error::AppError;
+
+/// Where an attempt has got to. Each step is done once it is recorded; resume
+/// starts from the recorded step and reads the target's real state.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Step {
+    /// Queued; nothing changed yet.
+    Start,
+    /// Published records withdrawn, the space handing off.
+    Frozen,
+    /// The account exists on the target.
+    Account,
+    /// The space exists on the target, under our managing app.
+    Meta,
+    /// The PLC operation is live and the space delegated.
+    Switched,
+    /// The account is active on the target.
+    Active,
+    /// Finished; the space is synced from its new host.
+    Done,
+}
+
+impl Step {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Start => "start",
+            Self::Frozen => "frozen",
+            Self::Account => "account",
+            Self::Meta => "meta",
+            Self::Switched => "switched",
+            Self::Active => "active",
+            Self::Done => "done",
+        }
+    }
+
+    pub fn parse(value: &str) -> Self {
+        match value {
+            "frozen" => Self::Frozen,
+            "account" => Self::Account,
+            "meta" => Self::Meta,
+            "switched" => Self::Switched,
+            "active" => Self::Active,
+            "done" => Self::Done,
+            _ => Self::Start,
+        }
+    }
+}
+
+pub const ACTIVE: &str = "active";
+pub const COMPLETED: &str = "completed";
+pub const FAILED: &str = "failed";
+pub const CANCELLED: &str = "cancelled";
+
+/// An attempt, without its secrets.
+#[derive(Debug, Clone, serde::Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct Handoff {
+    pub id: String,
+    pub space_id: String,
+    pub did: String,
+    pub target_pds: String,
+    pub target_did: String,
+    pub handle: String,
+    pub step: String,
+    pub state: String,
+    pub plc_op_id: Option<String>,
+    pub error: Option<String>,
+    pub started_by: String,
+    pub switched_at: Option<String>,
+    pub watch_until: Option<String>,
+    pub created_at: String,
+    pub updated_at: String,
+}
+
+type Row = (
+    String,
+    String,
+    String,
+    String,
+    String,
+    String,
+    String,
+    String,
+    Option<String>,
+    Option<String>,
+    String,
+    Option<String>,
+    Option<String>,
+    String,
+    String,
+);
+
+const COLUMNS: &str = "id, space_id, did, target_pds, target_did, handle, step, state, plc_op_id, error, started_by, switched_at, watch_until, created_at, updated_at";
+
+fn from_row(r: Row) -> Handoff {
+    Handoff {
+        id: r.0,
+        space_id: r.1,
+        did: r.2,
+        target_pds: r.3,
+        target_did: r.4,
+        handle: r.5,
+        step: r.6,
+        state: r.7,
+        plc_op_id: r.8,
+        error: r.9,
+        started_by: r.10,
+        switched_at: r.11,
+        watch_until: r.12,
+        created_at: r.13,
+        updated_at: r.14,
+    }
+}
+
+fn db_err(what: &str) -> impl Fn(sqlx::Error) -> AppError + '_ {
+    move |e| AppError::Internal(format!("failed to {what}: {e}"))
+}
+
+pub fn seal(state: &AppState, secret: &[u8]) -> Result<Vec<u8>, AppError> {
+    let keyring = state.config.keyring().ok_or_else(|| {
+        AppError::ServerMisconfigured("TOKEN_ENCRYPTION_KEY is required to hand off a space".into())
+    })?;
+    crate::plugin::encryption::encrypt(keyring.current(), secret)
+        .map_err(|e| AppError::Internal(format!("failed to seal a hand-off secret: {e}")))
+}
+
+pub fn unseal(state: &AppState, sealed: &[u8]) -> Result<Zeroizing<String>, AppError> {
+    let keyring = state.config.keyring().ok_or_else(|| {
+        AppError::ServerMisconfigured("TOKEN_ENCRYPTION_KEY is required to hand off a space".into())
+    })?;
+    let bytes = Zeroizing::new(
+        keyring
+            .decrypt(sealed)
+            .map_err(|e| AppError::Internal(format!("failed to unseal a hand-off secret: {e}")))?,
+    );
+    String::from_utf8(bytes.to_vec())
+        .map(Zeroizing::new)
+        .map_err(|_| AppError::Internal("a hand-off secret isn't text".into()))
+}
+
+/// What a new attempt starts with.
+pub struct NewHandoff<'a> {
+    pub space_id: &'a str,
+    pub did: &'a str,
+    pub target_pds: &'a str,
+    pub target_did: &'a str,
+    pub handle: &'a str,
+    pub password: &'a str,
+    pub email: Option<&'a str>,
+    pub started_by: &'a str,
+}
+
+/// Insert an active attempt. Refused as a conflict while another attempt on
+/// the space is active.
+pub async fn insert(state: &AppState, new: &NewHandoff<'_>) -> Result<String, AppError> {
+    let id = uuid::Uuid::new_v4().to_string();
+    let now = now_rfc3339();
+    let password_enc = seal(state, new.password.as_bytes())?;
+    let email_enc = new.email.map(|e| seal(state, e.as_bytes())).transpose()?;
+    crate::db::query(&adapt_sql(
+        "INSERT INTO happyview_space_handoffs (id, space_id, did, target_pds, target_did, handle, password_enc, email_enc, step, state, started_by, created_at, updated_at) \
+         VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
+        state.db_backend,
+    ))
+    .bind(&id)
+    .bind(new.space_id)
+    .bind(new.did)
+    .bind(new.target_pds)
+    .bind(new.target_did)
+    .bind(new.handle)
+    .bind(password_enc)
+    .bind(email_enc)
+    .bind(Step::Start.as_str())
+    .bind(ACTIVE)
+    .bind(new.started_by)
+    .bind(&now)
+    .bind(&now)
+    .execute(&state.db)
+    .await
+    .map_err(|e| match e.as_database_error().map(|d| d.is_unique_violation()) {
+        Some(true) => AppError::Conflict("this space is already being handed off".into()),
+        _ => AppError::Internal(format!("failed to record a hand-off: {e}")),
+    })?;
+    Ok(id)
+}
+
+pub async fn get(state: &AppState, id: &str) -> Result<Option<Handoff>, AppError> {
+    let row: Option<Row> = crate::db::query_as(&adapt_sql(
+        &format!("SELECT {COLUMNS} FROM happyview_space_handoffs WHERE id = ?"),
+        state.db_backend,
+    ))
+    .bind(id)
+    .fetch_optional(&state.db)
+    .await
+    .map_err(db_err("read a hand-off"))?;
+    Ok(row.map(from_row))
+}
+
+/// The newest attempt on `space_id`.
+pub async fn latest(state: &AppState, space_id: &str) -> Result<Option<Handoff>, AppError> {
+    let row: Option<Row> = crate::db::query_as(&adapt_sql(
+        &format!(
+            "SELECT {COLUMNS} FROM happyview_space_handoffs WHERE space_id = ? ORDER BY created_at DESC LIMIT 1"
+        ),
+        state.db_backend,
+    ))
+    .bind(space_id)
+    .fetch_optional(&state.db)
+    .await
+    .map_err(db_err("read a hand-off"))?;
+    Ok(row.map(from_row))
+}
+
+/// The account's password and email, unsealed.
+pub async fn secrets(
+    state: &AppState,
+    id: &str,
+) -> Result<(Zeroizing<String>, Option<Zeroizing<String>>), AppError> {
+    let (password, email): (Vec<u8>, Option<Vec<u8>>) = crate::db::query_as(&adapt_sql(
+        "SELECT password_enc, email_enc FROM happyview_space_handoffs WHERE id = ?",
+        state.db_backend,
+    ))
+    .bind(id)
+    .fetch_one(&state.db)
+    .await
+    .map_err(db_err("read a hand-off's secrets"))?;
+    Ok((
+        unseal(state, &password)?,
+        email.map(|e| unseal(state, &e)).transpose()?,
+    ))
+}
+
+/// Record that `id` reached `step`. Only an active attempt moves.
+pub async fn set_step(state: &AppState, id: &str, step: Step) -> Result<(), AppError> {
+    crate::db::query(&adapt_sql(
+        "UPDATE happyview_space_handoffs SET step = ?, error = NULL, updated_at = ? WHERE id = ? AND state = ?",
+        state.db_backend,
+    ))
+    .bind(step.as_str())
+    .bind(now_rfc3339())
+    .bind(id)
+    .bind(ACTIVE)
+    .execute(&state.db)
+    .await
+    .map_err(db_err("record a hand-off's step"))?;
+    Ok(())
+}
+
+/// Record the last error of an active attempt, which stays active to retry.
+pub async fn set_error(state: &AppState, id: &str, error: &str) -> Result<(), AppError> {
+    crate::db::query(&adapt_sql(
+        "UPDATE happyview_space_handoffs SET error = ?, updated_at = ? WHERE id = ? AND state = ?",
+        state.db_backend,
+    ))
+    .bind(error)
+    .bind(now_rfc3339())
+    .bind(id)
+    .bind(ACTIVE)
+    .execute(&state.db)
+    .await
+    .map_err(db_err("record a hand-off's error"))?;
+    Ok(())
+}
+
+/// End an active attempt as `outcome` (completed, failed or cancelled).
+pub async fn finish(
+    state: &AppState,
+    id: &str,
+    outcome: &str,
+    error: Option<&str>,
+) -> Result<(), AppError> {
+    crate::db::query(&adapt_sql(
+        "UPDATE happyview_space_handoffs SET state = ?, error = ?, updated_at = ? WHERE id = ? AND state = ?",
+        state.db_backend,
+    ))
+    .bind(outcome)
+    .bind(error)
+    .bind(now_rfc3339())
+    .bind(id)
+    .bind(ACTIVE)
+    .execute(&state.db)
+    .await
+    .map_err(db_err("finish a hand-off"))?;
+    Ok(())
+}
+
+pub async fn set_plc_op(state: &AppState, id: &str, op_id: &str) -> Result<(), AppError> {
+    crate::db::query(&adapt_sql(
+        "UPDATE happyview_space_handoffs SET plc_op_id = ?, updated_at = ? WHERE id = ?",
+        state.db_backend,
+    ))
+    .bind(op_id)
+    .bind(now_rfc3339())
+    .bind(id)
+    .execute(&state.db)
+    .await
+    .map_err(db_err("record a hand-off's operation"))?;
+    Ok(())
+}
+
+/// The sealed sync credential and its key, as the syncer reader needs them.
+pub struct SyncCredential {
+    pub credential: Zeroizing<String>,
+    pub key: p256::ecdsa::SigningKey,
+    pub expires_at: Option<String>,
+}
+
+pub async fn store_sync_credential(
+    state: &AppState,
+    id: &str,
+    credential: &str,
+    key: &p256::ecdsa::SigningKey,
+    expires_at: Option<&str>,
+) -> Result<(), AppError> {
+    let key_bytes = Zeroizing::new(key.to_bytes().to_vec());
+    crate::db::query(&adapt_sql(
+        "UPDATE happyview_space_handoffs SET sync_credential_enc = ?, sync_key_enc = ?, sync_expires_at = ?, sync_checked_at = ?, updated_at = ? WHERE id = ?",
+        state.db_backend,
+    ))
+    .bind(seal(state, credential.as_bytes())?)
+    .bind(seal(state, &key_bytes)?)
+    .bind(expires_at)
+    .bind(now_rfc3339())
+    .bind(now_rfc3339())
+    .bind(id)
+    .execute(&state.db)
+    .await
+    .map_err(db_err("store a sync credential"))?;
+    Ok(())
+}
+
+/// The sync credential of the completed hand-off of `space_id`, if it holds
+/// one.
+pub async fn sync_credential(
+    state: &AppState,
+    space_id: &str,
+) -> Result<Option<SyncCredential>, AppError> {
+    let row: Option<(Option<Vec<u8>>, Option<Vec<u8>>, Option<String>)> =
+        crate::db::query_as(&adapt_sql(
+            "SELECT sync_credential_enc, sync_key_enc, sync_expires_at FROM happyview_space_handoffs \
+             WHERE space_id = ? AND state IN (?, ?) ORDER BY created_at DESC LIMIT 1",
+            state.db_backend,
+        ))
+        .bind(space_id)
+        .bind(COMPLETED)
+        .bind(ACTIVE)
+        .fetch_optional(&state.db)
+        .await
+        .map_err(db_err("read a sync credential"))?;
+    let Some((Some(credential), Some(key), expires_at)) = row else {
+        return Ok(None);
+    };
+    let credential = unseal(state, &credential)?;
+    let keyring = state.config.keyring().ok_or_else(|| {
+        AppError::ServerMisconfigured("TOKEN_ENCRYPTION_KEY is required".into())
+    })?;
+    let key_bytes = Zeroizing::new(
+        keyring
+            .decrypt(&key)
+            .map_err(|e| AppError::Internal(format!("failed to unseal a sync key: {e}")))?,
+    );
+    let key = p256::ecdsa::SigningKey::from_slice(&key_bytes)
+        .map_err(|e| AppError::Internal(format!("invalid sync key: {e}")))?;
+    Ok(Some(SyncCredential {
+        credential,
+        key,
+        expires_at,
+    }))
+}
+
+/// Mark the switch: when the space became delegated, and how long the watcher
+/// watches its DID closely.
+pub async fn set_switched(
+    state: &AppState,
+    conn: &mut sqlx::AnyConnection,
+    id: &str,
+) -> Result<(), AppError> {
+    let now = chrono::Utc::now();
+    crate::db::query(&adapt_sql(
+        "UPDATE happyview_space_handoffs SET step = ?, switched_at = ?, watch_until = ?, updated_at = ? WHERE id = ?",
+        state.db_backend,
+    ))
+    .bind(Step::Switched.as_str())
+    .bind(now.to_rfc3339())
+    .bind((now + chrono::Duration::hours(72)).to_rfc3339())
+    .bind(now.to_rfc3339())
+    .bind(id)
+    .execute(&mut *conn)
+    .await
+    .map_err(db_err("record a hand-off's switch"))?;
+    Ok(())
+}
+
+/// Stop watching a space's DID, as an undelegate does before it signs.
+pub async fn stop_watching(state: &AppState, space_id: &str) -> Result<(), AppError> {
+    crate::db::query(&adapt_sql(
+        "UPDATE happyview_space_handoffs SET watch_until = NULL, updated_at = ? WHERE space_id = ?",
+        state.db_backend,
+    ))
+    .bind(now_rfc3339())
+    .bind(space_id)
+    .execute(&state.db)
+    .await
+    .map_err(db_err("stop watching a space"))?;
+    Ok(())
+}

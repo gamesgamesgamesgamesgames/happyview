@@ -965,6 +965,27 @@ pub async fn commit(
     actor_did: &str,
     prepared: Prepared,
 ) -> Result<Summary, AppError> {
+    commit_with_id(state, actor_did, prepared).await.0
+}
+
+/// [`commit`], also answering the operation's id once it was reserved (even
+/// when it then fails or is left pending), so a caller can record it.
+pub async fn commit_with_id(
+    state: &AppState,
+    actor_did: &str,
+    prepared: Prepared,
+) -> (Result<Summary, AppError>, Option<String>) {
+    match commit_inner(state, actor_did, prepared).await {
+        Ok((result, id)) => (result, Some(id)),
+        Err(e) => (Err(e), None),
+    }
+}
+
+async fn commit_inner(
+    state: &AppState,
+    actor_did: &str,
+    prepared: Prepared,
+) -> Result<(Result<Summary, AppError>, String), AppError> {
     if prepared.dry_run {
         return Err(AppError::Internal(
             "a dry run's operation can't be submitted".into(),
@@ -1018,10 +1039,29 @@ pub async fn commit(
     )
     .await;
 
-    match error {
-        None => Ok(prepared.summary),
-        Some(e) => Err(e),
-    }
+    Ok((
+        match error {
+            None => Ok(prepared.summary),
+            Some(e) => Err(e),
+        },
+        id,
+    ))
+}
+
+/// The DID's operation in effect, read from the directory now.
+pub async fn current_operation(state: &AppState, did: &str) -> Result<serde_json::Value, AppError> {
+    known(state, did).await?;
+    Ok(head(state, did).await?.operation)
+}
+
+/// HappyView's own rotation key for `did`, and the `#atproto` and
+/// `#atproto_kem` keys it published at genesis: what an undelegate restores.
+pub async fn genesis_keys(
+    state: &AppState,
+    did: &str,
+) -> Result<(String, Option<String>, Option<String>), AppError> {
+    let known = known(state, did).await?;
+    Ok((known.rotation_key, known.signing_key, known.kem_key))
 }
 
 /// HappyView's rotation key for a space DID, for its holder to import.
