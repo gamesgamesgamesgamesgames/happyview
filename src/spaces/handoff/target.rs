@@ -271,17 +271,6 @@ impl Target {
         session_of(&answer)
     }
 
-    pub async fn refresh_session(&self, refresh: &str) -> Result<Session, AppError> {
-        let answer = self
-            .post(
-                "com.atproto.server.refreshSession",
-                Some(refresh),
-                &serde_json::Value::Null,
-            )
-            .await?;
-        session_of(&answer)
-    }
-
     /// Whether the PDS takes a space's meta archive: asked without
     /// credentials, a PDS that has `importSpaceMeta` asks for them, and one
     /// that doesn't says it has no such method.
@@ -352,16 +341,6 @@ impl Target {
             "com.atproto.space.updateSpace",
             Some(session.access.as_str()),
             &serde_json::json!({ "space": space, "policy": policy }),
-        )
-        .await
-        .map(|_| ())
-    }
-
-    pub async fn delete_space(&self, session: &Session, space: &str) -> Result<(), AppError> {
-        self.post(
-            "com.atproto.space.deleteSpace",
-            Some(session.access.as_str()),
-            &serde_json::json!({ "space": space }),
         )
         .await
         .map(|_| ())

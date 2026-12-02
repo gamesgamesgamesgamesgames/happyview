@@ -82,6 +82,7 @@ pub struct StartRequest {
 }
 
 /// A start that passed every check, ready once the reauth token is spent.
+#[derive(Debug)]
 pub struct Checked {
     pub target: Target,
     pub handle: String,

@@ -326,6 +326,130 @@ async fn a_delegated_space_is_routed_by_the_table() {
         "{}",
         String::from_utf8_lossy(&body)
     );
+
+    // A write without the caller's own PDS session to forward it with is
+    // refused: as moved once delegated, and as try-again while handing off.
+    let write = || {
+        call(
+            "POST",
+            "/xrpc/com.atproto.space.createRecord".into(),
+            Some(serde_json::json!({
+                "space": format!("at:space/{}/{}/{}", space.did, space.type_nsid, space.skey),
+                "collection": "com.example.note",
+                "record": {},
+            })),
+        )
+    };
+    let resp = router.clone().oneshot(write()).await.unwrap();
+    assert_eq!(resp.status(), StatusCode::BAD_REQUEST);
+    set_hosting(&state, Hosting::HandingOff).await;
+    let resp = router.clone().oneshot(write()).await.unwrap();
+    assert_eq!(resp.status(), StatusCode::SERVICE_UNAVAILABLE);
+}
+
+/// The sync credential reads in the form it names, whatever form the caller
+/// used; a host that refuses that form isn't asked again in another; and an
+/// expired credential isn't used.
+#[tokio::test]
+async fn the_sync_credential_reads_in_its_own_form() {
+    use crate::spaces::handoff::store;
+    use crate::spaces::repo_access::RepoAccess;
+    use wiremock::matchers::{method, path};
+    use wiremock::{Mock, MockServer, ResponseTemplate};
+    let (state, space) = space_in(Hosting::Delegated).await;
+    let pds = MockServer::start().await;
+    let at_space = format!("at:space/{}/{}/{}", space.did, space.type_nsid, space.skey);
+    let legacy = crate::spaces::UriForm::Legacy.write(&at_space);
+    Mock::given(method("GET"))
+        .and(path("/xrpc/com.atproto.space.getRecord"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({ "value": {} })))
+        .mount(&pds)
+        .await;
+    let syncer = RepoAccess::Syncer {
+        pds: pds.uri(),
+        credential: zeroize::Zeroizing::new("credential".into()),
+        key: crate::spaces::authority::random_key().unwrap(),
+    };
+    syncer
+        .get_json(
+            &state,
+            &space,
+            MEMBER,
+            "com.atproto.space.getRecord",
+            &[("space", legacy.clone()), ("rkey", "r".into())],
+            vec![],
+        )
+        .await
+        .unwrap();
+    let sent = pds.received_requests().await.unwrap();
+    let query: std::collections::HashMap<_, _> = sent[0].url.query_pairs().into_owned().collect();
+    assert_eq!(query["space"], at_space);
+
+    let refusing = MockServer::start().await;
+    Mock::given(method("GET"))
+        .respond_with(ResponseTemplate::new(400).set_body_json(serde_json::json!({
+            "error": "InvalidSpaceUri", "message": "InvalidSpaceUri",
+        })))
+        .mount(&refusing)
+        .await;
+    let syncer = RepoAccess::Syncer {
+        pds: refusing.uri(),
+        credential: zeroize::Zeroizing::new("credential".into()),
+        key: crate::spaces::authority::random_key().unwrap(),
+    };
+    let e = syncer
+        .get_json(
+            &state,
+            &space,
+            MEMBER,
+            "com.atproto.space.getRecord",
+            &[("space", at_space.clone())],
+            vec![],
+        )
+        .await
+        .unwrap_err();
+    assert!(
+        !crate::spaces::pds_support::refuses_space_uri_form(&e),
+        "no other-form retry: {e:?}"
+    );
+
+    // No hand-off, no credential; an expired one, none either.
+    assert!(
+        crate::spaces::repo_access::readers(&state, &space, MEMBER)
+            .await
+            .is_empty()
+    );
+    let id = store::insert(
+        &state,
+        &store::NewHandoff {
+            space_id: &space.id,
+            did: DID,
+            target_pds: "https://pds.example",
+            target_did: "did:web:pds.example",
+            handle: "space-x.pds.example",
+            password: "pw",
+            email: None,
+            invite_code: None,
+            started_by: "did:plc:admin",
+        },
+    )
+    .await
+    .unwrap();
+    let past = (chrono::Utc::now() - chrono::Duration::minutes(1)).to_rfc3339();
+    store::store_sync_credential(
+        &state,
+        &id,
+        "credential",
+        &crate::spaces::authority::random_key().unwrap(),
+        Some(&past),
+    )
+    .await
+    .unwrap();
+    assert!(
+        crate::spaces::repo_access::readers(&state, &space, MEMBER)
+            .await
+            .is_empty()
+    );
 }
 
 mod cancel {

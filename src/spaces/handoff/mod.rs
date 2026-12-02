@@ -77,4 +77,6 @@ pub async fn expire_registrations(state: &AppState, space: &Space) {
 }
 
 #[cfg(test)]
+mod flow_tests;
+#[cfg(test)]
 mod tests;
