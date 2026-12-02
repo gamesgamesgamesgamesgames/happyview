@@ -75,14 +75,14 @@ pub enum Enqueued {
     AlreadyPending(String),
     /// The repo's last migration runs ended without moving it, the latest
     /// within its backoff ([`COOLDOWNS`]); nothing was enqueued before
-    /// `until`. `reason` is how the latest one ended.
+    /// `until`. `after` is how the latest one ended.
     CoolingDown {
         until: chrono::DateTime<chrono::Utc>,
-        reason: String,
+        after: LastOutcome,
     },
-    /// The repo is not one to migrate automatically, for `reason`
-    /// (`authority_repo`); nothing was enqueued.
-    Skipped(&'static str),
+    /// The repo is not one to migrate ([`SkipReason::AuthorityRepo`]);
+    /// nothing was enqueued.
+    Skipped(SkipReason),
 }
 
 /// How long after a migration run that didn't move the repo the next one
@@ -95,14 +95,131 @@ pub const COOLDOWNS: [chrono::Duration; 4] = [
     chrono::Duration::hours(24),
 ];
 
-/// Skip reasons that wait on something outside HappyView, always given the
-/// shortest cooldown.
-pub const WAITING_ON_OTHERS: [&str; 4] = [
-    "awaiting_authorization",
-    "no_kem_key",
-    "did_unresolved",
-    "pds_mismatch",
-];
+/// Why a migration didn't run, or wasn't enqueued: a job's `reason` when its
+/// result's status is `skipped`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum SkipReason {
+    /// The space authority's own repo, which HappyView hosts.
+    AuthorityRepo,
+    /// No session the job may write with, or its grant doesn't cover the repo.
+    AwaitingAuthorization,
+    /// The account's DID document names no usable `#atproto_kem` key.
+    NoKemKey,
+    /// The account's DID document couldn't be read.
+    DidUnresolved,
+    /// The DID document names another PDS than the job's session writes to.
+    PdsMismatch,
+    /// The PDS the job writes to doesn't serve spaces.
+    PdsUnsupported,
+    /// The PDS didn't take the space's revocations, so nothing was sent.
+    HostUnreachable,
+    /// This instance can't sign the space's revocations.
+    CannotSignRevocations,
+}
+
+impl SkipReason {
+    const ALL: [SkipReason; 8] = [
+        Self::AuthorityRepo,
+        Self::AwaitingAuthorization,
+        Self::NoKemKey,
+        Self::DidUnresolved,
+        Self::PdsMismatch,
+        Self::PdsUnsupported,
+        Self::HostUnreachable,
+        Self::CannotSignRevocations,
+    ];
+
+    /// The name a job's result carries.
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::AuthorityRepo => "authority_repo",
+            Self::AwaitingAuthorization => "awaiting_authorization",
+            Self::NoKemKey => "no_kem_key",
+            Self::DidUnresolved => "did_unresolved",
+            Self::PdsMismatch => "pds_mismatch",
+            Self::PdsUnsupported => "pds_unsupported",
+            Self::HostUnreachable => "host_unreachable",
+            Self::CannotSignRevocations => "cannot_sign_revocations",
+        }
+    }
+
+    pub fn parse(name: &str) -> Option<Self> {
+        Self::ALL.into_iter().find(|r| r.as_str() == name)
+    }
+
+    /// Whether the skip waits on something outside HappyView that it can't
+    /// wait a day for: a new grant, the PDS publishing the account's key, the
+    /// DID document readable again, a session at the account's PDS. Those
+    /// always get the shortest cooldown.
+    pub fn waits_on_others(self) -> bool {
+        matches!(
+            self,
+            Self::AwaitingAuthorization | Self::NoKemKey | Self::DidUnresolved | Self::PdsMismatch
+        )
+    }
+}
+
+impl std::fmt::Display for SkipReason {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(self.as_str())
+    }
+}
+
+/// How a repo's latest migration that didn't move it ended, for
+/// [`Enqueued::CoolingDown`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum LastOutcome {
+    Failed,
+    Cancelled,
+    /// Paused or cancelled while running, and finished as such.
+    Stopped,
+    Skipped(SkipReason),
+    /// Its space was deleted while it waited.
+    SpaceDeleted,
+    /// Ended some other way that didn't move the repo.
+    Other,
+    /// Not a past run: a cleanup of the repo is in progress.
+    CleanupInProgress,
+}
+
+impl LastOutcome {
+    /// Read from a finished job's status and result.
+    fn of_job(status: &str, result: Option<&str>) -> Self {
+        let result = result.and_then(|r| serde_json::from_str::<serde_json::Value>(r).ok());
+        let field = |name: &str| {
+            result
+                .as_ref()
+                .and_then(|r| r.get(name))
+                .and_then(|v| v.as_str())
+                .map(str::to_string)
+        };
+        match (status, field("status").as_deref()) {
+            ("failed", _) => Self::Failed,
+            ("cancelled", _) => Self::Cancelled,
+            (_, Some("stopped")) => Self::Stopped,
+            (_, Some("space_deleted")) => Self::SpaceDeleted,
+            (_, Some("skipped")) => field("reason")
+                .as_deref()
+                .and_then(SkipReason::parse)
+                .map_or(Self::Other, Self::Skipped),
+            _ => Self::Other,
+        }
+    }
+}
+
+impl std::fmt::Display for LastOutcome {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::Failed => f.write_str("failed"),
+            Self::Cancelled => f.write_str("cancelled"),
+            Self::Stopped => f.write_str("stopped"),
+            Self::Skipped(reason) => write!(f, "skipped: {reason}"),
+            Self::SpaceDeleted => f.write_str("space_deleted"),
+            Self::Other => f.write_str("other"),
+            Self::CleanupInProgress => f.write_str("cleanup_in_progress"),
+        }
+    }
+}
 
 /// The dedupe key of the migration of one repo: `space_id` and `author_did`,
 /// joined by the unit separator, which occurs in neither.
@@ -132,28 +249,12 @@ fn moved_the_repo(status: &str, result: Option<&str>) -> bool {
             .is_some_and(|s| s == "migrated" || s == "already-native")
 }
 
-/// How a finished job that didn't move the repo ended, for
-/// [`Enqueued::CoolingDown`]: its result's reason or status, or its job status.
-fn how_it_ended(status: &str, result: Option<&str>) -> String {
-    let result = result.and_then(|r| serde_json::from_str::<serde_json::Value>(r).ok());
-    let field = |name: &str| {
-        result
-            .as_ref()
-            .and_then(|r| r.get(name))
-            .and_then(|v| v.as_str())
-            .map(str::to_string)
-    };
-    field("reason")
-        .or_else(|| field("status"))
-        .unwrap_or_else(|| status.to_string())
-}
-
 /// When the repo may next be migrated, if its recent runs ended without
 /// moving it: the latest's end plus the backoff for how many came in a row.
 async fn cooling_down(
     state: &AppState,
     key: &str,
-) -> Result<Option<(chrono::DateTime<chrono::Utc>, String)>, AppError> {
+) -> Result<Option<(chrono::DateTime<chrono::Utc>, LastOutcome)>, AppError> {
     let sql = crate::db::adapt_sql(
         "SELECT status, result, completed_at FROM happyview_jobs \
           WHERE job_type = ? AND dedupe_key = ? AND completed_at IS NOT NULL \
@@ -177,19 +278,17 @@ async fn cooling_down(
     let Ok(ended) = chrono::DateTime::parse_from_rfc3339(ended) else {
         return Ok(None);
     };
-    let reason = how_it_ended(status, result.as_deref());
+    let after = LastOutcome::of_job(status, result.as_deref());
     // A run skipped while waiting on something outside HappyView wrote
-    // nothing, and what ends the wait (a new grant, the PDS publishing the
-    // account's key, the DID document readable again, a session at the
-    // account's PDS) can't be waited on for a day: it always waits the
-    // shortest time.
-    let tier = if WAITING_ON_OTHERS.contains(&reason.as_str()) {
+    // nothing, and can't be waited on for a day ([`SkipReason::waits_on_others`]):
+    // it always waits the shortest time.
+    let tier = if matches!(after, LastOutcome::Skipped(r) if r.waits_on_others()) {
         1
     } else {
         in_a_row.min(COOLDOWNS.len())
     };
     let until = ended.with_timezone(&chrono::Utc) + COOLDOWNS[tier - 1];
-    Ok((chrono::Utc::now() < until).then_some((until, reason)))
+    Ok((chrono::Utc::now() < until).then_some((until, after)))
 }
 
 /// The id of the repo's active migration job, if any.
@@ -226,7 +325,7 @@ async fn active_migration(state: &AppState, key: &str) -> Result<Option<String>,
 /// moving it ([`Enqueued::CoolingDown`]): a run that failed, stopped, or was
 /// cancelled waits 10 minutes, then 1 hour, 6 hours and 24 hours as more come
 /// in a row. One skipped while waiting on something outside HappyView
-/// ([`WAITING_ON_OTHERS`]) always waits 10 minutes, so a new grant, or an
+/// ([`SkipReason::waits_on_others`]) always waits 10 minutes, so a new grant, or an
 /// account its PDS made ready, is acted on soon.
 pub async fn enqueue_space_migration(
     state: &AppState,
@@ -243,7 +342,7 @@ pub async fn enqueue_space_migration(
         db::get_space(&mut *conn, state.db_backend, space_id).await?
     };
     if space.is_some_and(|space| is_authority_repo(&space, author_did)) {
-        return Ok(Enqueued::Skipped("authority_repo"));
+        return Ok(Enqueued::Skipped(SkipReason::AuthorityRepo));
     }
     let key = dedupe_key(space_id, author_did);
     if let Some(id) = active_migration(state, &key).await? {
@@ -257,11 +356,11 @@ pub async fn enqueue_space_migration(
     {
         return Ok(Enqueued::CoolingDown {
             until: chrono::Utc::now() + COOLDOWNS[0],
-            reason: "cleanup_in_progress".into(),
+            after: LastOutcome::CleanupInProgress,
         });
     }
-    if let Some((until, reason)) = cooling_down(state, &key).await? {
-        return Ok(Enqueued::CoolingDown { until, reason });
+    if let Some((until, after)) = cooling_down(state, &key).await? {
+        return Ok(Enqueued::CoolingDown { until, after });
     }
 
     let input = serde_json::json!({ "space_id": space_id, "author_did": author_did });
@@ -294,7 +393,7 @@ pub async fn enqueue_space_migration(
 ///
 /// Keyed apart from the repo's migrations, so it never stands in for one. A
 /// migration asked for while it is active waits ([`Enqueued::CoolingDown`]
-/// with `cleanup_in_progress`), and it waits for an active migration in turn.
+/// after [`LastOutcome::CleanupInProgress`]), and it waits for an active migration in turn.
 pub async fn enqueue_space_cleanup(
     state: &AppState,
     space_id: &str,
@@ -654,18 +753,19 @@ enum Readiness {
 }
 
 impl Readiness {
-    fn reason(self) -> (&'static str, &'static str) {
-        match self {
-            Self::Ready => ("ready", ""),
+    /// Why an account that isn't ready is skipped; `None` when it's ready.
+    fn reason(self) -> Option<(SkipReason, &'static str)> {
+        Some(match self {
+            Self::Ready => return None,
             Self::NoKey => (
-                "no_kem_key",
+                SkipReason::NoKemKey,
                 "the account's DID document names no usable #atproto_kem key",
             ),
             Self::OtherPds => (
-                "pds_mismatch",
+                SkipReason::PdsMismatch,
                 "the account's DID document names another PDS than the one the job's session writes to",
             ),
-        }
+        })
     }
 }
 
@@ -839,7 +939,7 @@ async fn revert(state: &AppState, input: &Input) -> Result<(), AppError> {
 async fn skipped_after_revert(
     state: &AppState,
     input: &Input,
-    reason: &str,
+    reason: SkipReason,
     detail: &str,
 ) -> NativeOutcome {
     if let Err(e) = revert(state, input).await {
@@ -853,13 +953,13 @@ async fn skipped_after_revert(
     skipped(reason, detail)
 }
 
-fn skipped(reason: &str, detail: &str) -> NativeOutcome {
+fn skipped(reason: SkipReason, detail: &str) -> NativeOutcome {
     // A skip completes the job rather than failing it. An account that has not
     // authorized HappyView is an expected state, and reporting it as an error
     // would send operators after a problem that does not exist.
     NativeOutcome::Completed(serde_json::json!({
         "status": "skipped",
-        "reason": reason,
+        "reason": reason.as_str(),
         "detail": detail,
     }))
 }
@@ -924,7 +1024,7 @@ async fn migrate(state: &AppState, job: &Job, input: &Input) -> Result<NativeOut
         return Ok(skipped_after_revert(
             state,
             input,
-            "authority_repo",
+            SkipReason::AuthorityRepo,
             "a space's authority repo is not migrated automatically",
         )
         .await);
@@ -986,7 +1086,7 @@ async fn migrate(state: &AppState, job: &Job, input: &Input) -> Result<NativeOut
         return Ok(skipped_after_revert(
             state,
             input,
-            "awaiting_authorization",
+            SkipReason::AwaitingAuthorization,
             "no session the job may write with is held for this account",
         )
         .await);
@@ -996,7 +1096,7 @@ async fn migrate(state: &AppState, job: &Job, input: &Input) -> Result<NativeOut
         return Ok(skipped_after_revert(
             state,
             input,
-            "awaiting_authorization",
+            SkipReason::AwaitingAuthorization,
             "the account's session does not grant space: access for this space",
         )
         .await);
@@ -1018,14 +1118,13 @@ async fn migrate(state: &AppState, job: &Job, input: &Input) -> Result<NativeOut
             return Ok(skipped_after_revert(
                 state,
                 input,
-                "did_unresolved",
+                SkipReason::DidUnresolved,
                 "the account's DID document could not be read",
             )
             .await);
         }
     };
-    if ready != Readiness::Ready {
-        let (reason, detail) = ready.reason();
+    if let Some((reason, detail)) = ready.reason() {
         return Ok(skipped_after_revert(state, input, reason, detail).await);
     }
     // And the PDS must serve spaces now, asked afresh rather than from the
@@ -1035,7 +1134,7 @@ async fn migrate(state: &AppState, job: &Job, input: &Input) -> Result<NativeOut
         return Ok(skipped_after_revert(
             state,
             input,
-            "pds_unsupported",
+            SkipReason::PdsUnsupported,
             "the PDS the job writes to doesn't serve spaces now",
         )
         .await);
@@ -1053,7 +1152,7 @@ async fn migrate(state: &AppState, job: &Job, input: &Input) -> Result<NativeOut
             return Ok(skipped_after_revert(
                 state,
                 input,
-                "host_unreachable",
+                SkipReason::HostUnreachable,
                 "the PDS did not take the space's revocations, so nothing was sent to it",
             )
             .await);
@@ -1065,7 +1164,7 @@ async fn migrate(state: &AppState, job: &Job, input: &Input) -> Result<NativeOut
             return Ok(skipped_after_revert(
                 state,
                 input,
-                "cannot_sign_revocations",
+                SkipReason::CannotSignRevocations,
                 "this instance can't sign the space's revocations, so it can't move the repo",
             )
             .await);
@@ -2875,14 +2974,17 @@ mod tests {
                 chrono::Duration::zero(),
             )
             .await;
-            let Enqueued::CoolingDown { until, reason } =
+            let Enqueued::CoolingDown { until, after } =
                 enqueue_space_migration(&state, &space, USER, MigrationVia::OAuthSession)
                     .await
                     .unwrap()
             else {
                 panic!("{:?}: cooling down", state.db_backend);
             };
-            assert_eq!(reason, "awaiting_authorization");
+            assert_eq!(
+                after,
+                LastOutcome::Skipped(SkipReason::AwaitingAuthorization)
+            );
             let wait = until - chrono::Utc::now();
             assert!(wait > chrono::Duration::minutes(9) && wait <= chrono::Duration::minutes(10));
 
@@ -2994,9 +3096,9 @@ mod tests {
             serde_json::json!({ "status": "skipped", "reason": "awaiting_authorization" });
         let minutes = chrono::Duration::minutes;
         for (state, space) in enqueue_states().await {
-            for reason in WAITING_ON_OTHERS {
+            for reason in SkipReason::ALL.into_iter().filter(|r| r.waits_on_others()) {
                 let key = format!("{space}-{reason}");
-                let waiting = serde_json::json!({ "status": "skipped", "reason": reason });
+                let waiting = serde_json::json!({ "status": "skipped", "reason": reason.as_str() });
                 for ago in [300, 200, 100, 5] {
                     past_run(&state, &key, "completed", waiting.clone(), minutes(ago)).await;
                 }
@@ -3080,7 +3182,7 @@ mod tests {
                 )
                 .await
                 .unwrap(),
-                Enqueued::Skipped("authority_repo")
+                Enqueued::Skipped(SkipReason::AuthorityRepo)
             );
         }
     }
@@ -3099,7 +3201,7 @@ mod tests {
                 enqueue_space_migration(&state, &space, USER, MigrationVia::OAuthSession)
                     .await
                     .unwrap(),
-                Enqueued::Skipped("authority_repo")
+                Enqueued::Skipped(SkipReason::AuthorityRepo)
             );
         }
     }
@@ -3181,6 +3283,72 @@ mod tests {
             ));
             db.finish().await;
         }
+    }
+
+    /// Every skip reason reads back as itself, and a finished job's outcome
+    /// is read from its status and result.
+    #[test]
+    fn skip_reasons_and_outcomes_are_typed() {
+        for reason in SkipReason::ALL {
+            assert_eq!(SkipReason::parse(reason.as_str()), Some(reason));
+        }
+        assert_eq!(SkipReason::parse("something_else"), None);
+        let of = |status, result: serde_json::Value| {
+            LastOutcome::of_job(status, Some(&result.to_string()))
+        };
+        assert_eq!(of("failed", serde_json::Value::Null), LastOutcome::Failed);
+        assert_eq!(
+            of("cancelled", serde_json::Value::Null),
+            LastOutcome::Cancelled
+        );
+        assert_eq!(
+            of(
+                "completed",
+                serde_json::json!({ "status": "skipped", "reason": "no_kem_key" })
+            ),
+            LastOutcome::Skipped(SkipReason::NoKemKey)
+        );
+        assert_eq!(
+            of("completed", serde_json::json!({ "status": "stopped" })),
+            LastOutcome::Stopped
+        );
+        assert_eq!(
+            of(
+                "completed",
+                serde_json::json!({ "status": "space_deleted" })
+            ),
+            LastOutcome::SpaceDeleted
+        );
+        assert_eq!(
+            of(
+                "completed",
+                serde_json::json!({ "status": "skipped", "reason": "new" })
+            ),
+            LastOutcome::Other
+        );
+        assert_eq!(
+            LastOutcome::Skipped(SkipReason::PdsMismatch).to_string(),
+            "skipped: pds_mismatch"
+        );
+    }
+
+    /// Exactly these skips wait on something outside HappyView, and get the
+    /// shortest cooldown.
+    #[test]
+    fn the_skips_that_wait_on_others_are_these() {
+        let waiting: Vec<SkipReason> = SkipReason::ALL
+            .into_iter()
+            .filter(|r| r.waits_on_others())
+            .collect();
+        assert_eq!(
+            waiting,
+            vec![
+                SkipReason::AwaitingAuthorization,
+                SkipReason::NoKemKey,
+                SkipReason::DidUnresolved,
+                SkipReason::PdsMismatch,
+            ]
+        );
     }
 
     /// Keys join their parts with the unit separator.
@@ -3648,7 +3816,13 @@ mod tests {
         .await
         .unwrap();
         assert!(
-            matches!(&asked, Enqueued::CoolingDown { reason, .. } if reason == "cleanup_in_progress"),
+            matches!(
+                &asked,
+                Enqueued::CoolingDown {
+                    after: LastOutcome::CleanupInProgress,
+                    ..
+                }
+            ),
             "{asked:?}"
         );
         assert!(

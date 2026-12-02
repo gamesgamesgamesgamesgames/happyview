@@ -229,11 +229,11 @@ pub async fn check(state: &AppState, session: &ApiSession) -> Result<Vec<String>
                 );
                 enqueued.push(space_id);
             }
-            Ok(Enqueued::CoolingDown { until, reason }) => {
-                tracing::debug!(did = %session.did, space_id, %until, reason, "migration cooling down");
+            Ok(Enqueued::CoolingDown { until, after }) => {
+                tracing::debug!(did = %session.did, space_id, %until, %after, "migration cooling down");
             }
             Ok(Enqueued::Skipped(reason)) => {
-                tracing::debug!(did = %session.did, space_id, reason, "repo not migrated");
+                tracing::debug!(did = %session.did, space_id, %reason, "repo not migrated");
             }
             Ok(Enqueued::AlreadyPending(_)) => {}
             Err(e) => {
@@ -623,6 +623,74 @@ mod tests {
             assert_eq!(input["author_did"], f.session.did.as_str());
             assert_eq!(client.as_deref(), Some(f.session.api_client_id.as_str()));
             assert_eq!(key.as_deref(), Some(f.session.dpop_key_id.as_str()));
+            disable_flag(&f.state).await;
+        }
+    }
+
+    /// A repo whose last migration failed a moment ago is cooling down: the
+    /// next check enqueues nothing.
+    #[tokio::test]
+    async fn a_repo_cooling_down_after_a_failed_run_is_not_enqueued() {
+        let (_serial, fixtures) = fixtures().await;
+        for f in fixtures {
+            enable_flag(&f.state).await;
+            seed_api_session(&f, Some(COVERING)).await;
+            seed_polyfill_repo(&f).await;
+            set_verdict(&f, "present").await;
+            assert_eq!(
+                check(&f.state, &f.session).await.unwrap(),
+                vec![f.space_id.clone()]
+            );
+            exec(
+                &f.state,
+                "UPDATE happyview_jobs SET status = 'failed', completed_at = ? WHERE input LIKE ?",
+                &[&now_rfc3339(), &format!("%{}%", f.space_id)],
+            )
+            .await;
+            assert!(
+                check(&f.state, &f.session).await.unwrap().is_empty(),
+                "{}",
+                backend(&f)
+            );
+            assert_eq!(jobs_for(&f).await.len(), 1, "{}", backend(&f));
+            disable_flag(&f.state).await;
+        }
+    }
+
+    /// The user's own repo in a space whose authority they are is never
+    /// enqueued.
+    #[tokio::test]
+    async fn the_authoritys_own_repo_is_not_enqueued() {
+        let (_serial, fixtures) = fixtures().await;
+        for f in fixtures {
+            enable_flag(&f.state).await;
+            seed_api_session(&f, Some(COVERING)).await;
+            seed_polyfill_repo(&f).await;
+            set_verdict(&f, "present").await;
+            // Everything else lets it through: as a member's repo, it
+            // would be enqueued.
+            assert_eq!(
+                check(&f.state, &f.session).await.unwrap(),
+                vec![f.space_id.clone()]
+            );
+            exec(
+                &f.state,
+                "DELETE FROM happyview_jobs WHERE input LIKE ?",
+                &[&format!("%{}%", f.space_id)],
+            )
+            .await;
+            exec(
+                &f.state,
+                "UPDATE happyview_spaces SET did = ?, authority_did = ? WHERE id = ?",
+                &[&f.session.did, &f.session.did, &f.space_id],
+            )
+            .await;
+            assert!(
+                check(&f.state, &f.session).await.unwrap().is_empty(),
+                "{}",
+                backend(&f)
+            );
+            assert!(jobs_for(&f).await.is_empty(), "{}", backend(&f));
             disable_flag(&f.state).await;
         }
     }
