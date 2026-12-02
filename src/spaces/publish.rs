@@ -93,6 +93,14 @@ pub(crate) async fn may_touch(
     space: &Space,
     scope: Scope<'_>,
 ) -> Result<bool, AppError> {
+    // A space handed to another PDS publishes nothing here: the other PDS
+    // publishes its policy now, and member records have no place under
+    // managedspace. That holds while it is being handed off too.
+    if crate::spaces::authority::space_hosting(&state.db, state.db_backend, space).await?
+        != crate::spaces::authority::Hosting::Hosted
+    {
+        return Ok(false);
+    }
     let (policy, members) = flags(space);
     let wanted = match scope {
         Scope::All => policy || members,

@@ -47,6 +47,24 @@ fn record_uri(space: &Space, author_did: &str, collection: &str, rkey: &str) -> 
 /// Returns [`SyncOutcome::NotNative`] rather than erroring for a polyfill repo:
 /// there is no upstream to pull, and treating a stray notification as a sync
 /// would overwrite the source of truth with an empty remote.
+/// The repo state sync reads and advances. For a space this instance hosts,
+/// as always. For one handed (or being handed) to another PDS, a writer this
+/// instance hasn't seen gets a `native` row: its repo is on its own PDS, and
+/// nothing may make this instance look like its host.
+async fn repo_state_for_sync(
+    state: &AppState,
+    conn: &mut sqlx::AnyConnection,
+    space: &Space,
+    author_did: &str,
+) -> Result<crate::spaces::types::RepoState, AppError> {
+    // Read on the caller's connection: the pool may hold only that one.
+    if db::space_hosted_here(&mut *conn, state.db_backend, &space.id).await? {
+        db::get_or_create_repo_state(conn, state.db_backend, &space.id, author_did).await
+    } else {
+        db::get_or_create_native_repo_state(conn, state.db_backend, &space.id, author_did).await
+    }
+}
+
 pub async fn sync_repo(
     state: &AppState,
     space: &Space,
@@ -57,8 +75,7 @@ pub async fn sync_repo(
         .acquire()
         .await
         .map_err(|e| AppError::Internal(format!("failed to acquire connection: {e}")))?;
-    let repo_state =
-        db::get_or_create_repo_state(&mut conn, state.db_backend, &space.id, author_did).await?;
+    let repo_state = repo_state_for_sync(state, &mut conn, space, author_did).await?;
     drop(conn);
 
     if repo_state.host_mode != HostMode::Native {
@@ -149,8 +166,7 @@ pub async fn sync_repo(
         .acquire()
         .await
         .map_err(|e| AppError::Internal(format!("failed to acquire connection: {e}")))?;
-    let mut repo_state =
-        db::get_or_create_repo_state(&mut conn, state.db_backend, &space.id, author_did).await?;
+    let mut repo_state = repo_state_for_sync(state, &mut conn, space, author_did).await?;
     repo_state.sync_cursor = Some(last_rev.clone());
     // The index now matches what the host signed, so adopt its commit too.
     repo_state.rev = Some(commit.rev().to_string());
@@ -305,9 +321,7 @@ async fn sweep_repo(state: &AppState, space_id: &str, author_did: &str) -> Resul
                 state.db.acquire().await.map_err(|e| {
                     AppError::Internal(format!("failed to acquire connection: {e}"))
                 })?;
-            let repo_state =
-                db::get_or_create_repo_state(&mut conn, state.db_backend, space_id, author_did)
-                    .await?;
+            let repo_state = repo_state_for_sync(state, &mut conn, &space, author_did).await?;
             drop(conn);
             if let (Some(rev), Some(hash)) = (repo_state.rev, repo_state.hash) {
                 adopt_synced_commit(state, &space, author_did, &rev, &hash).await?;

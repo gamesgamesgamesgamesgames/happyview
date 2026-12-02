@@ -422,6 +422,19 @@ pub(crate) async fn hosting(
     Ok(row.map(|(h,)| Hosting::parse(&h)))
 }
 
+/// How this instance hosts `space`. A space not on a DID this instance
+/// created (one anchored on its creator's DID, or the instance's) is hosted
+/// here as always.
+pub(crate) async fn space_hosting(
+    pool: &sqlx::AnyPool,
+    backend: DatabaseBackend,
+    space: &crate::spaces::types::Space,
+) -> Result<Hosting, AppError> {
+    Ok(hosting(pool, backend, &space.authority_did)
+        .await?
+        .unwrap_or(Hosting::Hosted))
+}
+
 /// The `#atproto` signing key of a space DID this instance holds, or `None`
 /// when `did` is not one: a space created before space DIDs existed, anchored
 /// on the instance's DID or its creator's.

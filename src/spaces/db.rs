@@ -1918,12 +1918,62 @@ pub async fn get_or_create_repo_state(
     if let Some(state) = read_repo_state(conn, backend, space_id, author_did).await? {
         return Ok(state);
     }
+    // Only a space this instance hosts can gain a repo hosted here. One handed
+    // (or being handed) to another PDS gets its new writers' rows through
+    // `get_or_create_native_repo_state`.
+    if !space_hosted_here(&mut *conn, backend, space_id).await? {
+        return Err(crate::spaces::authority::space_delegated());
+    }
+    insert_repo_state(conn, backend, space_id, author_did, "polyfill").await
+}
 
+/// [`get_or_create_repo_state`] for the index of a space this instance
+/// doesn't host: a missing row is created `native`, since the repo lives on
+/// its author's PDS. An existing row is returned unchanged, whatever its mode.
+pub async fn get_or_create_native_repo_state(
+    conn: &mut sqlx::AnyConnection,
+    backend: DatabaseBackend,
+    space_id: &str,
+    author_did: &str,
+) -> Result<RepoState, AppError> {
+    if let Some(state) = read_repo_state(conn, backend, space_id, author_did).await? {
+        return Ok(state);
+    }
+    insert_repo_state(conn, backend, space_id, author_did, "native").await
+}
+
+/// Whether this instance hosts the space `space_id`: it does unless the space
+/// is on a DID it created and has handed, or is handing, to another PDS.
+pub(crate) async fn space_hosted_here(
+    conn: &mut sqlx::AnyConnection,
+    backend: DatabaseBackend,
+    space_id: &str,
+) -> Result<bool, AppError> {
+    let row: Option<(String,)> = crate::db::query_as(&adapt_sql(
+        "SELECT a.hosting FROM happyview_spaces s \
+         JOIN happyview_space_authorities a ON a.did = s.authority_did \
+         WHERE s.id = ?",
+        backend,
+    ))
+    .bind(space_id)
+    .fetch_optional(&mut *conn)
+    .await
+    .map_err(|e| AppError::Internal(format!("failed to look up a space's host: {e}")))?;
+    Ok(row.is_none_or(|(hosting,)| hosting == "hosted"))
+}
+
+async fn insert_repo_state(
+    conn: &mut sqlx::AnyConnection,
+    backend: DatabaseBackend,
+    space_id: &str,
+    author_did: &str,
+    host_mode: &str,
+) -> Result<RepoState, AppError> {
     // Callers outside a transaction can race to create the same author's
     // state, so the insert yields to whichever lands first and the row is
     // read back rather than assumed.
     let insert_sql = adapt_sql(
-        "INSERT INTO happyview_space_repo_state (id, space_id, author_did, lthash_state, rev, hash, ikm, sig, mac, host_mode, sync_cursor, updated_at) VALUES (?, ?, ?, ?, NULL, NULL, NULL, NULL, NULL, 'polyfill', NULL, ?) ON CONFLICT (space_id, author_did) DO NOTHING",
+        "INSERT INTO happyview_space_repo_state (id, space_id, author_did, lthash_state, rev, hash, ikm, sig, mac, host_mode, sync_cursor, updated_at) VALUES (?, ?, ?, ?, NULL, NULL, NULL, NULL, NULL, ?, NULL, ?) ON CONFLICT (space_id, author_did) DO NOTHING",
         backend,
     );
     crate::db::query(&insert_sql)
@@ -1931,6 +1981,7 @@ pub async fn get_or_create_repo_state(
         .bind(space_id)
         .bind(author_did)
         .bind(vec![0u8; 2048])
+        .bind(host_mode)
         .bind(now_rfc3339())
         .execute(&mut *conn)
         .await
