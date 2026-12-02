@@ -294,6 +294,18 @@ pub(crate) async fn proxy_to_authority(
             AppError::BadGateway(format!("failed to resolve authority for {method}: {e}"))
         })?;
 
+    relay_from(state, &pds_endpoint, method, query_string, body).await
+}
+
+/// Call `method` on `pds_endpoint` and relay its answer, with the headers
+/// [`crate::repo::guard_relayed_body`] sets.
+pub(crate) async fn relay_from(
+    state: &AppState,
+    pds_endpoint: &str,
+    method: &str,
+    query_string: &str,
+    body: Option<&serde_json::Value>,
+) -> Result<Response, AppError> {
     let mut url = format!("{}/xrpc/{method}", pds_endpoint.trim_end_matches('/'),);
     if !query_string.is_empty() {
         url.push('?');
@@ -914,6 +926,32 @@ pub async fn xrpc_post(
 
 #[cfg(test)]
 mod tests {
+
+    /// The proxy relays an upstream's page as opaque bytes, never as a page
+    /// on this origin.
+    #[tokio::test]
+    async fn a_proxied_html_answer_is_not_served_as_a_page() {
+        use wiremock::matchers::path;
+        use wiremock::{Mock, MockServer, ResponseTemplate};
+        let upstream = MockServer::start().await;
+        Mock::given(path("/xrpc/com.example.page"))
+            .respond_with(
+                ResponseTemplate::new(200).set_body_raw("<script>alert(1)</script>", "text/html"),
+            )
+            .mount(&upstream)
+            .await;
+        let state = crate::test_support::test_state_with_pool(
+            crate::test_support::migrated_memory_pool().await,
+        );
+        let response = super::relay_from(&state, &upstream.uri(), "com.example.page", "", None)
+            .await
+            .unwrap();
+        let h = response.headers();
+        assert_eq!(h["content-type"], "application/octet-stream");
+        assert_eq!(h["x-content-type-options"], "nosniff");
+        assert_eq!(h["content-security-policy"], "default-src 'none'; sandbox");
+        assert_eq!(h["content-disposition"], "attachment");
+    }
     use super::*;
     use serde_json::json;
 

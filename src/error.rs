@@ -300,9 +300,18 @@ impl From<happyview_provider::LimitReached> for AppError {
 impl IntoResponse for AppError {
     fn into_response(self) -> Response {
         match self {
+            // Another server's error body, relayed: labelled JSON, and never
+            // sniffed or run.
             AppError::PdsError(status, body) => (
                 status,
-                [(axum::http::header::CONTENT_TYPE, "application/json")],
+                [
+                    (axum::http::header::CONTENT_TYPE, "application/json"),
+                    (axum::http::header::X_CONTENT_TYPE_OPTIONS, "nosniff"),
+                    (
+                        axum::http::header::CONTENT_SECURITY_POLICY,
+                        "default-src 'none'; sandbox",
+                    ),
+                ],
                 body,
             )
                 .into_response(),

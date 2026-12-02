@@ -86,11 +86,17 @@ impl ScriptResponse {
             ScriptResponse::Failure(value) => {
                 (StatusCode::BAD_REQUEST, axum::Json(value)).into_response()
             }
+            // The type is often the uploader's, from a stored blob: served from
+            // this origin, it is never rendered as a page or run as script.
             ScriptResponse::Bytes {
                 bytes,
                 content_type,
                 ..
-            } => ([(CONTENT_TYPE, content_type)], bytes).into_response(),
+            } => {
+                let mut response = ([(CONTENT_TYPE, content_type)], bytes).into_response();
+                crate::repo::guard_relayed_body(response.headers_mut());
+                response
+            }
         }
     }
 }
