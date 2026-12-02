@@ -430,6 +430,13 @@ const EXEMPT_FROM_SEEDING: &[(&str, &str)] = &[
      this harness does not stub, so it answers 404 after the write AUDITED_READS \
      lists it for. The fetch is its last step, and an outbound read",
     ),
+    (
+        "/spaces/{id}/identity",
+        "it reads the space's DID from its PLC directory's audit log, which this harness \
+         does not stub, and the seeded space isn't on a DID this instance created, so it \
+         answers 400. Past that lookup it only reads the directory and the operations \
+         table; the head cache and read limit it touches are in memory, not tables",
+    ),
 ];
 
 /// Routes whose response body is an open stream rather than a finite document,

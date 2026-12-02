@@ -56,6 +56,18 @@ const ENV_FALLBACKS: &[(&str, &str)] = &[
         "SPACE_INSPECTOR_MAX_GRANT_MINUTES",
     ),
     ("verbose_event_logging", "VERBOSE_EVENT_LOGGING"),
+    (
+        super::space_identity::ROTATION_KEYS_SETTING,
+        "SPACE_HANDOFF_ROTATION_KEYS",
+    ),
+    (
+        super::space_identity::PLC_OPERATIONS_SETTING,
+        "SPACE_HANDOFF_PLC_OPERATIONS",
+    ),
+    (
+        super::space_identity::KEY_EXPORT_SETTING,
+        "SPACE_HANDOFF_KEY_EXPORT",
+    ),
 ];
 
 /// Keys the settings routes neither show nor change. Each is owned by code that
@@ -134,7 +146,7 @@ pub fn check_platform_locks() -> Result<(), String> {
     Ok(())
 }
 
-fn refuse_if_locked(key: &str) -> Result<(), AppError> {
+pub(super) fn refuse_if_locked(key: &str) -> Result<(), AppError> {
     if platform_locked(key) {
         return Err(AppError::Conflict(format!(
             "'{key}' is set by the hosting platform and can't be changed here"
@@ -499,6 +511,11 @@ pub(super) async fn upsert(
     auth.require(Permission::SettingsManage).await?;
     refuse_if_reserved(&key)?;
     refuse_if_locked(&key)?;
+    if super::space_identity::SETTINGS.contains(&key.as_str()) {
+        return Err(AppError::BadRequest(format!(
+            "'{key}' changes only through /admin/spaces/identity-settings"
+        )));
+    }
     if key.starts_with("telemetry.") {
         super::telemetry::refuse_if_managed(&state)?;
     }
@@ -546,6 +563,11 @@ pub(super) async fn delete(
     auth.require(Permission::SettingsManage).await?;
     refuse_if_reserved(&key)?;
     refuse_if_locked(&key)?;
+    if super::space_identity::SETTINGS.contains(&key.as_str()) {
+        return Err(AppError::BadRequest(format!(
+            "'{key}' changes only through /admin/spaces/identity-settings"
+        )));
+    }
     if key.starts_with("telemetry.") {
         super::telemetry::refuse_if_managed(&state)?;
     }

@@ -24,10 +24,28 @@ impl Respond for PlcGetResponder {
         let store = self.store.clone();
         let did_owned = did.to_string();
 
+        // As a real directory answers: `log/last` is the operation alone, with
+        // no CID; `log/audit` lists each operation with its CID.
         if segments.len() >= 3 && segments[1] == "log" && segments[2] == "last" {
             let store = futures::executor::block_on(store.read());
             return match store.get(&did_owned) {
-                Some(doc) => ResponseTemplate::new(200).set_body_json(doc.clone()),
+                Some(doc) => ResponseTemplate::new(200).set_body_json(without_cid(doc)),
+                None => ResponseTemplate::new(404),
+            };
+        }
+        if segments.len() >= 3 && segments[1] == "log" && segments[2] == "audit" {
+            let store = futures::executor::block_on(store.read());
+            return match store.get(&did_owned) {
+                Some(doc) => ResponseTemplate::new(200).set_body_json(json!([{
+                    "did": did_owned,
+                    "operation": without_cid(doc),
+                    "cid": doc["cid"]
+                        .as_str()
+                        .map(str::to_owned)
+                        .unwrap_or_else(|| format!("bafyreimock{}", doc["sig"].as_str().unwrap_or("genesis"))),
+                    "nullified": false,
+                    "createdAt": "2026-01-01T00:00:00.000Z",
+                }])),
                 None => ResponseTemplate::new(404),
             };
         }
@@ -64,6 +82,14 @@ impl Respond for PlcPostResponder {
 
         ResponseTemplate::new(200)
     }
+}
+
+fn without_cid(doc: &Value) -> Value {
+    let mut doc = doc.clone();
+    if let Some(object) = doc.as_object_mut() {
+        object.remove("cid");
+    }
+    doc
 }
 
 fn invalid_verification_method(op: &Value) -> Option<String> {

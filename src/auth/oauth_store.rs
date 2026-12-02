@@ -245,6 +245,48 @@ tokio::task_local! {
     /// Set while a sign-in's code exchange stores its session. Holds the new
     /// session's JSON when the earlier session was kept instead.
     static NEW_AUTHORIZATION: std::sync::Mutex<Option<String>>;
+
+    /// Set while a sign-in that only re-authenticates exchanges its code.
+    /// Holds the session the exchange yields, as (DID, JSON), in memory only:
+    /// the exchange reads it straight back to build its session object. The
+    /// DID stays claimed once the session is deleted (JSON `None`).
+    static DISCARD_SESSION: std::sync::Mutex<Option<(String, Option<String>)>>;
+}
+
+/// Run a re-authentication's code exchange without storing the session it
+/// yields. A reauth sign-in proves the user is present; it isn't a grant for
+/// HappyView to keep. Storing it would replace the account's stored session,
+/// which the write bridge, space sync and lexicon publishing act through,
+/// with this narrower one.
+///
+/// Inside the scope, `set` never writes the table: it keeps the session in
+/// the scope's memory and claims its DID. For that DID, `get` reads the held
+/// session back and `del` clears it, so the table row of the DID being
+/// re-authenticated is never read, written or deleted. Any other DID falls
+/// through to the table as usual, and `clear` isn't intercepted (atrium's
+/// exchange never calls it). The held session is gone when the scope ends.
+/// atrium writes the session and reads it straight back in the same task,
+/// so the scope covers both.
+pub async fn without_storing_session<F: std::future::Future>(fut: F) -> F::Output {
+    DISCARD_SESSION
+        .scope(std::sync::Mutex::new(None), fut)
+        .await
+}
+
+/// The session a [`without_storing_session`] scope holds for `did`, when
+/// the scope has claimed that DID: `Some(None)` once it was deleted. `None`
+/// outside a scope, or for a DID the scope hasn't claimed.
+fn discarded_session(did: &str) -> Option<Option<String>> {
+    DISCARD_SESSION
+        .try_with(|held| {
+            held.lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .as_ref()
+                .filter(|(held_did, _)| held_did == did)
+                .map(|(_, json)| json.clone())
+        })
+        .ok()
+        .flatten()
 }
 
 /// Run a sign-in's code exchange, keeping the account's stored session when
@@ -312,6 +354,9 @@ impl Store<Did, Session> for DbSessionStore {
     type Error = StoreError;
 
     async fn get(&self, key: &Did) -> Result<Option<Session>, Self::Error> {
+        if let Some(held) = discarded_session(key.as_ref()) {
+            return Ok(held.map(|json| serde_json::from_str(&json)).transpose()?);
+        }
         let data = stored_session_json(
             &self.pool,
             self.backend,
@@ -325,6 +370,15 @@ impl Store<Did, Session> for DbSessionStore {
 
     async fn set(&self, key: Did, value: Session) -> Result<(), Self::Error> {
         let json = serde_json::to_string(&value)?;
+        if DISCARD_SESSION
+            .try_with(|held| {
+                *held.lock().unwrap_or_else(|e| e.into_inner()) =
+                    Some((key.as_ref().to_string(), Some(json.clone())));
+            })
+            .is_ok()
+        {
+            return Ok(());
+        }
         if self.table == SESSIONS_TABLE
             && NEW_AUTHORIZATION.try_with(|_| ()).is_ok()
             && let Some(old) = self.read_json(key.as_ref()).await?
@@ -368,6 +422,21 @@ impl Store<Did, Session> for DbSessionStore {
     }
 
     async fn del(&self, key: &Did) -> Result<(), Self::Error> {
+        let claimed = DISCARD_SESSION
+            .try_with(|held| {
+                let mut held = held.lock().unwrap_or_else(|e| e.into_inner());
+                match held.as_mut() {
+                    Some((did, json)) if did == key.as_ref() => {
+                        *json = None;
+                        true
+                    }
+                    _ => false,
+                }
+            })
+            .unwrap_or(false);
+        if claimed {
+            return Ok(());
+        }
         crate::db::query(&adapt_sql(
             &format!("DELETE FROM {} WHERE did = ?", self.table),
             self.backend,
@@ -587,6 +656,123 @@ pub(crate) mod tests {
         assert!(!stored.contains("tok-secret"));
         let session = store.get(&did).await.unwrap().expect("the session opens");
         assert_eq!(session.token_set.access_token, "tok-secret");
+    }
+
+    /// A reauth sign-in's exchange leaves the account's stored session exactly
+    /// as it was. (That its pin is left alone is the callback's to show: see
+    /// `a_reauth_sign_in_leaves_the_sessions_pin_alone` in auth::routes.)
+    #[tokio::test]
+    async fn a_reauth_exchange_leaves_the_stored_session_alone() {
+        let pool = sessions_pool().await;
+        let did = Did::new("did:plc:admin".to_string()).unwrap();
+        let store = DbSessionStore::new(pool.clone(), DatabaseBackend::Sqlite, Some(KEY.into()));
+        store
+            .set(did.clone(), sample_session("tok-wide"))
+            .await
+            .unwrap();
+        let before = raw_row(&pool, did.as_ref()).await;
+
+        let narrower = DbSessionStore::new(pool.clone(), DatabaseBackend::Sqlite, Some(KEY.into()));
+        super::without_storing_session(narrower.set(did.clone(), sample_session("tok-reauth")))
+            .await
+            .unwrap();
+
+        assert_eq!(raw_row(&pool, did.as_ref()).await, before);
+        assert_eq!(
+            store
+                .get(&did)
+                .await
+                .unwrap()
+                .unwrap()
+                .token_set
+                .access_token,
+            "tok-wide"
+        );
+        // Outside a reauth, the same write replaces it as before.
+        narrower
+            .set(did.clone(), sample_session("tok-new"))
+            .await
+            .unwrap();
+        assert_eq!(
+            store
+                .get(&did)
+                .await
+                .unwrap()
+                .unwrap()
+                .token_set
+                .access_token,
+            "tok-new"
+        );
+    }
+
+    /// An account with no stored session can still re-authenticate: the
+    /// exchange reads back the session it just yielded, from memory, and
+    /// nothing reaches the table.
+    #[tokio::test]
+    async fn a_reauth_exchange_reads_its_own_session_back_and_stores_none() {
+        let pool = sessions_pool().await;
+        let did = Did::new("did:plc:newcomer".to_string()).unwrap();
+        let store = DbSessionStore::new(pool.clone(), DatabaseBackend::Sqlite, Some(KEY.into()));
+        let read_back = super::without_storing_session(async {
+            store
+                .set(did.clone(), sample_session("tok-reauth"))
+                .await
+                .unwrap();
+            let other = Did::new("did:plc:someoneelse".to_string()).unwrap();
+            assert!(store.get(&other).await.unwrap().is_none());
+            store.get(&did).await.unwrap()
+        })
+        .await;
+        assert_eq!(read_back.unwrap().token_set.access_token, "tok-reauth");
+        let (rows,): (i64,) = crate::db::query_as("SELECT COUNT(*) FROM happyview_oauth_sessions")
+            .fetch_one(&pool)
+            .await
+            .unwrap();
+        assert_eq!(rows, 0);
+        assert!(store.get(&did).await.unwrap().is_none());
+
+        // Inside a scope, another DID is read and deleted in the table as
+        // usual, and deleting the claimed DID's session never reaches its row.
+        let other = Did::new("did:plc:other".to_string()).unwrap();
+        store
+            .set(other.clone(), sample_session("tok-other"))
+            .await
+            .unwrap();
+        store
+            .set(did.clone(), sample_session("tok-stored"))
+            .await
+            .unwrap();
+        super::without_storing_session(async {
+            store
+                .set(did.clone(), sample_session("tok-reauth"))
+                .await
+                .unwrap();
+            assert_eq!(
+                store
+                    .get(&other)
+                    .await
+                    .unwrap()
+                    .unwrap()
+                    .token_set
+                    .access_token,
+                "tok-other"
+            );
+            store.del(&did).await.unwrap();
+            assert!(store.get(&did).await.unwrap().is_none());
+            store.del(&other).await.unwrap();
+        })
+        .await;
+        assert!(store.get(&other).await.unwrap().is_none());
+        assert_eq!(
+            store
+                .get(&did)
+                .await
+                .unwrap()
+                .unwrap()
+                .token_set
+                .access_token,
+            "tok-stored"
+        );
     }
 
     /// A refresh after sealing rewrites the row under the same flag, and a row
