@@ -608,6 +608,8 @@ pub(crate) async fn begin_space_write(
 /// A migration whose repo keeps changing holds its writes for the last
 /// catch-up round ([`hold_writes`]). Those answer `503` with `Retry-After`.
 ///
+/// A space handing off, or handed off, to another host takes no write here.
+///
 /// Called first thing in the write's transaction. A refused write was not
 /// applied.
 pub(crate) async fn ensure_still_hosted_here(
@@ -616,6 +618,17 @@ pub(crate) async fn ensure_still_hosted_here(
     space_id: &str,
     author_did: &str,
 ) -> Result<(), AppError> {
+    // A space moving to another host takes no writes here, and one that has
+    // moved is written to there.
+    match crate::spaces::handoff::writers::hosting_on(&mut *conn, backend, space_id).await? {
+        crate::spaces::authority::Hosting::Hosted => {}
+        crate::spaces::authority::Hosting::HandingOff => {
+            return Err(crate::spaces::handoff::writers::handing_off());
+        }
+        crate::spaces::authority::Hosting::Delegated => {
+            return Err(crate::spaces::authority::space_delegated());
+        }
+    }
     let moved = db::read_repo_state(&mut *conn, backend, space_id, author_did)
         .await?
         .is_some_and(|s| !s.host_mode.is_authoritative_here());

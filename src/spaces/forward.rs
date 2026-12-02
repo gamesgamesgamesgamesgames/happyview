@@ -383,6 +383,10 @@ async fn forward_unhosted_inner(
     let Some(space) = space else {
         return Ok(next.run(pass_on(parts, bytes)).await);
     };
+    // A write forwarded for a space handed to another PDS: once it lands,
+    // the writer's repo is synced here, as the new host's notice of it never
+    // reaches this instance.
+    let mut sync_after = false;
     // A space on a DID this instance created, and has handed or is handing
     // to another PDS, is routed by the table in `decide`.
     if let Some(class) = class
@@ -402,6 +406,8 @@ async fn forward_unhosted_inner(
                         _ => crate::spaces::authority::space_delegated().into_response(),
                     });
                 }
+                sync_after = class == MethodClass::Write
+                    && hosting == crate::spaces::authority::Hosting::Delegated;
             }
         }
     } else if !dpop || method.is_none() || hosts(state, &space).await? {
@@ -464,14 +470,37 @@ async fn forward_unhosted_inner(
             }
         }
     };
-    match send(crate::spaces::UriForm::AtSpace).await {
+    let answer = match send(crate::spaces::UriForm::AtSpace).await {
         Err(AppError::PdsError(status, body))
             if status == StatusCode::BAD_REQUEST && refuses_the_form(&body) =>
         {
             send(crate::spaces::UriForm::Legacy).await
         }
         other => other,
+    };
+    if sync_after
+        && answer.as_ref().is_ok_and(|r| r.status().is_success())
+        && let Ok(uri) = SpaceUri::parse(&space)
+    {
+        let state = state.clone();
+        tokio::spawn(async move {
+            let Ok(Some(space)) = crate::spaces::db::get_space_by_address(
+                &state.db,
+                state.db_backend,
+                &uri.did,
+                &uri.type_nsid,
+                &uri.skey,
+            )
+            .await
+            else {
+                return;
+            };
+            if let Err(e) = crate::spaces::native_sync::sync_repo(&state, &space, &caller).await {
+                tracing::warn!(space = %space.id, repo = %caller, error = %e, "couldn't sync a forwarded write");
+            }
+        });
     }
+    answer
 }
 
 /// Whether a PDS's 400 refuses the space URI's form, as

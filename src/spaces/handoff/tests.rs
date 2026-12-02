@@ -768,3 +768,33 @@ mod write_loss {
         }
     }
 }
+
+/// No write lands here for a space moving or moved to another host, whoever
+/// asks for it.
+#[tokio::test]
+async fn a_write_to_a_space_not_hosted_here_is_refused_in_its_transaction() {
+    for (hosting, code) in [
+        (Hosting::HandingOff, "SpaceMoving"),
+        (Hosting::Delegated, "SpaceMoved"),
+    ] {
+        let (state, space) = space_in(hosting).await;
+        let mut conn = state.db.acquire().await.unwrap();
+        let e = crate::spaces::service::ensure_still_hosted_here(
+            &mut conn,
+            state.db_backend,
+            &space.id,
+            DID,
+        )
+        .await
+        .unwrap_err();
+        assert!(
+            matches!(&e, crate::error::AppError::XrpcError { code: c, .. } if *c == code),
+            "{e:?}"
+        );
+    }
+    let (state, space) = space_in(Hosting::Hosted).await;
+    let mut conn = state.db.acquire().await.unwrap();
+    crate::spaces::service::ensure_still_hosted_here(&mut conn, state.db_backend, &space.id, DID)
+        .await
+        .unwrap();
+}
