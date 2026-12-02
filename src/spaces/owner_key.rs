@@ -53,10 +53,15 @@ pub const REAUTH_COOKIE: &str = "__Host-owner-reauth";
 
 const ACTION_KIND: &str = "own-key";
 const INTENT_TTL_MINUTES: i64 = 10;
-/// Intents any one address may start in [`ADDRESS_WINDOW_MINUTES`].
+/// Intents any one address may start in [`WINDOW_MINUTES`].
 const PER_ADDRESS: i64 = 5;
-const ADDRESS_WINDOW_MINUTES: i64 = 10;
-/// Intents the whole instance starts in a minute.
+/// Intents started for any one space in [`WINDOW_MINUTES`].
+const PER_SPACE: i64 = 10;
+const WINDOW_MINUTES: i64 = 10;
+/// Intents the whole instance starts in a minute. A client that isn't a
+/// browser can fake the same-origin headers, so a few addresses can hold
+/// this for a while; it bounds the sign-ins this instance starts, at the cost
+/// of making others wait.
 const PER_MINUTE: i64 = 30;
 
 const STARTED: &str = "started";
@@ -96,8 +101,11 @@ fn public_origin(state: &AppState) -> Option<String> {
         .map(|u| u.origin().ascii_serialization())
 }
 
-/// Whether the request was addressed to `public_url`'s own host.
-fn on_primary(state: &AppState, headers: &HeaderMap) -> bool {
+/// Whether the request was addressed to `public_url`'s own host: its `Host`
+/// header, or the URI's authority (an HTTP/2 request may carry only that).
+/// One that names no host at all isn't sent elsewhere; the POSTs' own
+/// same-origin check still holds.
+fn on_primary(state: &AppState, headers: &HeaderMap, uri: &axum::http::Uri) -> bool {
     let Ok(public) = url::Url::parse(&state.config.public_url) else {
         return false;
     };
@@ -108,10 +116,15 @@ fn on_primary(state: &AppState, headers: &HeaderMap) -> bool {
         Some(port) => format!("{host}:{port}"),
         None => host.to_string(),
     };
-    headers
+    let named = headers
         .get(header::HOST)
         .and_then(|h| h.to_str().ok())
-        .is_some_and(|h| h.eq_ignore_ascii_case(&expected))
+        .map(str::to_owned)
+        .or_else(|| uri.authority().map(|a| a.as_str().to_owned()));
+    match named {
+        Some(named) => named.eq_ignore_ascii_case(&expected),
+        None => true,
+    }
 }
 
 /// Whether the request came from this instance's own page:
@@ -132,8 +145,12 @@ fn not_available() -> AppError {
 }
 
 /// The checks every POST here makes before anything else.
-async fn guard(state: &AppState, headers: &HeaderMap) -> Result<(), AppError> {
-    if !enabled(state).await || !on_primary(state, headers) {
+async fn guard(
+    state: &AppState,
+    headers: &HeaderMap,
+    uri: &axum::http::Uri,
+) -> Result<(), AppError> {
+    if !enabled(state).await || !on_primary(state, headers, uri) {
         return Err(not_available());
     }
     if headers.contains_key(header::AUTHORIZATION) {
@@ -211,7 +228,7 @@ fn host_cookie(
     cookie
 }
 
-fn no_store(mut response: Response) -> Response {
+pub fn no_store(mut response: Response) -> Response {
     let h = response.headers_mut();
     h.insert(header::CACHE_CONTROL, HeaderValue::from_static("no-store"));
     h.insert(
@@ -235,10 +252,12 @@ async fn page(
     State(state): State<AppState>,
     State(key): State<Key>,
     headers: HeaderMap,
+    uri: axum::http::Uri,
     Query(query): Query<PageQuery>,
 ) -> Response {
-    if enabled(&state).await
-        && !on_primary(&state, &headers)
+    // Sent to the primary host whatever the setting, so no other host says
+    // whether owner mode is on.
+    if !on_primary(&state, &headers, &uri)
         && let Some(space) = query
             .space
             .as_deref()
@@ -251,7 +270,7 @@ async fn page(
         return no_store(Redirect::to(&to).into_response());
     }
     let space = match query.space.as_deref() {
-        Some(id) if enabled(&state).await && on_primary(&state, &headers) => held(&state, id).await,
+        Some(id) if enabled(&state).await => held(&state, id).await,
         _ => None,
     };
     let Some(space) = space else {
@@ -298,61 +317,19 @@ async fn start(
     State(state): State<AppState>,
     jar: SignedCookieJar<Key>,
     headers: HeaderMap,
+    uri: axum::http::Uri,
     peer: Option<axum::Extension<ConnectInfo<std::net::SocketAddr>>>,
     Path(id): Path<String>,
     Json(body): Json<StartBody>,
 ) -> Result<Response, AppError> {
-    guard(&state, &headers).await?;
+    guard(&state, &headers, &uri).await?;
     let space = held(&state, &id).await.ok_or_else(not_available)?;
     let handle = body.handle.trim().trim_start_matches('@');
     if handle.is_empty() || handle.len() > 253 {
         return Err(AppError::BadRequest("enter your handle".into()));
     }
     let address = address_of(&state, peer.map(|p| (p.0).0), &headers);
-    let now = chrono::Utc::now();
-    crate::db::query(&adapt_sql(
-        "DELETE FROM happyview_owner_key_intents WHERE expires_at <= ? AND created_at <= ?",
-        state.db_backend,
-    ))
-    .bind(now.to_rfc3339())
-    .bind((now - chrono::Duration::minutes(ADDRESS_WINDOW_MINUTES)).to_rfc3339())
-    .execute(&state.db)
-    .await
-    .map_err(|e| AppError::Internal(format!("failed to sweep intents: {e}")))?;
-    let busy = || AppError::Unavailable {
-        code: "TryLater",
-        message: "too many sign-ins were started; try again in a few minutes".into(),
-        retry_after: 60,
-    };
-    if started_since(&state, now - chrono::Duration::minutes(1), None).await? >= PER_MINUTE
-        || started_since(
-            &state,
-            now - chrono::Duration::minutes(ADDRESS_WINDOW_MINUTES),
-            Some(&address),
-        )
-        .await?
-            >= PER_ADDRESS
-    {
-        return Err(busy());
-    }
-
-    let mut raw = [0u8; 16];
-    rand::Rng::fill_bytes(&mut rand::rng(), &mut raw);
-    let intent_id = hex::encode(raw);
-    crate::db::query(&adapt_sql(
-        "INSERT INTO happyview_owner_key_intents (id, space_id, did, state, address, created_at, expires_at) VALUES (?, ?, NULL, ?, ?, ?, ?)",
-        state.db_backend,
-    ))
-    .bind(&intent_id)
-    .bind(&space.id)
-    .bind(STARTED)
-    .bind(&address)
-    .bind(now.to_rfc3339())
-    .bind((now + chrono::Duration::minutes(INTENT_TTL_MINUTES)).to_rfc3339())
-    .execute(&state.db)
-    .await
-    .map_err(|e| AppError::Internal(format!("failed to record an intent: {e}")))?;
-
+    let intent_id = reserve_intent(&state, &space.id, &address).await?;
     let url = crate::auth::routes::start_owner_sign_in(&state, handle, &action(&intent_id)).await?;
     let jar = jar.add(host_cookie(
         INTENT_COOKIE,
@@ -365,39 +342,90 @@ async fn start(
     ))
 }
 
-/// Intents started since `since`, by `address` if given.
-async fn started_since(
+/// Count the intents started recently, overall, from `address` and for
+/// `space_id`, and record a new one if none of the caps is reached, in one
+/// write transaction (SQLite takes its write lock first; Postgres locks the
+/// table), so concurrent starts can't both slip under a cap. Answers the new
+/// intent's id.
+async fn reserve_intent(
     state: &AppState,
-    since: chrono::DateTime<chrono::Utc>,
-    address: Option<&str>,
-) -> Result<i64, AppError> {
-    let sql = match address {
-        Some(_) => {
-            "SELECT COUNT(*) FROM happyview_owner_key_intents WHERE created_at > ? AND address = ?"
-        }
-        None => "SELECT COUNT(*) FROM happyview_owner_key_intents WHERE created_at > ?",
-    };
-    let sql = adapt_sql(sql, state.db_backend);
-    let mut query = crate::db::query_as::<(i64,)>(&sql).bind(since.to_rfc3339());
-    if let Some(address) = address {
-        query = query.bind(address);
-    }
-    query
-        .fetch_one(&state.db)
+    space_id: &str,
+    address: &str,
+) -> Result<String, AppError> {
+    let failed = |e: sqlx::Error| AppError::Internal(format!("failed to record an intent: {e}"));
+    let backend = state.db_backend;
+    let now = chrono::Utc::now();
+    let mut tx = crate::db::begin_write(&state.db, backend)
         .await
-        .map(|(n,)| n)
-        .map_err(|e| AppError::Internal(format!("failed to count intents: {e}")))
+        .map_err(failed)?;
+    if backend == crate::db::DatabaseBackend::Postgres {
+        crate::db::query("LOCK TABLE happyview_owner_key_intents IN SHARE ROW EXCLUSIVE MODE")
+            .execute(&mut *tx)
+            .await
+            .map_err(failed)?;
+    }
+    crate::db::query(&adapt_sql(
+        "DELETE FROM happyview_owner_key_intents WHERE expires_at <= ? AND created_at <= ?",
+        backend,
+    ))
+    .bind(now.to_rfc3339())
+    .bind((now - chrono::Duration::minutes(WINDOW_MINUTES)).to_rfc3339())
+    .execute(&mut *tx)
+    .await
+    .map_err(failed)?;
+    let window = (now - chrono::Duration::minutes(WINDOW_MINUTES)).to_rfc3339();
+    let minute = (now - chrono::Duration::minutes(1)).to_rfc3339();
+    let (overall, from_address, for_space): (i64, i64, i64) = crate::db::query_as(&adapt_sql(
+        "SELECT \
+           (SELECT COUNT(*) FROM happyview_owner_key_intents WHERE created_at > ?), \
+           (SELECT COUNT(*) FROM happyview_owner_key_intents WHERE created_at > ? AND address = ?), \
+           (SELECT COUNT(*) FROM happyview_owner_key_intents WHERE created_at > ? AND space_id = ?)",
+        backend,
+    ))
+    .bind(&minute)
+    .bind(&window)
+    .bind(address)
+    .bind(&window)
+    .bind(space_id)
+    .fetch_one(&mut *tx)
+    .await
+    .map_err(failed)?;
+    if overall >= PER_MINUTE || from_address >= PER_ADDRESS || for_space >= PER_SPACE {
+        return Err(AppError::Unavailable {
+            code: "TryLater",
+            message: "too many sign-ins were started; try again in a few minutes".into(),
+            retry_after: 60,
+        });
+    }
+    let mut raw = [0u8; 16];
+    rand::Rng::fill_bytes(&mut rand::rng(), &mut raw);
+    let id = hex::encode(raw);
+    crate::db::query(&adapt_sql(
+        "INSERT INTO happyview_owner_key_intents (id, space_id, did, state, address, created_at, expires_at) VALUES (?, ?, NULL, ?, ?, ?, ?)",
+        backend,
+    ))
+    .bind(&id)
+    .bind(space_id)
+    .bind(STARTED)
+    .bind(address)
+    .bind(now.to_rfc3339())
+    .bind((now + chrono::Duration::minutes(INTENT_TTL_MINUTES)).to_rfc3339())
+    .execute(&mut *tx)
+    .await
+    .map_err(failed)?;
+    tx.commit().await.map_err(failed)?;
+    Ok(id)
 }
 
-/// The callback's end of an own-key sign-in, for `action`, signed in as
-/// `did`. The intent cookie must name the intent the OAuth state carried,
-/// and the intent must be waiting for this sign-in.
-pub async fn finish_sign_in(
+/// Check, before the sign-in's code is exchanged, that the browser
+/// finishing it is the one that started it: its intent cookie names the
+/// intent `action` carries, and that intent is still waiting. Answers the
+/// intent's id.
+pub async fn check_binding(
     state: &AppState,
-    jar: SignedCookieJar<Key>,
+    jar: &SignedCookieJar<Key>,
     action: &str,
-    did: &str,
-) -> Result<Response, AppError> {
+) -> Result<String, AppError> {
     let Some((_, intent_id)) = action.split_once(':') else {
         return Err(not_available());
     };
@@ -411,6 +439,35 @@ pub async fn finish_sign_in(
             "this sign-in wasn't started from this browser".into(),
         ));
     }
+    match intent(state, intent_id).await? {
+        Some(i) if i.state == STARTED => Ok(intent_id.to_string()),
+        _ => Err(AppError::Forbidden(
+            "this sign-in has expired or was already used; start again from the page".into(),
+        )),
+    }
+}
+
+/// The callback's end of an own-key sign-in, for `action`, signed in as
+/// `did`. The intent cookie must name the intent the OAuth state carried,
+/// and the intent must be waiting for this sign-in.
+pub async fn finish_sign_in(
+    state: &AppState,
+    jar: SignedCookieJar<Key>,
+    action: &str,
+    did: &str,
+) -> Result<Response, AppError> {
+    let intent_id = check_binding(state, &jar, action).await?;
+    let pending = intent(state, &intent_id).await?.ok_or_else(not_available)?;
+    let space = crate::spaces::db::get_space(&state.db, state.db_backend, &pending.space_id)
+        .await?
+        .ok_or_else(not_available)?;
+    // Only the space's creator gets a token; anyone else is told so now.
+    if did != space.creator_did {
+        return Err(AppError::Forbidden(
+            "only the account that created this space can add a key to it; sign in with that account".into(),
+        ));
+    }
+    let intent_id = intent_id.as_str();
     let claimed = crate::db::query(&adapt_sql(
         "UPDATE happyview_owner_key_intents SET state = ?, did = ? WHERE id = ? AND state = ? AND expires_at > ?",
         state.db_backend,
@@ -508,10 +565,11 @@ async fn add_key(
     State(state): State<AppState>,
     State(cookie_key): State<Key>,
     headers: HeaderMap,
+    uri: axum::http::Uri,
     Path(id): Path<String>,
     Json(body): Json<AddBody>,
 ) -> Result<Response, AppError> {
-    guard(&state, &headers).await?;
+    guard(&state, &headers, &uri).await?;
     let space = held(&state, &id).await.ok_or_else(not_available)?;
     let gone = || AppError::Forbidden("sign in again from the page".into());
 
@@ -552,22 +610,6 @@ async fn add_key(
     if crate::spaces::identity::owner_key_claimed(&state, &space.did).await? {
         return Err(one_add());
     }
-    // One owner add, ever: none once anything outranks this instance's key.
-    let current = crate::spaces::identity::current_operation(&state, &space.did).await?;
-    let (ours, _, _) = crate::spaces::identity::genesis_keys(&state, &space.did).await?;
-    let ranked: Vec<&str> = current["rotationKeys"]
-        .as_array()
-        .map(|a| a.iter().filter_map(|k| k.as_str()).collect())
-        .unwrap_or_default();
-    match ranked.iter().position(|k| *k == ours) {
-        Some(0) => {}
-        Some(_) => return Err(one_add()),
-        None => {
-            return Err(AppError::Conflict(
-                "this instance no longer holds a key for this space's DID".into(),
-            ));
-        }
-    }
     if body.check_only {
         return Ok(no_store(
             Json(serde_json::json!({ "curve": curve, "fingerprint": fingerprint })).into_response(),
@@ -587,6 +629,20 @@ async fn add_key(
         },
     )
     .await?;
+    // One owner add, ever: none once anything outranks this instance's key.
+    // Checked on the head the operation was built over, so nothing an admin
+    // signs in between slips under the new key.
+    let (ours, _, _) = crate::spaces::identity::genesis_keys(&state, &space.did).await?;
+    let ranked = prepared.rotation_keys();
+    match ranked.iter().position(|k| *k == ours) {
+        Some(1) => {}
+        Some(_) => return Err(one_add()),
+        None => {
+            return Err(AppError::Conflict(
+                "this instance no longer holds a key for this space's DID".into(),
+            ));
+        }
+    }
 
     let spent = crate::db::query(&adapt_sql(
         "DELETE FROM happyview_reauth_tokens WHERE token_hash = ? AND did = ? AND action = ? AND expires_at > ?",

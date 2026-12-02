@@ -657,6 +657,18 @@ async fn the_callback_binds_the_sign_in_to_its_browser() {
             .await
             .is_err()
     );
+    assert!(
+        check_binding(&w.state, &jar_with(&intent), &action(&intent))
+            .await
+            .is_err(),
+        "checked before the code is exchanged, too"
+    );
+
+    // Someone other than the creator gets no token.
+    let other = w.intent(STARTED, None).await;
+    let resp = finish_sign_in(&w.state, jar_with(&other), &action(&other), SOMEONE).await;
+    assert!(resp.is_err());
+    assert_eq!(w.intent_state(&other).await, STARTED);
 }
 
 #[tokio::test]
@@ -727,4 +739,97 @@ fn only_canonical_keys_are_taken() {
     ] {
         assert!(canonical_key(&bad).is_err(), "{bad}");
     }
+}
+
+/// A directory that refuses the operation doesn't spend the creator's one
+/// add.
+#[tokio::test]
+async fn a_refused_operation_leaves_the_add_unspent() {
+    let w = world().await;
+    Mock::given(method("POST"))
+        .respond_with(
+            ResponseTemplate::new(400).set_body_json(serde_json::json!({ "message": "refused" })),
+        )
+        .with_priority(1)
+        .up_to_n_times(1)
+        .mount(&w.plc)
+        .await;
+    let (_, cookie) = w.signed_in(CREATOR).await;
+    let (status, _) = w.add(&cookie, w.add_body(&p256_key(9))).await;
+    assert!(!status.is_success());
+    assert!(
+        !crate::spaces::identity::owner_key_claimed(&w.state, &w.space.did)
+            .await
+            .unwrap()
+    );
+    // A fresh sign-in can try again.
+    let (_, cookie) = w.signed_in(CREATOR).await;
+    let (status, body) = w.add(&cookie, w.add_body(&p256_key(9))).await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+}
+
+/// Two adds at once from two sign-ins: one lands.
+#[tokio::test]
+async fn concurrent_adds_land_once() {
+    let w = world().await;
+    let (_, first) = w.signed_in(CREATOR).await;
+    let (_, second) = w.signed_in(CREATOR).await;
+    let (a, b) = tokio::join!(
+        w.add(&first, w.add_body(&p256_key(9))),
+        w.add(&second, w.add_body(&p256_key(10)))
+    );
+    let landed = [a.0, b.0].iter().filter(|s| s.is_success()).count();
+    assert_eq!(landed, 1, "{a:?} {b:?}");
+    assert_eq!(w.updates().await.len(), 1);
+}
+
+#[tokio::test]
+async fn one_space_can_start_only_so_many_sign_ins() {
+    let w = world().await;
+    let now = chrono::Utc::now();
+    for n in 0..PER_SPACE {
+        crate::db::query(
+            "INSERT INTO happyview_owner_key_intents (id, space_id, did, state, address, created_at, expires_at) VALUES (?, ?, NULL, 'started', ?, ?, ?)",
+        )
+        .bind(format!("intent{n}"))
+        .bind(&w.space.id)
+        .bind(format!("address{n}"))
+        .bind(now.to_rfc3339())
+        .bind((now + chrono::Duration::minutes(10)).to_rfc3339())
+        .execute(&w.state.db)
+        .await
+        .unwrap();
+    }
+    let (status, _, _) = w
+        .call(
+            "POST",
+            &format!("/owner/spaces/{}/start", w.space.id),
+            &[("sec-fetch-site", "same-origin")],
+            serde_json::json!({ "handle": "creator.test" }),
+        )
+        .await;
+    assert_eq!(status, StatusCode::SERVICE_UNAVAILABLE);
+}
+
+#[tokio::test]
+async fn the_host_is_read_from_the_header_or_the_uri() {
+    let w = world().await;
+    let uri = |u: &str| u.parse::<axum::http::Uri>().unwrap();
+    let mut headers = HeaderMap::new();
+    assert!(on_primary(
+        &w.state,
+        &headers,
+        &uri("https://hv.example/owner/x")
+    ));
+    assert!(!on_primary(
+        &w.state,
+        &headers,
+        &uri("https://other.example/owner/x")
+    ));
+    assert!(
+        on_primary(&w.state, &headers, &uri("/owner/x")),
+        "no host named"
+    );
+    headers.insert(header::HOST, "other.example".parse().unwrap());
+    assert!(!on_primary(&w.state, &headers, &uri("/owner/x")));
 }

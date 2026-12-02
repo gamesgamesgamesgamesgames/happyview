@@ -509,6 +509,13 @@ pub struct Prepared {
     pub summary: Summary,
 }
 
+impl Prepared {
+    /// The rotation keys the operation lists, highest ranked first.
+    pub fn rotation_keys(&self) -> Vec<String> {
+        strings(&self.signed, "rotationKeys")
+    }
+}
+
 /// What [`prepare`] lets through: an update that drops HappyView's own key,
 /// or one with warnings, only when confirmed.
 #[derive(Debug, Clone, Copy, Default)]
@@ -792,6 +799,11 @@ async fn record_submission(state: &AppState, id: &str, submissions: i64) -> Resu
 /// Move a prepared operation to `op_state`. An operation already settled is
 /// left as it is.
 async fn set_op_state(state: &AppState, id: &str, op_state: &str) -> Result<(), AppError> {
+    let failed =
+        |e: sqlx::Error| AppError::Internal(format!("failed to record an operation's state: {e}"));
+    let mut tx = crate::db::begin_write(&state.db, state.db_backend)
+        .await
+        .map_err(failed)?;
     crate::db::query(&adapt_sql(
         "UPDATE happyview_space_plc_ops SET state = ?, updated_at = ? WHERE id = ? AND state = ?",
         state.db_backend,
@@ -800,10 +812,21 @@ async fn set_op_state(state: &AppState, id: &str, op_state: &str) -> Result<(), 
     .bind(now_rfc3339())
     .bind(id)
     .bind(OP_PREPARED)
-    .execute(&state.db)
+    .execute(&mut *tx)
     .await
-    .map_err(|e| AppError::Internal(format!("failed to record an operation's state: {e}")))?;
-    Ok(())
+    .map_err(failed)?;
+    // An owner's one add that never reached the directory isn't spent.
+    if op_state == OP_FAILED {
+        crate::db::query(&adapt_sql(
+            "DELETE FROM happyview_owner_key_adds WHERE op_id = ?",
+            state.db_backend,
+        ))
+        .bind(id)
+        .execute(&mut *tx)
+        .await
+        .map_err(failed)?;
+    }
+    tx.commit().await.map_err(failed)
 }
 
 fn in_flight() -> AppError {
@@ -929,6 +952,7 @@ async fn reserve(
     if recent >= OPS_PER_HOUR {
         return Err(rate_limited(3600, OPS_PER_HOUR as u32));
     }
+    let id = uuid::Uuid::new_v4().to_string();
     if let Some(claim) = claim {
         // Under the DID's lock: no other operation was reserved on the head
         // this one was built over since it was read.
@@ -945,10 +969,11 @@ async fn reserve(
             ));
         }
         let claimed = crate::db::query(&adapt_sql(
-            "INSERT INTO happyview_owner_key_adds (did, intent_id, rotation_key, actor_did, created_at) VALUES (?, ?, ?, ?, ?)",
+            "INSERT INTO happyview_owner_key_adds (did, op_id, intent_id, rotation_key, actor_did, created_at) VALUES (?, ?, ?, ?, ?, ?)",
             backend,
         ))
         .bind(&prepared.did)
+        .bind(&id)
         .bind(claim.intent_id)
         .bind(claim.rotation_key)
         .bind(actor_did)
@@ -966,7 +991,6 @@ async fn reserve(
             );
         }
     }
-    let id = uuid::Uuid::new_v4().to_string();
     let summary = serde_json::to_string(&prepared.summary)
         .map_err(|e| AppError::Internal(format!("failed to encode a summary: {e}")))?;
     let now = now_rfc3339();

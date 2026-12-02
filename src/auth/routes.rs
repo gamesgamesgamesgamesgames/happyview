@@ -613,6 +613,15 @@ async fn callback(
         None => reauth_for,
     };
 
+    // A space creator's own-key sign-in is checked against the browser that
+    // started it before its code is exchanged.
+    if let Some(action) = reauth_for.as_deref()
+        && crate::spaces::owner_key::is_action(action)
+        && let Err(e) = crate::spaces::owner_key::check_binding(&state, &jar, action).await
+    {
+        return Ok(crate::spaces::owner_key::no_store(e.into_response()));
+    }
+
     let params = atrium_oauth::CallbackParams {
         code: query.code,
         state: query.state,
@@ -679,7 +688,13 @@ async fn callback(
     if let Some(action) = reauth_for.as_deref()
         && crate::spaces::owner_key::is_action(action)
     {
-        return crate::spaces::owner_key::finish_sign_in(&state, jar, action, did.as_ref()).await;
+        return Ok(
+            match crate::spaces::owner_key::finish_sign_in(&state, jar, action, did.as_ref()).await
+            {
+                Ok(response) => response,
+                Err(e) => crate::spaces::owner_key::no_store(e.into_response()),
+            },
+        );
     }
 
     // Check if the user is authorized to access the dashboard.

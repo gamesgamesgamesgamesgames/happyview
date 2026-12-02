@@ -13,9 +13,12 @@ CREATE TABLE happyview_owner_key_intents (
 CREATE INDEX idx_owner_key_intents_created ON happyview_owner_key_intents (created_at);
 
 -- The one key a creator may add this way, claimed per space DID in the
--- transaction that reserves its operation.
+-- transaction that reserves its operation, and released if that operation
+-- fails.
 CREATE TABLE happyview_owner_key_adds (
     did          TEXT PRIMARY KEY,
+    -- The operation the add was reserved as. The claim goes if it fails.
+    op_id        TEXT NOT NULL,
     intent_id    TEXT NOT NULL,
     rotation_key TEXT NOT NULL,
     actor_did    TEXT NOT NULL,
