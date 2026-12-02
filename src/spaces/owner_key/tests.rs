@@ -833,3 +833,21 @@ async fn the_host_is_read_from_the_header_or_the_uri() {
     headers.insert(header::HOST, "other.example".parse().unwrap());
     assert!(!on_primary(&w.state, &headers, &uri("/owner/x")));
 }
+
+#[tokio::test]
+async fn key_checks_are_limited_per_sign_in() {
+    let w = world().await;
+    let (_, cookie) = w.signed_in(CREATOR).await;
+    let mut check = w.add_body(&p256_key(9));
+    check["checkOnly"] = true.into();
+    for _ in 0..CHECKS_PER_SIGN_IN {
+        assert_eq!(w.add(&cookie, check.clone()).await.0, StatusCode::OK);
+    }
+    assert_eq!(
+        w.add(&cookie, check).await.0,
+        StatusCode::SERVICE_UNAVAILABLE
+    );
+    // The add itself still goes through.
+    let (status, body) = w.add(&cookie, w.add_body(&p256_key(9))).await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+}

@@ -968,6 +968,16 @@ async fn reserve(
                 "the space's DID changed while this was being prepared; try again".into(),
             ));
         }
+        // And, under the same lock, the operation ranks the new key first
+        // and this instance's directly below it: nothing else outranks ours.
+        let ranked = strings(&prepared.signed, "rotationKeys");
+        if ranked.first().map(String::as_str) != Some(claim.rotation_key)
+            || ranked.get(1).map(String::as_str) != Some(claim.ours)
+        {
+            return Err(AppError::Conflict(
+                "a key already ranks above this instance's for this DID".into(),
+            ));
+        }
         let claimed = crate::db::query(&adapt_sql(
             "INSERT INTO happyview_owner_key_adds (did, op_id, intent_id, rotation_key, actor_did, created_at) VALUES (?, ?, ?, ?, ?, ?)",
             backend,
@@ -1048,6 +1058,9 @@ pub async fn commit_with_id(
 pub struct OwnerClaim<'a> {
     pub intent_id: &'a str,
     pub rotation_key: &'a str,
+    /// This instance's own rotation key for the DID, which the new key must
+    /// rank directly above, with nothing above either.
+    pub ours: &'a str,
 }
 
 /// [`commit`], claiming the DID's one owner-added key as the operation is

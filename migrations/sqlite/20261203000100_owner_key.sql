@@ -7,6 +7,8 @@ CREATE TABLE happyview_owner_key_intents (
     did         TEXT,
     state       TEXT NOT NULL,
     address     TEXT NOT NULL,
+    -- Key checks (curve and fingerprint echoes) made under this intent.
+    checks      INTEGER NOT NULL DEFAULT 0,
     created_at  TEXT NOT NULL,
     expires_at  TEXT NOT NULL
 );

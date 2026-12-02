@@ -58,6 +58,8 @@ const PER_ADDRESS: i64 = 5;
 /// Intents started for any one space in [`WINDOW_MINUTES`].
 const PER_SPACE: i64 = 10;
 const WINDOW_MINUTES: i64 = 10;
+/// Key checks one sign-in may make.
+const CHECKS_PER_SIGN_IN: i64 = 10;
 /// Intents the whole instance starts in a minute. A client that isn't a
 /// browser can fake the same-origin headers, so a few addresses can hold
 /// this for a while; it bounds the sign-ins this instance starts, at the cost
@@ -611,6 +613,24 @@ async fn add_key(
         return Err(one_add());
     }
     if body.check_only {
+        // A few checks per sign-in, to paste a key and correct it.
+        let counted = crate::db::query(&adapt_sql(
+            "UPDATE happyview_owner_key_intents SET checks = checks + 1 WHERE id = ? AND state = ? AND checks < ?",
+            state.db_backend,
+        ))
+        .bind(&intent.id)
+        .bind(SIGNED_IN)
+        .bind(CHECKS_PER_SIGN_IN)
+        .execute(&state.db)
+        .await
+        .map_err(|e| AppError::Internal(format!("failed to count a check: {e}")))?;
+        if counted.rows_affected() != 1 {
+            return Err(AppError::Unavailable {
+                code: "TryLater",
+                message: "too many checks for this sign-in; sign in again from the page".into(),
+                retry_after: 60,
+            });
+        }
         return Ok(no_store(
             Json(serde_json::json!({ "curve": curve, "fingerprint": fingerprint })).into_response(),
         ));
@@ -679,6 +699,7 @@ async fn add_key(
         crate::spaces::identity::OwnerClaim {
             intent_id: &intent.id,
             rotation_key: key,
+            ours: &ours,
         },
     )
     .await?;
