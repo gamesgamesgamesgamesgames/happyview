@@ -223,6 +223,11 @@ pub async fn check_start(
     let name = account_name(&space.did);
     let email = plus_address(mailbox, &name)?;
     let target = Target::open(&req.target_pds, &state.config.user_agent).await?;
+    if !target.takes_spaces().await? {
+        return Err(AppError::BadRequest(
+            "the target PDS can't take a space: it has no com.atproto.space.importSpaceMeta".into(),
+        ));
+    }
     if target.invite_required && req.invite_code.as_deref().is_none_or(str::is_empty) {
         return Err(AppError::BadRequest(
             "the target PDS needs an invite code".into(),

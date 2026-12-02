@@ -282,6 +282,26 @@ impl Target {
         session_of(&answer)
     }
 
+    /// Whether the PDS takes a space's meta archive: asked without
+    /// credentials, a PDS that has `importSpaceMeta` asks for them, and one
+    /// that doesn't says it has no such method.
+    pub async fn takes_spaces(&self) -> Result<bool, AppError> {
+        let method = "com.atproto.space.importSpaceMeta";
+        let resp = self
+            .http
+            .post(self.xrpc(method))
+            .header("content-type", crate::spaces::star_repo::MEDIA_TYPE)
+            .send()
+            .await
+            .map_err(|e| unreachable(method, e))?;
+        let status = resp.status();
+        let body = resp.text().await.unwrap_or_default();
+        Ok(!(status == reqwest::StatusCode::NOT_FOUND
+            || status == reqwest::StatusCode::NOT_IMPLEMENTED
+            || body.contains("No service configured")
+            || body.contains("MethodNotImplemented")))
+    }
+
     pub async fn import_space_meta(
         &self,
         session: &Session,
@@ -499,6 +519,48 @@ mod tests {
         let local = normalize_url("http://localhost:2599").unwrap();
         assert!(did_matches_url("did:web:localhost", &local));
         assert!(did_matches_url("did:web:localhost%3A2599", &local));
+    }
+
+    /// A PDS from before space migration says it has no importSpaceMeta;
+    /// one with it asks for credentials.
+    #[tokio::test]
+    async fn a_target_without_import_is_told_apart() {
+        use wiremock::matchers::{method, path};
+        use wiremock::{Mock, MockServer, ResponseTemplate};
+        for (status, body, takes) in [
+            (401, serde_json::json!({ "error": "AuthMissing" }), true),
+            (
+                400,
+                serde_json::json!({
+                    "error": "InvalidRequest",
+                    "message": "No service configured for com.atproto.space.importSpaceMeta",
+                }),
+                false,
+            ),
+            (
+                501,
+                serde_json::json!({ "error": "MethodNotImplemented" }),
+                false,
+            ),
+        ] {
+            let server = MockServer::start().await;
+            let port = url::Url::parse(&server.uri()).unwrap().port().unwrap();
+            Mock::given(method("GET"))
+                .and(path("/xrpc/com.atproto.server.describeServer"))
+                .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({
+                    "did": format!("did:web:127.0.0.1%3a{port}"),
+                    "availableUserDomains": [".test"],
+                })))
+                .mount(&server)
+                .await;
+            Mock::given(method("POST"))
+                .and(path("/xrpc/com.atproto.space.importSpaceMeta"))
+                .respond_with(ResponseTemplate::new(status).set_body_json(body))
+                .mount(&server)
+                .await;
+            let target = Target::open(&server.uri(), "hv").await.unwrap();
+            assert_eq!(target.takes_spaces().await.unwrap(), takes, "{status}");
+        }
     }
 
     #[tokio::test]
