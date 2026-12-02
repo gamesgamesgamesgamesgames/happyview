@@ -184,9 +184,20 @@ pub async fn poll(
         return Err(AppError::Internal("no sync credential".into()));
     };
 
-    let (mut cursor, _) = store::sync_cursor(state, &handoff.id).await?;
-    loop {
-        let mut params = vec![("space", space_ref.clone()), ("limit", "100".to_string())];
+    let (stored, checked_at) = store::sync_cursor(state, &handoff.id).await?;
+    // Removals older than 72 hours may be gone from the host's list, so a
+    // syncer that hasn't looked for that long lists the whole writer set and
+    // drops whoever is missing from it.
+    let stale_cursor = checked_at
+        .as_deref()
+        .and_then(|c| chrono::DateTime::parse_from_rfc3339(c).ok())
+        .is_none_or(|c| chrono::Utc::now() - c.with_timezone(&chrono::Utc) > FULL_LIST_AFTER);
+    let full = stored.is_none() || stale_cursor;
+    let mut cursor = if full { None } else { stored };
+    let mut seen = std::collections::HashSet::new();
+    let mut complete = true;
+    'pages: loop {
+        let mut params = vec![("space", space_ref.clone()), ("limit", PAGE.to_string())];
         if let Some(c) = &cursor {
             params.push(("cursor", c.clone()));
         }
@@ -206,31 +217,100 @@ pub async fn poll(
             .await
             .map_err(|e| AppError::BadGateway(format!("listWriters answered badly: {e}")))?;
         let repos = page["repos"].as_array().cloned().unwrap_or_default();
-        let mut last_rev = None;
+        let mut done_to = None;
         for entry in &repos {
-            last_rev = entry["spaceRev"].as_str().map(str::to_owned).or(last_rev);
+            let rev = entry["spaceRev"].as_str().map(str::to_owned);
             let Some(repo) = entry["repo"].as_str() else {
+                done_to = rev.or(done_to);
                 continue;
             };
             // The space's own repo is the empty one it was imported with.
-            if repo == space.did || entry["repoRev"].is_null() {
-                continue;
+            if repo != space.did {
+                let removed = entry["repoRev"].is_null();
+                let result = if removed {
+                    drop_writer(state, space, repo).await
+                } else {
+                    seen.insert(repo.to_string());
+                    crate::spaces::native_sync::sync_repo(state, space, repo)
+                        .await
+                        .map(|_| ())
+                };
+                if let Err(e) = result {
+                    // The cursor stays before this repo, so the next pass
+                    // tries it again.
+                    tracing::warn!(space = %space.id, repo, error = %e, "couldn't sync a repo of a handed-off space");
+                    complete = false;
+                    if done_to.is_some() {
+                        store::set_sync_cursor(state, &handoff.id, done_to.as_deref()).await?;
+                    }
+                    break 'pages;
+                }
             }
-            if let Err(e) = crate::spaces::native_sync::sync_repo(state, space, repo).await {
-                tracing::warn!(space = %space.id, repo, error = %e, "couldn't sync a repo of a handed-off space");
-            }
+            done_to = rev.or(done_to);
         }
-        if last_rev.is_some() {
-            store::set_sync_cursor(state, &handoff.id, last_rev.as_deref()).await?;
-            cursor = last_rev;
-        } else {
-            store::set_sync_cursor(state, &handoff.id, None).await?;
+        store::set_sync_cursor(state, &handoff.id, done_to.as_deref()).await?;
+        if done_to.is_some() {
+            cursor = done_to;
         }
-        if repos.len() < 100 || page["cursor"].is_null() {
+        if repos.len() < PAGE || page["cursor"].is_null() {
             break;
         }
     }
+    if full && complete {
+        for repo in native_writers(state, space).await? {
+            if repo != space.did && !seen.contains(&repo) {
+                drop_writer(state, space, &repo).await?;
+            }
+        }
+    }
     Ok(())
+}
+
+const PAGE: usize = 100;
+
+/// How long a cursor stays good for: removals are kept 72 hours.
+const FULL_LIST_AFTER: chrono::Duration = chrono::Duration::hours(72);
+
+/// The writers this instance syncs in `space` from their own PDSes.
+async fn native_writers(
+    state: &AppState,
+    space: &crate::spaces::types::Space,
+) -> Result<Vec<String>, AppError> {
+    let rows: Vec<(String,)> = crate::db::query_as(&crate::db::adapt_sql(
+        "SELECT author_did FROM happyview_space_repo_state WHERE space_id = ? AND host_mode = 'native'",
+        state.db_backend,
+    ))
+    .bind(&space.id)
+    .fetch_all(&state.db)
+    .await
+    .map_err(|e| AppError::Internal(format!("failed to list a space's writers: {e}")))?;
+    Ok(rows.into_iter().map(|(d,)| d).collect())
+}
+
+/// Drop a writer the space's host removed: its records here, and its
+/// synced repo state.
+pub(crate) async fn drop_writer(
+    state: &AppState,
+    space: &crate::spaces::types::Space,
+    repo: &str,
+) -> Result<(), AppError> {
+    let mut tx = crate::db::begin_write(&state.db, state.db_backend)
+        .await
+        .map_err(|e| AppError::Internal(format!("failed to start a transaction: {e}")))?;
+    crate::spaces::db::delete_space_records_except(&mut tx, state.db_backend, &space.id, repo, &[])
+        .await?;
+    crate::db::query(&crate::db::adapt_sql(
+        "DELETE FROM happyview_space_repo_state WHERE space_id = ? AND author_did = ? AND host_mode = 'native'",
+        state.db_backend,
+    ))
+    .bind(&space.id)
+    .bind(repo)
+    .execute(&mut *tx)
+    .await
+    .map_err(|e| AppError::Internal(format!("failed to drop a writer: {e}")))?;
+    tx.commit()
+        .await
+        .map_err(|e| AppError::Internal(format!("failed to drop a writer: {e}")))
 }
 
 #[cfg(test)]

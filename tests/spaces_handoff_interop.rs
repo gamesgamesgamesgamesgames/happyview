@@ -137,7 +137,7 @@ async fn a_space_moves_to_the_reference_pds_and_comes_back() {
         .unwrap();
 
     // Run the job's steps here rather than through a worker.
-    let advanced = job::advance(&state, &id, None).await;
+    let advanced = job::advance(&state, &id).await;
     let handoff = store::get(&state, &id).await.unwrap().unwrap();
     println!("advanced to {} ({advanced:?})", handoff.step);
     assert!(

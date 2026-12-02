@@ -171,6 +171,24 @@ pub async fn check_start(
             "this instance still hosts {hosted} member repo(s) in the space; they move to their members' PDSes first"
         )));
     }
+    // The space's own repo moves empty: it may hold only the records it
+    // publishes, which the freeze withdraws.
+    let (own,): (i64,) = crate::db::query_as(&crate::db::adapt_sql(
+        "SELECT COUNT(*) FROM happyview_space_records WHERE space_id = ? AND author_did = ? AND collection NOT IN (?, ?)",
+        state.db_backend,
+    ))
+    .bind(&space.id)
+    .bind(&space.did)
+    .bind(crate::spaces::publish::POLICY_COLLECTION)
+    .bind(crate::spaces::publish::MEMBER_COLLECTION)
+    .fetch_one(&state.db)
+    .await
+    .map_err(|e| AppError::Internal(format!("failed to count the space's own records: {e}")))?;
+    if own > 0 {
+        return Err(AppError::Conflict(format!(
+            "the space's own repo holds {own} record(s) besides the ones it publishes, which a hand-off can't carry"
+        )));
+    }
     if !req.confirm_new_members_need_spaces_pds {
         return Err(AppError::BadRequest(
             "confirmNewMembersNeedSpacesPds is required: once moved, a member can only write from a PDS that supports spaces".into(),
@@ -237,14 +255,12 @@ pub async fn start(
             handle: &checked.handle,
             password: &password,
             email: Some(&checked.email),
+            invite_code: req.invite_code.as_deref(),
             started_by: actor,
         },
     )
     .await?;
-    let input = serde_json::json!({
-        "handoff_id": id,
-        "invite_code": req.invite_code,
-    });
+    let input = serde_json::json!({ "handoff_id": id });
     crate::jobs::db::create_job(state, job::JOB_TYPE, &input, actor, false, None, None).await?;
     audit(
         state,
@@ -283,6 +299,9 @@ pub async fn cancel(
     }
     let current = crate::spaces::identity::current_operation(state, &space.did).await?;
     if job::points_at(&current, &handoff.target_pds) {
+        // Ended only once the DID is back: a cancel that fails here leaves
+        // the hand-off active, to cancel again.
+        undelegate_locked(state, actor, space, Some(&handoff)).await?;
         store::finish(
             state,
             &handoff.id,
@@ -290,7 +309,17 @@ pub async fn cancel(
             Some("cancelled after the switch"),
         )
         .await?;
-        return undelegate_locked(state, actor, space, Some(&handoff)).await;
+        return Ok(());
+    }
+    if crate::spaces::authority::space_hosting(&state.db, state.db_backend, space).await?
+        == Hosting::Delegated
+    {
+        // Delegated, but the DID points somewhere else now: not the move
+        // this hand-off made, so not one a cancel undoes.
+        return Err(AppError::Conflict(
+            "the space's DID no longer points at the hand-off's target; undelegate it instead"
+                .into(),
+        ));
     }
     store::finish(state, &handoff.id, store::CANCELLED, None).await?;
     super::undo_freeze(state, &handoff.id).await?;
@@ -357,22 +386,34 @@ pub fn undelegate_changes(
 }
 
 /// Bring a handed-off space back to this instance.
+/// Whether `space` can be undelegated: it isn't hosted here, and isn't in
+/// the middle of a hand-off that hasn't switched (that one is cancelled).
+/// A space left handing off with no hand-off running can be, which brings
+/// it back here whatever stopped it.
+pub async fn check_undelegate(state: &AppState, space: &Space) -> Result<(), AppError> {
+    match crate::spaces::authority::space_hosting(&state.db, state.db_backend, space).await? {
+        Hosting::Hosted => Err(AppError::Conflict("this space is hosted here".into())),
+        Hosting::Delegated => Ok(()),
+        Hosting::HandingOff => match store::latest(state, &space.id).await? {
+            Some(h) if h.state == store::ACTIVE => Err(AppError::Conflict(
+                "this space is being handed off; cancel the hand-off instead".into(),
+            )),
+            _ => Ok(()),
+        },
+    }
+}
+
 pub async fn undelegate(state: &AppState, actor: &str, space: &Space) -> Result<(), AppError> {
     let _guard = lock(&space.id).await;
+    check_undelegate(state, space).await?;
     let handoff = store::latest(state, &space.id).await?;
-    if crate::spaces::authority::space_hosting(&state.db, state.db_backend, space).await?
-        != Hosting::Delegated
-    {
-        return Err(AppError::Conflict(
-            "this space isn't hosted elsewhere".into(),
-        ));
-    }
+    undelegate_locked(state, actor, space, handoff.as_ref()).await?;
     if let Some(h) = &handoff
         && h.state == store::ACTIVE
     {
         store::finish(state, &h.id, store::CANCELLED, Some("undelegated")).await?;
     }
-    undelegate_locked(state, actor, space, handoff.as_ref()).await
+    Ok(())
 }
 
 async fn undelegate_locked(

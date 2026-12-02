@@ -124,13 +124,7 @@ pub(super) async fn undelegate(
     authorize_caller(&state, &auth, &headers, MIGRATE_SETTING).await?;
     let space = load_space(&state, &id).await?;
     confirm(&space, &body)?;
-    if crate::spaces::authority::space_hosting(&state.db, state.db_backend, &space).await?
-        != crate::spaces::authority::Hosting::Delegated
-    {
-        return Err(AppError::Conflict(
-            "this space isn't hosted elsewhere".into(),
-        ));
-    }
+    control::check_undelegate(&state, &space).await?;
     crate::auth::reauth::consume(
         &state,
         &key,

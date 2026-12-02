@@ -64,8 +64,7 @@ pub async fn run(state: &AppState, job: &Job) -> NativeOutcome {
     let Some(id) = job.input.get("handoff_id").and_then(|v| v.as_str()) else {
         return NativeOutcome::Failed("missing handoff_id".into());
     };
-    let invite_code = job.input.get("invite_code").and_then(|v| v.as_str());
-    match advance(state, id, invite_code).await {
+    match advance(state, id).await {
         Ok(step) => NativeOutcome::Completed(serde_json::json!({ "step": step.as_str() })),
         Err(e) => {
             let message = e.to_string();
@@ -83,7 +82,15 @@ pub async fn run(state: &AppState, job: &Job) -> NativeOutcome {
                 let _ = store::set_error(state, id, &message).await;
                 return retry(serde_json::json!({ "step": step.as_str(), "error": message }));
             }
-            // Nothing outside this instance points at the target yet.
+            // Undone only once the directory shows nothing points at the
+            // target, and no operation that might is still unsettled.
+            match moved_or_pending(state, id).await {
+                Ok(false) => {}
+                Ok(true) | Err(_) => {
+                    let _ = store::set_error(state, id, &message).await;
+                    return retry(serde_json::json!({ "step": step.as_str(), "error": message }));
+                }
+            }
             if let Err(undo) = super::undo_freeze(state, id).await {
                 tracing::error!(handoff = id, error = %undo, "failed to undo a hand-off's freeze");
             }
@@ -91,6 +98,19 @@ pub async fn run(state: &AppState, job: &Job) -> NativeOutcome {
             NativeOutcome::Failed(message)
         }
     }
+}
+
+/// Whether the hand-off's DID already points at its target, or has an
+/// operation whose answer was lost.
+async fn moved_or_pending(state: &AppState, id: &str) -> Result<bool, AppError> {
+    let Some(handoff) = store::get(state, id).await? else {
+        return Ok(false);
+    };
+    if crate::spaces::identity::operation_pending(state, &handoff.did).await? {
+        return Ok(true);
+    }
+    let current = crate::spaces::identity::current_operation(state, &handoff.did).await?;
+    Ok(points_at(&current, &handoff.target_pds))
 }
 
 impl PartialOrd for Step {
@@ -114,11 +134,14 @@ impl Step {
 }
 
 /// Take the hand-off `id` as far as it goes, returning the step reached.
-pub async fn advance(
-    state: &AppState,
-    id: &str,
-    invite_code: Option<&str>,
-) -> Result<Step, AppError> {
+pub async fn advance(state: &AppState, id: &str) -> Result<Step, AppError> {
+    let Some(handoff) = store::get(state, id).await? else {
+        return Err(AppError::NotFound("hand-off not found".into()));
+    };
+    // The whole run holds the space's lock, as a cancel and an undelegate
+    // do: neither decides from a state this run is about to change, and
+    // this run never carries on past one.
+    let _guard = super::control::lock(&handoff.space_id).await;
     let Some(handoff) = store::get(state, id).await? else {
         return Err(AppError::NotFound("hand-off not found".into()));
     };
@@ -136,6 +159,7 @@ pub async fn advance(
         )));
     }
     let (password, email) = store::secrets(state, id).await?;
+    let invite_code = store::invite_code(state, id).await?;
     let mut step = Step::parse(&handoff.step);
 
     if step == Step::Start {
@@ -176,7 +200,7 @@ pub async fn advance(
                     &handoff.handle,
                     &password,
                     email.as_deref().map(|e| e.as_str()),
-                    invite_code,
+                    invite_code.as_deref().map(|c| c.as_str()),
                 )
                 .await?;
         }
@@ -434,13 +458,14 @@ async fn switch(
     space: &Space,
     handoff: &store::Handoff,
 ) -> Result<(), AppError> {
-    // A cancel or an undelegate decides from the DID's operation in effect;
-    // holding the space's lock from before reading it until the space is
-    // marked delegated means it never decides from a head this changes.
-    let _guard = super::control::lock(&space.id).await;
-    match store::get(state, &handoff.id).await? {
-        Some(h) if h.state == store::ACTIVE => {}
-        _ => return Err(AppError::Conflict("this hand-off was cancelled".into())),
+    // An operation whose answer was lost may still land: nothing is decided
+    // until it settles.
+    if crate::spaces::identity::operation_pending(state, &space.did).await? {
+        return Err(AppError::XrpcError {
+            status: axum::http::StatusCode::SERVICE_UNAVAILABLE,
+            code: "PlcOperationPending",
+            message: "an operation on the space's DID hasn't settled yet".into(),
+        });
     }
     let current = crate::spaces::identity::current_operation(state, &space.did).await?;
     if !points_at(&current, &target.url) {
@@ -471,6 +496,12 @@ async fn switch(
             store::set_plc_op(state, &handoff.id, op_id).await?;
         }
         result?;
+    } else if handoff.plc_op_id.is_none()
+        && let Some(op_id) = store::latest_published_op(state, &space.did).await?
+    {
+        // Published by an earlier run whose answer came back after it gave
+        // up: record it, so the watcher knows the operation as ours.
+        store::set_plc_op(state, &handoff.id, &op_id).await?;
     }
     mark_delegated(state, space, handoff, &target.url).await
 }

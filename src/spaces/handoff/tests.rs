@@ -339,6 +339,14 @@ mod cancel {
     /// A space on a DID this instance created against a fake directory, which
     /// accepts every operation, mid hand-off in `hosting`.
     async fn handed(hosting: Hosting) -> (AppState, MockServer, Space, String, serde_json::Value) {
+        handed_with(hosting, 200).await
+    }
+
+    /// [`handed`], with the directory answering updates with `submit_status`.
+    async fn handed_with(
+        hosting: Hosting,
+        submit_status: u16,
+    ) -> (AppState, MockServer, Space, String, serde_json::Value) {
         let mut state = crate::test_support::test_state_with_pool(
             crate::test_support::migrated_memory_pool().await,
         );
@@ -347,6 +355,7 @@ mod cancel {
         state.config.public_url = "https://hv.example".into();
         Mock::given(method("POST"))
             .respond_with(ResponseTemplate::new(200))
+            .up_to_n_times(1)
             .mount(&plc)
             .await;
         let did = crate::spaces::authority::create(
@@ -361,6 +370,13 @@ mod cancel {
         let genesis: serde_json::Value = plc.received_requests().await.unwrap()[0]
             .body_json()
             .unwrap();
+        Mock::given(method("POST"))
+            .respond_with(
+                ResponseTemplate::new(submit_status)
+                    .set_body_json(serde_json::json!({ "message": "refused" })),
+            )
+            .mount(&plc)
+            .await;
         let now = crate::db::now_rfc3339();
         let space = Space {
             id: uuid::Uuid::new_v4().to_string(),
@@ -393,6 +409,7 @@ mod cancel {
                 handle: "space-x.test",
                 password: "pw",
                 email: None,
+                invite_code: None,
                 started_by: "did:plc:admin",
             },
         )
@@ -496,6 +513,48 @@ mod cancel {
         assert_eq!(hosting_of(&state, &space).await, Hosting::Hosted);
         let h = store::get(&state, &id).await.unwrap().unwrap();
         assert_eq!(h.state, store::CANCELLED);
+    }
+
+    /// A cancel that finds the DID moved but can't bring it back leaves the
+    /// hand-off active, to cancel again; nothing is stranded.
+    #[tokio::test]
+    async fn a_cancel_that_cant_bring_the_did_back_leaves_the_hand_off_active() {
+        let (state, plc, space, id, genesis) = handed_with(Hosting::HandingOff, 400).await;
+        let mut switched = genesis.clone();
+        switched["prev"] = "bafyreigenesis".into();
+        switched["services"]["atproto_pds"]["endpoint"] = TARGET.into();
+        log_is(
+            &plc,
+            &space.did,
+            vec![("bafyreigenesis", genesis), ("bafyreiswitch", switched)],
+        )
+        .await;
+        assert!(
+            control::cancel(&state, "did:plc:admin", &space, &id)
+                .await
+                .is_err()
+        );
+        let h = store::get(&state, &id).await.unwrap().unwrap();
+        assert_eq!(h.state, store::ACTIVE);
+        assert_eq!(hosting_of(&state, &space).await, Hosting::HandingOff);
+    }
+
+    /// A space left handing off with no hand-off running can be brought
+    /// back; one with a hand-off running is cancelled instead.
+    #[tokio::test]
+    async fn undelegate_rescues_a_space_left_handing_off() {
+        let (state, plc, space, id, genesis) = handed(Hosting::HandingOff).await;
+        log_is(&plc, &space.did, vec![("bafyreigenesis", genesis)]).await;
+        assert!(control::check_undelegate(&state, &space).await.is_err());
+        store::finish(&state, &id, store::FAILED, Some("x"))
+            .await
+            .unwrap();
+        control::undelegate(&state, "did:plc:admin", &space)
+            .await
+            .unwrap();
+        // The DID already points here: nothing is signed.
+        assert!(updates(&plc).await.is_empty());
+        assert_eq!(hosting_of(&state, &space).await, Hosting::Hosted);
     }
 
     /// Only an active hand-off can be cancelled.
@@ -797,4 +856,70 @@ async fn a_write_to_a_space_not_hosted_here_is_refused_in_its_transaction() {
     crate::spaces::service::ensure_still_hosted_here(&mut conn, state.db_backend, &space.id, DID)
         .await
         .unwrap();
+}
+
+/// A space handed to another PDS is read with the credential its new host
+/// gave this instance, which never writes.
+#[tokio::test]
+async fn a_delegated_space_is_read_with_the_sync_credential() {
+    use crate::spaces::handoff::store;
+    use wiremock::matchers::{method, path};
+    use wiremock::{Mock, MockServer, ResponseTemplate};
+    let (mut state, space) = space_in(Hosting::Delegated).await;
+    let plc = MockServer::start().await;
+    state.config.plc_url = plc.uri();
+    Mock::given(method("GET"))
+        .and(path(format!("/{MEMBER}")))
+        .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({
+            "id": MEMBER,
+            "service": [{
+                "id": "#atproto_pds",
+                "type": "AtprotoPersonalDataServer",
+                "serviceEndpoint": "https://member-pds.example/",
+            }],
+        })))
+        .mount(&plc)
+        .await;
+    let id = store::insert(
+        &state,
+        &store::NewHandoff {
+            space_id: &space.id,
+            did: DID,
+            target_pds: "https://pds.example",
+            target_did: "did:web:pds.example",
+            handle: "space-x.pds.example",
+            password: "pw",
+            email: None,
+            invite_code: None,
+            started_by: "did:plc:admin",
+        },
+    )
+    .await
+    .unwrap();
+    let key = crate::spaces::authority::random_key().unwrap();
+    store::store_sync_credential(&state, &id, "credential", &key, None)
+        .await
+        .unwrap();
+    let found = crate::spaces::repo_access::readers(&state, &space, MEMBER).await;
+    assert_eq!(
+        found.first().map(|a| a.kind()),
+        Some("syncer-credential"),
+        "{found:?}"
+    );
+    assert_eq!(found[0].pds(), "https://member-pds.example");
+    let e = found[0]
+        .post_json(
+            &state,
+            MEMBER,
+            "com.atproto.space.createRecord",
+            &serde_json::json!({}),
+        )
+        .await
+        .unwrap_err();
+    assert!(matches!(e, crate::error::AppError::Forbidden(_)), "{e:?}");
+
+    // A space hosted here never gets one.
+    set_hosting(&state, Hosting::Hosted).await;
+    let found = crate::spaces::repo_access::readers(&state, &space, MEMBER).await;
+    assert!(found.iter().all(|a| a.kind() != "syncer-credential"));
 }

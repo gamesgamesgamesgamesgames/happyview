@@ -153,6 +153,7 @@ pub struct NewHandoff<'a> {
     pub handle: &'a str,
     pub password: &'a str,
     pub email: Option<&'a str>,
+    pub invite_code: Option<&'a str>,
     pub started_by: &'a str,
 }
 
@@ -163,9 +164,14 @@ pub async fn insert(state: &AppState, new: &NewHandoff<'_>) -> Result<String, Ap
     let now = now_rfc3339();
     let password_enc = seal(state, new.password.as_bytes())?;
     let email_enc = new.email.map(|e| seal(state, e.as_bytes())).transpose()?;
+    let invite_code_enc = new
+        .invite_code
+        .filter(|c| !c.is_empty())
+        .map(|c| seal(state, c.as_bytes()))
+        .transpose()?;
     crate::db::query(&adapt_sql(
-        "INSERT INTO happyview_space_handoffs (id, space_id, did, target_pds, target_did, handle, password_enc, email_enc, step, state, started_by, created_at, updated_at) \
-         VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
+        "INSERT INTO happyview_space_handoffs (id, space_id, did, target_pds, target_did, handle, password_enc, email_enc, invite_code_enc, step, state, started_by, created_at, updated_at) \
+         VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
         state.db_backend,
     ))
     .bind(&id)
@@ -176,6 +182,7 @@ pub async fn insert(state: &AppState, new: &NewHandoff<'_>) -> Result<String, Ap
     .bind(new.handle)
     .bind(password_enc)
     .bind(email_enc)
+    .bind(invite_code_enc)
     .bind(Step::Start.as_str())
     .bind(ACTIVE)
     .bind(new.started_by)
@@ -234,6 +241,35 @@ pub async fn secrets(
         unseal(state, &password)?,
         email.map(|e| unseal(state, &e)).transpose()?,
     ))
+}
+
+/// The invite code the target asked for, unsealed, if one was given.
+pub async fn invite_code(
+    state: &AppState,
+    id: &str,
+) -> Result<Option<Zeroizing<String>>, AppError> {
+    let (sealed,): (Option<Vec<u8>>,) = crate::db::query_as(&adapt_sql(
+        "SELECT invite_code_enc FROM happyview_space_handoffs WHERE id = ?",
+        state.db_backend,
+    ))
+    .bind(id)
+    .fetch_one(&state.db)
+    .await
+    .map_err(db_err("read a hand-off's invite code"))?;
+    sealed.map(|c| unseal(state, &c)).transpose()
+}
+
+/// The newest operation this instance published for `did`, if any.
+pub async fn latest_published_op(state: &AppState, did: &str) -> Result<Option<String>, AppError> {
+    let row: Option<(String,)> = crate::db::query_as(&adapt_sql(
+        "SELECT id FROM happyview_space_plc_ops WHERE did = ? AND state = 'published' ORDER BY created_at DESC LIMIT 1",
+        state.db_backend,
+    ))
+    .bind(did)
+    .fetch_optional(&state.db)
+    .await
+    .map_err(db_err("read a published operation"))?;
+    Ok(row.map(|(id,)| id))
 }
 
 /// Record that `id` reached `step`. Only an active attempt moves.
