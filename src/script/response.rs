@@ -268,6 +268,21 @@ pub async fn resolve(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_byte_answer_of_a_page_type_is_served_as_opaque_bytes() {
+        let response = ScriptResponse::Bytes {
+            bytes: b"<script>alert(1)</script>".to_vec(),
+            content_type: "text/html".into(),
+            cid: None,
+        }
+        .into_response();
+        let h = response.headers();
+        assert_eq!(h["content-type"], "application/octet-stream");
+        assert_eq!(h["x-content-type-options"], "nosniff");
+        assert_eq!(h["content-security-policy"], "default-src 'none'; sandbox");
+        assert_eq!(h["content-disposition"], "attachment");
+    }
     use crate::test_support::migrated_memory_pool;
 
     const METHOD: &str = "at.example.getThing";
