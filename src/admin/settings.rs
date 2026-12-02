@@ -572,6 +572,9 @@ pub(crate) async fn serve_logo(
             Ok(axum::response::Response::builder()
                 .header("content-type", content_type)
                 .header("cache-control", "public, max-age=3600")
+                .header("x-content-type-options", "nosniff")
+                .header("content-security-policy", "default-src 'none'; sandbox")
+                .header("content-disposition", "attachment")
                 .body(axum::body::Body::from(bytes))
                 .unwrap())
         }
