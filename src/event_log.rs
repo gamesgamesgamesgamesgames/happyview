@@ -56,6 +56,7 @@ pub const PROTECTED_EVENT_TYPES: &[&str] = &[
     crate::spaces::handoff::legacy::EVENT_HELD,
     crate::spaces::handoff::legacy::EVENT_FINISHED,
     crate::spaces::handoff::legacy::EVENT_ABANDONED,
+    crate::spaces::handoff::legacy::EVENT_RELEASED,
     crate::spaces::handoff::legacy::EVENT_CANCELLED,
 ];
 

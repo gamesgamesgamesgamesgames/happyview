@@ -1186,7 +1186,7 @@ async fn hold_for_admin(
     crate::spaces::handoff::job::alert(
         state,
         space,
-        &format!("a move to the creator's PDS is held for an admin: {why}"),
+        &format!("a move to the creator's PDS is held for an admin: {why}. The space stays frozen here. If the space at {} on {} isn't this instance's to delete, the creator or an admin deletes it there, then an admin releases the move.", space_ref(space), handoff.target_pds),
     )
     .await;
     held(why)
@@ -1518,6 +1518,136 @@ pub async fn finish_held(
         .await?;
     }
     Ok(())
+}
+
+/// An admin released a held move once its space was gone from the creator's
+/// PDS, hosting the space here again.
+pub const EVENT_RELEASED: &str = "space_handoff.user_move_released";
+
+/// What an admin's release found on the creator's PDS.
+#[derive(Debug)]
+pub enum Release {
+    /// The space was gone there, and is hosted here again.
+    Released,
+    /// A space is still at the move's address there: nothing changed.
+    CopyRemains(serde_json::Value),
+}
+
+/// The space at the move's address on the creator's PDS: `None` only when
+/// the PDS answers that there is none. Asked with the creator's session when
+/// it can still be used, and without one otherwise; any other answer counts
+/// as a copy that may still be there.
+async fn space_there(
+    state: &AppState,
+    handoff: &store::Handoff,
+    moved: &store::UserMove,
+    space: &Space,
+) -> Result<Option<serde_json::Value>, AppError> {
+    let space_ref = space_ref(space);
+    let session = match (moved.api_client_id.as_deref(), moved.dpop_key_id.as_deref()) {
+        (Some(c), Some(k)) => AppSession::load(state, c, k, &space.did)
+            .await
+            .ok()
+            .flatten()
+            .map(|(s, _)| s),
+        _ => None,
+    };
+    if let Some(session) = session {
+        return match session.get_space(state, &space_ref).await {
+            Ok(found) => Ok(found.map(|policy| serde_json::json!({ "policy": policy }))),
+            Err(e) => Ok(Some(serde_json::json!({ "unchecked": e.to_string() }))),
+        };
+    }
+    let url = format!(
+        "{}/xrpc/com.atproto.space.getSpace",
+        handoff.target_pds.trim_end_matches('/')
+    );
+    let answer = match state
+        .http
+        .get(&url)
+        .query(&[("space", &space_ref)])
+        .send()
+        .await
+    {
+        Ok(answer) => answer,
+        Err(e) => return Ok(Some(serde_json::json!({ "unchecked": e.to_string() }))),
+    };
+    let status = answer.status();
+    let body: serde_json::Value = answer.json().await.unwrap_or_default();
+    let gone = !status.is_success()
+        && matches!(
+            body["error"].as_str(),
+            Some("SpaceNotFound" | "SpaceDeleted")
+        );
+    if gone {
+        return Ok(None);
+    }
+    if status.is_success() {
+        return Ok(Some(serde_json::json!({ "policy": body["policy"] })));
+    }
+    Ok(Some(serde_json::json!({
+        "unchecked": format!("the PDS answered {status}"),
+        "answer": body,
+    })))
+}
+
+/// A move an admin can release: held, and not switched.
+pub async fn check_release(state: &AppState, space: &Space) -> Result<store::Handoff, AppError> {
+    let handoff = check_held(state, space).await?;
+    if Step::parse(&handoff.step) >= Step::Switched {
+        return Err(AppError::Conflict(
+            "this move has switched; the space is hosted on the creator's PDS".into(),
+        ));
+    }
+    Ok(handoff)
+}
+
+/// Whether a held move can be released now: [`Release::Released`] when the
+/// creator's PDS answers that no space is at the move's address. Read-only,
+/// so it runs before an admin's token is spent.
+pub async fn what_remains(state: &AppState, space: &Space) -> Result<Release, AppError> {
+    let handoff = check_release(state, space).await?;
+    let moved = store::user_move(state, &handoff.id).await?;
+    Ok(match space_there(state, &handoff, &moved, space).await? {
+        None => Release::Released,
+        Some(found) => Release::CopyRemains(serde_json::json!({
+            "pds": handoff.target_pds,
+            "space": space_ref(space),
+            "found": found,
+            "remove": "Delete this space on the creator's PDS (com.atproto.space.deleteSpace, as the creator), then release the move again.",
+        })),
+    })
+}
+
+/// An admin releases a held move whose copy couldn't be deleted: only once
+/// the creator's PDS answers that no space is at the move's address is the
+/// space hosted here again, so there are never two hosts. Until then nothing
+/// changes, and what is there comes back. Called holding the space's lock.
+pub async fn release_held(
+    state: &AppState,
+    actor: &str,
+    space: &Space,
+    _guard: &tokio::sync::OwnedMutexGuard<()>,
+) -> Result<Release, AppError> {
+    let handoff = check_release(state, space).await?;
+    if let Release::CopyRemains(found) = what_remains(state, space).await? {
+        return Ok(Release::CopyRemains(found));
+    }
+    unfreeze_failed(
+        state,
+        &handoff,
+        "released by an admin once the space was gone from the creator's PDS",
+    )
+    .await?;
+    crate::spaces::handoff::control::audit(
+        state,
+        EVENT_RELEASED,
+        Some(actor),
+        space,
+        serde_json::json!({ "handoff": handoff.id, "pds": handoff.target_pds }),
+    )
+    .await;
+    Ok(Release::Released)
 }
 
 /// An admin abandons a held move: the copy it made on the creator's PDS is

@@ -1185,3 +1185,121 @@ async fn a_copy_that_cant_be_checked_is_held_in_the_end() {
     assert_eq!(w.calls("com.atproto.space.deleteSpace").await, 0);
     assert_eq!(w.hosting().await, Hosting::HandingOff);
 }
+
+/// N2: a held move whose copy isn't ours is released only once the space is
+/// gone from the creator's PDS; until then nothing changes and what's there
+/// comes back.
+#[tokio::test]
+async fn a_move_is_released_only_once_its_copy_is_gone() {
+    let w = world(Pds {
+        stray_repo: true,
+        extra_writer: true,
+        ..Default::default()
+    })
+    .await;
+    let id = w.start().await.unwrap();
+    run(&w.state, &w.job().await, &id).await;
+    // Abandon can't delete a copy that isn't shown to be ours.
+    let guard = crate::spaces::handoff::control::lock(&w.space.id).await;
+    assert!(is_held(
+        &abandon_held(&w.state, "did:plc:admin", &w.space, guard)
+            .await
+            .unwrap_err()
+    ));
+    let guard = crate::spaces::handoff::control::lock(&w.space.id).await;
+    match release_held(&w.state, "did:plc:admin", &w.space, &guard)
+        .await
+        .unwrap()
+    {
+        Release::CopyRemains(found) => {
+            assert!(found["found"]["policy"].is_object(), "{found}");
+            assert!(found["remove"].as_str().unwrap().contains("deleteSpace"));
+        }
+        Release::Released => panic!("released while a copy is there"),
+    }
+    assert_eq!(w.hosting().await, Hosting::HandingOff);
+    drop(guard);
+
+    // The creator deletes it at their PDS.
+    on(
+        &w.pds,
+        "GET",
+        "com.atproto.space.getSpace",
+        refused("SpaceNotFound"),
+        1,
+    )
+    .await;
+    let guard = crate::spaces::handoff::control::lock(&w.space.id).await;
+    assert!(matches!(
+        release_held(&w.state, "did:plc:admin", &w.space, &guard)
+            .await
+            .unwrap(),
+        Release::Released
+    ));
+    assert_eq!(w.hosting().await, Hosting::Hosted);
+    assert_eq!(
+        store::get(&w.state, &id).await.unwrap().unwrap().state,
+        store::FAILED
+    );
+    assert_eq!(w.calls("com.atproto.space.deleteSpace").await, 0);
+}
+
+/// N2: without the creator's session, only the PDS's own "no such space"
+/// releases the move; any other answer is a copy that may be there.
+#[tokio::test]
+async fn a_release_without_a_session_needs_the_pds_to_say_its_gone() {
+    let w = world(Pds {
+        stray_repo: true,
+        ..Default::default()
+    })
+    .await;
+    let id = w.start().await.unwrap();
+    run(&w.state, &w.job().await, &id).await;
+    FAKE_SESSIONS.remove(&(w.client(), KEY.to_string()));
+    on(
+        &w.pds,
+        "GET",
+        "com.atproto.space.getSpace",
+        ResponseTemplate::new(401).set_body_json(serde_json::json!({ "error": "AuthRequired" })),
+        1,
+    )
+    .await;
+    let guard = crate::spaces::handoff::control::lock(&w.space.id).await;
+    assert!(matches!(
+        release_held(&w.state, "did:plc:admin", &w.space, &guard)
+            .await
+            .unwrap(),
+        Release::CopyRemains(_)
+    ));
+    assert_eq!(w.hosting().await, Hosting::HandingOff);
+    drop(guard);
+    w.pds.reset().await;
+    on(
+        &w.pds,
+        "GET",
+        "com.atproto.space.getSpace",
+        refused("SpaceNotFound"),
+        1,
+    )
+    .await;
+    let guard = crate::spaces::handoff::control::lock(&w.space.id).await;
+    assert!(matches!(
+        release_held(&w.state, "did:plc:admin", &w.space, &guard)
+            .await
+            .unwrap(),
+        Release::Released
+    ));
+    assert_eq!(w.hosting().await, Hosting::Hosted);
+    assert_eq!(
+        store::get(&w.state, &id).await.unwrap().unwrap().state,
+        store::FAILED
+    );
+}
+
+/// N2: only a held move can be released.
+#[tokio::test]
+async fn only_a_held_move_can_be_released() {
+    let w = world(Pds::default()).await;
+    w.start().await.unwrap();
+    assert!(check_release(&w.state, &w.space).await.is_err());
+}
