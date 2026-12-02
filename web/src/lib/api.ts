@@ -1039,8 +1039,9 @@ export function createApiClient(body: {
   scopes?: string;
   client_type?: string;
   allowed_origins?: string[];
-  rate_limit_capacity: number | null;
-  rate_limit_refill_rate: number | null;
+  rate_limit_enabled?: boolean;
+  rate_limit_capacity?: number | null;
+  rate_limit_refill_rate?: number | null;
 }) {
   return apiFetch<CreateApiClientResponse>("/admin/api-clients", {
     method: "POST",
@@ -1056,6 +1057,7 @@ export function updateApiClient(
     redirect_uris?: string[];
     scopes?: string;
     allowed_origins?: string[] | null;
+    rate_limit_enabled?: boolean;
     rate_limit_capacity?: number | null;
     rate_limit_refill_rate?: number | null;
     is_active?: boolean;

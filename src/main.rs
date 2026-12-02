@@ -388,39 +388,7 @@ async fn main() {
     tokio::spawn(rate_limiter.clone().spawn_cleanup());
 
     // Load per-client rate limit configs and identities from api_clients table.
-    {
-        type ClientRow = (
-            String,
-            String,
-            String,
-            Option<i32>,
-            Option<f64>,
-            Option<String>,
-        );
-        let client_rows: Vec<ClientRow> = crate::db::query_as(
-            "SELECT client_key, client_secret_hash, client_uri, rate_limit_capacity, rate_limit_refill_rate, parent_client_id FROM happyview_api_clients WHERE is_active = 1",
-        )
-        .fetch_all(&db_pool)
-        .await
-        .unwrap_or_default();
-
-        for (client_key, secret_hash, client_uri, capacity, refill_rate, _) in &client_rows {
-            rate_limiter.register_client_identity(
-                client_key.clone(),
-                happyview::rate_limit::ClientIdentity {
-                    secret_hash: secret_hash.clone(),
-                    client_uri: client_uri.clone(),
-                },
-            );
-            rate_limiter.register_client_limit(
-                client_key.clone(),
-                *capacity,
-                *refill_rate,
-                config.default_rate_limit_capacity,
-                config.default_rate_limit_refill_rate,
-            );
-        }
-    }
+    happyview::rate_limit::load_api_clients(&rate_limiter, &db_pool, &config).await;
 
     // Seed and load domain cache
     let domain_cache = happyview::domain::DomainCache::new();

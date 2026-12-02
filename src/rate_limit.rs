@@ -170,6 +170,32 @@ impl RateLimiter {
         self.client_configs.insert(client_key, config);
     }
 
+    /// Apply an API client's stored rate limit: no bucket at all when its
+    /// limit is turned off (`enabled` false), so nothing limits it, and
+    /// otherwise the bucket [`Self::register_client_limit`] gives it.
+    pub fn apply_client_limit(
+        &self,
+        client_key: String,
+        enabled: bool,
+        capacity: Option<i32>,
+        refill_rate: Option<f64>,
+        instance_capacity: u32,
+        instance_refill_rate: f64,
+    ) {
+        if enabled {
+            self.register_client_limit(
+                client_key,
+                capacity,
+                refill_rate,
+                instance_capacity,
+                instance_refill_rate,
+            );
+        } else {
+            self.remove_client_config(&client_key);
+            self.buckets.remove(&client_key);
+        }
+    }
+
     /// Give `client_key` its bucket: the client's own capacity and refill rate
     /// when it sets both, and the instance's (`instance_capacity`,
     /// `instance_refill_rate`) otherwise.
@@ -254,6 +280,51 @@ impl RateLimiter {
             self.buckets
                 .retain(|_, bucket| now.duration_since(bucket.last_access) < stale_threshold);
         }
+    }
+}
+
+/// Register every active API client with `rate_limiter`: its identity and
+/// its rate limit. What startup does, and what a test calls to see an
+/// instance as it is after a restart.
+pub async fn load_api_clients(
+    rate_limiter: &RateLimiter,
+    db_pool: &sqlx::AnyPool,
+    config: &crate::config::Config,
+) {
+    type ClientRow = (
+        String,
+        String,
+        String,
+        i32,
+        Option<i32>,
+        Option<f64>,
+        Option<String>,
+    );
+    let client_rows: Vec<ClientRow> = crate::db::query_as(
+        "SELECT client_key, client_secret_hash, client_uri, rate_limit_enabled, rate_limit_capacity, rate_limit_refill_rate, parent_client_id FROM happyview_api_clients WHERE is_active = 1",
+    )
+    .fetch_all(db_pool)
+    .await
+    .unwrap_or_default();
+
+    for (client_key, secret_hash, client_uri, rate_limit_enabled, capacity, refill_rate, _) in
+        &client_rows
+    {
+        rate_limiter.register_client_identity(
+            client_key.clone(),
+            ClientIdentity {
+                secret_hash: secret_hash.clone(),
+                client_uri: client_uri.clone(),
+            },
+        );
+        rate_limiter.apply_client_limit(
+            client_key.clone(),
+            *rate_limit_enabled != 0,
+            *capacity,
+            *refill_rate,
+            config.default_rate_limit_capacity,
+            config.default_rate_limit_refill_rate,
+        );
     }
 }
 
@@ -342,6 +413,30 @@ mod tests {
             let cfg = rl.get_client_config(key).expect(key);
             assert_eq!((cfg.capacity, cfg.refill_rate), expected, "{key}");
         }
+    }
+
+    /// A client whose limit is turned off is not held to the instance
+    /// default: a burst past the default capacity all goes through, and
+    /// turning it off again after it had a bucket drops the bucket.
+    #[test]
+    fn a_client_with_its_limit_off_is_never_limited() {
+        let rl = RateLimiter::new(defaults());
+        rl.apply_client_limit("hvc_off".into(), false, None, None, 100, 2.0);
+        for _ in 0..250 {
+            assert!(matches!(rl.check("hvc_off", 1), CheckResult::Disabled));
+        }
+
+        rl.apply_client_limit("hvc_was_on".into(), true, Some(1), Some(0.001), 100, 2.0);
+        assert!(matches!(
+            rl.check("hvc_was_on", 1),
+            CheckResult::Allowed { .. }
+        ));
+        assert!(matches!(
+            rl.check("hvc_was_on", 1),
+            CheckResult::Limited { .. }
+        ));
+        rl.apply_client_limit("hvc_was_on".into(), false, Some(1), Some(0.001), 100, 2.0);
+        assert!(matches!(rl.check("hvc_was_on", 1), CheckResult::Disabled));
     }
 
     #[test]
