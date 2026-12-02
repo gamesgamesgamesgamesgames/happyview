@@ -1143,6 +1143,7 @@ async fn boot(
         labeler_subscription_cache: Arc::new(crate::labeler::SubscriptionCache::default()),
         repo_event_held: Arc::default(),
         repo_update_senders: Arc::default(),
+        signing_keys: Arc::default(),
         managing_app_issuers: Arc::default(),
         rate_limiter,
         oauth: oauth_registry,

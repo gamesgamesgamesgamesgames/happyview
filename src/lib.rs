@@ -134,6 +134,8 @@ pub struct AppState {
     pub repo_event_held: Arc<repo_events::HeldCache>,
     /// Each `notifyRepoUpdate` sender's calls in its current hour and day.
     pub repo_update_senders: Arc<spaces::notifications::SenderLimits>,
+    /// Service-auth issuers' signing keys, as their DID documents gave them.
+    pub signing_keys: Arc<auth::service_auth::SigningKeyCache>,
     /// `checkAccess` calls per space authority, when this instance is a
     /// space's managing app.
     pub managing_app_issuers: Arc<spaces::managing_app::IssuerLimits>,
