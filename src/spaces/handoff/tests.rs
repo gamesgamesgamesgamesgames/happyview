@@ -177,3 +177,153 @@ async fn a_space_not_hosted_here_publishes_nothing() {
         assert!(records.is_empty(), "{hosting:?}");
     }
 }
+
+/// The routing table, cell by cell.
+#[test]
+fn the_routing_table_by_state() {
+    use crate::spaces::forward::{Decision::*, classify, decide};
+    let cases = [
+        (
+            "com.atproto.space.createRecord",
+            ForwardOrRefuse,
+            ForwardOrRefuse,
+        ),
+        (
+            "dev.happyview.space.putRecord",
+            ForwardOrRefuse,
+            ForwardOrRefuse,
+        ),
+        (
+            "com.atproto.space.getDelegationToken",
+            Serve,
+            ForwardOrRefuse,
+        ),
+        ("dev.happyview.space.getMemberGrant", Serve, ForwardOrRefuse),
+        ("dev.happyview.space.listRecords", Serve, Serve),
+        ("dev.happyview.space.getBlob", Serve, Serve),
+        ("com.atproto.space.listRecords", Serve, ForwardOrRefuse),
+        ("com.atproto.space.getRepo", Serve, ForwardOrRefuse),
+        ("com.atproto.space.authorizeSpaceSync", Serve, Moved),
+        ("com.atproto.space.listWriters", Serve, Moved),
+        ("com.atproto.space.registerNotify", Serve, Moved),
+        ("com.atproto.space.notifyRepoUpdate", TryLater, TryLater),
+        ("com.atproto.space.notifyWrite", TryLater, TryLater),
+        ("com.atproto.memberspace.putMembers", Serve, Serve),
+        ("dev.happyview.space.removeMember", Serve, Serve),
+        ("com.atproto.space.updateSpace", TryLater, Moved),
+        ("com.atproto.space.deleteSpace", TryLater, Moved),
+        ("com.atproto.space.removeWriter", TryLater, Moved),
+    ];
+    for (nsid, handing_off, delegated) in cases {
+        let class = classify(nsid).unwrap_or_else(|| panic!("{nsid} unclassified"));
+        assert_eq!(
+            decide(class, Hosting::HandingOff),
+            handing_off,
+            "{nsid} handing off"
+        );
+        assert_eq!(
+            decide(class, Hosting::Delegated),
+            delegated,
+            "{nsid} delegated"
+        );
+        assert_eq!(decide(class, Hosting::Hosted), Serve, "{nsid} hosted");
+    }
+    // Checked by the managing app's own route, never routed by host state.
+    assert_eq!(classify("com.atproto.managedspace.checkAccess"), None);
+    assert_eq!(classify("com.atproto.space.listSpaces"), None);
+    assert_eq!(classify("com.atproto.space.importSpaceMeta"), None);
+}
+
+/// Through the router: a delegated space's host methods answer as moved, its
+/// notifications wait, and its index is still served.
+#[tokio::test]
+async fn a_delegated_space_is_routed_by_the_table() {
+    use axum::body::Body;
+    use axum::http::{Request, StatusCode};
+    use tower::ServiceExt;
+    let (mut state, space) = space_in(Hosting::Delegated).await;
+    state.config.public_url = "https://hv.example".into();
+    crate::admin::settings::put_setting(
+        &state.db,
+        "feature.spaces_enabled",
+        "true",
+        state.db_backend,
+    )
+    .await
+    .unwrap();
+    let space_ref = urlencoding::encode(&format!(
+        "at:space/{}/{}/{}",
+        space.did, space.type_nsid, space.skey
+    ))
+    .into_owned();
+    let call = |method: &str, uri: String, body: Option<serde_json::Value>| {
+        let mut req = Request::builder()
+            .method(method)
+            .uri(uri)
+            .header("host", "127.0.0.1");
+        if body.is_some() {
+            req = req.header("content-type", "application/json");
+        }
+        req.body(
+            body.map(|b| Body::from(b.to_string()))
+                .unwrap_or_else(Body::empty),
+        )
+        .unwrap()
+    };
+    state
+        .domain_cache
+        .insert(crate::domain::Domain {
+            id: "primary".into(),
+            url: "http://127.0.0.1".into(),
+            is_primary: true,
+            created_at: crate::db::now_rfc3339(),
+            updated_at: crate::db::now_rfc3339(),
+        })
+        .await;
+    let router = crate::testkit::app::router(&state);
+    let resp = router
+        .clone()
+        .oneshot(call(
+            "GET",
+            format!("/xrpc/com.atproto.space.listWriters?space={space_ref}"),
+            None,
+        ))
+        .await
+        .unwrap();
+    assert_eq!(resp.status(), StatusCode::BAD_REQUEST);
+    let body = axum::body::to_bytes(resp.into_body(), 1 << 16)
+        .await
+        .unwrap();
+    assert!(String::from_utf8_lossy(&body).contains("SpaceMoved"));
+
+    let resp = router
+        .clone()
+        .oneshot(call(
+            "POST",
+            "/xrpc/com.atproto.space.notifyRepoUpdate".into(),
+            Some(serde_json::json!({ "space": format!("at:space/{}/{}/{}", space.did, space.type_nsid, space.skey) })),
+        ))
+        .await
+        .unwrap();
+    assert_eq!(resp.status(), StatusCode::SERVICE_UNAVAILABLE);
+    assert!(resp.headers().contains_key("retry-after"));
+
+    // Not refused by the table: the handler answers (here, for want of auth).
+    let resp = router
+        .clone()
+        .oneshot(call(
+            "GET",
+            format!("/xrpc/dev.happyview.space.listRecords?space={space_ref}"),
+            None,
+        ))
+        .await
+        .unwrap();
+    let body = axum::body::to_bytes(resp.into_body(), 1 << 16)
+        .await
+        .unwrap();
+    assert!(
+        !String::from_utf8_lossy(&body).contains("SpaceMoved"),
+        "{}",
+        String::from_utf8_lossy(&body)
+    );
+}
