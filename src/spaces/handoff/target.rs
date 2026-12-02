@@ -80,12 +80,6 @@ pub fn random_password() -> zeroize::Zeroizing<String> {
     zeroize::Zeroizing::new(base64::engine::general_purpose::URL_SAFE_NO_PAD.encode(bytes.as_ref()))
 }
 
-/// The methods only a host from before the Oct 29 text offers.
-const LEGACY_SPACE_METHODS: &[&str] = &[
-    "com.atproto.simplespace.createSpace",
-    "com.atproto.simplespace.putMember",
-];
-
 pub fn normalize_url(raw: &str) -> Result<url::Url, AppError> {
     let bad = |why: &str| AppError::BadRequest(format!("targetPds {why}"));
     let url = url::Url::parse(raw.trim()).map_err(|_| bad("isn't a URL"))?;
@@ -277,33 +271,28 @@ impl Target {
         session_of(&answer)
     }
 
-    /// Whether the PDS takes a space's meta archive: asked without
-    /// credentials, a PDS that has `importSpaceMeta` asks for them, and one
-    /// that doesn't says it has no such method.
+    /// Whether the PDS takes a space's meta archive. Asked through
+    /// `exportSpaceMeta`, the read-only half of space migration, which ships
+    /// with `importSpaceMeta`: nothing is created by asking.
     pub async fn takes_spaces(&self) -> Result<bool, AppError> {
-        self.serves("com.atproto.space.importSpaceMeta").await
+        self.serves("com.atproto.space.exportSpaceMeta").await
     }
 
     /// Whether the PDS still serves the spaces methods from before the
     /// Oct 29 text (`com.atproto.simplespace.*`), whose syncers find a space
     /// by its `#atproto_space` key and `#atproto_space_host` endpoint.
+    /// Asked through `simplespace.getSpace`, a query.
     pub async fn serves_legacy_spaces(&self) -> Result<bool, AppError> {
-        for method in LEGACY_SPACE_METHODS {
-            if self.serves(method).await? {
-                return Ok(true);
-            }
-        }
-        Ok(false)
+        self.serves("com.atproto.simplespace.getSpace").await
     }
 
-    /// Whether the PDS has the procedure `method`: asked without
-    /// credentials, one that has it asks for them, and one that doesn't says
-    /// it has no such method.
+    /// Whether the PDS has the query `method`, asked with no credentials and
+    /// no parameters: one that has it refuses the request (400 or 401), and
+    /// one that doesn't says it has no such method.
     async fn serves(&self, method: &str) -> Result<bool, AppError> {
         let resp = self
             .http
-            .post(self.xrpc(method))
-            .header("content-type", crate::spaces::star_repo::MEDIA_TYPE)
+            .get(self.xrpc(method))
             .send()
             .await
             .map_err(|e| unreachable(method, e))?;
@@ -536,7 +525,7 @@ mod tests {
                 400,
                 serde_json::json!({
                     "error": "InvalidRequest",
-                    "message": "No service configured for com.atproto.space.importSpaceMeta",
+                    "message": "No service configured for com.atproto.space.exportSpaceMeta",
                 }),
                 false,
             ),
@@ -556,8 +545,8 @@ mod tests {
                 })))
                 .mount(&server)
                 .await;
-            Mock::given(method("POST"))
-                .and(path("/xrpc/com.atproto.space.importSpaceMeta"))
+            Mock::given(method("GET"))
+                .and(path("/xrpc/com.atproto.space.exportSpaceMeta"))
                 .respond_with(ResponseTemplate::new(status).set_body_json(body))
                 .mount(&server)
                 .await;

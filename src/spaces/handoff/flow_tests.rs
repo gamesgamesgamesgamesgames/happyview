@@ -26,7 +26,7 @@ struct Pds {
     space_exists: bool,
     /// createAccount is refused for good.
     refuses_account: bool,
-    /// The PDS offers no importSpaceMeta.
+    /// The PDS offers no space migration (no exportSpaceMeta).
     no_import: bool,
     /// An invite code is required.
     invite_required: bool,
@@ -122,23 +122,30 @@ async fn fake_pds(behaviour: Pds) -> MockServer {
     if behaviour.no_import {
         on(
             &pds,
-            "POST",
-            "com.atproto.space.importSpaceMeta",
+            "GET",
+            "com.atproto.space.exportSpaceMeta",
             refused(
                 400,
-                "No service configured for com.atproto.space.importSpaceMeta",
+                "No service configured for com.atproto.space.exportSpaceMeta",
             ),
         )
         .await;
     } else {
         on(
             &pds,
-            "POST",
-            "com.atproto.space.importSpaceMeta",
-            ok(serde_json::json!({})),
+            "GET",
+            "com.atproto.space.exportSpaceMeta",
+            refused(400, "InvalidRequest"),
         )
         .await;
     }
+    on(
+        &pds,
+        "POST",
+        "com.atproto.space.importSpaceMeta",
+        ok(serde_json::json!({})),
+    )
+    .await;
     if behaviour.space_exists {
         on(
             &pds,
@@ -251,9 +258,9 @@ async fn fake_pds(behaviour: Pds) -> MockServer {
     if behaviour.legacy_spaces {
         on(
             &pds,
-            "POST",
-            "com.atproto.simplespace.createSpace",
-            refused(401, "AuthMissing"),
+            "GET",
+            "com.atproto.simplespace.getSpace",
+            refused(400, "InvalidRequest"),
         )
         .await;
     }
@@ -431,8 +438,8 @@ async fn a_hand_off_runs_to_the_end_and_comes_back() {
     assert_eq!(w.calls("com.atproto.server.createAccount").await, 1);
     assert_eq!(
         w.calls("com.atproto.space.importSpaceMeta").await,
-        2,
-        "probe and import"
+        1,
+        "the probe reads; only the import writes"
     );
     assert_eq!(w.calls("com.atproto.server.activateAccount").await, 1);
     let ops = w.plc_updates().await;
@@ -521,8 +528,8 @@ async fn a_resumed_hand_off_reuses_the_account_and_updates_the_space() {
     assert_eq!(w.calls("com.atproto.space.updateSpace").await, 1);
     assert_eq!(
         w.calls("com.atproto.space.importSpaceMeta").await,
-        1,
-        "the probe only"
+        0,
+        "the space was there already"
     );
 }
 
