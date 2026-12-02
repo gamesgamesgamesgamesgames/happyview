@@ -37,6 +37,7 @@ pub mod scope;
 pub mod service;
 pub mod simplespace;
 pub mod space_mac;
+pub mod space_meta;
 pub mod star_repo;
 pub mod types;
 pub mod writers;
