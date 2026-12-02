@@ -248,8 +248,9 @@ tokio::task_local! {
 
     /// Set while a sign-in that only re-authenticates exchanges its code.
     /// Holds the session the exchange yields, as (DID, JSON), in memory only:
-    /// the exchange reads it straight back to build its session object.
-    static DISCARD_SESSION: std::sync::Mutex<Option<(String, String)>>;
+    /// the exchange reads it straight back to build its session object. The
+    /// DID stays claimed once the session is deleted (JSON `None`).
+    static DISCARD_SESSION: std::sync::Mutex<Option<(String, Option<String>)>>;
 }
 
 /// Run a re-authentication's code exchange without storing the session it
@@ -258,20 +259,23 @@ tokio::task_local! {
 /// which the write bridge, space sync and lexicon publishing act through,
 /// with this narrower one.
 ///
-/// Inside the scope, every session store keeps the new session in the
-/// scope's memory instead of its table: `set` puts it there, `get` of that
-/// DID reads it back, and `del` clears it. Nothing in the table is read,
-/// written or deleted for that DID, and the session is gone when the scope
-/// ends. atrium writes the session and reads it straight back in the same
-/// task, so the scope covers both.
+/// Inside the scope, `set` never writes the table: it keeps the session in
+/// the scope's memory and claims its DID. For that DID, `get` reads the held
+/// session back and `del` clears it, so the table row of the DID being
+/// re-authenticated is never read, written or deleted. Any other DID falls
+/// through to the table as usual, and `clear` isn't intercepted (atrium's
+/// exchange never calls it). The held session is gone when the scope ends.
+/// atrium writes the session and reads it straight back in the same task,
+/// so the scope covers both.
 pub async fn without_storing_session<F: std::future::Future>(fut: F) -> F::Output {
     DISCARD_SESSION
         .scope(std::sync::Mutex::new(None), fut)
         .await
 }
 
-/// The session held in a [`without_storing_session`] scope for `did`:
-/// `None` outside a scope, `Some(None)` inside one that holds nothing for it.
+/// The session a [`without_storing_session`] scope holds for `did`, when
+/// the scope has claimed that DID: `Some(None)` once it was deleted. `None`
+/// outside a scope, or for a DID the scope hasn't claimed.
 fn discarded_session(did: &str) -> Option<Option<String>> {
     DISCARD_SESSION
         .try_with(|held| {
@@ -282,6 +286,7 @@ fn discarded_session(did: &str) -> Option<Option<String>> {
                 .map(|(_, json)| json.clone())
         })
         .ok()
+        .flatten()
 }
 
 /// Run a sign-in's code exchange, keeping the account's stored session when
@@ -368,7 +373,7 @@ impl Store<Did, Session> for DbSessionStore {
         if DISCARD_SESSION
             .try_with(|held| {
                 *held.lock().unwrap_or_else(|e| e.into_inner()) =
-                    Some((key.as_ref().to_string(), json.clone()));
+                    Some((key.as_ref().to_string(), Some(json.clone())));
             })
             .is_ok()
         {
@@ -417,15 +422,19 @@ impl Store<Did, Session> for DbSessionStore {
     }
 
     async fn del(&self, key: &Did) -> Result<(), Self::Error> {
-        if DISCARD_SESSION
+        let claimed = DISCARD_SESSION
             .try_with(|held| {
                 let mut held = held.lock().unwrap_or_else(|e| e.into_inner());
-                if held.as_ref().is_some_and(|(did, _)| did == key.as_ref()) {
-                    *held = None;
+                match held.as_mut() {
+                    Some((did, json)) if did == key.as_ref() => {
+                        *json = None;
+                        true
+                    }
+                    _ => false,
                 }
             })
-            .is_ok()
-        {
+            .unwrap_or(false);
+        if claimed {
             return Ok(());
         }
         crate::db::query(&adapt_sql(
@@ -721,6 +730,49 @@ pub(crate) mod tests {
             .unwrap();
         assert_eq!(rows, 0);
         assert!(store.get(&did).await.unwrap().is_none());
+
+        // Inside a scope, another DID is read and deleted in the table as
+        // usual, and deleting the claimed DID's session never reaches its row.
+        let other = Did::new("did:plc:other".to_string()).unwrap();
+        store
+            .set(other.clone(), sample_session("tok-other"))
+            .await
+            .unwrap();
+        store
+            .set(did.clone(), sample_session("tok-stored"))
+            .await
+            .unwrap();
+        super::without_storing_session(async {
+            store
+                .set(did.clone(), sample_session("tok-reauth"))
+                .await
+                .unwrap();
+            assert_eq!(
+                store
+                    .get(&other)
+                    .await
+                    .unwrap()
+                    .unwrap()
+                    .token_set
+                    .access_token,
+                "tok-other"
+            );
+            store.del(&did).await.unwrap();
+            assert!(store.get(&did).await.unwrap().is_none());
+            store.del(&other).await.unwrap();
+        })
+        .await;
+        assert!(store.get(&other).await.unwrap().is_none());
+        assert_eq!(
+            store
+                .get(&did)
+                .await
+                .unwrap()
+                .unwrap()
+                .token_set
+                .access_token,
+            "tok-stored"
+        );
     }
 
     /// A refresh after sealing rewrites the row under the same flag, and a row
