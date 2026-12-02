@@ -357,9 +357,10 @@ pub async fn sync_credential(
         return Ok(None);
     };
     let credential = unseal(state, &credential)?;
-    let keyring = state.config.keyring().ok_or_else(|| {
-        AppError::ServerMisconfigured("TOKEN_ENCRYPTION_KEY is required".into())
-    })?;
+    let keyring = state
+        .config
+        .keyring()
+        .ok_or_else(|| AppError::ServerMisconfigured("TOKEN_ENCRYPTION_KEY is required".into()))?;
     let key_bytes = Zeroizing::new(
         keyring
             .decrypt(&key)
