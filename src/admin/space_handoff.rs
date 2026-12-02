@@ -200,10 +200,9 @@ async fn held_move(
 #[serde(rename_all = "camelCase")]
 pub(super) struct ReleaseBody {
     confirm_did: Option<String>,
-    /// The admin checked that no space is at the move's address on the
-    /// creator's PDS, for when only an anonymous check can be made.
-    #[serde(default)]
-    confirm_copy_removed: bool,
+    /// What the admin checked to find no space at the move's address on
+    /// the creator's PDS, for when only an anonymous check can be made.
+    confirm_copy_removed: Option<String>,
 }
 
 /// POST /admin/spaces/{id}/move/release: host a held move's space here
@@ -230,7 +229,8 @@ pub(super) async fn release_move(
     legacy::check_release(&state, &space).await?;
     // Held from the check through the release, so what was found stands.
     let guard = control::try_lock(&space.id).await?;
-    let released = legacy::what_remains(&state, &space, body.confirm_copy_removed).await?;
+    let released =
+        legacy::what_remains(&state, &space, body.confirm_copy_removed.as_deref()).await?;
     // Refused before the token is spent, which is left for the next try.
     if let legacy::Release::CopyRemains(found) = released {
         let mut body = found;

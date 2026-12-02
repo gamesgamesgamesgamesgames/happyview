@@ -1188,9 +1188,9 @@ async fn a_copy_that_cant_be_checked_is_held_in_the_end() {
 
 /// Release a held move as the admin route does: checked, then released,
 /// under one hold of the lock.
-async fn release(w: &World, confirm_removed: bool) -> Release {
+async fn release(w: &World, checked_by_admin: Option<&str>) -> Release {
     let guard = crate::spaces::handoff::control::lock(&w.space.id).await;
-    let found = what_remains(&w.state, &w.space, confirm_removed)
+    let found = what_remains(&w.state, &w.space, checked_by_admin)
         .await
         .unwrap();
     if matches!(found, Release::Gone { .. }) {
@@ -1221,7 +1221,7 @@ async fn a_move_is_released_only_once_its_copy_is_gone() {
             .await
             .unwrap_err()
     ));
-    match release(&w, false).await {
+    match release(&w, None).await {
         Release::CopyRemains(found) => {
             assert!(found["found"]["policy"].is_object(), "{found}");
             assert!(found["remove"].as_str().unwrap().contains("deleteSpace"));
@@ -1239,10 +1239,7 @@ async fn a_move_is_released_only_once_its_copy_is_gone() {
         1,
     )
     .await;
-    assert!(matches!(
-        release(&w, false).await,
-        Release::Gone { anonymous: false }
-    ));
+    assert!(matches!(release(&w, None).await, Release::Gone { .. }));
     assert_eq!(w.hosting().await, Hosting::Hosted);
     assert_eq!(
         store::get(&w.state, &id).await.unwrap().unwrap().state,
@@ -1272,7 +1269,14 @@ async fn a_release_without_a_session_needs_the_admins_word() {
         1,
     )
     .await;
-    assert!(matches!(release(&w, true).await, Release::CopyRemains(_)));
+    assert!(matches!(
+        release(
+            &w,
+            Some("getSpace as the creator in the PDS admin UI: none")
+        )
+        .await,
+        Release::CopyRemains(_)
+    ));
     assert_eq!(w.hosting().await, Hosting::HandingOff);
     w.pds.reset().await;
     on(
@@ -1283,11 +1287,15 @@ async fn a_release_without_a_session_needs_the_admins_word() {
         1,
     )
     .await;
-    assert!(matches!(release(&w, false).await, Release::CopyRemains(_)));
+    assert!(matches!(release(&w, None).await, Release::CopyRemains(_)));
     assert_eq!(w.hosting().await, Hosting::HandingOff);
     assert!(matches!(
-        release(&w, true).await,
-        Release::Gone { anonymous: true }
+        release(
+            &w,
+            Some("getSpace as the creator in the PDS admin UI: none")
+        )
+        .await,
+        Release::Gone { .. }
     ));
     assert_eq!(w.hosting().await, Hosting::Hosted);
     assert_eq!(
@@ -1314,7 +1322,7 @@ async fn a_release_waits_out_an_unanswered_import() {
         1,
     )
     .await;
-    let e = what_remains(&w.state, &w.space, false).await.unwrap_err();
+    let e = what_remains(&w.state, &w.space, None).await.unwrap_err();
     assert!(matches!(e, AppError::Conflict(_)), "{e:?}");
     let long_ago =
         (chrono::Utc::now() - chrono::Duration::minutes(IMPORT_IN_FLIGHT_MINUTES + 1)).to_rfc3339();
@@ -1324,10 +1332,7 @@ async fn a_release_waits_out_an_unanswered_import() {
         .execute(&w.state.db)
         .await
         .unwrap();
-    assert!(matches!(
-        release(&w, false).await,
-        Release::Gone { anonymous: false }
-    ));
+    assert!(matches!(release(&w, None).await, Release::Gone { .. }));
 }
 
 /// N2: only a held move can be released.
@@ -1421,5 +1426,38 @@ async fn only_a_removal_drops_a_writer_from_the_list() {
             .into_iter()
             .map(String::from)
             .collect()
+    );
+}
+
+/// Recorded writers that can't be read show no copy to be ours.
+#[tokio::test]
+async fn unreadable_recorded_writers_show_no_copy_ours() {
+    let w = world(Pds::default()).await;
+    let id = w.start().await.unwrap();
+    store::mark_import(&w.state, &id, false).await.unwrap();
+    crate::db::query("UPDATE happyview_space_handoffs SET writers_sent = 'not json' WHERE id = ?")
+        .bind(&id)
+        .execute(&w.state.db)
+        .await
+        .unwrap();
+    let moved = store::user_move(&w.state, &id).await.unwrap();
+    assert!(moved.writers_sent_unreadable);
+    on(
+        &w.pds,
+        "GET",
+        "com.atproto.space.getSpace",
+        ok(serde_json::json!({ "policy": crate::spaces::handoff::job::target_policy(&w.state, &w.space).await.unwrap() })),
+        1,
+    )
+    .await;
+    let (session, _) = AppSession::load(&w.state, &w.client(), KEY, CREATOR)
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(
+        copy_is_ours(&w.state, &session, &w.space, &moved)
+            .await
+            .unwrap(),
+        Some(false)
     );
 }

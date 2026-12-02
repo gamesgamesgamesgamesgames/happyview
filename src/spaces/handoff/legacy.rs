@@ -635,6 +635,9 @@ async fn copy_is_ours(
     if !import_sent || !names_us {
         return Ok(Some(false));
     }
+    if moved.writers_sent_unreadable {
+        return Ok(Some(false));
+    }
     let sent = match &moved.writers_sent {
         Some(sent) => sent.clone(),
         None => writer_dids(state, space).await?,
@@ -1551,9 +1554,9 @@ pub const EVENT_RELEASED: &str = "space_handoff.user_move_released";
 #[derive(Debug)]
 pub enum Release {
     /// No space is at the move's address there: the space can be hosted
-    /// here again. `anonymous` when the creator's session couldn't be used,
-    /// so only an anonymous check was made.
-    Gone { anonymous: bool },
+    /// here again. `checked` says how that was established: as the creator,
+    /// or anonymously with the admin's note of what they checked.
+    Gone { checked: String },
     /// A space is, or may be, still at the move's address there: nothing
     /// changes.
     CopyRemains(serde_json::Value),
@@ -1635,15 +1638,18 @@ pub async fn check_release(state: &AppState, space: &Space) -> Result<store::Han
 /// the space's lock, before an admin's token is spent.
 ///
 /// Only once the creator's PDS answers that no space is at the move's
-/// address: asked as the creator when their session can still be used. An
-/// anonymous "none" is taken only with `confirm_removed`, the admin's word
-/// that they checked the PDS, since a PDS may answer so to hide a space. An
-/// import sent and never answered is waited out first, as it may still land.
+/// address: asked as the creator when their session can still be used (a
+/// creator who signs in to the app again gives it a fresh one). An anonymous
+/// "none" is taken only with `checked_by_admin`, the admin's own note of
+/// what they checked on the PDS, since a PDS may answer so to hide a space.
+/// An import sent and never answered is waited out first, as it may still
+/// land.
 pub async fn what_remains(
     state: &AppState,
     space: &Space,
-    confirm_removed: bool,
+    checked_by_admin: Option<&str>,
 ) -> Result<Release, AppError> {
+    let checked_by_admin = checked_by_admin.map(str::trim).filter(|c| !c.is_empty());
     let handoff = check_release(state, space).await?;
     let moved = store::user_move(state, &handoff.id).await?;
     if moved.imported_at.is_none()
@@ -1667,11 +1673,18 @@ pub async fn what_remains(
         }))
     };
     Ok(match space_there(state, &handoff, &moved, space).await? {
-        Ok(false) => Release::Gone { anonymous: false },
-        Ok(true) if confirm_removed => Release::Gone { anonymous: true },
+        Ok(false) => Release::Gone {
+            checked: "as the creator".into(),
+        },
+        Ok(true) if checked_by_admin.is_some() => Release::Gone {
+            checked: format!(
+                "anonymously, with the admin's check: {}",
+                checked_by_admin.unwrap_or_default()
+            ),
+        },
         Ok(true) => remains(
             serde_json::json!({ "unchecked": "the creator's app session can't be used, and the PDS's answer to an anonymous call may hide a space" }),
-            "Check that no space is at this address on the creator's PDS, then release the move again with confirmCopyRemoved.",
+            "Have the creator sign in to the app again, so the check can be made as them, or check the creator's PDS yourself and release again with confirmCopyRemoved naming what you checked.",
         ),
         Err(found) => remains(
             found,
@@ -1690,7 +1703,7 @@ pub async fn release_now(
     released: &Release,
     _guard: &tokio::sync::OwnedMutexGuard<()>,
 ) -> Result<(), AppError> {
-    let Release::Gone { anonymous } = released else {
+    let Release::Gone { checked } = released else {
         return Err(AppError::Conflict(
             "a space is still at this address on the creator's PDS".into(),
         ));
@@ -1710,7 +1723,7 @@ pub async fn release_now(
         serde_json::json!({
             "handoff": handoff.id,
             "pds": handoff.target_pds,
-            "checked": if *anonymous { "anonymously, confirmed by the admin" } else { "as the creator" },
+            "checked": checked,
         }),
     )
     .await;

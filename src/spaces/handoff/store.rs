@@ -602,6 +602,8 @@ pub struct UserMove {
     pub dpop_key_id: Option<String>,
     /// The writers the import named, once it was sent.
     pub writers_sent: Option<std::collections::BTreeSet<String>>,
+    /// The recorded writers couldn't be read: no copy is shown to be ours.
+    pub writers_sent_unreadable: bool,
 }
 
 pub async fn user_move(state: &AppState, id: &str) -> Result<UserMove, AppError> {
@@ -623,6 +625,11 @@ pub async fn user_move(state: &AppState, id: &str) -> Result<UserMove, AppError>
         .fetch_one(&state.db)
         .await
         .map_err(db_err("read a hand-off's kind"))?;
+    let sent = writers_sent.as_deref().and_then(|w| {
+        serde_json::from_str(w)
+            .inspect_err(|e| tracing::warn!(handoff = %id, error = %e, "a move's recorded writers are unreadable"))
+            .ok()
+    });
     Ok(UserMove {
         kind,
         import_started_at,
@@ -630,12 +637,8 @@ pub async fn user_move(state: &AppState, id: &str) -> Result<UserMove, AppError>
         held_at,
         api_client_id,
         dpop_key_id,
-        writers_sent: writers_sent
-            .map(|w| serde_json::from_str(&w))
-            .transpose()
-            .map_err(|e| {
-                AppError::Internal(format!("a move's recorded writers are unreadable: {e}"))
-            })?,
+        writers_sent_unreadable: writers_sent.is_some() && sent.is_none(),
+        writers_sent: sent,
     })
 }
 
