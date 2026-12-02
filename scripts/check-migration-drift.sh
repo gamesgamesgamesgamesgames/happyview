@@ -13,8 +13,9 @@ branches=("$@")
 [ ${#branches[@]} -gt 0 ] || branches=(release/v2 main)
 
 # The version this branch carries a stable version's file at, if renumbered.
+# Matched on version and description, since two files can share a version.
 renumbered() {
-  awk -F'\t' -v v="$1" '$0 !~ /^#/ && $1 == v { print $2 }' migrations/renumbered.tsv
+  awk -F'\t' -v v="$1" -v d="$2" '$0 !~ /^#/ && $1 == v && $3 == d { print $2 }' migrations/renumbered.tsv
 }
 
 failed=0
@@ -27,8 +28,11 @@ for branch in "${branches[@]}"; do
   for backend in sqlite postgres; do
     while read -r _ _ blob name; do
       version=${name%%_*}
+      description=${name#*_}
+      description=${description%.sql}
+      description=${description//_/ }
       here="migrations/$backend/$name"
-      to=$(renumbered "$version")
+      to=$(renumbered "$version" "$description")
       if [ -n "$to" ]; then
         here="migrations/$backend/${to}_${name#*_}"
       fi

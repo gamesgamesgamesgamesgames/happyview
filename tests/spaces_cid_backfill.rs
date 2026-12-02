@@ -446,3 +446,43 @@ async fn commit_format_rebuild_runs_once() {
             .expect("second rebuild failed");
     assert_eq!(second, None, "the marker must prevent a second pass");
 }
+
+/// A native repo's records and commit are its author's PDS's: the backfill
+/// leaves both as they are.
+#[tokio::test]
+#[serial]
+async fn a_native_repo_is_left_as_its_pds_made_it() {
+    common::require_db!();
+    let pool = test_db::test_pool().await;
+    let backend = test_db::test_backend();
+    test_db::truncate_all(&pool).await;
+
+    let (space_id, author, records) = seed(&pool, backend).await;
+    let mut conn = pool.acquire().await.unwrap();
+    let mut state = spaces_db::get_or_create_repo_state(&mut conn, backend, &space_id, &author)
+        .await
+        .unwrap();
+    state.host_mode = happyview::spaces::host_mode::HostMode::Native;
+    spaces_db::update_repo_state(&mut *conn, backend, &state)
+        .await
+        .unwrap();
+    drop(conn);
+
+    let report = cid_backfill::run(&pool, backend, false, &backfill_key())
+        .await
+        .expect("backfill failed");
+    assert_eq!(report.repos_rebuilt, 0);
+    for (rkey, value) in &records {
+        assert_eq!(
+            stored_cid(&pool, backend, &space_id, rkey).await,
+            legacy_cid(value)
+        );
+    }
+    let mut conn = pool.acquire().await.unwrap();
+    let after = spaces_db::read_repo_state(&mut conn, backend, &space_id, &author)
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(after.rev, state.rev);
+    assert_eq!(after.hash, state.hash);
+}

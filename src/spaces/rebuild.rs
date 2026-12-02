@@ -49,6 +49,15 @@ pub async fn rebuild_repo_state(
         tracing::warn!(space_id, "repo state references a missing space; skipping");
         return Ok(false);
     };
+    // A native repo's commit is its author's PDS's, which HappyView only
+    // mirrors: re-signing it with HappyView's key, or minting a rev the PDS
+    // never had, would put a commit in its place that the host never made.
+    if db::read_repo_state(&mut *tx, backend, space_id, author_did)
+        .await?
+        .is_some_and(|state| state.host_mode == crate::spaces::host_mode::HostMode::Native)
+    {
+        return Ok(false);
+    }
 
     let sql = adapt_sql(
         "SELECT collection, rkey, cid FROM happyview_space_records WHERE space_id = ? AND author_did = ?",
@@ -179,4 +188,114 @@ pub async fn run_commit_format_rebuild(
         .map_err(|e| AppError::Internal(format!("failed to commit rebuild: {e}")))?;
 
     Ok(Some(rebuilt))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::spaces::host_mode::HostMode;
+    use crate::spaces::types::{AppAccess, Policy, Space, SpaceConfig};
+
+    /// A native repo's commit is left as its PDS made it, under either rev
+    /// policy; a polyfill repo's is rebuilt.
+    #[tokio::test]
+    async fn a_native_repos_commit_is_never_rebuilt() {
+        for (pool, backend) in crate::test_support::test_pools().await {
+            let n = uuid::Uuid::new_v4().simple().to_string();
+            let did = format!("did:plc:{}", &n[..24]);
+            let space = Space {
+                id: format!("sp-{n}"),
+                did: did.clone(),
+                authority_did: did.clone(),
+                creator_did: did.clone(),
+                type_nsid: "com.example.forum".into(),
+                skey: n.clone(),
+                display_name: None,
+                description: None,
+                read_policy: Policy::MemberList,
+                write_policy: Policy::MemberList,
+                app_access: AppAccess::Open,
+                config: SpaceConfig::default(),
+                revision: None,
+                created_at: crate::db::now_rfc3339(),
+                updated_at: crate::db::now_rfc3339(),
+            };
+            db::create_space(&pool, backend, &space).await.unwrap();
+            let key = p256::ecdsa::SigningKey::from_slice(&[7u8; 32]).unwrap();
+            let mut conn = pool.acquire().await.unwrap();
+            for (author, mode) in [
+                ("did:plc:native", HostMode::Native),
+                ("did:plc:polyfill", HostMode::Polyfill),
+                ("did:plc:migrating", HostMode::Migrating),
+            ] {
+                let mut state = db::get_or_create_repo_state(&mut conn, backend, &space.id, author)
+                    .await
+                    .unwrap();
+                state.host_mode = mode;
+                state.rev = Some("3pdsrev".into());
+                state.hash = Some(vec![1u8; 32]);
+                state.sig = Some(vec![2u8; 64]);
+                db::update_repo_state(&mut *conn, backend, &state)
+                    .await
+                    .unwrap();
+            }
+            for policy in [RevPolicy::Preserve, RevPolicy::Advance] {
+                assert!(
+                    !rebuild_repo_state(
+                        &mut conn,
+                        backend,
+                        &space.id,
+                        "did:plc:native",
+                        &key,
+                        policy
+                    )
+                    .await
+                    .unwrap(),
+                    "{backend:?}"
+                );
+            }
+            let native = db::read_repo_state(&mut conn, backend, &space.id, "did:plc:native")
+                .await
+                .unwrap()
+                .unwrap();
+            assert_eq!(native.rev.as_deref(), Some("3pdsrev"), "{backend:?}");
+            assert_eq!(
+                native.hash.as_deref(),
+                Some([1u8; 32].as_slice()),
+                "{backend:?}"
+            );
+            assert_eq!(
+                native.sig.as_deref(),
+                Some([2u8; 64].as_slice()),
+                "{backend:?}"
+            );
+            assert!(
+                rebuild_repo_state(
+                    &mut conn,
+                    backend,
+                    &space.id,
+                    "did:plc:polyfill",
+                    &key,
+                    RevPolicy::Preserve
+                )
+                .await
+                .unwrap(),
+                "{backend:?}"
+            );
+            // A migrating repo is still HappyView's: rebuilt.
+            assert!(
+                rebuild_repo_state(
+                    &mut conn,
+                    backend,
+                    &space.id,
+                    "did:plc:migrating",
+                    &key,
+                    RevPolicy::Preserve
+                )
+                .await
+                .unwrap(),
+                "{backend:?}"
+            );
+        }
+    }
 }

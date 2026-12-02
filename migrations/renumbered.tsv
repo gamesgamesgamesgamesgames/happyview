@@ -1,7 +1,9 @@
 # Migrations a stable branch applied under a version that alpha had already
-# given to another migration. Alpha carries each one byte for byte under a new
+# given to another migration, and migrations two branches gave one version
+# (the later is carried at a new version; the description tells them apart). Alpha carries each one byte for byte under a new
 # version, and boot moves a database's record of it there before migrating.
 # The same list is used by the drift check (scripts/check-migration-drift.sh).
 #
 # stable_version	alpha_version	sqlx description
 20261008000000	20261008000001	space access grant events
+20261201100000	20261201100050	space delegations
