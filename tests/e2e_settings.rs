@@ -276,6 +276,13 @@ async fn logo_upload_and_serve() {
         content_type.contains("image/png"),
         "expected image/png content-type, got {content_type}"
     );
+    // Served from this origin, an uploaded image is never sniffed or run.
+    assert_eq!(resp.headers()["x-content-type-options"], "nosniff");
+    assert_eq!(
+        resp.headers()["content-security-policy"],
+        "default-src 'none'; sandbox"
+    );
+    assert_eq!(resp.headers()["content-disposition"], "attachment");
 
     // DELETE /admin/settings/logo
     let resp = app
