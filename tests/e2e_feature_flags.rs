@@ -306,3 +306,256 @@ async fn admin_feature_flags_requires_auth() {
 
     assert_eq!(resp.status(), StatusCode::UNAUTHORIZED);
 }
+
+async fn put_flag(app: &TestApp, name: &str, body: &Value) -> axum::response::Response {
+    app.router
+        .clone()
+        .oneshot(admin_put(
+            &format!("/admin/feature-flags/{name}"),
+            app.admin_cookie(),
+            body,
+        ))
+        .await
+        .unwrap()
+}
+
+/// The event-log rows for `subject`, as (event_type, actor_did), oldest first.
+async fn flag_events(app: &TestApp, subject: &str) -> Vec<(String, Option<String>)> {
+    happyview::db::query_as(&happyview::db::adapt_sql(
+        "SELECT event_type, actor_did FROM happyview_event_logs \
+         WHERE subject = ? AND event_type <> 'setting.updated' ORDER BY created_at, id",
+        app.state.db_backend,
+    ))
+    .bind(subject)
+    .fetch_all(&app.state.db)
+    .await
+    .unwrap()
+}
+
+/// A flag turned on and off through its own route takes effect, answers its
+/// status, and records each change, once, with who made it.
+#[tokio::test]
+#[serial]
+async fn a_flag_is_turned_on_and_off_and_each_change_is_recorded() {
+    common::require_db!();
+    let app = TestApp::new().await;
+    let key = "feature.spaces_pds_migration";
+
+    let resp = put_flag(&app, key, &json!({ "enabled": true })).await;
+    assert_eq!(resp.status(), StatusCode::OK);
+    let body = json_body(resp).await;
+    assert_eq!(body["key"], key);
+    assert_eq!(body["enabled"], true);
+    assert_eq!(body["locked"], false);
+    assert!(happyview::feature_flags::is_enabled(&app.state.db, key, app.state.db_backend).await);
+
+    // Turning it on again changes nothing, and records nothing.
+    let resp = put_flag(&app, key, &json!({ "enabled": true })).await;
+    assert_eq!(resp.status(), StatusCode::OK);
+
+    let resp = put_flag(&app, key, &json!({ "enabled": false })).await;
+    assert_eq!(resp.status(), StatusCode::OK);
+    assert_eq!(json_body(resp).await["enabled"], false);
+
+    let events = flag_events(&app, key).await;
+    let types: Vec<_> = events.iter().map(|(t, _)| t.as_str()).collect();
+    assert_eq!(types, ["feature_flag.enabled", "feature_flag.disabled"]);
+    assert!(events.iter().all(|(_, actor)| actor.is_some()));
+}
+
+/// The spaces flag turned on through the route opens the space routes.
+#[tokio::test]
+#[serial]
+async fn turning_spaces_on_through_the_route_opens_the_space_routes() {
+    common::require_db!();
+    let app = TestApp::new().await;
+    let resp = put_flag(&app, "feature.spaces_enabled", &json!({ "enabled": true })).await;
+    assert_eq!(resp.status(), StatusCode::OK);
+    let events = flag_events(&app, "feature.spaces_enabled").await;
+    assert_eq!(events.len(), 1);
+    assert_eq!(events[0].0, "feature_flag.enabled");
+
+    let listed = json_body(
+        app.router
+            .clone()
+            .oneshot(admin_get("/admin/feature-flags", app.admin_cookie()))
+            .await
+            .unwrap(),
+    )
+    .await;
+    let spaces = listed
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|f| f["key"] == "feature.spaces_enabled")
+        .unwrap();
+    assert_eq!(spaces["enabled"], true);
+}
+
+/// The space inspector is listed, and turning it on records the inspector's
+/// own event rather than a second one.
+#[tokio::test]
+#[serial]
+async fn the_space_inspector_is_listed_and_its_change_keeps_its_own_event() {
+    common::require_db!();
+    let app = TestApp::new().await;
+    let key = "feature.space_inspector_enabled";
+    let listed = json_body(
+        app.router
+            .clone()
+            .oneshot(admin_get("/admin/feature-flags", app.admin_cookie()))
+            .await
+            .unwrap(),
+    )
+    .await;
+    assert!(
+        listed.as_array().unwrap().iter().any(|f| f["key"] == key),
+        "{listed}"
+    );
+
+    let resp = put_flag(&app, key, &json!({ "enabled": true })).await;
+    assert_eq!(resp.status(), StatusCode::OK);
+    let types: Vec<_> = flag_events(&app, key)
+        .await
+        .into_iter()
+        .map(|(t, _)| t)
+        .collect();
+    assert_eq!(types, ["space_inspector.enabled"]);
+}
+
+/// Only a flag can be changed here: an unknown name, or any other setting,
+/// is refused and nothing is stored.
+#[tokio::test]
+#[serial]
+async fn an_unknown_flag_or_another_setting_is_refused() {
+    common::require_db!();
+    let app = TestApp::new().await;
+    for name in ["feature.no_such_flag", "logo_uri", "verbose_event_logging"] {
+        let resp = put_flag(&app, name, &json!({ "enabled": true })).await;
+        assert_eq!(resp.status(), StatusCode::NOT_FOUND, "{name}");
+        let stored =
+            happyview::admin::settings::try_get_setting(&app.state.db, name, app.state.db_backend)
+                .await
+                .unwrap();
+        assert_eq!(stored, None, "{name}");
+    }
+}
+
+/// A body that isn't `{"enabled": <bool>}` is refused.
+#[tokio::test]
+#[serial]
+async fn a_body_without_a_boolean_is_refused() {
+    common::require_db!();
+    let app = TestApp::new().await;
+    for body in [
+        json!({ "enabled": "true" }),
+        json!({}),
+        json!({ "enabled": true, "value": "true" }),
+    ] {
+        let resp = put_flag(&app, "feature.spaces_enabled", &body).await;
+        assert!(resp.status().is_client_error(), "{body}: {}", resp.status());
+    }
+    assert!(
+        !happyview::feature_flags::is_enabled(
+            &app.state.db,
+            "feature.spaces_enabled",
+            app.state.db_backend
+        )
+        .await
+    );
+}
+
+/// Changing a flag needs `settings:manage`, and a session.
+#[tokio::test]
+#[serial]
+async fn changing_a_flag_needs_settings_manage() {
+    common::require_db!();
+    let app = TestApp::new().await;
+    let resp = app
+        .router
+        .clone()
+        .oneshot(
+            app.authed_request()
+                .method(Method::POST)
+                .uri("/admin/api-keys")
+                .header("content-type", "application/json")
+                .body(Body::from(
+                    serde_json::to_vec(&json!({
+                        "name": "reader",
+                        "permissions": ["lexicons:read"],
+                    }))
+                    .unwrap(),
+                ))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(resp.status(), StatusCode::CREATED);
+    let key = json_body(resp).await["key"].as_str().unwrap().to_string();
+    let put = |auth: Option<String>| {
+        let mut request = Request::builder()
+            .method(Method::PUT)
+            .uri("/admin/feature-flags/feature.spaces_enabled")
+            .header("content-type", "application/json");
+        if let Some(auth) = auth {
+            request = request.header("authorization", auth);
+        }
+        request
+            .body(Body::from(json!({ "enabled": true }).to_string()))
+            .unwrap()
+    };
+
+    let resp = app
+        .router
+        .clone()
+        .oneshot(put(Some(format!("Bearer {key}"))))
+        .await
+        .unwrap();
+    assert_eq!(resp.status(), StatusCode::FORBIDDEN);
+    let resp = app.router.clone().oneshot(put(None)).await.unwrap();
+    assert_eq!(resp.status(), StatusCode::UNAUTHORIZED);
+    assert!(
+        !happyview::feature_flags::is_enabled(
+            &app.state.db,
+            "feature.spaces_enabled",
+            app.state.db_backend
+        )
+        .await
+    );
+}
+
+/// A flag the hosting platform fixes is listed as locked and can't be
+/// changed.
+#[tokio::test]
+#[serial]
+async fn a_platform_fixed_flag_is_locked() {
+    common::require_db!();
+    let app = TestApp::new().await;
+    unsafe {
+        std::env::set_var("PLATFORM_LOCKED_SETTINGS", "feature.spaces_enabled");
+        std::env::set_var("FEATURE_SPACES_ENABLED", "true");
+    }
+    let resp = put_flag(&app, "feature.spaces_enabled", &json!({ "enabled": false })).await;
+    let status = resp.status();
+    let listed = json_body(
+        app.router
+            .clone()
+            .oneshot(admin_get("/admin/feature-flags", app.admin_cookie()))
+            .await
+            .unwrap(),
+    )
+    .await;
+    unsafe {
+        std::env::remove_var("PLATFORM_LOCKED_SETTINGS");
+        std::env::remove_var("FEATURE_SPACES_ENABLED");
+    }
+    assert_eq!(status, StatusCode::CONFLICT);
+    let spaces = listed
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|f| f["key"] == "feature.spaces_enabled")
+        .unwrap();
+    assert_eq!(spaces["locked"], true);
+    assert_eq!(spaces["enabled"], true);
+}
