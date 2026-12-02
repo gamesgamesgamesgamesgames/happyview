@@ -327,3 +327,189 @@ async fn a_delegated_space_is_routed_by_the_table() {
         String::from_utf8_lossy(&body)
     );
 }
+
+mod cancel {
+    use super::*;
+    use crate::spaces::handoff::{control, store};
+    use wiremock::matchers::{method, path};
+    use wiremock::{Mock, MockServer, ResponseTemplate};
+
+    const TARGET: &str = "http://127.0.0.1:1";
+
+    /// A space on a DID this instance created against a fake directory, which
+    /// accepts every operation, mid hand-off in `hosting`.
+    async fn handed(hosting: Hosting) -> (AppState, MockServer, Space, String, serde_json::Value) {
+        let mut state = crate::test_support::test_state_with_pool(
+            crate::test_support::migrated_memory_pool().await,
+        );
+        let plc = MockServer::start().await;
+        state.config.plc_url = plc.uri();
+        state.config.public_url = "https://hv.example".into();
+        Mock::given(method("POST"))
+            .respond_with(ResponseTemplate::new(200))
+            .mount(&plc)
+            .await;
+        let did = crate::spaces::authority::create(
+            &state,
+            "did:plc:creator",
+            "com.example.forum",
+            "general",
+            None,
+        )
+        .await
+        .unwrap();
+        let genesis: serde_json::Value = plc.received_requests().await.unwrap()[0]
+            .body_json()
+            .unwrap();
+        let now = crate::db::now_rfc3339();
+        let space = Space {
+            id: uuid::Uuid::new_v4().to_string(),
+            did: did.clone(),
+            authority_did: did.clone(),
+            creator_did: "did:plc:creator".into(),
+            type_nsid: "com.example.forum".into(),
+            skey: "general".into(),
+            display_name: None,
+            description: None,
+            read_policy: Policy::MemberList,
+            write_policy: Policy::MemberList,
+            app_access: AppAccess::Open,
+            config: SpaceConfig::default(),
+            revision: None,
+            created_at: now.clone(),
+            updated_at: now,
+        };
+        crate::spaces::db::create_space(&state.db, state.db_backend, &space)
+            .await
+            .unwrap();
+        set_hosting(&state, hosting).await;
+        let id = store::insert(
+            &state,
+            &store::NewHandoff {
+                space_id: &space.id,
+                did: &did,
+                target_pds: TARGET,
+                target_did: "did:web:127.0.0.1%3a1",
+                handle: "space-x.test",
+                password: "pw",
+                email: None,
+                started_by: "did:plc:admin",
+            },
+        )
+        .await
+        .unwrap();
+        (state, plc, space, id, genesis)
+    }
+
+    async fn log_is(plc: &MockServer, did: &str, ops: Vec<(&str, serde_json::Value)>) {
+        let entries: Vec<serde_json::Value> = ops
+            .into_iter()
+            .map(|(cid, op)| {
+                serde_json::json!({
+                    "did": did, "cid": cid, "nullified": false,
+                    "createdAt": "2026-12-01T00:00:00.000Z", "operation": op,
+                })
+            })
+            .collect();
+        Mock::given(method("GET"))
+            .and(path(format!("/{did}/log/audit")))
+            .respond_with(ResponseTemplate::new(200).set_body_json(entries))
+            .mount(plc)
+            .await;
+    }
+
+    async fn updates(plc: &MockServer) -> Vec<serde_json::Value> {
+        plc.received_requests()
+            .await
+            .unwrap()
+            .into_iter()
+            .filter(|r| r.method.as_str() == "POST")
+            .map(|r| r.body_json::<serde_json::Value>().unwrap())
+            .filter(|op| !op["prev"].is_null())
+            .collect()
+    }
+
+    async fn hosting_of(state: &AppState, space: &Space) -> Hosting {
+        crate::spaces::authority::space_hosting(&state.db, state.db_backend, space)
+            .await
+            .unwrap()
+    }
+
+    /// Before the operation is live, a cancel signs nothing and the space is
+    /// hosted here again.
+    #[tokio::test]
+    async fn a_cancel_before_the_switch_signs_nothing_and_hosts_the_space_again() {
+        let (state, plc, space, id, genesis) = handed(Hosting::HandingOff).await;
+        log_is(&plc, &space.did, vec![("bafyreigenesis", genesis)]).await;
+        control::cancel(&state, "did:plc:admin", &space, &id)
+            .await
+            .unwrap();
+        assert!(updates(&plc).await.is_empty());
+        assert_eq!(hosting_of(&state, &space).await, Hosting::Hosted);
+        let h = store::get(&state, &id).await.unwrap().unwrap();
+        assert_eq!(h.state, store::CANCELLED);
+    }
+
+    /// Once the directory has the operation, whatever step the job recorded,
+    /// a cancel brings the DID back: it signs the restoring operation.
+    #[tokio::test]
+    async fn a_cancel_after_the_switch_brings_the_did_back() {
+        // The job has not recorded the switch: the step says `meta`.
+        let (state, plc, space, id, genesis) = handed(Hosting::HandingOff).await;
+        store::set_step(&state, &id, store::Step::Meta)
+            .await
+            .unwrap();
+        let mut switched = genesis.clone();
+        switched["prev"] = "bafyreigenesis".into();
+        switched["services"]["atproto_pds"]["endpoint"] = TARGET.into();
+        switched["rotationKeys"].as_array_mut().unwrap().push(
+            happyview_plc::private_key_to_did_key(&[7u8; 32])
+                .unwrap()
+                .into(),
+        );
+        log_is(
+            &plc,
+            &space.did,
+            vec![
+                ("bafyreigenesis", genesis.clone()),
+                ("bafyreiswitch", switched),
+            ],
+        )
+        .await;
+        // The local switch hasn't happened either: the space is still
+        // handing off here, though the DID already points at the target.
+        control::cancel(&state, "did:plc:admin", &space, &id)
+            .await
+            .unwrap();
+        let ops = updates(&plc).await;
+        assert_eq!(ops.len(), 1);
+        assert_eq!(ops[0]["prev"], "bafyreiswitch");
+        assert_eq!(
+            ops[0]["services"]["atproto_pds"]["endpoint"],
+            "https://hv.example"
+        );
+        assert_eq!(ops[0]["rotationKeys"], genesis["rotationKeys"]);
+        assert_eq!(
+            ops[0]["verificationMethods"]["atproto"],
+            genesis["verificationMethods"]["atproto"]
+        );
+        assert_eq!(hosting_of(&state, &space).await, Hosting::Hosted);
+        let h = store::get(&state, &id).await.unwrap().unwrap();
+        assert_eq!(h.state, store::CANCELLED);
+    }
+
+    /// Only an active hand-off can be cancelled.
+    #[tokio::test]
+    async fn an_ended_hand_off_cant_be_cancelled() {
+        let (state, plc, space, id, genesis) = handed(Hosting::HandingOff).await;
+        log_is(&plc, &space.did, vec![("bafyreigenesis", genesis)]).await;
+        store::finish(&state, &id, store::FAILED, Some("x"))
+            .await
+            .unwrap();
+        assert!(
+            control::cancel(&state, "did:plc:admin", &space, &id)
+                .await
+                .is_err()
+        );
+    }
+}
