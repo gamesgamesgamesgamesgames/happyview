@@ -214,10 +214,6 @@ async fn a_users_space_moves_to_their_pds_and_keeps_it_in_sync() {
 
     let mut app = TestApp::new().await;
     app.point_at_real_identity(PLC, &["atproto", &scope]);
-    // These tests write thousands of records as one user, far past a signed-in
-    // user's default space budget.
-    app.state.config.default_rate_limit_capacity = 1_000_000;
-    app.rebuild_router();
     enable_flags(&app).await;
 
     // --- The user's space and records start on HappyView -------------------
@@ -668,10 +664,6 @@ async fn space_with_records(
     let scope = format!("space:{SPACE_TYPE}?authority=*&collection={COLLECTION}");
     let mut app = TestApp::new().await;
     app.point_at_real_identity(PLC, &["atproto", &scope]);
-    // These tests write thousands of records as one user, far past a signed-in
-    // user's default space budget.
-    app.state.config.default_rate_limit_capacity = 1_000_000;
-    app.rebuild_router();
     enable_flags(&app).await;
     let skey = format!("mw{}", &Uuid::new_v4().simple().to_string()[..10]);
     let (status, body) = hv_post(
