@@ -585,3 +585,108 @@ pub async fn submitted_operation(
     .map_err(db_err("read a submitted operation"))?;
     Ok(row.and_then(|(op,)| serde_json::from_str(&op).ok()))
 }
+
+/// A space on a did:plc this instance created, moved with its DID.
+pub const KIND_SPACE_DID: &str = "space_did";
+/// A space on its creator's own DID, moved onto that creator's PDS.
+pub const KIND_USER_AUTHORITY: &str = "user_authority";
+
+/// What a `user_authority` hand-off keeps beyond the common row.
+#[derive(Debug, Clone)]
+pub struct UserMove {
+    pub kind: String,
+    pub import_started_at: Option<String>,
+    pub imported_at: Option<String>,
+    pub api_client_id: Option<String>,
+    pub dpop_key_id: Option<String>,
+}
+
+pub async fn user_move(state: &AppState, id: &str) -> Result<UserMove, AppError> {
+    type Row = (
+        String,
+        Option<String>,
+        Option<String>,
+        Option<String>,
+        Option<String>,
+    );
+    let (kind, import_started_at, imported_at, api_client_id, dpop_key_id): Row =
+        crate::db::query_as(&adapt_sql(
+            "SELECT kind, import_started_at, imported_at, api_client_id, dpop_key_id FROM happyview_space_handoffs WHERE id = ?",
+            state.db_backend,
+        ))
+        .bind(id)
+        .fetch_one(&state.db)
+        .await
+        .map_err(db_err("read a hand-off's kind"))?;
+    Ok(UserMove {
+        kind,
+        import_started_at,
+        imported_at,
+        api_client_id,
+        dpop_key_id,
+    })
+}
+
+/// What a `user_authority` hand-off starts with.
+pub struct NewUserMove<'a> {
+    pub space_id: &'a str,
+    pub did: &'a str,
+    pub target_pds: &'a str,
+    pub target_did: &'a str,
+    pub api_client_id: &'a str,
+    pub dpop_key_id: &'a str,
+}
+
+/// Insert an active `user_authority` hand-off. It holds no secrets of its
+/// own: the move runs with the creator's app session.
+pub async fn insert_user_move(state: &AppState, new: &NewUserMove<'_>) -> Result<String, AppError> {
+    let id = uuid::Uuid::new_v4().to_string();
+    let now = now_rfc3339();
+    crate::db::query(&adapt_sql(
+        "INSERT INTO happyview_space_handoffs (id, space_id, did, target_pds, target_did, handle, legacy_entries, password_enc, step, state, started_by, created_at, updated_at, kind, api_client_id, dpop_key_id) \
+         VALUES (?, ?, ?, ?, ?, '', 'drop', ?, ?, ?, ?, ?, ?, ?, ?, ?)",
+        state.db_backend,
+    ))
+    .bind(&id)
+    .bind(new.space_id)
+    .bind(new.did)
+    .bind(new.target_pds)
+    .bind(new.target_did)
+    .bind(Vec::<u8>::new())
+    .bind(Step::Start.as_str())
+    .bind(ACTIVE)
+    .bind(new.did)
+    .bind(&now)
+    .bind(&now)
+    .bind(KIND_USER_AUTHORITY)
+    .bind(new.api_client_id)
+    .bind(new.dpop_key_id)
+    .execute(&state.db)
+    .await
+    .map_err(|e| match e.as_database_error().map(|d| d.is_unique_violation()) {
+        Some(true) => AppError::Conflict("this space is already being moved".into()),
+        _ => AppError::Internal(format!("failed to record a move: {e}")),
+    })?;
+    Ok(id)
+}
+
+/// Record that the import is about to be sent (`started`) or has been
+/// answered.
+pub async fn mark_import(state: &AppState, id: &str, answered: bool) -> Result<(), AppError> {
+    let column = if answered {
+        "imported_at"
+    } else {
+        "import_started_at"
+    };
+    crate::db::query(&adapt_sql(
+        &format!("UPDATE happyview_space_handoffs SET {column} = COALESCE({column}, ?), updated_at = ? WHERE id = ?"),
+        state.db_backend,
+    ))
+    .bind(now_rfc3339())
+    .bind(now_rfc3339())
+    .bind(id)
+    .execute(&state.db)
+    .await
+    .map_err(db_err("record an import"))?;
+    Ok(())
+}

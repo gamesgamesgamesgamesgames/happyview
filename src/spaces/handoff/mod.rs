@@ -12,6 +12,7 @@
 
 pub mod control;
 pub mod job;
+pub mod legacy;
 pub mod store;
 pub mod syncer;
 pub mod target;

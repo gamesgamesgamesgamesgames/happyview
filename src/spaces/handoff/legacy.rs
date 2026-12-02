@@ -1,0 +1,1021 @@
+//! Moving a space on its creator's own DID onto that creator's PDS (HAP-588
+//! phase d, `kind = user_authority`).
+//!
+//! These spaces predate per-space DIDs: their authority is the creator's
+//! DID, and only this instance hosts them. The creator's DID already names
+//! their PDS, so the move needs no account and no PLC operation. Once the
+//! space is imported there, that PDS is its host (the spec makes an
+//! authority's `#atproto_pds` the host of its spaces), and this instance
+//! stays its managing app and syncs it, as after a hand-off of a space DID.
+//!
+//! The creator starts it from an app, with that app's session, which must
+//! hold the space scopes importing needs. The steps, under the space's lock:
+//!
+//! 1. Freeze: what the space publishes is withdrawn, and every write to it
+//!    waits, including a creator's write that would be forwarded to the PDS
+//!    it is moving to.
+//! 2. Import the space (`importSpaceMeta`) with a managedspace policy naming
+//!    this instance. Marked before it is sent and once it answered, so a
+//!    resume knows a space it finds there is ours. From here the only way is
+//!    forward.
+//! 3. Import the creator's repo in the space (`importRepo`), only onto no
+//!    repo at all: an import replaces whatever is there.
+//! 4. The local switch, then sync, as after a space DID's hand-off.
+//!
+//! A move that can't finish after step 2 deletes the copy it made, and the
+//! space is hosted here again.
+
+use base64::Engine;
+
+use crate::AppState;
+use crate::error::AppError;
+use crate::jobs::Job;
+use crate::jobs::native::NativeOutcome;
+use crate::spaces::handoff::store::{self, Step};
+use crate::spaces::handoff::target::Target;
+use crate::spaces::hosting::Hosting;
+use crate::spaces::types::Space;
+
+/// Whether creators may move their spaces this way: `off` (the default) or
+/// `on`, changed only through the super-admin settings route.
+pub const SETTING: &str = "space_handoff.legacy_migrate";
+
+/// The procedure a creator's app calls to start a move.
+pub const METHOD: &str = "dev.happyview.space.moveToMyPds";
+
+/// A creator asked for their space to move to their PDS.
+pub const EVENT_REQUESTED: &str = "space_handoff.user_move_requested";
+
+/// How long a space may stay frozen before its import is sent.
+const FREEZE_LIMIT_MINUTES: i64 = 60;
+
+const RETRY_MS: i64 = 2 * 60 * 1000;
+
+pub async fn enabled(state: &AppState) -> bool {
+    crate::admin::settings::get_setting(&state.db, SETTING, state.db_backend)
+        .await
+        .is_some_and(|v| v.trim() == "on")
+}
+
+/// A space on its creator's own DID, not on a did:plc this instance created
+/// nor on the instance's DID.
+pub async fn on_creator_did(state: &AppState, space: &Space) -> Result<bool, AppError> {
+    if space.did != space.creator_did || space.authority_did != space.did {
+        return Ok(false);
+    }
+    if crate::spaces::authority::holds(&state.db, state.db_backend, &space.did).await? {
+        return Ok(false);
+    }
+    Ok(!crate::spaces::auth::is_instance_authority(
+        &state.db,
+        state.db_backend,
+        &state.config.public_url,
+        space,
+    )
+    .await)
+}
+
+/// The creator's app session a move runs with, and the PDS it talks to.
+pub struct AppSession {
+    pub api_client_id: String,
+    pub dpop_key_id: String,
+    pub did: String,
+    pub pds: String,
+    /// Tests stand in a session that calls a fake PDS without DPoP.
+    #[cfg(test)]
+    plain: bool,
+}
+
+/// Fake sessions for tests: (api client, DPoP key) to (DID, PDS, grant).
+#[cfg(test)]
+type FakeSessions = dashmap::DashMap<(String, String), (String, String, String)>;
+#[cfg(test)]
+pub(crate) static FAKE_SESSIONS: std::sync::LazyLock<FakeSessions> =
+    std::sync::LazyLock::new(dashmap::DashMap::new);
+
+fn refused(method: &str, status: reqwest::StatusCode, body: &str) -> AppError {
+    crate::spaces::handoff::target::refused(method, status, body)
+}
+
+impl AppSession {
+    /// The session, and the grant its authorization server reports for it
+    /// now. `None` when there is none to use.
+    pub async fn load(
+        state: &AppState,
+        api_client_id: &str,
+        dpop_key_id: &str,
+        did: &str,
+    ) -> Result<Option<(Self, String)>, AppError> {
+        #[cfg(test)]
+        if let Some(fake) = FAKE_SESSIONS.get(&(api_client_id.to_string(), dpop_key_id.to_string()))
+        {
+            let (fake_did, pds, granted) = fake.value().clone();
+            if fake_did != did {
+                return Ok(None);
+            }
+            return Ok(Some((
+                Self {
+                    api_client_id: api_client_id.into(),
+                    dpop_key_id: dpop_key_id.into(),
+                    did: did.into(),
+                    pds,
+                    plain: true,
+                },
+                granted,
+            )));
+        }
+        let Some(keyring) = state.config.keyring() else {
+            return Ok(None);
+        };
+        let Ok(granted) = crate::oauth::pds_write::verified_granted_scope(
+            &state.http,
+            &state.db,
+            state.db_backend,
+            &keyring,
+            &state.oauth,
+            &state.config.plc_url,
+            api_client_id,
+            did,
+            dpop_key_id,
+        )
+        .await
+        else {
+            return Ok(None);
+        };
+        let row: Option<(Option<String>,)> = crate::db::query_as(&crate::db::adapt_sql(
+            "SELECT s.pds_url FROM happyview_dpop_sessions s \
+             JOIN happyview_api_clients c ON c.id = s.api_client_id AND c.is_active = 1 \
+             WHERE s.api_client_id = ? AND s.user_did = ? AND s.dpop_key_id = ? \
+             AND s.verified_at IS NOT NULL",
+            state.db_backend,
+        ))
+        .bind(api_client_id)
+        .bind(did)
+        .bind(dpop_key_id)
+        .fetch_optional(&state.db)
+        .await
+        .map_err(|e| AppError::Internal(format!("failed to read a session: {e}")))?;
+        let Some(pds) = row.and_then(|(pds,)| pds) else {
+            return Ok(None);
+        };
+        Ok(Some((
+            Self {
+                api_client_id: api_client_id.into(),
+                dpop_key_id: dpop_key_id.into(),
+                did: did.into(),
+                pds: pds.trim_end_matches('/').to_string(),
+                #[cfg(test)]
+                plain: false,
+            },
+            granted,
+        )))
+    }
+
+    async fn answer(method: &str, resp: reqwest::Response) -> Result<serde_json::Value, AppError> {
+        let status = resp.status();
+        let body = resp.text().await.unwrap_or_default();
+        if !status.is_success() {
+            return Err(refused(method, status, &body));
+        }
+        if body.trim().is_empty() {
+            return Ok(serde_json::Value::Null);
+        }
+        serde_json::from_str(&body).map_err(|_| {
+            AppError::BadGateway(format!("{method} answered with something that isn't JSON"))
+        })
+    }
+
+    fn keyring(state: &AppState) -> Result<crate::plugin::encryption::Keyring, AppError> {
+        state
+            .config
+            .keyring()
+            .ok_or_else(|| AppError::ServerMisconfigured("TOKEN_ENCRYPTION_KEY is required".into()))
+    }
+
+    pub async fn get(
+        &self,
+        state: &AppState,
+        method: &str,
+        params: &[(&str, &str)],
+    ) -> Result<serde_json::Value, AppError> {
+        let query = url::form_urlencoded::Serializer::new(String::new())
+            .extend_pairs(params)
+            .finish();
+        #[cfg(test)]
+        if self.plain {
+            let resp = state
+                .http
+                .get(format!("{}/xrpc/{method}?{query}", self.pds))
+                .send()
+                .await
+                .map_err(|e| AppError::BadGateway(e.to_string()))?;
+            return Self::answer(method, resp).await;
+        }
+        let resp = crate::oauth::pds_write::dpop_pds_get(
+            &state.http,
+            &state.db,
+            state.db_backend,
+            &Self::keyring(state)?,
+            &state.oauth,
+            &state.config.plc_url,
+            &self.api_client_id,
+            &self.did,
+            &self.dpop_key_id,
+            method,
+            &query,
+            &[],
+        )
+        .await?;
+        Self::answer(method, resp).await
+    }
+
+    pub async fn post(
+        &self,
+        state: &AppState,
+        method: &str,
+        body: &serde_json::Value,
+    ) -> Result<serde_json::Value, AppError> {
+        #[cfg(test)]
+        if self.plain {
+            let resp = state
+                .http
+                .post(format!("{}/xrpc/{method}", self.pds))
+                .json(body)
+                .send()
+                .await
+                .map_err(|e| AppError::BadGateway(e.to_string()))?;
+            return Self::answer(method, resp).await;
+        }
+        let resp = crate::oauth::pds_write::dpop_pds_post(
+            &state.http,
+            &state.db,
+            state.db_backend,
+            &Self::keyring(state)?,
+            &state.oauth,
+            &state.config.plc_url,
+            &self.api_client_id,
+            &self.did,
+            &self.dpop_key_id,
+            method,
+            body,
+        )
+        .await?;
+        Self::answer(method, resp).await
+    }
+
+    pub async fn post_archive(
+        &self,
+        state: &AppState,
+        method: &str,
+        archive: Vec<u8>,
+    ) -> Result<(), AppError> {
+        #[cfg(test)]
+        if self.plain {
+            let resp = state
+                .http
+                .post(format!("{}/xrpc/{method}", self.pds))
+                .header("content-type", crate::spaces::star_repo::MEDIA_TYPE)
+                .body(archive)
+                .send()
+                .await
+                .map_err(|e| AppError::BadGateway(e.to_string()))?;
+            return Self::answer(method, resp).await.map(|_| ());
+        }
+        let resp = crate::oauth::pds_write::dpop_pds_post_bytes(
+            &state.http,
+            &state.db,
+            state.db_backend,
+            &Self::keyring(state)?,
+            &state.oauth,
+            &state.config.plc_url,
+            &self.api_client_id,
+            &self.did,
+            &self.dpop_key_id,
+            method,
+            crate::spaces::star_repo::MEDIA_TYPE,
+            archive.into(),
+        )
+        .await?;
+        Self::answer(method, resp).await.map(|_| ())
+    }
+
+    /// The space's policy on the PDS, or `None` when it has no such space.
+    pub async fn get_space(
+        &self,
+        state: &AppState,
+        space_ref: &str,
+    ) -> Result<Option<serde_json::Value>, AppError> {
+        match self
+            .get(state, "com.atproto.space.getSpace", &[("space", space_ref)])
+            .await
+        {
+            Ok(answer) => Ok(Some(answer["policy"].clone())),
+            Err(AppError::XrpcError { message, .. }) if message.contains("SpaceNotFound") => {
+                Ok(None)
+            }
+            Err(e) => Err(e),
+        }
+    }
+
+    /// The rev and `data` of the creator's repo in the space on the PDS, or
+    /// `None` when it has none.
+    pub async fn latest(
+        &self,
+        state: &AppState,
+        space_ref: &str,
+    ) -> Result<Option<(String, Vec<u8>)>, AppError> {
+        match self
+            .get(
+                state,
+                "com.atproto.space.getLatestCommit",
+                &[("space", space_ref), ("repo", &self.did)],
+            )
+            .await
+        {
+            Ok(answer) => {
+                let data = &answer["commit"]["data"];
+                let encoded = data["$bytes"]
+                    .as_str()
+                    .or_else(|| data.as_str())
+                    .unwrap_or("");
+                let rev = answer["commit"]["rev"]
+                    .as_str()
+                    .unwrap_or_default()
+                    .to_string();
+                base64::engine::general_purpose::STANDARD_NO_PAD
+                    .decode(encoded.trim_end_matches('='))
+                    .map(|data| Some((rev, data)))
+                    .map_err(|_| {
+                        AppError::BadGateway("getLatestCommit answered without data".into())
+                    })
+            }
+            Err(AppError::XrpcError { message, .. }) if message.contains("RepoNotFound") => {
+                Ok(None)
+            }
+            Err(e) => Err(e),
+        }
+    }
+}
+
+/// Whether `granted` lets the session do what a move needs in `space`: create
+/// and update the space, and read and write every collection of the
+/// creator's repo there.
+pub fn grant_covers(granted: &str, space: &Space) -> bool {
+    use happyview_scopes::{ManageOp, ScopePermissions, SpaceAction, SpaceTarget};
+    let permissions = ScopePermissions::parse(granted);
+    let allows = |target| {
+        permissions.allows_space_for_user(
+            &space.did,
+            &space.type_nsid,
+            &space.did,
+            &space.skey,
+            target,
+        )
+    };
+    allows(SpaceTarget::Manage(ManageOp::Create))
+        && allows(SpaceTarget::Manage(ManageOp::Update))
+        && allows(SpaceTarget::Read)
+        && [
+            SpaceAction::Create,
+            SpaceAction::Update,
+            SpaceAction::Delete,
+        ]
+        .into_iter()
+        .all(|action| {
+            allows(SpaceTarget::Write {
+                action,
+                collection: "*",
+            })
+        })
+}
+
+/// The creator's PDS as their DID names it now, which must be the one the
+/// session talks to.
+async fn destination(state: &AppState, session: &AppSession) -> Result<String, AppError> {
+    let named =
+        crate::profile::resolve_pds_endpoint(&state.http, &state.config.plc_url, &session.did)
+            .await?
+            .trim_end_matches('/')
+            .to_string();
+    if !named.eq_ignore_ascii_case(&session.pds) {
+        return Err(AppError::Conflict(format!(
+            "your DID names {named} as your PDS, but this session is with {}; sign in again",
+            session.pds
+        )));
+    }
+    Ok(named)
+}
+
+fn space_ref(space: &Space) -> String {
+    crate::spaces::handoff::job::space_ref(space)
+}
+
+/// Everything a move can check before it starts.
+pub struct Checked {
+    pub session: AppSession,
+    pub target: Target,
+}
+
+/// The checks before a move starts, for `caller`'s session
+/// (`api_client_id`, `dpop_key_id`).
+pub async fn check(
+    state: &AppState,
+    space: &Space,
+    caller: &str,
+    api_client_id: &str,
+    dpop_key_id: &str,
+) -> Result<Checked, AppError> {
+    if !enabled(state).await {
+        return Err(AppError::Forbidden(
+            "this instance's operator hasn't enabled moving spaces to their creators' PDSes".into(),
+        ));
+    }
+    if caller != space.creator_did {
+        return Err(AppError::Forbidden(
+            "only the account that created this space can move it".into(),
+        ));
+    }
+    if !on_creator_did(state, space).await? {
+        return Err(AppError::BadRequest(
+            "only a space on its creator's own DID moves this way".into(),
+        ));
+    }
+    if crate::spaces::hosting::of(&state.db, state.db_backend, &space.id).await? != Hosting::Hosted
+    {
+        return Err(AppError::Conflict("this space isn't hosted here".into()));
+    }
+    if let Some(h) = store::latest(state, &space.id).await?
+        && (h.state == store::ACTIVE || h.state == store::CANCELLING)
+    {
+        return Err(AppError::Conflict(
+            "this space is already being moved".into(),
+        ));
+    }
+    crate::spaces::managing_app::managing_app(state)
+        .await
+        .map_err(|_| {
+            AppError::ServerMisconfigured(
+                "this instance needs a service identity to manage a space it moves".into(),
+            )
+        })?;
+    let (session, granted) = AppSession::load(state, api_client_id, dpop_key_id, caller)
+        .await?
+        .ok_or_else(|| {
+            AppError::Forbidden("this app's session can't be used for a move; sign in again".into())
+        })?;
+    if !grant_covers(&granted, space) {
+        return Err(AppError::Forbidden(format!(
+            "this session needs space scopes for {}: manage create and update, read, and create, update and delete on every collection",
+            space.type_nsid
+        )));
+    }
+    let pds = destination(state, &session).await?;
+    let target = Target::open(&pds, &state.config.user_agent).await?;
+    if !target.takes_spaces().await? {
+        return Err(AppError::BadRequest(
+            "your PDS can't take a space: it has no com.atproto.space.exportSpaceMeta".into(),
+        ));
+    }
+    if session.get_space(state, &space_ref(space)).await?.is_some() {
+        return Err(AppError::Conflict(
+            "a space already exists at this address on your PDS".into(),
+        ));
+    }
+    let hosted = crate::spaces::handoff::control::hosted_member_repos(state, space).await?;
+    if hosted > 0 {
+        return Err(AppError::Conflict(format!(
+            "this instance still hosts {hosted} member repo(s) in the space; they move to their members' PDSes first"
+        )));
+    }
+    Ok(Checked { session, target })
+}
+
+/// Record the move and queue its job, with the creator's app session.
+pub async fn start(state: &AppState, space: &Space, checked: Checked) -> Result<String, AppError> {
+    let id = store::insert_user_move(
+        state,
+        &store::NewUserMove {
+            space_id: &space.id,
+            did: &space.did,
+            target_pds: &checked.target.url,
+            target_did: &checked.target.did,
+            api_client_id: &checked.session.api_client_id,
+            dpop_key_id: &checked.session.dpop_key_id,
+        },
+    )
+    .await?;
+    crate::jobs::db::create_job(
+        state,
+        crate::spaces::handoff::job::JOB_TYPE,
+        &serde_json::json!({ "handoff_id": id }),
+        &space.creator_did,
+        false,
+        Some(&checked.session.api_client_id),
+        Some(&checked.session.dpop_key_id),
+    )
+    .await?;
+    crate::spaces::handoff::control::audit(
+        state,
+        EVENT_REQUESTED,
+        Some(&space.creator_did),
+        space,
+        serde_json::json!({ "handoff": id, "target": checked.target.url }),
+    )
+    .await;
+    Ok(id)
+}
+
+/// The fold of the creator's local repo in the space, its records, and its
+/// rev, or `None` when the creator holds no records there.
+async fn creator_repo(
+    state: &AppState,
+    space: &Space,
+) -> Result<
+    Option<(
+        crate::spaces::space_mac::Commit,
+        Vec<crate::spaces::types::SpaceRecord>,
+    )>,
+    AppError,
+> {
+    let records = crate::spaces::db::list_all_space_records(
+        &state.db,
+        state.db_backend,
+        &space.id,
+        &space.did,
+    )
+    .await?;
+    if records.is_empty() {
+        return Ok(None);
+    }
+    let mut fold = crate::spaces::lthash::LtHashState::new();
+    for r in &records {
+        fold.add(&crate::spaces::lthash::record_element(
+            &r.collection,
+            &r.rkey,
+            &r.cid,
+        ));
+    }
+    let mut conn = state
+        .db
+        .acquire()
+        .await
+        .map_err(|e| AppError::Internal(format!("failed to acquire connection: {e}")))?;
+    let rev =
+        crate::spaces::db::read_repo_state(&mut conn, state.db_backend, &space.id, &space.did)
+            .await?
+            .and_then(|s| s.rev)
+            .unwrap_or_else(crate::tid::generate_tid);
+    drop(conn);
+    Ok(Some((
+        crate::spaces::space_mac::Commit {
+            ver: 1,
+            repo: space.did.clone(),
+            space: space_ref(space),
+            rev,
+            data: fold.hash(),
+        },
+        records,
+    )))
+}
+
+/// The archive's writers: every writer this instance knows, the creator
+/// among them.
+async fn archive_writers(
+    state: &AppState,
+    space: &Space,
+) -> Result<Vec<crate::spaces::writers::Writer>, AppError> {
+    let mut writers = Vec::new();
+    let mut after: Option<String> = None;
+    loop {
+        let page = crate::spaces::writers::list(
+            &state.db,
+            state.db_backend,
+            &space.id,
+            after.as_deref(),
+            500,
+        )
+        .await?;
+        let done = page.len() < 500;
+        after = page.last().map(|w| w.space_rev.clone());
+        writers.extend(page);
+        if done {
+            break;
+        }
+    }
+    Ok(writers)
+}
+
+/// Why a move can't go on, as opposed to a failure worth retrying.
+fn stop(message: impl Into<String>) -> AppError {
+    AppError::XrpcError {
+        status: axum::http::StatusCode::CONFLICT,
+        code: "MoveStopped",
+        message: message.into(),
+    }
+}
+
+fn is_stop(e: &AppError) -> bool {
+    matches!(
+        e,
+        AppError::XrpcError {
+            code: "MoveStopped",
+            ..
+        }
+    )
+}
+
+/// Take the move `id` as far as it goes, under the space's lock.
+pub async fn advance(state: &AppState, id: &str) -> Result<Step, AppError> {
+    let Some(handoff) = store::get(state, id).await? else {
+        return Err(AppError::NotFound("move not found".into()));
+    };
+    let _guard = crate::spaces::handoff::control::lock(&handoff.space_id).await;
+    let Some(handoff) = store::get(state, id).await? else {
+        return Err(AppError::NotFound("move not found".into()));
+    };
+    if handoff.state != store::ACTIVE {
+        return Ok(Step::parse(&handoff.step));
+    }
+    let moved = store::user_move(state, id).await?;
+    let space = crate::spaces::db::get_space(&state.db, state.db_backend, &handoff.space_id)
+        .await?
+        .ok_or_else(|| AppError::NotFound("Space not found".into()))?;
+    let (Some(api_client_id), Some(dpop_key_id)) =
+        (moved.api_client_id.as_deref(), moved.dpop_key_id.as_deref())
+    else {
+        return Err(stop("this move names no session"));
+    };
+    let Some((session, granted)) =
+        AppSession::load(state, api_client_id, dpop_key_id, &space.did).await?
+    else {
+        return Err(stop("the creator's app session can no longer be used"));
+    };
+    if !grant_covers(&granted, &space) {
+        return Err(stop(
+            "the creator's app session no longer holds the space scopes a move needs",
+        ));
+    }
+    let space_ref = space_ref(&space);
+    let mut step = Step::parse(&handoff.step);
+
+    if step == Step::Start {
+        if crate::spaces::hosting::of(&state.db, state.db_backend, &space.id).await?
+            == Hosting::Hosted
+        {
+            crate::spaces::publish::withdraw_and_freeze(state, &space.id).await?;
+        }
+        crate::spaces::handoff::control::record_step(state, &handoff, &space, Step::Frozen).await?;
+        step = Step::Frozen;
+    }
+
+    if step == Step::Frozen {
+        // Re-checked just before the import: the destination, that no space
+        // is there unless it is ours, and that no member repo is hosted here.
+        let pds = destination(state, &session).await?;
+        if !pds.eq_ignore_ascii_case(&handoff.target_pds) {
+            return Err(stop(format!(
+                "the creator's PDS is now {pds}, not {}",
+                handoff.target_pds
+            )));
+        }
+        let target = Target::open(&pds, &state.config.user_agent).await?;
+        if target.did != handoff.target_did {
+            return Err(stop(format!(
+                "the creator's PDS now names itself {}, not {}",
+                target.did, handoff.target_did
+            )));
+        }
+        if crate::spaces::handoff::control::hosted_member_repos(state, &space).await? > 0 {
+            return Err(stop("a member repo is hosted here again"));
+        }
+        let policy = crate::spaces::handoff::job::target_policy(state, &space).await?;
+        match session.get_space(state, &space_ref).await? {
+            None => {
+                let writers = archive_writers(state, &space).await?;
+                let archive = crate::spaces::space_meta::serialize_space_meta(
+                    &space_ref,
+                    &policy,
+                    &[],
+                    &writers,
+                )?;
+                store::mark_import(state, id, false).await?;
+                session
+                    .post_archive(state, "com.atproto.space.importSpaceMeta", archive)
+                    .await?;
+                store::mark_import(state, id, true).await?;
+            }
+            // Ours only if this move sent an import, and it is what we sent.
+            Some(existing) if moved.import_started_at.is_some() && existing == policy => {
+                store::mark_import(state, id, true).await?;
+            }
+            Some(_) => {
+                return Err(stop(
+                    "a space this move didn't make is at this address on the creator's PDS",
+                ));
+            }
+        }
+        crate::spaces::handoff::control::record_step(state, &handoff, &space, Step::Meta).await?;
+        step = Step::Meta;
+    }
+
+    if step == Step::Meta {
+        if let Some((commit, records)) = creator_repo(state, &space).await? {
+            match session
+                .latest(state, &space_ref)
+                .await?
+                .map(|(_, data)| data)
+            {
+                None => {
+                    let archive = crate::spaces::star_repo::serialize_repo(&commit, &records)?;
+                    session
+                        .post_archive(state, "com.atproto.space.importRepo", archive)
+                        .await?;
+                    let landed = session
+                        .latest(state, &space_ref)
+                        .await?
+                        .map(|(_, data)| data);
+                    if landed.as_deref() != Some(&commit.data[..]) {
+                        return Err(stop(
+                            "the creator's repo on their PDS doesn't match what was sent",
+                        ));
+                    }
+                }
+                // A resume: the import already landed.
+                Some(data) if data == commit.data => {}
+                // An import replaces whatever is there: never over a repo.
+                Some(_) => {
+                    return Err(stop(
+                        "the creator already has a repo in this space on their PDS that isn't the one being moved",
+                    ));
+                }
+            }
+        }
+        switch(state, &handoff, &space, &session).await?;
+        step = Step::Switched;
+    }
+
+    if step == Step::Switched || step == Step::Active {
+        let target = Target::open(&handoff.target_pds, &state.config.user_agent).await?;
+        if let Err(e) = crate::spaces::handoff::syncer::authorize(
+            state, &target, None, id, &space.did, &space_ref,
+        )
+        .await
+        {
+            crate::spaces::handoff::job::alert(
+                state,
+                &space,
+                &format!("syncing from the creator's PDS failed: {e}"),
+            )
+            .await;
+            return Err(AppError::Internal(format!("not synced yet: {e}")));
+        }
+        crate::spaces::handoff::expire_registrations(state, &space).await;
+        crate::spaces::handoff::control::record_step(state, &handoff, &space, Step::Done).await?;
+        store::finish(state, id, store::COMPLETED, None).await?;
+        crate::spaces::handoff::control::audit(
+            state,
+            crate::spaces::handoff::control::EVENT_COMPLETED,
+            None,
+            &space,
+            serde_json::json!({ "handoff": id }),
+        )
+        .await;
+        step = Step::Done;
+    }
+    Ok(step)
+}
+
+/// The local switch: delegated, the delegation recorded, the creator's repo
+/// read from their PDS from now on, in one transaction.
+async fn switch(
+    state: &AppState,
+    handoff: &store::Handoff,
+    space: &Space,
+    session: &AppSession,
+) -> Result<(), AppError> {
+    let managing_app = crate::spaces::managing_app::managing_app(state).await?;
+    let client_id = crate::spaces::handoff::syncer::client_id(state);
+    let creator = creator_repo(state, space).await?;
+    // The PDS gives the imported repo a rev of its own.
+    let landed_rev = match &creator {
+        Some(_) => session
+            .latest(state, &space_ref(space))
+            .await?
+            .map(|(rev, _)| rev)
+            .filter(|rev| !rev.is_empty()),
+        None => None,
+    };
+    let mut tx = crate::db::begin_write(&state.db, state.db_backend)
+        .await
+        .map_err(|e| AppError::Internal(format!("failed to start a transaction: {e}")))?;
+    crate::spaces::hosting::set(
+        &mut *tx,
+        state.db_backend,
+        &space.id,
+        Hosting::Delegated,
+        &[Hosting::HandingOff, Hosting::Delegated],
+    )
+    .await?;
+    crate::spaces::managing_app::record_delegation_for(
+        &mut *tx,
+        state.db_backend,
+        &space.id,
+        &session.pds,
+        &managing_app,
+        Some(&client_id),
+    )
+    .await?;
+    if let Some((commit, _)) = &creator {
+        crate::db::query(&crate::db::adapt_sql(
+            "UPDATE happyview_space_repo_state SET host_mode = 'native', hash = ?, rev = COALESCE(?, rev), updated_at = ? WHERE space_id = ? AND author_did = ?",
+            state.db_backend,
+        ))
+        .bind(commit.data.to_vec())
+        .bind(landed_rev)
+        .bind(crate::db::now_rfc3339())
+        .bind(&space.id)
+        .bind(&space.did)
+        .execute(&mut *tx)
+        .await
+        .map_err(|e| AppError::Internal(format!("failed to move the creator's repo: {e}")))?;
+    }
+    store::set_switched(state, &mut tx, &handoff.id).await?;
+    tx.commit()
+        .await
+        .map_err(|e| AppError::Internal(format!("failed to commit a switch: {e}")))?;
+    crate::spaces::handoff::control::audit(
+        state,
+        crate::spaces::handoff::EVENT_SWITCHED,
+        Some(&space.creator_did),
+        space,
+        serde_json::json!({ "handoff": handoff.id, "host": session.pds }),
+    )
+    .await;
+    Ok(())
+}
+
+/// A move that can't finish: before the import it is unfrozen; after, the
+/// copy it made is deleted first. A space it can't delete (the session is
+/// gone) stays frozen, with an alert, for an operator.
+async fn give_up(
+    state: &AppState,
+    handoff: &store::Handoff,
+    message: &str,
+) -> Result<(), AppError> {
+    let moved = store::user_move(state, &handoff.id).await?;
+    let space =
+        crate::spaces::db::get_space(&state.db, state.db_backend, &handoff.space_id).await?;
+    if moved.import_started_at.is_some()
+        && let Some(space) = &space
+    {
+        let session = match (moved.api_client_id.as_deref(), moved.dpop_key_id.as_deref()) {
+            (Some(c), Some(k)) => AppSession::load(state, c, k, &space.did)
+                .await?
+                .map(|(s, _)| s),
+            _ => None,
+        };
+        let Some(session) = session else {
+            crate::spaces::handoff::job::alert(
+                state,
+                space,
+                &format!("a move to the creator's PDS stopped ({message}), and the copy it made there can't be deleted without the creator's session; the space stays frozen"),
+            )
+            .await;
+            return Err(AppError::Internal(
+                "no session to delete the copy with".into(),
+            ));
+        };
+        let space_ref = space_ref(space);
+        let ours = crate::spaces::handoff::job::target_policy(state, space).await?;
+        if session.get_space(state, &space_ref).await? == Some(ours) {
+            session
+                .post(
+                    state,
+                    "com.atproto.space.deleteSpace",
+                    &serde_json::json!({ "space": space_ref }),
+                )
+                .await?;
+        }
+    }
+    crate::spaces::hosting::set(
+        &state.db,
+        state.db_backend,
+        &handoff.space_id,
+        Hosting::Hosted,
+        &[Hosting::HandingOff],
+    )
+    .await?;
+    crate::spaces::publish::sync(state, &handoff.space_id, crate::spaces::publish::Scope::All)
+        .await?;
+    store::finish(state, &handoff.id, store::FAILED, Some(message)).await?;
+    if let Some(space) = &space {
+        crate::spaces::handoff::job::alert(
+            state,
+            space,
+            &format!("a move to the creator's PDS stopped and was undone: {message}. Anything written straight to the space on that PDS since the import was removed with it."),
+        )
+        .await;
+    }
+    Ok(())
+}
+
+/// The job's run of a `user_authority` move.
+pub async fn run(state: &AppState, _job: &Job, id: &str) -> NativeOutcome {
+    match advance(state, id).await {
+        Ok(step) => NativeOutcome::Completed(serde_json::json!({ "step": step.as_str() })),
+        Err(e) => {
+            let message = e.to_string();
+            let Ok(Some(handoff)) = store::get(state, id).await else {
+                return NativeOutcome::Failed(message);
+            };
+            if handoff.state != store::ACTIVE {
+                return NativeOutcome::Completed(
+                    serde_json::json!({ "step": handoff.step, "cancelled": true }),
+                );
+            }
+            let step = Step::parse(&handoff.step);
+            let frozen_too_long = step <= Step::Frozen
+                && store::user_move(state, id)
+                    .await
+                    .is_ok_and(|m| m.import_started_at.is_none())
+                && chrono::DateTime::parse_from_rfc3339(&handoff.created_at).is_ok_and(|t| {
+                    chrono::Utc::now() - t.with_timezone(&chrono::Utc)
+                        > chrono::Duration::minutes(FREEZE_LIMIT_MINUTES)
+                });
+            let permanent = is_stop(&e)
+                || matches!(
+                    e,
+                    AppError::Forbidden(_) | AppError::Auth(_) | AppError::BadRequest(_)
+                )
+                || frozen_too_long;
+            // After the switch, only forward.
+            if !permanent || step >= Step::Switched {
+                let _ = store::set_error(state, id, &message).await;
+                return NativeOutcome::RetryAt {
+                    not_before_ms: chrono::Utc::now().timestamp_millis() + RETRY_MS,
+                    result: serde_json::json!({ "step": step.as_str(), "error": message }),
+                };
+            }
+            let _guard = crate::spaces::handoff::control::lock(&handoff.space_id).await;
+            match give_up(state, &handoff, &message).await {
+                Ok(()) => NativeOutcome::Failed(message),
+                Err(undo) => {
+                    let _ =
+                        store::set_error(state, id, &format!("{message}; undoing: {undo}")).await;
+                    NativeOutcome::RetryAt {
+                        not_before_ms: chrono::Utc::now().timestamp_millis() + RETRY_MS,
+                        result: serde_json::json!({ "step": step.as_str(), "error": message }),
+                    }
+                }
+            }
+        }
+    }
+}
+
+#[derive(serde::Deserialize)]
+pub struct MoveInput {
+    space: String,
+}
+
+/// `POST /xrpc/dev.happyview.space.moveToMyPds`: a space's creator, through
+/// an app's session holding `rpc:dev.happyview.space.moveToMyPds` and the
+/// space scopes an import needs, moves their space onto their own PDS.
+pub async fn move_to_my_pds(
+    axum::extract::State(state): axum::extract::State<AppState>,
+    claims: crate::auth::XrpcClaims,
+    axum::Json(input): axum::Json<MoveInput>,
+) -> Result<axum::Json<serde_json::Value>, AppError> {
+    let identity = claims
+        .identity
+        .ok_or_else(|| AppError::Auth("moving a space needs the creator's app session".into()))?;
+    let (Some(client_key), Some(dpop_key_id)) = (identity.client_key(), identity.dpop_key_id())
+    else {
+        return Err(AppError::Auth(
+            "moving a space needs the creator's app session".into(),
+        ));
+    };
+    let api_client_id = crate::repo::get_dpop_client_id(&state, client_key).await?;
+    let uri = crate::spaces::SpaceUri::parse(&input.space)?;
+    let space = crate::spaces::hosting::space_named(&state.db, state.db_backend, &uri)
+        .await?
+        .ok_or_else(|| AppError::NotFound("Space not found".into()))?;
+    if let Some((_, granted)) =
+        AppSession::load(&state, &api_client_id, dpop_key_id, identity.did()).await?
+    {
+        let aud = crate::spaces::managing_app::managing_app(&state).await?;
+        if !happyview_scopes::ScopePermissions::parse(&granted).allows_rpc(METHOD, &aud) {
+            return Err(AppError::Forbidden(format!(
+                "this session needs rpc:{METHOD}?aud={aud}"
+            )));
+        }
+    }
+    let checked = check(&state, &space, identity.did(), &api_client_id, dpop_key_id).await?;
+    let id = start(&state, &space, checked).await?;
+    Ok(axum::Json(serde_json::json!({
+        "id": id,
+        "message": "Your space is moving to your PDS. Writes to it wait until the move finishes.",
+    })))
+}
+
+#[cfg(test)]
+mod tests;

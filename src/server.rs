@@ -117,6 +117,10 @@ pub fn router(state: AppState) -> Router {
             "/xrpc/dev.happyview.delegation.listDelegates",
             get(crate::delegation::list_delegates::list_delegates),
         )
+        .route(
+            "/xrpc/dev.happyview.space.moveToMyPds",
+            post(crate::spaces::handoff::legacy::move_to_my_pds),
+        )
         // Catch-all for dynamically registered lexicons
         .route("/xrpc/{method}", get(xrpc::xrpc_get).post(xrpc::xrpc_post))
         .route("/config", get(config_endpoint))

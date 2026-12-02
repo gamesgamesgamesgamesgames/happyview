@@ -87,6 +87,13 @@ pub async fn run(state: &AppState, job: &Job) -> NativeOutcome {
     let Some(id) = job.input.get("handoff_id").and_then(|v| v.as_str()) else {
         return NativeOutcome::Failed("missing handoff_id".into());
     };
+    // A space on its creator's own DID moves by its own steps.
+    if store::user_move(state, id)
+        .await
+        .is_ok_and(|m| m.kind == store::KIND_USER_AUTHORITY)
+    {
+        return super::legacy::run(state, job, id).await;
+    }
     match advance(state, id).await {
         Ok(step) => NativeOutcome::Completed(serde_json::json!({ "step": step.as_str() })),
         Err(e) => {
