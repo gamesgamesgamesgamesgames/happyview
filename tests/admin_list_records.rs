@@ -21,7 +21,7 @@ async fn seed(app: &TestApp, did: &str, rkey: &str, title: &str, indexed_at: &st
         .bind(did)
         .bind(POST)
         .bind(rkey)
-        .bind(json!({ "$type": POST, "title": title, "meta": { "lang": "en" } }).to_string())
+        .bind(json!({ "$type": POST, "title": title, "pinned": title == "first", "meta": { "lang": "en" } }).to_string())
         .bind("bafytest")
         .bind(indexed_at)
         .bind(indexed_at)
@@ -120,21 +120,69 @@ async fn records_whose_field_has_a_value() {
 
 #[tokio::test]
 #[serial]
-async fn filters_page_through_their_cursor() {
+async fn a_filtered_listing_pages_through_its_cursor() {
     common::require_db!();
     let app = with_records().await;
     let first = app
-        .get_json(&format!("/admin/records?collection={POST}&dir=asc&limit=3"))
+        .get_json(&format!(
+            "/admin/records?collection={POST}&did=did:plc:bob&dir=asc&limit=1"
+        ))
         .await;
-    assert_eq!(rkeys(&first), ["a1", "b1", "a2"]);
+    assert_eq!(rkeys(&first), ["b1"]);
     let cursor = first["cursor"].as_str().expect("a cursor");
     let rest = app
         .get_json(&format!(
-            "/admin/records?collection={POST}&dir=asc&limit=3&cursor={cursor}"
+            "/admin/records?collection={POST}&did=did:plc:bob&dir=asc&limit=1&cursor={cursor}"
         ))
         .await;
     assert_eq!(rkeys(&rest), ["b2"]);
     assert!(rest.get("cursor").is_none(), "{rest}");
+}
+
+#[tokio::test]
+#[serial]
+async fn a_boolean_field_compares_as_true_or_false_on_either_backend() {
+    common::require_db!();
+    let app = with_records().await;
+    let pinned = app
+        .get_json(&format!(
+            "/admin/records?collection={POST}&field=pinned&value=true"
+        ))
+        .await;
+    assert_eq!(rkeys(&pinned), ["b2", "a1"]);
+    let unpinned = app
+        .get_json(&format!(
+            "/admin/records?collection={POST}&field=pinned&value=false"
+        ))
+        .await;
+    assert_eq!(rkeys(&unpinned), ["a2", "b1"]);
+}
+
+#[tokio::test]
+#[serial]
+async fn times_with_an_offset_mean_the_same_instant() {
+    common::require_db!();
+    let app = with_records().await;
+    // 03:00 at +01:00 is 02:00 UTC.
+    let page = app
+        .get_json(&format!(
+            "/admin/records?collection={POST}&after=2026-12-01T03:00:00%2B01:00&dir=asc"
+        ))
+        .await;
+    assert_eq!(rkeys(&page), ["b1", "a2", "b2"]);
+}
+
+#[tokio::test]
+#[serial]
+async fn a_limit_outside_one_to_a_hundred_is_held_to_it() {
+    common::require_db!();
+    let app = with_records().await;
+    for limit in ["0", "-5"] {
+        let page = app
+            .get_json(&format!("/admin/records?collection={POST}&limit={limit}"))
+            .await;
+        assert_eq!(rkeys(&page), ["b2"], "limit={limit}");
+    }
 }
 
 #[tokio::test]

@@ -52,11 +52,11 @@ impl ListRecordsParams {
         };
         let field = match (&self.field, &self.value) {
             (None, None) => None,
-            (Some(path), Some(value)) => Some((
+            (Some(path), Some(value)) => {
                 crate::record_store::query::record_text_field_sql(path)
-                    .map_err(|_| AppError::BadRequest(format!("'{path}' is not a field path")))?,
-                value.clone(),
-            )),
+                    .map_err(|_| AppError::BadRequest(format!("'{path}' is not a field path")))?;
+                Some((path.clone(), value.clone()))
+            }
             _ => {
                 return Err(AppError::BadRequest("field and value go together".into()));
             }

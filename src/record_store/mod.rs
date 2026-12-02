@@ -106,11 +106,25 @@ pub struct RecordListFilter {
     pub after_us: Option<i64>,
     /// Indexed before this many microseconds since the epoch.
     pub before_us: Option<i64>,
-    /// A validated field expression from [`query::record_text_field_sql`]
-    /// and the text it must equal.
+    /// A record field path, already checked with
+    /// [`query::record_text_field_sql`], and the text it must equal.
     pub field: Option<(String, String)>,
     /// Oldest arrival first, instead of newest.
     pub oldest_first: bool,
+}
+
+/// A record field as the text an admin compares it with. Postgres's `->>`
+/// already gives `true` and `false` for a boolean; SQLite's `json_extract`
+/// gives `1` and `0`, so those are spelled out there to match. `path` must
+/// have passed [`query::record_text_field_sql`]'s check.
+fn field_text_sql(backend: DatabaseBackend, path: &str) -> String {
+    match backend {
+        DatabaseBackend::Sqlite => format!(
+            "CASE json_type(record, '$.{path}') WHEN 'true' THEN 'true' WHEN 'false' THEN 'false' \
+             ELSE CAST(json_extract(record, '$.{path}') AS TEXT) END"
+        ),
+        DatabaseBackend::Postgres => format!("CAST(json_extract(record, '$.{path}') AS TEXT)"),
+    }
 }
 
 /// [`list_recent_sql`] with a [`RecordListFilter`]'s conditions. The binds
@@ -127,8 +141,8 @@ pub(crate) fn list_filtered_sql(backend: DatabaseBackend, filter: &RecordListFil
     if filter.before_us.is_some() {
         conditions.push_str(" AND rec.indexed_at_us < ?");
     }
-    if let Some((field_sql, _)) = &filter.field {
-        conditions.push_str(&format!(" AND {field_sql} = ?"));
+    if let Some((path, _)) = &filter.field {
+        conditions.push_str(&format!(" AND {} = ?", field_text_sql(backend, path)));
     }
     let dir = if filter.oldest_first { "ASC" } else { "DESC" };
     format!(
@@ -2639,12 +2653,12 @@ mod tests {
                     did: Some("did:plc:a".into()),
                     after_us: Some(1),
                     before_us: Some(2),
-                    field: None,
+                    field: Some(("title".into(), "x".into())),
                     oldest_first,
                 };
                 let sql = crate::test_support::inline_binds(
                     &list_filtered_sql(backend, &filter),
-                    &["'app.test.post'", "'did:plc:a'", "1", "2", "50", "0"],
+                    &["'app.test.post'", "'did:plc:a'", "1", "2", "'x'", "50", "0"],
                 );
                 let plan = crate::test_support::query_plan(&pool, backend, &sql).await;
                 crate::test_support::assert_index_without_sort(
