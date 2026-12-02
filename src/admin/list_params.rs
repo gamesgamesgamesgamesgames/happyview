@@ -11,8 +11,9 @@
 //! still applied. Sent either, it answers `{"<items>": [...], "cursor": ...}`,
 //! where `cursor` is `null` on the last page.
 
-use serde::Deserialize;
-use serde_json::{Value, json};
+use std::cmp::Ordering;
+
+use serde::{Deserialize, Serialize};
 
 use crate::error::AppError;
 
@@ -24,7 +25,7 @@ pub(super) enum Dir {
 }
 
 impl Dir {
-    pub(super) fn apply(self, ordering: std::cmp::Ordering) -> std::cmp::Ordering {
+    pub(super) fn apply(self, ordering: Ordering) -> Ordering {
         match self {
             Dir::Asc => ordering,
             Dir::Desc => ordering.reverse(),
@@ -80,6 +81,7 @@ pub(super) fn page<T>(
         None => 0,
         Some(cursor) => cursor
             .strip_prefix(CURSOR_PREFIX)
+            .filter(|n| !n.is_empty() && n.bytes().all(|b| b.is_ascii_digit()))
             .and_then(|n| n.parse::<usize>().ok())
             .ok_or_else(|| AppError::BadRequest("cursor is not one this route issued".into()))?,
     };
@@ -96,20 +98,56 @@ pub(super) fn page<T>(
 }
 
 /// The answer for a route that has always returned a bare array: the array
-/// when the caller asked for no page, the envelope when it did.
-pub(super) fn listed<T: serde::Serialize>(
-    key: &str,
-    items: Vec<T>,
-    paged: bool,
-    cursor: Option<String>,
-) -> Result<Value, AppError> {
-    let items = serde_json::to_value(items)
-        .map_err(|e| AppError::Internal(format!("failed to encode {key}: {e}")))?;
-    Ok(if paged {
-        json!({ key: items, "cursor": cursor })
-    } else {
-        items
-    })
+/// when the caller asked for no page, `{"<key>": [...], "cursor": ...}` when
+/// it did. Each item serializes as its own type does, fields in order.
+pub(super) enum Listed<T> {
+    Bare(Vec<T>),
+    Paged {
+        key: &'static str,
+        items: Vec<T>,
+        cursor: Option<String>,
+    },
+}
+
+impl<T> Listed<T> {
+    pub(super) fn new(
+        key: &'static str,
+        items: Vec<T>,
+        paged: bool,
+        cursor: Option<String>,
+    ) -> Self {
+        if paged {
+            Listed::Paged { key, items, cursor }
+        } else {
+            Listed::Bare(items)
+        }
+    }
+}
+
+impl<T: Serialize> Serialize for Listed<T> {
+    fn serialize<S: serde::Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+        use serde::ser::SerializeMap;
+        match self {
+            Listed::Bare(items) => items.serialize(serializer),
+            Listed::Paged { key, items, cursor } => {
+                let mut map = serializer.serialize_map(Some(2))?;
+                map.serialize_entry(key, items)?;
+                map.serialize_entry("cursor", cursor)?;
+                map.end()
+            }
+        }
+    }
+}
+
+/// `a` against `b` in `dir`, with a missing value after every present one
+/// whichever way the list runs.
+pub(super) fn compare_present<T: Ord>(a: &Option<T>, b: &Option<T>, dir: Dir) -> Ordering {
+    match (a, b) {
+        (Some(a), Some(b)) => dir.apply(a.cmp(b)),
+        (Some(_), None) => Ordering::Less,
+        (None, Some(_)) => Ordering::Greater,
+        (None, None) => Ordering::Equal,
+    }
 }
 
 #[cfg(test)]
@@ -145,7 +183,7 @@ mod tests {
 
     #[test]
     fn a_cursor_it_did_not_issue_is_refused() {
-        for bad in ["", "3", "ox", "o-1"] {
+        for bad in ["", "3", "ox", "o-1", "o+3", "o"] {
             assert!(page(vec![1], Some(1), Some(bad), 10).is_err(), "{bad}");
         }
     }
@@ -155,6 +193,36 @@ mod tests {
         assert_eq!(sort_key(Some("id"), &["id", "type"]).unwrap(), Some("id"));
         assert_eq!(sort_key(None, &["id"]).unwrap(), None);
         assert!(sort_key(Some("nope"), &["id", "type"]).is_err());
+    }
+
+    #[test]
+    fn a_missing_value_sorts_last_either_way() {
+        let mut values = vec![None, Some(2), Some(1)];
+        values.sort_by(|a, b| compare_present(a, b, Dir::Asc));
+        assert_eq!(values, [Some(1), Some(2), None]);
+        values.sort_by(|a, b| compare_present(a, b, Dir::Desc));
+        assert_eq!(values, [Some(2), Some(1), None]);
+    }
+
+    #[test]
+    fn a_page_keeps_its_items_fields_in_order() {
+        #[derive(Serialize)]
+        struct Row {
+            z: u8,
+            a: u8,
+        }
+        let bare =
+            serde_json::to_string(&Listed::new("rows", vec![Row { z: 1, a: 2 }], false, None))
+                .unwrap();
+        assert_eq!(bare, r#"[{"z":1,"a":2}]"#);
+        let paged = serde_json::to_string(&Listed::new(
+            "rows",
+            vec![Row { z: 1, a: 2 }],
+            true,
+            Some("o1".into()),
+        ))
+        .unwrap();
+        assert_eq!(paged, r#"{"rows":[{"z":1,"a":2}],"cursor":"o1"}"#);
     }
 
     #[test]

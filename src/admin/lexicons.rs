@@ -11,7 +11,7 @@ use crate::event_log::{EventLog, Severity, log_event};
 use crate::lexicon::LexiconType;
 
 use super::auth::UserAuth;
-use super::list_params::{self, Dir};
+use super::list_params::{self, Dir, Listed};
 use super::permissions::Permission;
 use super::types::{LexiconSummary, UploadLexiconBody};
 
@@ -254,7 +254,8 @@ pub(super) struct ListLexiconsQuery {
     /// Matched against the id and `defs.main.description`.
     q: Option<String>,
     /// `id`, `type`, `layer`, `created_at`, `updated_at` or `record_count`.
-    /// Left out, the catalog's own order.
+    /// Left out, the catalog's own order, or by id when `dir` is given.
+    /// Ties go by id; a missing time or count goes last either way.
     sort: Option<String>,
     dir: Option<Dir>,
     #[serde(rename = "type")]
@@ -277,20 +278,36 @@ const LEXICON_SORTS: &[&str] = &[
     "updated_at",
     "record_count",
 ];
+const LEXICON_TYPES: &[&str] = &["record", "query", "procedure", "space", "definitions"];
+const LEXICON_LAYERS: &[&str] = &["project", "manual", "network"];
 const MAX_LEXICON_PAGE: i64 = 500;
+
+fn one_of(name: &str, value: Option<&str>, accepted: &[&str]) -> Result<(), AppError> {
+    match value {
+        Some(value) if !accepted.contains(&value) => Err(AppError::BadRequest(format!(
+            "{name} must be one of: {}",
+            accepted.join(", ")
+        ))),
+        _ => Ok(()),
+    }
+}
 
 /// GET /admin/lexicons — list the lexicons.
 pub(super) async fn list_lexicons(
     State(state): State<AppState>,
     auth: UserAuth,
     Query(query): Query<ListLexiconsQuery>,
-) -> Result<Json<Value>, AppError> {
+) -> Result<Json<Listed<LexiconSummary>>, AppError> {
     auth.require(Permission::LexiconsRead).await?;
-    let sort = list_params::sort_key(query.sort.as_deref(), LEXICON_SORTS)?;
-    if (query.counts || sort == Some("record_count")) && !auth.has(Permission::RecordsRead) {
-        return Err(AppError::Forbidden(
-            "record counts need the records:read permission".into(),
-        ));
+    // `dir` alone orders by id.
+    let sort =
+        list_params::sort_key(query.sort.as_deref(), LEXICON_SORTS)?.or(query.dir.map(|_| "id"));
+    one_of("type", query.lexicon_type.as_deref(), LEXICON_TYPES)?;
+    one_of("layer", query.layer.as_deref(), LEXICON_LAYERS)?;
+    let by_count = sort == Some("record_count");
+    if query.counts || by_count {
+        // The order alone would tell the counts.
+        auth.require(Permission::RecordsRead).await?;
     }
     let listings = state.lexicons.list(&state.db, state.db_backend).await?;
     let declared = refused_declarations(&state);
@@ -315,25 +332,39 @@ pub(super) async fn list_lexicons(
         .filter(|l| query.indexed.is_none_or(|indexed| l.indexed == indexed))
         .collect();
 
-    if query.counts || sort == Some("record_count") {
-        let counts = state.list_caches.collection_counts(&state).await?;
-        for lexicon in lexicons.iter_mut().filter(|l| l.lexicon_type == "record") {
-            lexicon.record_count = Some(counts.get(&lexicon.id).copied().unwrap_or(0));
+    if query.counts || by_count {
+        match state.list_caches.collection_counts(&state).await {
+            Ok(counts) => {
+                for lexicon in lexicons.iter_mut().filter(|l| l.lexicon_type == "record") {
+                    lexicon.record_count = Some(counts.get(&lexicon.id).copied().unwrap_or(0));
+                }
+            }
+            // Ordering by count can't be done without them. Showing them is
+            // an extra the list can go without.
+            Err(e) if by_count => return Err(e),
+            Err(e) => tracing::warn!("listing lexicons without record counts: {e}"),
         }
     }
 
     if let Some(sort) = sort {
         let dir = query.dir.unwrap_or(Dir::Asc);
+        let at = |t: &Option<String>| t.as_deref().and_then(crate::db::read_timestamp);
         lexicons.sort_by(|a, b| {
             let by = match sort {
-                "type" => a.lexicon_type.cmp(&b.lexicon_type),
-                "layer" => a.layer.as_str().cmp(b.layer.as_str()),
-                "created_at" => a.created_at.cmp(&b.created_at),
-                "updated_at" => a.updated_at.cmp(&b.updated_at),
-                "record_count" => a.record_count.cmp(&b.record_count),
-                _ => std::cmp::Ordering::Equal,
+                "type" => dir.apply(a.lexicon_type.cmp(&b.lexicon_type)),
+                "layer" => dir.apply(a.layer.as_str().cmp(b.layer.as_str())),
+                "created_at" => {
+                    list_params::compare_present(&at(&a.created_at), &at(&b.created_at), dir)
+                }
+                "updated_at" => {
+                    list_params::compare_present(&at(&a.updated_at), &at(&b.updated_at), dir)
+                }
+                "record_count" => {
+                    list_params::compare_present(&a.record_count, &b.record_count, dir)
+                }
+                _ => dir.apply(a.id.cmp(&b.id)),
             };
-            dir.apply(by.then_with(|| a.id.cmp(&b.id)))
+            by.then_with(|| a.id.cmp(&b.id))
         });
     }
     if !query.counts {
@@ -349,9 +380,7 @@ pub(super) async fn list_lexicons(
         query.cursor.as_deref(),
         MAX_LEXICON_PAGE,
     )?;
-    Ok(Json(list_params::listed(
-        "lexicons", lexicons, paged, cursor,
-    )?))
+    Ok(Json(Listed::new("lexicons", lexicons, paged, cursor)))
 }
 
 /// GET /admin/lexicons/:id — get a single lexicon.

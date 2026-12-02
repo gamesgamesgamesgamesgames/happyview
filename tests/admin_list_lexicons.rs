@@ -180,3 +180,103 @@ async fn a_limit_pages_the_list_through_its_cursor() {
     assert_eq!(ids(&second["lexicons"]), ["com.lister.post"]);
     assert_eq!(second["cursor"], Value::Null);
 }
+
+#[tokio::test]
+#[serial]
+async fn record_counts_need_the_records_permission() {
+    common::require_db!();
+    let app = with_lexicons().await;
+    let created = app
+        .post_json(
+            "/admin/api-keys",
+            json!({ "name": "lexicons-only", "permissions": ["lexicons:read"] }),
+        )
+        .await;
+    let key = created["key"].as_str().expect("a key").to_string();
+    let get = |path: &str| {
+        axum::http::Request::builder()
+            .uri(path)
+            .header("authorization", format!("Bearer {key}"))
+            .body(axum::body::Body::empty())
+            .unwrap()
+    };
+    use tower::ServiceExt;
+    for (path, status) in [
+        ("/admin/lexicons", 200),
+        ("/admin/lexicons?counts=true", 403),
+        ("/admin/lexicons?sort=record_count", 403),
+    ] {
+        let resp = app.router.clone().oneshot(get(path)).await.unwrap();
+        assert_eq!(resp.status().as_u16(), status, "{path}");
+    }
+}
+
+#[tokio::test]
+#[serial]
+async fn the_indexed_filter_and_refusals() {
+    common::require_db!();
+    let app = with_lexicons().await;
+    let (status, body) = app
+        .post_json_status(
+            "/admin/lexicons",
+            json!({
+                "lexicon_json": record_lexicon("com.lister.quiet", "Not watched"),
+                "backfill": false,
+                "indexed": false,
+            }),
+        )
+        .await;
+    assert_eq!(status, 201, "{body}");
+    let quiet = app
+        .get_json("/admin/lexicons?q=com.lister.&indexed=false")
+        .await;
+    assert_eq!(ids(&quiet), ["com.lister.quiet"]);
+
+    let one = app
+        .get_json("/admin/lexicons?q=com.lister.&sort=id&limit=0")
+        .await;
+    assert_eq!(ids(&one["lexicons"]), ["com.lister.getFeed"]);
+
+    for query in [
+        "cursor=o+1",
+        "cursor=nope",
+        "type=subscription",
+        "layer=dashboard",
+    ] {
+        let (status, body) = app
+            .get_json_status(&format!("/admin/lexicons?{query}"))
+            .await;
+        assert_eq!(status, 400, "{query}: {body}");
+    }
+}
+
+#[tokio::test]
+#[serial]
+async fn times_sort_by_when_they_were_not_how_they_were_written() {
+    common::require_db!();
+    let app = with_lexicons().await;
+    // Rows written by different paths store their times in different forms.
+    for (id, updated_at) in [
+        ("com.lister.post", "2026-12-02 10:00:00"),
+        ("com.lister.like", "2026-12-02T09:00:00Z"),
+        ("com.lister.getFeed", "2026-12-02T11:00:00+00:00"),
+    ] {
+        let sql = adapt_sql(
+            "UPDATE happyview_lexicons SET updated_at = ? WHERE id = ?",
+            app.state.db_backend,
+        );
+        happyview::db::query(&sql)
+            .bind(updated_at)
+            .bind(id)
+            .execute(&app.state.db)
+            .await
+            .unwrap();
+    }
+    let list = app
+        .get_json("/admin/lexicons?q=com.lister.&sort=updated_at")
+        .await;
+    assert_eq!(
+        ids(&list),
+        ["com.lister.like", "com.lister.post", "com.lister.getFeed"]
+    );
+}
