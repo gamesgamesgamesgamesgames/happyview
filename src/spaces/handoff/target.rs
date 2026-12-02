@@ -16,6 +16,7 @@ use crate::error::AppError;
 pub struct Target {
     pub url: String,
     pub did: String,
+    /// The first handle domain the PDS offers, without its leading dot.
     pub handle_domain: String,
     pub invite_required: bool,
     http: reqwest::Client,
@@ -85,7 +86,10 @@ pub fn normalize_url(raw: &str) -> Result<url::Url, AppError> {
     if !url.username().is_empty() || url.password().is_some() {
         return Err(bad("can't carry credentials"));
     }
-    if url.query().is_some() || url.fragment().is_some() || url.path().trim_end_matches('/') != "" {
+    if url.query().is_some()
+        || url.fragment().is_some()
+        || !url.path().trim_end_matches('/').is_empty()
+    {
         return Err(bad("must be just the PDS's origin"));
     }
     let loopback = matches!(url.host(), Some(url::Host::Domain("localhost")))
@@ -217,7 +221,11 @@ impl Target {
         bearer: Option<&str>,
         body: &serde_json::Value,
     ) -> Result<serde_json::Value, AppError> {
-        let mut request = self.http.post(self.xrpc(method)).json(body);
+        // A procedure with no input takes no body at all.
+        let mut request = self.http.post(self.xrpc(method));
+        if !body.is_null() {
+            request = request.json(body);
+        }
         if let Some(bearer) = bearer {
             request = request.bearer_auth(bearer);
         }

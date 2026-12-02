@@ -341,18 +341,18 @@ pub async fn sync_credential(
     state: &AppState,
     space_id: &str,
 ) -> Result<Option<SyncCredential>, AppError> {
-    let row: Option<(Option<Vec<u8>>, Option<Vec<u8>>, Option<String>)> =
-        crate::db::query_as(&adapt_sql(
-            "SELECT sync_credential_enc, sync_key_enc, sync_expires_at FROM happyview_space_handoffs \
+    type Sealed = (Option<Vec<u8>>, Option<Vec<u8>>, Option<String>);
+    let row: Option<Sealed> = crate::db::query_as(&adapt_sql(
+        "SELECT sync_credential_enc, sync_key_enc, sync_expires_at FROM happyview_space_handoffs \
              WHERE space_id = ? AND state IN (?, ?) ORDER BY created_at DESC LIMIT 1",
-            state.db_backend,
-        ))
-        .bind(space_id)
-        .bind(COMPLETED)
-        .bind(ACTIVE)
-        .fetch_optional(&state.db)
-        .await
-        .map_err(db_err("read a sync credential"))?;
+        state.db_backend,
+    ))
+    .bind(space_id)
+    .bind(COMPLETED)
+    .bind(ACTIVE)
+    .fetch_optional(&state.db)
+    .await
+    .map_err(db_err("read a sync credential"))?;
     let Some((Some(credential), Some(key), expires_at)) = row else {
         return Ok(None);
     };

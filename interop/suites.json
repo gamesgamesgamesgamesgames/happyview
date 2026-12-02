@@ -25,7 +25,8 @@
   "pds-spaces-alpha": {
     "compose": "docker-compose.spaces-alpha.yml",
     "tests": [
-      "spaces_reference_interop"
+      "spaces_reference_interop",
+      "spaces_handoff_interop"
     ],
     "env": "PDS_SPACES_ALPHA_IMAGE"
   }

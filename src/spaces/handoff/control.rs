@@ -185,6 +185,14 @@ pub async fn check_start(
             "confirmDropPublishedMembers is required: the space's published member list is withdrawn".into(),
         ));
     }
+    // The space stays managed from here, under this instance's identity.
+    crate::spaces::managing_app::managing_app(state)
+        .await
+        .map_err(|_| {
+            AppError::ServerMisconfigured(
+                "this instance needs a service identity to manage a space it hands off".into(),
+            )
+        })?;
     let mailbox = state
         .config
         .space_handoff_mailbox
@@ -202,7 +210,7 @@ pub async fn check_start(
             "the target PDS needs an invite code".into(),
         ));
     }
-    let handle = format!("{name}{}", target.handle_domain);
+    let handle = format!("{name}.{}", target.handle_domain);
     Ok(Checked {
         target,
         handle,

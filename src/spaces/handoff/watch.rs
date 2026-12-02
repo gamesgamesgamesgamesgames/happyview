@@ -6,7 +6,8 @@
 //! - watches each space's DID: every five minutes for the 72 hours after the
 //!   switch, in which a rotation key above the target's can still undo it,
 //!   then daily. An operation this instance didn't sign, or one that points
-//!   the DID somewhere else, raises an alert.
+//!   the DID somewhere else, raises an alert; one that points it back here
+//!   hosts the space here again.
 
 use std::time::Duration;
 
@@ -14,6 +15,8 @@ use crate::AppState;
 use crate::error::AppError;
 use crate::spaces::handoff::{job, store, syncer};
 
+/// Who the watcher acts as in the audit log.
+const WATCHER: &str = "happyview:handoff-watcher";
 const TICK: Duration = Duration::from_secs(60);
 const CLOSE_WATCH: chrono::Duration = chrono::Duration::minutes(5);
 const LOOSE_WATCH: chrono::Duration = chrono::Duration::days(1);
@@ -102,6 +105,17 @@ async fn watch_did(
         return Ok(());
     }
     let (cid, current) = crate::spaces::identity::current_head(state, &space.did).await?;
+    // The DID points here again: a rotation key above the target's undid the
+    // hand-off. The space is hosted here again, with nothing to sign.
+    if job::points_at(&current, &state.config.public_url) {
+        job::alert(
+            state,
+            space,
+            "the space's DID points at this instance again; hosting it here",
+        )
+        .await;
+        return super::control::undelegate(state, WATCHER, space).await;
+    }
     if watched_head.as_deref() != Some(cid.as_str()) {
         let ours = match &handoff.plc_op_id {
             Some(id) => store::submitted_operation(state, id).await?,

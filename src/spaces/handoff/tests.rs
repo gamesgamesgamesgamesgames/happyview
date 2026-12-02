@@ -69,7 +69,7 @@ async fn host_mode(state: &AppState, space: &Space, did: &str) -> Option<String>
         .map(|r| r.host_mode.as_str().to_string())
 }
 
-/// Must-fix 4: only the insert path refuses. A space this instance doesn't
+/// Only the insert path refuses. A space this instance doesn't
 /// host never gains a repo hosted here, but its existing rows still read.
 #[tokio::test]
 async fn a_space_not_hosted_here_gains_no_hosted_repo_but_keeps_its_rows() {
@@ -110,7 +110,7 @@ async fn a_space_not_hosted_here_gains_no_hosted_repo_but_keeps_its_rows() {
     assert_eq!(host_mode(&state, &space, MEMBER).await, None);
 }
 
-/// Must-fix 1 (H4): a new writer the index catches up on after the switch
+/// A new writer the index catches up on after the switch
 /// gets a native row, and an existing row's mode is never changed.
 #[tokio::test]
 async fn catch_up_creates_native_rows_and_leaves_existing_ones_alone() {
@@ -143,7 +143,7 @@ async fn catch_up_creates_native_rows_and_leaves_existing_ones_alone() {
     assert_eq!(authority.host_mode.as_str(), "polyfill");
 }
 
-/// Must-fix 2: a space this instance doesn't host publishes nothing, so a
+/// A space this instance doesn't host publishes nothing, so a
 /// member change commits nothing to the authority's repo.
 #[tokio::test]
 async fn a_space_not_hosted_here_publishes_nothing() {

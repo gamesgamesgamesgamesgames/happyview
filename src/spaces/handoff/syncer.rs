@@ -133,43 +133,6 @@ pub async fn authorize(
     .await
 }
 
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[tokio::test]
-    async fn an_attestation_names_this_instance_and_the_space_host() {
-        let mut state = crate::test_support::test_state_with_pool(
-            crate::test_support::migrated_memory_pool().await,
-        );
-        state.config.public_url = "https://hv.example".into();
-        crate::oauth::client_keys::ensure_instance_key(
-            &state.db,
-            state.db_backend,
-            state.config.keyring().as_ref(),
-        )
-        .await
-        .unwrap();
-        let token = client_attestation(&state, "did:plc:space#atproto_pds")
-            .await
-            .unwrap();
-        let parts: Vec<&str> = token.split('.').collect();
-        let decode = |p: &str| -> serde_json::Value {
-            serde_json::from_slice(&URL_SAFE_NO_PAD.decode(p).unwrap()).unwrap()
-        };
-        let header = decode(parts[0]);
-        let claims = decode(parts[1]);
-        assert_eq!(header["typ"], CLIENT_ATTESTATION_TYP);
-        assert_eq!(header["alg"], "ES256");
-        assert_eq!(
-            claims["iss"],
-            "https://hv.example/oauth-client-metadata.json"
-        );
-        assert_eq!(claims["sub"], claims["iss"]);
-        assert_eq!(claims["aud"], "did:plc:space#atproto_pds");
-    }
-}
-
 /// Reauthorize this long before the credential runs out.
 const REAUTHORIZE_WITHIN: chrono::Duration = chrono::Duration::minutes(3);
 
@@ -268,4 +231,41 @@ pub async fn poll(
         }
     }
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[tokio::test]
+    async fn an_attestation_names_this_instance_and_the_space_host() {
+        let mut state = crate::test_support::test_state_with_pool(
+            crate::test_support::migrated_memory_pool().await,
+        );
+        state.config.public_url = "https://hv.example".into();
+        crate::oauth::client_keys::ensure_instance_key(
+            &state.db,
+            state.db_backend,
+            state.config.keyring().as_ref(),
+        )
+        .await
+        .unwrap();
+        let token = client_attestation(&state, "did:plc:space#atproto_pds")
+            .await
+            .unwrap();
+        let parts: Vec<&str> = token.split('.').collect();
+        let decode = |p: &str| -> serde_json::Value {
+            serde_json::from_slice(&URL_SAFE_NO_PAD.decode(p).unwrap()).unwrap()
+        };
+        let header = decode(parts[0]);
+        let claims = decode(parts[1]);
+        assert_eq!(header["typ"], CLIENT_ATTESTATION_TYP);
+        assert_eq!(header["alg"], "ES256");
+        assert_eq!(
+            claims["iss"],
+            "https://hv.example/oauth-client-metadata.json"
+        );
+        assert_eq!(claims["sub"], claims["iss"]);
+        assert_eq!(claims["aud"], "did:plc:space#atproto_pds");
+    }
 }

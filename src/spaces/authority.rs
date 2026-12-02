@@ -425,7 +425,7 @@ pub(crate) async fn hosting(
 /// How this instance hosts `space`. A space not on a DID this instance
 /// created (one anchored on its creator's DID, or the instance's) is hosted
 /// here as always.
-pub(crate) async fn space_hosting(
+pub async fn space_hosting(
     pool: &sqlx::AnyPool,
     backend: DatabaseBackend,
     space: &crate::spaces::types::Space,
