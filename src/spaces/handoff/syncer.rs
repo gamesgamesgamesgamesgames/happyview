@@ -153,7 +153,17 @@ pub async fn poll(
     use crate::spaces::handoff::store;
     let space_ref = crate::spaces::handoff::job::space_ref(space);
     let mut held = store::sync_credential(state, &space.id).await?;
-    let target = Target::open(&handoff.target_pds, &state.config.user_agent).await?;
+    // A space moved onto its creator's PDS follows that creator wherever
+    // their DID now points: their own PDS migration takes the space along.
+    let host = if store::user_move(state, &handoff.id)
+        .await
+        .is_ok_and(|m| m.kind == store::KIND_USER_AUTHORITY)
+    {
+        crate::profile::resolve_pds_endpoint(&state.http, &state.config.plc_url, &space.did).await?
+    } else {
+        handoff.target_pds.clone()
+    };
+    let target = Target::open(&host, &state.config.user_agent).await?;
     if held.as_ref().is_none_or(|c| stale(c.expires_at.as_deref())) {
         // The account's session is only needed when the app path fails.
         let session = match store::secrets(state, &handoff.id).await {

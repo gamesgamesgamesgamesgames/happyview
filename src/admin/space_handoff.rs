@@ -133,3 +133,60 @@ pub(super) async fn undelegate(
     control::undelegate_with(&state, &auth.did, &space, guard).await?;
     Ok(StatusCode::NO_CONTENT)
 }
+
+/// POST /admin/spaces/{id}/move/finish: finish a move to the creator's PDS
+/// that is held over a repo already there, taking that repo as it is and
+/// keeping the creator's records here as stranded.
+pub(super) async fn finish_move(
+    State(state): State<AppState>,
+    State(key): State<Key>,
+    auth: UserAuth,
+    headers: HeaderMap,
+    Path(id): Path<String>,
+    Json(body): Json<ConfirmBody>,
+) -> Result<StatusCode, AppError> {
+    held_move(&state, &key, &auth, &headers, &id, &body, true).await
+}
+
+/// POST /admin/spaces/{id}/move/abandon: abandon a held move, deleting the
+/// copy it made on the creator's PDS and hosting the space here again.
+pub(super) async fn abandon_move(
+    State(state): State<AppState>,
+    State(key): State<Key>,
+    auth: UserAuth,
+    headers: HeaderMap,
+    Path(id): Path<String>,
+    Json(body): Json<ConfirmBody>,
+) -> Result<StatusCode, AppError> {
+    held_move(&state, &key, &auth, &headers, &id, &body, false).await
+}
+
+#[allow(clippy::too_many_arguments)]
+async fn held_move(
+    state: &AppState,
+    key: &Key,
+    auth: &UserAuth,
+    headers: &HeaderMap,
+    id: &str,
+    body: &ConfirmBody,
+    finish: bool,
+) -> Result<StatusCode, AppError> {
+    use crate::spaces::handoff::legacy;
+    authorize_caller(state, auth, headers, MIGRATE_SETTING).await?;
+    let space = load_space(state, id).await?;
+    confirm(&space, body)?;
+    legacy::check_held(state, &space).await?;
+    let guard = control::try_lock(&space.id).await?;
+    let kind = if finish {
+        "move-finish"
+    } else {
+        "move-abandon"
+    };
+    crate::auth::reauth::consume(state, key, &auth.did, &action(kind, &space.id), headers).await?;
+    if finish {
+        legacy::finish_held(state, &auth.did, &space, guard).await?;
+    } else {
+        legacy::abandon_held(state, &auth.did, &space, guard).await?;
+    }
+    Ok(StatusCode::NO_CONTENT)
+}

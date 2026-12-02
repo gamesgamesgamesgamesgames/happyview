@@ -16,13 +16,12 @@ async fn space_in(hosting: Hosting) -> (AppState, Space) {
     );
     let now = crate::db::now_rfc3339();
     crate::db::query(
-        "INSERT INTO happyview_space_authorities (did, signing_key_enc, kem_key_enc, rotation_key_enc, creator_rotation_key, genesis_op, plc_state, created_by, space_type, skey, created_at, updated_at, hosting) \
-         VALUES (?, X'00', X'00', X'00', NULL, '{}', 'published', 'did:plc:creator', 'com.example.forum', 'general', ?, ?, ?)",
+        "INSERT INTO happyview_space_authorities (did, signing_key_enc, kem_key_enc, rotation_key_enc, creator_rotation_key, genesis_op, plc_state, created_by, space_type, skey, created_at, updated_at) \
+         VALUES (?, X'00', X'00', X'00', NULL, '{}', 'published', 'did:plc:creator', 'com.example.forum', 'general', ?, ?)",
     )
     .bind(DID)
     .bind(&now)
     .bind(&now)
-    .bind(hosting.as_str())
     .execute(&state.db)
     .await
     .unwrap();
@@ -50,15 +49,12 @@ async fn space_in(hosting: Hosting) -> (AppState, Space) {
     crate::spaces::db::create_space(&state.db, state.db_backend, &space)
         .await
         .unwrap();
+    crate::spaces::hosting::set_all(&state.db, state.db_backend, hosting).await;
     (state, space)
 }
 
 async fn set_hosting(state: &AppState, hosting: Hosting) {
-    crate::db::query("UPDATE happyview_space_authorities SET hosting = ?")
-        .bind(hosting.as_str())
-        .execute(&state.db)
-        .await
-        .unwrap();
+    crate::spaces::hosting::set_all(&state.db, state.db_backend, hosting).await;
 }
 
 async fn host_mode(state: &AppState, space: &Space, did: &str) -> Option<String> {

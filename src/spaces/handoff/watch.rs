@@ -43,7 +43,12 @@ pub async fn pass(state: &AppState) {
         else {
             continue;
         };
-        if let Err(e) = watch_did(state, &handoff, &space).await {
+        // A space on its creator's DID is the creator's to move; there is no
+        // operation of ours to watch.
+        let ours = !store::user_move(state, &handoff.id)
+            .await
+            .is_ok_and(|m| m.kind == store::KIND_USER_AUTHORITY);
+        if ours && let Err(e) = watch_did(state, &handoff, &space).await {
             tracing::warn!(space = %space.id, error = %e, "couldn't watch a handed-off space's DID");
         }
         if handoff.state == store::COMPLETED

@@ -1949,17 +1949,8 @@ pub(crate) async fn space_hosted_here(
     backend: DatabaseBackend,
     space_id: &str,
 ) -> Result<bool, AppError> {
-    let row: Option<(String,)> = crate::db::query_as(&adapt_sql(
-        "SELECT a.hosting FROM happyview_spaces s \
-         JOIN happyview_space_authorities a ON a.did = s.authority_did \
-         WHERE s.id = ?",
-        backend,
-    ))
-    .bind(space_id)
-    .fetch_optional(&mut *conn)
-    .await
-    .map_err(|e| AppError::Internal(format!("failed to look up a space's host: {e}")))?;
-    Ok(row.is_none_or(|(hosting,)| hosting == "hosted"))
+    Ok(crate::spaces::hosting::on(conn, backend, space_id).await?
+        == crate::spaces::hosting::Hosting::Hosted)
 }
 
 async fn insert_repo_state(

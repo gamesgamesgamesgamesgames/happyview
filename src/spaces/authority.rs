@@ -404,35 +404,13 @@ pub fn space_delegated() -> AppError {
     }
 }
 
-/// How this instance hosts the space DID `did`, or `None` when `did` isn't a
-/// space DID it created and published.
-pub(crate) async fn hosting(
-    pool: &sqlx::AnyPool,
-    backend: DatabaseBackend,
-    did: &str,
-) -> Result<Option<Hosting>, AppError> {
-    let row: Option<(String,)> = crate::db::query_as(&adapt_sql(
-        "SELECT hosting FROM happyview_space_authorities WHERE did = ? AND plc_state IN ('published', 'local')",
-        backend,
-    ))
-    .bind(did)
-    .fetch_optional(pool)
-    .await
-    .map_err(|e| AppError::Internal(format!("failed to look up a space DID: {e}")))?;
-    Ok(row.map(|(h,)| Hosting::parse(&h)))
-}
-
-/// How this instance hosts `space`. A space not on a DID this instance
-/// created (one anchored on its creator's DID, or the instance's) is hosted
-/// here as always.
+/// Where `space` is hosted. See [`crate::spaces::hosting`].
 pub async fn space_hosting(
     pool: &sqlx::AnyPool,
     backend: DatabaseBackend,
     space: &crate::spaces::types::Space,
 ) -> Result<Hosting, AppError> {
-    Ok(hosting(pool, backend, &space.authority_did)
-        .await?
-        .unwrap_or(Hosting::Hosted))
+    crate::spaces::hosting::of(pool, backend, &space.id).await
 }
 
 /// The `#atproto` signing key of a space DID this instance holds, or `None`
@@ -447,18 +425,18 @@ pub(crate) async fn signing_key(
     keyring: &Keyring,
     did: &str,
 ) -> Result<Option<SigningKey>, AppError> {
-    let row: Option<(Vec<u8>, String)> = crate::db::query_as(&adapt_sql(
-        "SELECT signing_key_enc, hosting FROM happyview_space_authorities WHERE did = ? AND plc_state IN ('published', 'local')",
+    let row: Option<(Vec<u8>,)> = crate::db::query_as(&adapt_sql(
+        "SELECT signing_key_enc FROM happyview_space_authorities WHERE did = ? AND plc_state IN ('published', 'local')",
         backend,
     ))
     .bind(did)
     .fetch_optional(pool)
     .await
     .map_err(|e| AppError::Internal(format!("failed to look up a space's signing key: {e}")))?;
-    let Some((sealed, hosting)) = row else {
+    let Some((sealed,)) = row else {
         return Ok(None);
     };
-    if Hosting::parse(&hosting) == Hosting::Delegated {
+    if crate::spaces::hosting::did_delegated(pool, backend, did).await? {
         return Err(space_delegated());
     }
     let bytes = keyring
@@ -479,19 +457,19 @@ pub(crate) async fn kem_key(
     keyring: Option<&Keyring>,
     did: &str,
 ) -> Result<Option<p256::SecretKey>, AppError> {
-    let row: Option<(Vec<u8>, String)> = crate::db::query_as(&adapt_sql(
-        "SELECT kem_key_enc, hosting FROM happyview_space_authorities WHERE did = ? AND plc_state IN ('published', 'local')",
+    let row: Option<(Vec<u8>,)> = crate::db::query_as(&adapt_sql(
+        "SELECT kem_key_enc FROM happyview_space_authorities WHERE did = ? AND plc_state IN ('published', 'local')",
         backend,
     ))
     .bind(did)
     .fetch_optional(pool)
     .await
     .map_err(|e| AppError::Internal(format!("failed to look up a space's KEM key: {e}")))?;
-    let Some((sealed, hosting)) = row else {
+    let Some((sealed,)) = row else {
         return Ok(None);
     };
     // The other PDS holds the DID's KEM key now.
-    if Hosting::parse(&hosting) == Hosting::Delegated {
+    if crate::spaces::hosting::did_delegated(pool, backend, did).await? {
         return Err(space_delegated());
     }
     let keyring = keyring.ok_or_else(|| {
@@ -630,31 +608,41 @@ mod tests {
             .execute(&state.db)
             .await
             .unwrap();
-        for hosting in ["hosted", "handing_off"] {
-            crate::db::query("UPDATE happyview_space_authorities SET hosting = ?")
-                .bind(hosting)
-                .execute(&state.db)
-                .await
-                .unwrap();
+        let space = crate::test_support::space_on(&state, &did).await;
+        for hosting in [super::Hosting::Hosted, super::Hosting::HandingOff] {
+            crate::spaces::hosting::set(
+                &state.db,
+                state.db_backend,
+                &space.id,
+                hosting,
+                crate::spaces::hosting::ANY,
+            )
+            .await
+            .unwrap();
             assert!(
                 super::signing_key(&state.db, state.db_backend, &keyring, &did)
                     .await
                     .unwrap()
                     .is_some(),
-                "{hosting}"
+                "{hosting:?}"
             );
             assert!(
                 super::kem_key(&state.db, state.db_backend, Some(&keyring), &did)
                     .await
                     .unwrap()
                     .is_some(),
-                "{hosting}"
+                "{hosting:?}"
             );
         }
-        crate::db::query("UPDATE happyview_space_authorities SET hosting = 'delegated'")
-            .execute(&state.db)
-            .await
-            .unwrap();
+        crate::spaces::hosting::set(
+            &state.db,
+            state.db_backend,
+            &space.id,
+            super::Hosting::Delegated,
+            crate::spaces::hosting::ANY,
+        )
+        .await
+        .unwrap();
         let is_moved = |e: crate::error::AppError| matches!(e, crate::error::AppError::XrpcError { code, .. } if code == "SpaceMoved");
         assert!(is_moved(
             super::signing_key(&state.db, state.db_backend, &keyring, &did)
@@ -673,10 +661,10 @@ mod tests {
                 .unwrap()
         );
         assert_eq!(
-            super::hosting(&state.db, state.db_backend, &did)
+            super::space_hosting(&state.db, state.db_backend, &space)
                 .await
                 .unwrap(),
-            Some(super::Hosting::Delegated)
+            super::Hosting::Delegated
         );
         // mint_service_auth propagates the refusal; it never falls back.
         assert!(

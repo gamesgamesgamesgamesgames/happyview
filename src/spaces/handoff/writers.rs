@@ -25,17 +25,7 @@ pub(crate) async fn hosting_on(
     backend: DatabaseBackend,
     space_id: &str,
 ) -> Result<Hosting, AppError> {
-    let row: Option<(String,)> = crate::db::query_as(&adapt_sql(
-        "SELECT a.hosting FROM happyview_spaces s JOIN happyview_space_authorities a ON a.did = s.authority_did WHERE s.id = ?",
-        backend,
-    ))
-    .bind(space_id)
-    .fetch_optional(&mut *conn)
-    .await
-    .map_err(|e| AppError::Internal(format!("failed to read a space's hosting: {e}")))?;
-    Ok(row
-        .map(|(h,)| Hosting::parse(&h))
-        .unwrap_or(Hosting::Hosted))
+    crate::spaces::hosting::on(conn, backend, space_id).await
 }
 
 async fn writers_of(
@@ -183,24 +173,39 @@ pub async fn drain(state: &AppState) {
         let hosting = crate::spaces::authority::space_hosting(&state.db, state.db_backend, &space)
             .await
             .unwrap_or(Hosting::Delegated);
-        let result = if hosting == Hosting::Hosted {
-            Ok(())
-        } else {
-            if !sessions.contains_key(&space_id) {
-                sessions.insert(
-                    space_id.clone(),
-                    account_session(state, &space_id).await.ok(),
-                );
+        let result =
+            if hosting == Hosting::Hosted {
+                Ok(())
+            } else if let Some(creator) = creator_session(state, &space).await {
+                // A space moved onto its creator's PDS: removed with the
+                // creator's app session, as the move ran.
+                match creator {
+                Some(session) => session
+                    .post(
+                        state,
+                        "com.atproto.space.removeWriter",
+                        &serde_json::json!({ "space": super::job::space_ref(&space), "repo": did }),
+                    )
+                    .await
+                    .map(|_| ()),
+                None => Err(AppError::Internal("the creator's app session can't be used".into())),
             }
-            match sessions.get(&space_id).and_then(Option::as_ref) {
-                Some((target, session)) => {
-                    target
-                        .remove_writer(session, &super::job::space_ref(&space), &did)
-                        .await
+            } else {
+                if !sessions.contains_key(&space_id) {
+                    sessions.insert(
+                        space_id.clone(),
+                        account_session(state, &space_id).await.ok(),
+                    );
                 }
-                None => Err(AppError::Internal("no session on the space's host".into())),
-            }
-        };
+                match sessions.get(&space_id).and_then(Option::as_ref) {
+                    Some((target, session)) => {
+                        target
+                            .remove_writer(session, &super::job::space_ref(&space), &did)
+                            .await
+                    }
+                    None => Err(AppError::Internal("no session on the space's host".into())),
+                }
+            };
         let done = match &result {
             Ok(()) => true,
             // The host has no such writer: nothing left to remove.
@@ -237,6 +242,30 @@ pub async fn drain(state: &AppState) {
             .await;
         }
     }
+}
+
+/// For a space moved onto its creator's PDS, the creator's app session the
+/// move ran with (`Some(None)` when it can no longer be used); `None` for any
+/// other space.
+async fn creator_session(
+    state: &AppState,
+    space: &crate::spaces::types::Space,
+) -> Option<Option<super::legacy::AppSession>> {
+    let handoff = super::store::latest(state, &space.id).await.ok()??;
+    let moved = super::store::user_move(state, &handoff.id).await.ok()?;
+    if moved.kind != super::store::KIND_USER_AUTHORITY {
+        return None;
+    }
+    let (Some(client), Some(key)) = (moved.api_client_id, moved.dpop_key_id) else {
+        return Some(None);
+    };
+    Some(
+        super::legacy::AppSession::load(state, &client, &key, &space.did)
+            .await
+            .ok()
+            .flatten()
+            .map(|(s, _)| s),
+    )
 }
 
 /// A session as the space's account on its host, from its newest hand-off.

@@ -443,6 +443,32 @@ pub fn kem_multikey() -> String {
     multibase::encode(multibase::Base::Base58Btc, bytes)
 }
 
+/// A space whose authority and DID is `did`, created by `did:plc:creator`.
+pub async fn space_on(state: &AppState, did: &str) -> crate::spaces::types::Space {
+    let now = crate::db::now_rfc3339();
+    let space = crate::spaces::types::Space {
+        id: uuid::Uuid::new_v4().to_string(),
+        did: did.into(),
+        authority_did: did.into(),
+        creator_did: "did:plc:creator".into(),
+        type_nsid: "com.example.chat".into(),
+        skey: uuid::Uuid::new_v4().simple().to_string(),
+        display_name: None,
+        description: None,
+        read_policy: Default::default(),
+        write_policy: Default::default(),
+        app_access: Default::default(),
+        config: Default::default(),
+        revision: None,
+        created_at: now.clone(),
+        updated_at: now,
+    };
+    crate::spaces::db::create_space(&state.db, state.db_backend, &space)
+        .await
+        .unwrap();
+    space
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

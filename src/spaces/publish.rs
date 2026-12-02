@@ -364,16 +364,15 @@ pub(crate) async fn withdraw_and_freeze(state: &AppState, space_id: &str) -> Res
         (false, false),
     )
     .await?;
-    let frozen = crate::db::query(&crate::db::adapt_sql(
-        "UPDATE happyview_space_authorities SET hosting = 'handing_off', updated_at = ? WHERE did = ? AND hosting = 'hosted'",
+    let frozen = crate::spaces::hosting::set(
+        &mut *tx,
         state.db_backend,
-    ))
-    .bind(now_rfc3339())
-    .bind(&space.authority_did)
-    .execute(&mut *tx)
-    .await
-    .map_err(|e| AppError::Internal(format!("failed to freeze the space: {e}")))?;
-    if frozen.rows_affected() != 1 {
+        &space.id,
+        crate::spaces::hosting::Hosting::HandingOff,
+        &[crate::spaces::hosting::Hosting::Hosted],
+    )
+    .await?;
+    if !frozen {
         return Err(AppError::Conflict("this space isn't hosted here".into()));
     }
     tx.commit()

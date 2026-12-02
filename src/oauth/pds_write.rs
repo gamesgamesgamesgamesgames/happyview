@@ -883,6 +883,40 @@ pub async fn dpop_pds_post_blob(
     content_type: &str,
     blob: bytes::Bytes,
 ) -> Result<reqwest::Response, AppError> {
+    dpop_pds_post_bytes(
+        http,
+        pool,
+        backend,
+        encryption_key,
+        oauth_registry,
+        plc_url,
+        api_client_id,
+        user_did,
+        dpop_key_id,
+        "com.atproto.repo.uploadBlob",
+        content_type,
+        blob,
+    )
+    .await
+}
+
+/// Make an authenticated POST of a raw body, such as an archive, to a PDS
+/// XRPC procedure using a DPoP session.
+#[allow(clippy::too_many_arguments)]
+pub async fn dpop_pds_post_bytes(
+    http: &reqwest::Client,
+    pool: &sqlx::AnyPool,
+    backend: DatabaseBackend,
+    encryption_key: &crate::plugin::encryption::Keyring,
+    oauth_registry: &Arc<OAuthClientRegistry>,
+    plc_url: &str,
+    api_client_id: &str,
+    user_did: &str,
+    dpop_key_id: &str,
+    xrpc_method: &str,
+    content_type: &str,
+    blob: bytes::Bytes,
+) -> Result<reqwest::Response, AppError> {
     let mut creds = resolve_credentials(
         http,
         pool,
@@ -895,10 +929,7 @@ pub async fn dpop_pds_post_blob(
     )
     .await?;
 
-    let target_url = format!(
-        "{}/xrpc/com.atproto.repo.uploadBlob",
-        creds.pds_url.trim_end_matches('/')
-    );
+    let target_url = format!("{}/xrpc/{xrpc_method}", creds.pds_url.trim_end_matches('/'));
 
     let content_type = content_type.to_string();
     let target = target_url.clone();
