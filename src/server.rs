@@ -169,7 +169,6 @@ pub fn router(state: AppState) -> Router {
             state.clone(),
             crate::csrf::guard,
         ))
-        .layer(axum::middleware::from_fn(nosniff))
         .layer(CatchPanicLayer::custom(panic_response))
         .layer(TraceLayer::new_for_http())
         .layer(axum::middleware::from_fn_with_state(state.clone(), cors))
@@ -177,12 +176,12 @@ pub fn router(state: AppState) -> Router {
             state.clone(),
             crate::telemetry_middleware::count_http_bytes,
         ))
+        .layer(axum::middleware::from_fn(nosniff))
         .with_state(state)
 }
 
-/// Every response is read as the type it declares, never sniffed: a body a
-/// route echoes input into, such as an extractor's plain-text refusal, can't
-/// be taken for a page. A route that sets the header itself keeps its own.
+/// The outermost layer, so every response carries `nosniff`, preflights and
+/// caught panics included. A route that sets the header itself keeps its own.
 async fn nosniff(req: axum::extract::Request, next: axum::middleware::Next) -> Response {
     let mut response = next.run(req).await;
     response
@@ -766,7 +765,7 @@ mod nosniff_tests {
     }
 
     #[tokio::test]
-    async fn every_response_is_read_as_its_declared_type() {
+    async fn refusals_and_misses_carry_nosniff() {
         async fn refused(
             axum::extract::Query(_): axum::extract::Query<std::collections::HashMap<String, u32>>,
         ) -> &'static str {
