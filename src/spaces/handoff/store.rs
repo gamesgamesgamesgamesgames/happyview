@@ -411,3 +411,112 @@ pub async fn stop_watching(state: &AppState, space_id: &str) -> Result<(), AppEr
     .map_err(db_err("stop watching a space"))?;
     Ok(())
 }
+
+/// The hand-offs whose space has switched and is still delegated: the
+/// newest per space.
+pub async fn switched(state: &AppState) -> Result<Vec<Handoff>, AppError> {
+    let rows: Vec<Row> = crate::db::query_as(&adapt_sql(
+        &format!(
+            "SELECT {} FROM happyview_space_handoffs h \
+             JOIN happyview_spaces s ON s.id = h.space_id \
+             JOIN happyview_space_authorities a ON a.did = s.authority_did \
+             WHERE h.switched_at IS NOT NULL AND h.state IN (?, ?) AND a.hosting = 'delegated' \
+             ORDER BY h.created_at",
+            COLUMNS
+                .split(", ")
+                .map(|c| format!("h.{c}"))
+                .collect::<Vec<_>>()
+                .join(", ")
+        ),
+        state.db_backend,
+    ))
+    .bind(ACTIVE)
+    .bind(COMPLETED)
+    .fetch_all(&state.db)
+    .await
+    .map_err(db_err("list switched hand-offs"))?;
+    let mut newest: std::collections::HashMap<String, Handoff> = Default::default();
+    for h in rows.into_iter().map(from_row) {
+        newest.insert(h.space_id.clone(), h);
+    }
+    Ok(newest.into_values().collect())
+}
+
+/// Where the syncer got to in the space's writer set, and when it last
+/// looked.
+pub async fn sync_cursor(
+    state: &AppState,
+    id: &str,
+) -> Result<(Option<String>, Option<String>), AppError> {
+    crate::db::query_as(&adapt_sql(
+        "SELECT sync_space_rev, sync_checked_at FROM happyview_space_handoffs WHERE id = ?",
+        state.db_backend,
+    ))
+    .bind(id)
+    .fetch_one(&state.db)
+    .await
+    .map_err(db_err("read a sync cursor"))
+}
+
+pub async fn set_sync_cursor(
+    state: &AppState,
+    id: &str,
+    space_rev: Option<&str>,
+) -> Result<(), AppError> {
+    crate::db::query(&adapt_sql(
+        "UPDATE happyview_space_handoffs SET sync_space_rev = COALESCE(?, sync_space_rev), sync_checked_at = ? WHERE id = ?",
+        state.db_backend,
+    ))
+    .bind(space_rev)
+    .bind(now_rfc3339())
+    .bind(id)
+    .execute(&state.db)
+    .await
+    .map_err(db_err("store a sync cursor"))?;
+    Ok(())
+}
+
+/// When the watcher last looked at the space's DID, and the head it saw.
+pub async fn watched(
+    state: &AppState,
+    id: &str,
+) -> Result<(Option<String>, Option<String>), AppError> {
+    crate::db::query_as(&adapt_sql(
+        "SELECT watched_at, watched_head FROM happyview_space_handoffs WHERE id = ?",
+        state.db_backend,
+    ))
+    .bind(id)
+    .fetch_one(&state.db)
+    .await
+    .map_err(db_err("read a watch"))
+}
+
+pub async fn set_watched(state: &AppState, id: &str, head: &str) -> Result<(), AppError> {
+    crate::db::query(&adapt_sql(
+        "UPDATE happyview_space_handoffs SET watched_at = ?, watched_head = ? WHERE id = ?",
+        state.db_backend,
+    ))
+    .bind(now_rfc3339())
+    .bind(head)
+    .bind(id)
+    .execute(&state.db)
+    .await
+    .map_err(db_err("record a watch"))?;
+    Ok(())
+}
+
+/// The operation the hand-off submitted, as signed.
+pub async fn submitted_operation(
+    state: &AppState,
+    op_id: &str,
+) -> Result<Option<serde_json::Value>, AppError> {
+    let row: Option<(String,)> = crate::db::query_as(&adapt_sql(
+        "SELECT signed_op FROM happyview_space_plc_ops WHERE id = ?",
+        state.db_backend,
+    ))
+    .bind(op_id)
+    .fetch_optional(&state.db)
+    .await
+    .map_err(db_err("read a submitted operation"))?;
+    Ok(row.and_then(|(op,)| serde_json::from_str(&op).ok()))
+}

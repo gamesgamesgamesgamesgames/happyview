@@ -15,6 +15,7 @@ pub mod job;
 pub mod store;
 pub mod syncer;
 pub mod target;
+pub mod watch;
 pub mod writers;
 
 use crate::AppState;

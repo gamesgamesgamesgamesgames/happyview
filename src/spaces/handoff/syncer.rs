@@ -169,3 +169,103 @@ mod tests {
         assert_eq!(claims["aud"], "did:plc:space#atproto_pds");
     }
 }
+
+/// Reauthorize this long before the credential runs out.
+const REAUTHORIZE_WITHIN: chrono::Duration = chrono::Duration::minutes(3);
+
+/// Whether a credential expiring at `expires_at` should be replaced now.
+fn stale(expires_at: Option<&str>) -> bool {
+    expires_at
+        .and_then(|e| chrono::DateTime::parse_from_rfc3339(e).ok())
+        .is_none_or(|e| e.with_timezone(&chrono::Utc) - chrono::Utc::now() < REAUTHORIZE_WITHIN)
+}
+
+/// Keep the credential fresh, then read the writer set from where it was
+/// last read and sync each repo that advanced.
+pub async fn poll(
+    state: &AppState,
+    handoff: &crate::spaces::handoff::store::Handoff,
+    space: &crate::spaces::types::Space,
+) -> Result<(), AppError> {
+    use crate::spaces::handoff::store;
+    let space_ref = crate::spaces::handoff::job::space_ref(space);
+    let mut held = store::sync_credential(state, &space.id).await?;
+    let target = Target::open(&handoff.target_pds, &state.config.user_agent).await?;
+    if held.as_ref().is_none_or(|c| stale(c.expires_at.as_deref())) {
+        // The account's session is only needed when the app path fails.
+        let session = match store::secrets(state, &handoff.id).await {
+            Ok((password, _)) => target.create_session(&space.did, &password).await.ok(),
+            Err(_) => None,
+        };
+        if let Err(e) = authorize(
+            state,
+            &target,
+            session.as_ref(),
+            &handoff.id,
+            &space.did,
+            &space_ref,
+        )
+        .await
+        {
+            crate::spaces::handoff::job::alert(
+                state,
+                space,
+                &format!("the new host refused this instance a sync credential: {e}"),
+            )
+            .await;
+            return Err(e);
+        }
+        held = store::sync_credential(state, &space.id).await?;
+    }
+    let Some(held) = held else {
+        return Err(AppError::Internal("no sync credential".into()));
+    };
+
+    let (mut cursor, _) = store::sync_cursor(state, &handoff.id).await?;
+    loop {
+        let mut params = vec![("space", space_ref.clone()), ("limit", "100".to_string())];
+        if let Some(c) = &cursor {
+            params.push(("cursor", c.clone()));
+        }
+        let resp = crate::spaces::native_client::credential_get(
+            state,
+            &held.credential,
+            &held.key,
+            &space.did,
+            &target.url,
+            "com.atproto.space.listWriters",
+            &params,
+            axum::http::HeaderMap::new(),
+        )
+        .await?;
+        let page: serde_json::Value = resp
+            .json()
+            .await
+            .map_err(|e| AppError::BadGateway(format!("listWriters answered badly: {e}")))?;
+        let repos = page["repos"].as_array().cloned().unwrap_or_default();
+        let mut last_rev = None;
+        for entry in &repos {
+            last_rev = entry["spaceRev"].as_str().map(str::to_owned).or(last_rev);
+            let Some(repo) = entry["repo"].as_str() else {
+                continue;
+            };
+            // The space's own repo is the empty one it was imported with.
+            if repo == space.did || entry["repoRev"].is_null() {
+                continue;
+            }
+            if let Err(e) = crate::spaces::native_sync::sync_repo(state, space, repo).await {
+                tracing::warn!(space = %space.id, repo, error = %e, "couldn't sync a repo of a handed-off space");
+            }
+        }
+        if last_rev.is_some() {
+            store::set_sync_cursor(state, &handoff.id, last_rev.as_deref()).await?;
+            cursor = last_rev;
+        } else {
+            store::set_sync_cursor(state, &handoff.id, None).await?;
+        }
+        if repos.len() < 100 || page["cursor"].is_null() {
+            break;
+        }
+    }
+    Ok(())
+}

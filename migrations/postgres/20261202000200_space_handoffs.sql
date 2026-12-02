@@ -16,13 +16,14 @@ CREATE TABLE happyview_space_handoffs (
     error                  TEXT,
     started_by             TEXT NOT NULL,
     switched_at            TEXT,
-    client_id              TEXT,
     sync_credential_enc    BYTEA,
     sync_key_enc           BYTEA,
     sync_expires_at        TEXT,
     sync_checked_at        TEXT,
+    sync_space_rev         TEXT,
     watch_until            TEXT,
     watched_at             TEXT,
+    watched_head           TEXT,
     created_at             TEXT NOT NULL,
     updated_at             TEXT NOT NULL
 );

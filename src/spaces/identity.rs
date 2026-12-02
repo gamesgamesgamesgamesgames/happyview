@@ -1048,6 +1048,17 @@ async fn commit_inner(
     ))
 }
 
+/// The CID of the DID's operation in effect, and the operation, read from
+/// the directory now.
+pub async fn current_head(
+    state: &AppState,
+    did: &str,
+) -> Result<(String, serde_json::Value), AppError> {
+    known(state, did).await?;
+    let head = head(state, did).await?;
+    Ok((head.cid, head.operation))
+}
+
 /// The DID's operation in effect, read from the directory now.
 pub async fn current_operation(state: &AppState, did: &str) -> Result<serde_json::Value, AppError> {
     known(state, did).await?;
