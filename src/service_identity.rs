@@ -41,7 +41,9 @@ pub struct ServiceIdentity {
     pub signing_key_enc: Option<String>,
     pub attached_account_did: Option<String>,
     pub setup_complete: bool,
+    #[serde(serialize_with = "crate::db::serialize_timestamp")]
     pub created_at: String,
+    #[serde(serialize_with = "crate::db::serialize_timestamp")]
     pub updated_at: String,
 }
 

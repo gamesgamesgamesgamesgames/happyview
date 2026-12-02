@@ -300,6 +300,7 @@ pub async fn mint_invite_with_expiry(
 #[derive(Debug, Clone, serde::Serialize)]
 pub struct InviteSummary {
     pub invite_id: String,
+    #[serde(serialize_with = "crate::db::serialize_timestamp")]
     pub expires_at: String,
 }
 
@@ -545,6 +546,7 @@ pub struct InviteInfo {
     pub scopes: Vec<String>,
     pub reason: Option<String>,
     pub pinned_identifier: Option<String>,
+    #[serde(serialize_with = "crate::db::serialize_timestamp_opt")]
     pub expires_at: Option<String>,
 }
 

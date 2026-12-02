@@ -24,9 +24,12 @@ pub(super) struct LexiconSummary {
     /// is refused: the file would restore it at the next boot.
     pub(super) declared: bool,
     pub(super) authority_did: Option<String>,
+    #[serde(serialize_with = "crate::db::serialize_timestamp_opt")]
     pub(super) last_fetched_at: Option<String>,
     /// `None` for a project lexicon, which has no row.
+    #[serde(serialize_with = "crate::db::serialize_timestamp_opt")]
     pub(super) created_at: Option<String>,
+    #[serde(serialize_with = "crate::db::serialize_timestamp_opt")]
     pub(super) updated_at: Option<String>,
     /// For record-type lexicons: the `properties` object from `defs.main.record`.
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -152,7 +155,9 @@ pub(super) struct AddNetworkLexiconBody {
 pub(super) struct NetworkLexiconSummary {
     pub(super) nsid: String,
     pub(super) authority_did: String,
+    #[serde(serialize_with = "crate::db::serialize_timestamp_opt")]
     pub(super) last_fetched_at: Option<String>,
+    #[serde(serialize_with = "crate::db::serialize_timestamp")]
     pub(super) created_at: String,
     pub(super) declared: bool,
     pub(super) indexed: bool,
@@ -175,7 +180,9 @@ pub(super) struct UserSummary {
     pub(super) did: String,
     pub(super) is_super: bool,
     pub(super) permissions: Vec<String>,
+    #[serde(serialize_with = "crate::db::serialize_timestamp")]
     pub(super) created_at: String,
+    #[serde(serialize_with = "crate::db::serialize_timestamp_opt")]
     pub(super) last_used_at: Option<String>,
 }
 
@@ -195,8 +202,11 @@ pub(super) struct ApiKeySummary {
     pub(super) name: String,
     pub(super) key_prefix: String,
     pub(super) permissions: Vec<String>,
+    #[serde(serialize_with = "crate::db::serialize_timestamp")]
     pub(super) created_at: String,
+    #[serde(serialize_with = "crate::db::serialize_timestamp_opt")]
     pub(super) last_used_at: Option<String>,
+    #[serde(serialize_with = "crate::db::serialize_timestamp_opt")]
     pub(super) revoked_at: Option<String>,
 }
 
@@ -220,7 +230,9 @@ pub(super) struct ScriptVariableSummary {
     /// The value can't be read with this instance's key. Setting the variable
     /// again replaces it.
     pub(super) unreadable: bool,
+    #[serde(serialize_with = "crate::db::serialize_timestamp")]
     pub(super) created_at: String,
+    #[serde(serialize_with = "crate::db::serialize_timestamp")]
     pub(super) updated_at: String,
 }
 
@@ -245,7 +257,9 @@ pub(super) struct LabelerSummary {
     pub(super) did: String,
     pub(super) status: String,
     pub(super) cursor: Option<i64>,
+    #[serde(serialize_with = "crate::db::serialize_timestamp")]
     pub(super) created_at: String,
+    #[serde(serialize_with = "crate::db::serialize_timestamp")]
     pub(super) updated_at: String,
 }
 
@@ -316,6 +330,7 @@ pub(super) struct PluginSummary {
     pub(super) required_secrets: Vec<SecretDefinition>,
     /// Whether all required secrets have been configured
     pub(super) secrets_configured: bool,
+    #[serde(serialize_with = "crate::db::serialize_timestamp_opt")]
     pub(super) loaded_at: Option<String>,
     #[serde(default)]
     pub(super) update_available: bool,
@@ -406,6 +421,7 @@ pub(super) struct OfficialPluginSummary {
 #[derive(Serialize)]
 pub(super) struct OfficialPluginsListResponse {
     pub(super) plugins: Vec<OfficialPluginSummary>,
+    #[serde(serialize_with = "crate::db::serialize_timestamp_opt")]
     pub(super) last_refreshed_at: Option<String>,
 }
 
@@ -555,7 +571,9 @@ pub(super) struct DomainResponse {
     pub(super) id: String,
     pub(super) url: String,
     pub(super) is_primary: bool,
+    #[serde(serialize_with = "crate::db::serialize_timestamp")]
     pub(super) created_at: String,
+    #[serde(serialize_with = "crate::db::serialize_timestamp")]
     pub(super) updated_at: String,
 }
 
@@ -655,7 +673,9 @@ pub(super) struct ApiClientSummary {
     pub(super) rate_limit_refill_rate: Option<f64>,
     pub(super) is_active: bool,
     pub(super) created_by: String,
+    #[serde(serialize_with = "crate::db::serialize_timestamp")]
     pub(super) created_at: String,
+    #[serde(serialize_with = "crate::db::serialize_timestamp")]
     pub(super) updated_at: String,
     pub(super) parent_client_id: Option<String>,
     pub(super) owner_did: Option<String>,

@@ -642,8 +642,8 @@ pub(super) async fn list_auth_keys(
             serde_json::json!({
                 "kid": k.kid,
                 "status": k.status.as_str(),
-                "created_at": k.created_at,
-                "activates_at": k.activates_at,
+                "created_at": crate::db::rfc3339_timestamp(&k.created_at),
+                "activates_at": k.activates_at.as_deref().map(crate::db::rfc3339_timestamp),
                 "session_count": session_count,
             })
         })
@@ -917,8 +917,8 @@ pub(super) async fn list_instance_keys(
             serde_json::json!({
                 "kid": k.kid,
                 "status": k.status.as_str(),
-                "created_at": k.created_at,
-                "activates_at": k.activates_at,
+                "created_at": crate::db::rfc3339_timestamp(&k.created_at),
+                "activates_at": k.activates_at.as_deref().map(crate::db::rfc3339_timestamp),
                 "session_count": session_count,
             })
         })

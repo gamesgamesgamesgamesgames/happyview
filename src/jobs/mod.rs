@@ -21,8 +21,11 @@ pub struct Job {
     pub result: Option<serde_json::Value>,
     pub error: Option<String>,
     pub created_by: String,
+    #[serde(serialize_with = "crate::db::serialize_timestamp_opt")]
     pub started_at: Option<String>,
+    #[serde(serialize_with = "crate::db::serialize_timestamp_opt")]
     pub completed_at: Option<String>,
+    #[serde(serialize_with = "crate::db::serialize_timestamp")]
     pub created_at: String,
     pub inherit_auth: bool,
     pub api_client_id: Option<String>,
