@@ -193,10 +193,15 @@ pub async fn poll(
         .and_then(|c| chrono::DateTime::parse_from_rfc3339(c).ok())
         .is_none_or(|c| chrono::Utc::now() - c.with_timezone(&chrono::Utc) > FULL_LIST_AFTER);
     let full = stored.is_none() || stale_cursor;
+    // Where the listing has got to, for asking for the next page.
     let mut cursor = if full { None } else { stored };
-    let mut seen = std::collections::HashSet::new();
-    let mut complete = true;
-    'pages: loop {
+    // Where the next pass may start: the last entry before the first that
+    // failed. A failing repo never stops the pass; it holds this back, so the
+    // next pass tries it again.
+    let mut safe = cursor.clone();
+    let mut failed = false;
+    let mut listed = std::collections::HashSet::new();
+    loop {
         let mut params = vec![("space", space_ref.clone()), ("limit", PAGE.to_string())];
         if let Some(c) = &cursor {
             params.push(("cursor", c.clone()));
@@ -217,65 +222,117 @@ pub async fn poll(
             .await
             .map_err(|e| AppError::BadGateway(format!("listWriters answered badly: {e}")))?;
         let repos = page["repos"].as_array().cloned().unwrap_or_default();
-        let mut done_to = None;
         for entry in &repos {
             let rev = entry["spaceRev"].as_str().map(str::to_owned);
-            let Some(repo) = entry["repo"].as_str() else {
-                done_to = rev.or(done_to);
-                continue;
-            };
-            // The space's own repo is the empty one it was imported with.
-            if repo != space.did {
-                // The host lists a removed writer as `#repoRemoved`, which
-                // has no `repoRev`.
-                let removed = entry["$type"]
-                    .as_str()
-                    .is_some_and(|t| t.ends_with("#repoRemoved"))
-                    || entry["repoRev"].is_null();
-                let result = if removed {
-                    drop_writer(state, space, repo).await
-                } else {
-                    seen.insert(repo.to_string());
-                    crate::spaces::native_sync::sync_repo(state, space, repo)
-                        .await
-                        .map(|_| ())
-                };
-                if let Err(e) = result {
-                    // The cursor stays before this repo, so the next pass
-                    // tries it again.
-                    tracing::warn!(space = %space.id, repo, error = %e, "couldn't sync a repo of a handed-off space");
-                    complete = false;
-                    // A full pass stores nothing until it finishes, so the
-                    // next one is full again and its drop pass still runs.
-                    if !full && done_to.is_some() {
-                        store::set_sync_cursor(state, &handoff.id, done_to.as_deref()).await?;
+            if rev.is_some() {
+                cursor = rev.clone();
+            }
+            let result = match entry["repo"].as_str() {
+                // The space's own repo is the empty one it was imported with.
+                Some(repo) if repo != space.did => {
+                    listed.insert(repo.to_string());
+                    // The host lists a removed writer as `#repoRemoved`, which
+                    // has no `repoRev`.
+                    let removed = entry["$type"]
+                        .as_str()
+                        .is_some_and(|t| t.ends_with("#repoRemoved"))
+                        || entry["repoRev"].is_null();
+                    if removed {
+                        match still_delegated(state, space).await {
+                            Ok(()) => drop_writer(state, space, repo).await,
+                            Err(e) => Err(e),
+                        }
+                    } else {
+                        sync_writer(state, space, repo).await
                     }
-                    break 'pages;
+                }
+                _ => Ok(()),
+            };
+            match result {
+                Ok(()) if !failed => safe = cursor.clone(),
+                Ok(()) => {}
+                // Undelegated mid-pass: nothing more is synced from the host.
+                Err(e) if is_not_delegated(&e) => return Ok(()),
+                Err(e) => {
+                    tracing::warn!(space = %space.id, error = %e, "couldn't sync a repo of a handed-off space");
+                    failed = true;
                 }
             }
-            done_to = rev.or(done_to);
         }
+        // A full pass stores nothing until every entry has been tried, so one
+        // cut short is full again next time.
         if !full {
-            store::set_sync_cursor(state, &handoff.id, done_to.as_deref()).await?;
-        }
-        if done_to.is_some() {
-            cursor = done_to;
+            store::set_sync_cursor(state, &handoff.id, safe.as_deref()).await?;
         }
         if repos.len() < PAGE || page["cursor"].is_null() {
             break;
         }
     }
-    if full && complete {
+    if full {
+        // Every entry was tried: a writer the host no longer lists at all is
+        // dropped. One that is listed but failed stays, to be tried again.
         for repo in native_writers(state, space).await? {
-            if repo != space.did && !seen.contains(&repo) {
+            if repo != space.did && !listed.contains(&repo) {
                 drop_writer(state, space, &repo).await?;
             }
         }
-        // Only now does the pass count: its cursor is where the next,
-        // shorter one starts.
-        store::set_sync_cursor(state, &handoff.id, cursor.as_deref()).await?;
+        store::set_sync_cursor(state, &handoff.id, safe.as_deref()).await?;
     }
     Ok(())
+}
+
+fn not_delegated() -> AppError {
+    AppError::Conflict("the space is no longer delegated".into())
+}
+
+fn is_not_delegated(e: &AppError) -> bool {
+    matches!(e, AppError::Conflict(m) if m == "the space is no longer delegated")
+}
+
+async fn still_delegated(
+    state: &AppState,
+    space: &crate::spaces::types::Space,
+) -> Result<(), AppError> {
+    let mut conn = state
+        .db
+        .acquire()
+        .await
+        .map_err(|e| AppError::Internal(format!("failed to acquire connection: {e}")))?;
+    if crate::spaces::handoff::writers::hosting_on(&mut conn, state.db_backend, &space.id).await?
+        == crate::spaces::authority::Hosting::Delegated
+    {
+        Ok(())
+    } else {
+        Err(not_delegated())
+    }
+}
+
+/// Sync one writer's repo from its PDS, only while the space is still
+/// delegated, and only into a native row: an undelegate that lands
+/// meanwhile can't leave a row hosted here behind.
+async fn sync_writer(
+    state: &AppState,
+    space: &crate::spaces::types::Space,
+    repo: &str,
+) -> Result<(), AppError> {
+    still_delegated(state, space).await?;
+    {
+        let mut conn = state
+            .db
+            .acquire()
+            .await
+            .map_err(|e| AppError::Internal(format!("failed to acquire connection: {e}")))?;
+        crate::spaces::db::get_or_create_native_repo_state(
+            &mut conn,
+            state.db_backend,
+            &space.id,
+            repo,
+        )
+        .await?;
+    }
+    crate::spaces::native_sync::sync_repo(state, space, repo)
+        .await
+        .map(|_| ())
 }
 
 const PAGE: usize = 100;

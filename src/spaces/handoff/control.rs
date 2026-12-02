@@ -430,11 +430,11 @@ pub async fn check_undelegate(state: &AppState, space: &Space) -> Result<(), App
         Hosting::Hosted => Err(AppError::Conflict("this space is hosted here".into())),
         Hosting::Delegated => Ok(()),
         Hosting::HandingOff => match store::latest(state, &space.id).await? {
-            Some(h) if h.state == store::ACTIVE || h.state == store::CANCELLING => {
-                Err(AppError::Conflict(
-                    "this space is being handed off; cancel the hand-off instead".into(),
-                ))
-            }
+            // A cancel that stopped part way (`cancelling`) is finished by
+            // another cancel or by this: either brings the space back.
+            Some(h) if h.state == store::ACTIVE => Err(AppError::Conflict(
+                "this space is being handed off; cancel the hand-off instead".into(),
+            )),
             _ => Ok(()),
         },
     }

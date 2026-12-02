@@ -542,16 +542,17 @@ mod cancel {
         control::check_cancel(&state, &space, &id).await.unwrap();
     }
 
-    /// A space left handing off with no hand-off running can be brought
-    /// back; one with a hand-off running is cancelled instead.
+    /// A space left handing off with no hand-off running, or one whose
+    /// cancel stopped part way, can be brought back; one with a hand-off
+    /// running is cancelled instead.
     #[tokio::test]
     async fn undelegate_rescues_a_space_left_handing_off() {
         let (state, plc, space, id, genesis) = handed(Hosting::HandingOff).await;
         log_is(&plc, &space.did, vec![("bafyreigenesis", genesis)]).await;
         assert!(control::check_undelegate(&state, &space).await.is_err());
-        store::finish(&state, &id, store::FAILED, Some("x"))
-            .await
-            .unwrap();
+        // A cancel that stopped part way can be finished by an undelegate.
+        store::mark_cancelling(&state, &id).await.unwrap();
+        control::check_undelegate(&state, &space).await.unwrap();
         control::undelegate(&state, "did:plc:admin", &space)
             .await
             .unwrap();
@@ -1077,48 +1078,49 @@ async fn a_delegated_space_is_read_with_the_sync_credential() {
     assert!(found.iter().all(|a| a.kind() != "syncer-credential"));
 }
 
-/// A full pass over the writer set stores nothing until it finishes: one
-/// that fails part way is full again next time, and only a finished one
-/// drops the writers the host no longer lists.
-#[tokio::test]
-async fn a_full_relist_counts_only_once_it_finishes() {
+mod syncer_pass {
+    use super::*;
     use crate::spaces::handoff::{store, syncer};
     use wiremock::matchers::{method, path};
     use wiremock::{Mock, MockServer, ResponseTemplate};
+
     const GONE: &str = "did:plc:gonewriter";
-    let (state, space) = space_in(Hosting::Delegated).await;
-    let host = MockServer::start().await;
-    let port = url::Url::parse(&host.uri()).unwrap().port().unwrap();
-    Mock::given(method("GET"))
-        .and(path("/xrpc/com.atproto.server.describeServer"))
-        .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({
-            "did": format!("did:web:127.0.0.1%3a{port}"),
-            "availableUserDomains": [".test"],
-        })))
-        .mount(&host)
-        .await;
-    let id = store::insert(
-        &state,
-        &store::NewHandoff {
-            space_id: &space.id,
-            did: DID,
-            target_pds: &host.uri(),
-            target_did: &format!("did:web:127.0.0.1%3a{port}"),
-            handle: "space-x.test",
-            password: "pw",
-            email: None,
-            invite_code: None,
-            started_by: "did:plc:admin",
-        },
-    )
-    .await
-    .unwrap();
-    let key = crate::spaces::authority::random_key().unwrap();
-    let later = (chrono::Utc::now() + chrono::Duration::hours(1)).to_rfc3339();
-    store::store_sync_credential(&state, &id, "credential", &key, Some(&later))
+    const FAILS: &str = "did:plc:failingwriter";
+
+    /// A delegated space whose new host is `host`, with a fresh sync
+    /// credential and a synced writer, GONE.
+    async fn delegated_to(host: &MockServer) -> (AppState, Space, String) {
+        let (state, space) = space_in(Hosting::Delegated).await;
+        let port = url::Url::parse(&host.uri()).unwrap().port().unwrap();
+        Mock::given(method("GET"))
+            .and(path("/xrpc/com.atproto.server.describeServer"))
+            .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({
+                "did": format!("did:web:127.0.0.1%3a{port}"),
+                "availableUserDomains": [".test"],
+            })))
+            .mount(host)
+            .await;
+        let id = store::insert(
+            &state,
+            &store::NewHandoff {
+                space_id: &space.id,
+                did: DID,
+                target_pds: &host.uri(),
+                target_did: &format!("did:web:127.0.0.1%3a{port}"),
+                handle: "space-x.test",
+                password: "pw",
+                email: None,
+                invite_code: None,
+                started_by: "did:plc:admin",
+            },
+        )
         .await
         .unwrap();
-    {
+        let key = crate::spaces::authority::random_key().unwrap();
+        let later = (chrono::Utc::now() + chrono::Duration::hours(1)).to_rfc3339();
+        store::store_sync_credential(&state, &id, "credential", &key, Some(&later))
+            .await
+            .unwrap();
         let mut conn = state.db.acquire().await.unwrap();
         crate::spaces::db::get_or_create_native_repo_state(
             &mut conn,
@@ -1128,34 +1130,115 @@ async fn a_full_relist_counts_only_once_it_finishes() {
         )
         .await
         .unwrap();
+        drop(conn);
+        (state, space, id)
     }
-    // The host lists one writer, whose repo can't be read from here.
-    Mock::given(method("GET"))
-        .and(path("/xrpc/com.atproto.space.listWriters"))
-        .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({
-            "repos": [{
-                "$type": "com.atproto.space.defs#repoWrite",
-                "repo": MEMBER, "repoRev": "3lzzzzzzzzz22", "data": { "$bytes": "AA" }, "spaceRev": "3lzzzzzzzzz22",
-            }],
-            "cursor": "3lzzzzzzzzz22",
-        })))
-        .mount(&host)
-        .await;
-    let handoff = store::get(&state, &id).await.unwrap().unwrap();
-    syncer::poll(&state, &handoff, &space).await.unwrap();
-    assert_eq!(store::sync_cursor(&state, &id).await.unwrap().0, None);
-    assert!(
-        host_mode(&state, &space, GONE).await.is_some(),
-        "kept until a pass finishes"
-    );
 
-    // Now the host lists nobody, and the pass finishes.
-    Mock::given(method("GET"))
-        .and(path("/xrpc/com.atproto.space.listWriters"))
-        .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({ "repos": [] })))
-        .with_priority(1)
-        .mount(&host)
+    async fn lists(host: &MockServer, body: serde_json::Value, priority: u8) {
+        Mock::given(method("GET"))
+            .and(path("/xrpc/com.atproto.space.listWriters"))
+            .respond_with(ResponseTemplate::new(200).set_body_json(body))
+            .with_priority(priority)
+            .mount(host)
+            .await;
+    }
+
+    fn write(repo: &str, rev: &str) -> serde_json::Value {
+        serde_json::json!({
+            "$type": "com.atproto.space.defs#repoWrite",
+            "repo": repo, "repoRev": rev, "data": { "$bytes": "AA" }, "spaceRev": rev,
+        })
+    }
+
+    fn removed(repo: &str, rev: &str) -> serde_json::Value {
+        serde_json::json!({ "$type": "com.atproto.space.defs#repoRemoved", "repo": repo, "spaceRev": rev })
+    }
+
+    async fn poll(state: &AppState, space: &Space, id: &str) {
+        let handoff = store::get(state, id).await.unwrap().unwrap();
+        syncer::poll(state, &handoff, space).await.unwrap();
+    }
+
+    /// A listing that fails stores and drops nothing. A full pass in which
+    /// a repo fails still tries every entry: it drops the writer the host no
+    /// longer lists, keeps the one that failed, and stores no cursor past it.
+    #[tokio::test]
+    async fn a_full_pass_tries_every_entry_and_drops_only_the_unlisted() {
+        let host = MockServer::start().await;
+        let (state, space, id) = delegated_to(&host).await;
+        Mock::given(method("GET"))
+            .and(path("/xrpc/com.atproto.space.listWriters"))
+            .respond_with(ResponseTemplate::new(502))
+            .with_priority(1)
+            .up_to_n_times(1)
+            .mount(&host)
+            .await;
+        lists(&host, serde_json::json!({ "repos": [write(FAILS, "3lzzzzzzzzz22")], "cursor": "3lzzzzzzzzz22" }), 5).await;
+
+        let handoff = store::get(&state, &id).await.unwrap().unwrap();
+        assert!(syncer::poll(&state, &handoff, &space).await.is_err());
+        assert!(
+            host_mode(&state, &space, GONE).await.is_some(),
+            "a failed listing drops nothing"
+        );
+
+        poll(&state, &space, &id).await;
+        assert!(
+            host_mode(&state, &space, GONE).await.is_none(),
+            "unlisted: dropped"
+        );
+        assert_eq!(
+            host_mode(&state, &space, FAILS).await.as_deref(),
+            Some("native"),
+            "listed but failing: kept, as a native row"
+        );
+        assert_eq!(store::sync_cursor(&state, &id).await.unwrap().0, None);
+    }
+
+    /// An incremental pass keeps going past a repo it can't sync, and its
+    /// cursor stops before that repo.
+    #[tokio::test]
+    async fn an_incremental_pass_keeps_going_past_a_failure() {
+        let host = MockServer::start().await;
+        let (state, space, id) = delegated_to(&host).await;
+        store::set_sync_cursor(&state, &id, Some("3lzzzzzzzzz20"))
+            .await
+            .unwrap();
+        lists(
+            &host,
+            serde_json::json!({ "repos": [
+                removed("did:plc:earlier", "3lzzzzzzzzz21"),
+                write(FAILS, "3lzzzzzzzzz22"),
+                removed(GONE, "3lzzzzzzzzz23"),
+            ] }),
+            5,
+        )
         .await;
-    syncer::poll(&state, &handoff, &space).await.unwrap();
-    assert!(host_mode(&state, &space, GONE).await.is_none(), "dropped");
+        poll(&state, &space, &id).await;
+        assert!(
+            host_mode(&state, &space, GONE).await.is_none(),
+            "handled past the failure"
+        );
+        assert_eq!(
+            store::sync_cursor(&state, &id).await.unwrap().0.as_deref(),
+            Some("3lzzzzzzzzz21"),
+            "held before the failure"
+        );
+    }
+
+    /// A space brought back here mid-pass gains no row hosted here.
+    #[tokio::test]
+    async fn a_pass_over_a_space_brought_back_syncs_nothing() {
+        let host = MockServer::start().await;
+        let (state, space, id) = delegated_to(&host).await;
+        lists(
+            &host,
+            serde_json::json!({ "repos": [write(MEMBER, "3lzzzzzzzzz22")] }),
+            5,
+        )
+        .await;
+        set_hosting(&state, Hosting::Hosted).await;
+        poll(&state, &space, &id).await;
+        assert!(host_mode(&state, &space, MEMBER).await.is_none());
+    }
 }
