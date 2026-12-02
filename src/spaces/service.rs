@@ -203,6 +203,9 @@ pub(crate) async fn fetch_space_blob(
             .parse()
             .unwrap_or_else(|_| "application/octet-stream".parse().unwrap()),
     );
+    // The uploader chose the type: served from this origin, it is never
+    // rendered as a page or run as script.
+    crate::repo::guard_relayed_body(&mut headers);
 
     Ok((status, headers, bytes))
 }

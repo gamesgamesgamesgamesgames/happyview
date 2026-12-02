@@ -289,6 +289,19 @@ impl IntoResponse for AppError {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_relayed_error_body_is_never_sniffed() {
+        let response = AppError::PdsError(
+            axum::http::StatusCode::BAD_GATEWAY,
+            Bytes::from_static(b"<html></html>"),
+        )
+        .into_response();
+        let h = response.headers();
+        assert_eq!(h["content-type"], "application/json");
+        assert_eq!(h["x-content-type-options"], "nosniff");
+        assert_eq!(h["content-security-policy"], "default-src 'none'; sandbox");
+    }
     use axum::response::IntoResponse;
     use http_body_util::BodyExt;
 
