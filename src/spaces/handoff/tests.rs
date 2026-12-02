@@ -353,6 +353,7 @@ mod cancel {
         let plc = MockServer::start().await;
         state.config.plc_url = plc.uri();
         state.config.public_url = "https://hv.example".into();
+        crate::test_support::provision_space_signing_key(&state).await;
         Mock::given(method("POST"))
             .respond_with(ResponseTemplate::new(200))
             .up_to_n_times(1)
@@ -555,6 +556,85 @@ mod cancel {
         // The DID already points here: nothing is signed.
         assert!(updates(&plc).await.is_empty());
         assert_eq!(hosting_of(&state, &space).await, Hosting::Hosted);
+    }
+
+    /// A cancel that lands while the job freezes the space waits for it,
+    /// then unfreezes: the space is never left frozen with nothing running.
+    #[tokio::test]
+    async fn a_cancel_during_the_freeze_unfreezes() {
+        let (state, plc, space, id, genesis) = handed(Hosting::Hosted).await;
+        log_is(&plc, &space.did, vec![("bafyreigenesis", genesis)]).await;
+        // The job's run holds the space's lock, as `advance` does.
+        let guard = control::lock(&space.id).await;
+        let cancel = {
+            let (state, space, id) = (state.clone(), space.clone(), id.clone());
+            tokio::spawn(async move { control::cancel(&state, "did:plc:admin", &space, &id).await })
+        };
+        tokio::time::sleep(std::time::Duration::from_millis(100)).await;
+        assert!(!cancel.is_finished(), "the cancel waits for the job");
+        crate::spaces::publish::withdraw_and_freeze(&state, &space.id)
+            .await
+            .unwrap();
+        assert_eq!(hosting_of(&state, &space).await, Hosting::HandingOff);
+        drop(guard);
+        cancel.await.unwrap().unwrap();
+        assert_eq!(hosting_of(&state, &space).await, Hosting::Hosted);
+        assert_eq!(
+            store::get(&state, &id).await.unwrap().unwrap().state,
+            store::CANCELLED
+        );
+    }
+
+    /// A run that starts after a cancel touches nothing.
+    #[tokio::test]
+    async fn a_run_after_a_cancel_never_freezes() {
+        let (state, plc, space, id, genesis) = handed(Hosting::Hosted).await;
+        log_is(&plc, &space.did, vec![("bafyreigenesis", genesis)]).await;
+        control::cancel(&state, "did:plc:admin", &space, &id)
+            .await
+            .unwrap();
+        crate::spaces::handoff::job::advance(&state, &id)
+            .await
+            .unwrap();
+        assert_eq!(hosting_of(&state, &space).await, Hosting::Hosted);
+    }
+
+    /// A failed run undoes the freeze only when the directory shows the DID
+    /// unmoved with nothing unsettled: an operation whose answer was lost,
+    /// or one already in the log, keeps the space frozen for a retry.
+    #[tokio::test]
+    async fn a_lost_or_landed_operation_keeps_the_freeze() {
+        use crate::spaces::handoff::job::moved_or_pending;
+        // Unmoved, nothing pending: the freeze may be undone.
+        let (state, plc, space, id, genesis) = handed(Hosting::HandingOff).await;
+        log_is(&plc, &space.did, vec![("bafyreigenesis", genesis.clone())]).await;
+        assert!(!moved_or_pending(&state, &id).await.unwrap());
+
+        // An operation submitted just now whose answer was lost.
+        let now = crate::db::now_rfc3339();
+        crate::db::query(
+            "INSERT INTO happyview_space_plc_ops (id, did, prev, signed_op, summary, state, actor_did, created_at, updated_at) VALUES ('op1', ?, 'bafyreigenesis', '{}', '{}', 'prepared', 'did:plc:admin', ?, ?)",
+        )
+        .bind(&space.did)
+        .bind(&now)
+        .bind(&now)
+        .execute(&state.db)
+        .await
+        .unwrap();
+        assert!(moved_or_pending(&state, &id).await.unwrap());
+
+        // An operation already in the log, pointing at the target.
+        let (state, plc, space, id, genesis) = handed(Hosting::HandingOff).await;
+        let mut switched = genesis.clone();
+        switched["prev"] = "bafyreigenesis".into();
+        switched["services"]["atproto_pds"]["endpoint"] = TARGET.into();
+        log_is(
+            &plc,
+            &space.did,
+            vec![("bafyreigenesis", genesis), ("bafyreiswitch", switched)],
+        )
+        .await;
+        assert!(moved_or_pending(&state, &id).await.unwrap());
     }
 
     /// Only an active hand-off can be cancelled.

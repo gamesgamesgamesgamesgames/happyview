@@ -63,6 +63,7 @@ pub async fn cancel_job(
         .await?
         .ok_or_else(|| AppError::NotFound("job not found".into()))?;
 
+    refuse_handoff(&job)?;
     // Each write lands only on the status it was read against: a job that
     // finished meanwhile must not be marked as cancelling.
     let to = match job.status.as_str() {
@@ -87,6 +88,18 @@ pub async fn cancel_job(
     Ok(Json(serde_json::json!({ "status": to })))
 }
 
+/// A space hand-off is stopped only through its own cancel, which decides
+/// from the space's DID whether to unfreeze it or bring the DID back.
+/// Stopped here, it would leave the space frozen.
+fn refuse_handoff(job: &jobs::Job) -> Result<(), AppError> {
+    if job.job_type == crate::spaces::handoff::job::JOB_TYPE {
+        return Err(AppError::Conflict(
+            "a space hand-off can't be cancelled or paused as a job; cancel it with POST /admin/spaces/{id}/handoff/{handoff}/cancel".into(),
+        ));
+    }
+    Ok(())
+}
+
 pub async fn pause_job(
     State(state): State<AppState>,
     auth: UserAuth,
@@ -98,6 +111,7 @@ pub async fn pause_job(
         .await?
         .ok_or_else(|| AppError::NotFound("job not found".into()))?;
 
+    refuse_handoff(&job)?;
     if job.status != "running" {
         return Err(AppError::Conflict(format!(
             "cannot pause job with status: {}",

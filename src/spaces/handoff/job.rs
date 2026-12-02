@@ -102,7 +102,7 @@ pub async fn run(state: &AppState, job: &Job) -> NativeOutcome {
 
 /// Whether the hand-off's DID already points at its target, or has an
 /// operation whose answer was lost.
-async fn moved_or_pending(state: &AppState, id: &str) -> Result<bool, AppError> {
+pub(crate) async fn moved_or_pending(state: &AppState, id: &str) -> Result<bool, AppError> {
     let Some(handoff) = store::get(state, id).await? else {
         return Ok(false);
     };
