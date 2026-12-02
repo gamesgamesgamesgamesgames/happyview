@@ -804,7 +804,7 @@ async fn set_op_state(state: &AppState, id: &str, op_state: &str) -> Result<(), 
     let mut tx = crate::db::begin_write(&state.db, state.db_backend)
         .await
         .map_err(failed)?;
-    crate::db::query(&adapt_sql(
+    let moved = crate::db::query(&adapt_sql(
         "UPDATE happyview_space_plc_ops SET state = ?, updated_at = ? WHERE id = ? AND state = ?",
         state.db_backend,
     ))
@@ -815,8 +815,10 @@ async fn set_op_state(state: &AppState, id: &str, op_state: &str) -> Result<(), 
     .execute(&mut *tx)
     .await
     .map_err(failed)?;
-    // An owner's one add that never reached the directory isn't spent.
-    if op_state == OP_FAILED {
+    // An owner's one add that never reached the directory isn't spent. Only
+    // this update's own move to `failed` releases it: an operation already
+    // settled (published, say) keeps its claim.
+    if op_state == OP_FAILED && moved.rows_affected() == 1 {
         crate::db::query(&adapt_sql(
             "DELETE FROM happyview_owner_key_adds WHERE op_id = ?",
             state.db_backend,
@@ -1801,6 +1803,42 @@ mod tests {
             assert_eq!(ops(&f).await, vec!["published"]);
             assert_eq!(submitted(&f.plc).await.len(), 2, "submitted again once");
         }
+    }
+
+    #[tokio::test]
+    async fn a_published_owner_add_keeps_its_claim_whatever_settles_later() {
+        let f = fixture(None, 200).await;
+        let now = now_rfc3339();
+        crate::db::query(
+            "INSERT INTO happyview_space_plc_ops (id, did, prev, signed_op, summary, state, actor_did, created_at, updated_at) VALUES ('op', ?, 'p', '{}', '{}', 'prepared', ?, ?, ?)",
+        )
+        .bind(&f.did)
+        .bind(ADMIN)
+        .bind(&now)
+        .bind(&now)
+        .execute(&f.state.db)
+        .await
+        .unwrap();
+        crate::db::query(
+            "INSERT INTO happyview_owner_key_adds (did, op_id, intent_id, rotation_key, actor_did, created_at) VALUES (?, 'op', 'i', 'k', ?, ?)",
+        )
+        .bind(&f.did)
+        .bind(ADMIN)
+        .bind(&now)
+        .execute(&f.state.db)
+        .await
+        .unwrap();
+        set_op_state(&f.state, "op", OP_PUBLISHED).await.unwrap();
+        set_op_state(&f.state, "op", OP_FAILED).await.unwrap();
+        assert!(owner_key_claimed(&f.state, &f.did).await.unwrap());
+
+        // A prepared one that fails does release it.
+        crate::db::query("UPDATE happyview_space_plc_ops SET state = 'prepared' WHERE id = 'op'")
+            .execute(&f.state.db)
+            .await
+            .unwrap();
+        set_op_state(&f.state, "op", OP_FAILED).await.unwrap();
+        assert!(!owner_key_claimed(&f.state, &f.did).await.unwrap());
     }
 
     #[tokio::test]

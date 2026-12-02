@@ -21,6 +21,13 @@
 //! Refused outright when the instance serves under a base path (it then
 //! shares its origin with other apps) or isn't on `https` (no `__Host-`
 //! cookies). Served only on `public_url`'s host.
+//!
+//! It trusts every page on that origin: the dashboard, and any route that
+//! serves content there, must stay free of script injection, or a page on
+//! it could drive these requests with the creator's own sign-in. A proxy in
+//! front of the instance must pass the `Host` it was asked for through (or
+//! `public_url` must name the host it rewrites to), or every request here
+//! is refused as being for another host.
 
 use axum::Json;
 use axum::Router;
