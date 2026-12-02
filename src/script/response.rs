@@ -269,6 +269,23 @@ pub async fn resolve(
 mod tests {
     use super::*;
 
+    /// A plugin module keeps the wasm type, which
+    /// `WebAssembly.instantiateStreaming` checks, and is still never rendered.
+    #[test]
+    fn a_wasm_byte_answer_keeps_its_type() {
+        let response = ScriptResponse::Bytes {
+            bytes: b"\0asm\x01\0\0\0".to_vec(),
+            content_type: "application/wasm".into(),
+            cid: None,
+        }
+        .into_response();
+        let h = response.headers();
+        assert_eq!(h["content-type"], "application/wasm");
+        assert_eq!(h["x-content-type-options"], "nosniff");
+        assert_eq!(h["content-security-policy"], "default-src 'none'; sandbox");
+        assert_eq!(h["content-disposition"], "attachment");
+    }
+
     #[test]
     fn a_byte_answer_of_a_page_type_is_served_as_opaque_bytes() {
         let response = ScriptResponse::Bytes {

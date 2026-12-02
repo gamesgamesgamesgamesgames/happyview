@@ -428,7 +428,8 @@ pub(crate) async fn pds_auth_for_claims(
 ///
 /// JSON (`application/json` or `application/<name>+json`) keeps its type, as
 /// does `text/plain`. Bytes the atproto and blob methods legitimately answer
-/// with (CBOR, CAR, STAR, PNG, JPEG, GIF, WebP and AVIF images, audio and
+/// with (CBOR, CAR, STAR, Wasm, gzip, zip, tar and zstd archives, PNG, JPEG,
+/// GIF, WebP and AVIF images, audio and
 /// video other than `+xml`, opaque bytes) keep theirs. A kept type is written
 /// back as its bare media type, with its charset if it named UTF-8, US-ASCII
 /// or ISO-8859-1. Anything else, HTML, SVG and XML among them, and
@@ -483,6 +484,14 @@ pub(crate) fn guard_relayed_body(headers: &mut axum::http::HeaderMap) {
                     | "application/vnd.ipld.car"
                     | "application/vnd.dasl.star"
                     | "application/octet-stream"
+                    // Plugin modules and packages: no browser renders these as
+                    // a document, and `WebAssembly.instantiateStreaming` needs
+                    // the wasm type.
+                    | "application/wasm"
+                    | "application/gzip"
+                    | "application/zip"
+                    | "application/x-tar"
+                    | "application/zstd"
             ) || essence
                 .strip_prefix("image/")
                 .is_some_and(|sub| matches!(sub, "png" | "jpeg" | "gif" | "webp" | "avif"))
@@ -804,6 +813,22 @@ mod tests {
             relayed(None, None)["content-type"],
             "application/octet-stream"
         );
+    }
+
+    #[tokio::test]
+    async fn a_forwarded_wasm_answer_keeps_its_type() {
+        let upstream = axum::http::Response::builder()
+            .status(200)
+            .header("content-type", "application/wasm")
+            .body(b"\0asm\x01\0\0\0".to_vec())
+            .unwrap();
+        let response = forward_pds_response(reqwest::Response::from(upstream))
+            .await
+            .unwrap();
+        let h = response.headers();
+        assert_eq!(h["content-type"], "application/wasm");
+        assert_eq!(h["x-content-type-options"], "nosniff");
+        assert_eq!(h["content-disposition"], "attachment");
     }
 
     #[tokio::test]
