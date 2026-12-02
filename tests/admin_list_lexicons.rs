@@ -238,7 +238,7 @@ async fn the_indexed_filter_and_refusals() {
     assert_eq!(ids(&one["lexicons"]), ["com.lister.getFeed"]);
 
     for query in [
-        "cursor=o+1",
+        "cursor=o%2B1",
         "cursor=nope",
         "type=subscription",
         "layer=dashboard",
