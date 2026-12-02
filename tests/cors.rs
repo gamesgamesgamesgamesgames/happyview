@@ -67,6 +67,21 @@ async fn preflight_from_trusted_origin_allows_credentials() {
 
 #[tokio::test]
 #[serial]
+async fn preflights_and_plain_responses_carry_nosniff() {
+    common::require_db!();
+    let app = common::app::TestApp::new().await;
+
+    for request in [
+        preflight(UNTRUSTED_ORIGIN, "POST"),
+        get_with_origin("/health", TRUSTED_ORIGIN),
+    ] {
+        let resp = app.router.clone().oneshot(request).await.unwrap();
+        assert_eq!(header(&resp, "x-content-type-options"), Some("nosniff"));
+    }
+}
+
+#[tokio::test]
+#[serial]
 async fn preflight_from_untrusted_origin_never_allows_credentials() {
     common::require_db!();
     let app = common::app::TestApp::new().await;
