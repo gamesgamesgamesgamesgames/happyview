@@ -52,7 +52,9 @@ pub(super) struct ScriptResponse {
     pub description: Option<String>,
     pub outbound_xrpcs: Option<Vec<String>>,
     /// `None` for a project script, which has no row.
+    #[serde(serialize_with = "crate::db::serialize_timestamp_opt")]
     pub created_at: Option<String>,
+    #[serde(serialize_with = "crate::db::serialize_timestamp_opt")]
     pub updated_at: Option<String>,
     /// The layer answering for this trigger.
     pub layer: crate::catalog::Layer,

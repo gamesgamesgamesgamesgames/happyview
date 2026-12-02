@@ -15,7 +15,9 @@ pub struct Rule {
     pub linked_repo_id: Option<String>,
     pub auto_publish: bool,
     pub created_by: String,
+    #[serde(serialize_with = "crate::db::serialize_timestamp")]
     pub created_at: String,
+    #[serde(serialize_with = "crate::db::serialize_timestamp")]
     pub updated_at: String,
 }
 
@@ -33,11 +35,14 @@ pub struct Publication {
     pub did: Option<String>,
     pub uri: Option<String>,
     pub cid: Option<String>,
+    #[serde(serialize_with = "crate::db::serialize_timestamp_opt")]
     pub published_at: Option<String>,
     pub last_error: Option<String>,
+    #[serde(serialize_with = "crate::db::serialize_timestamp_opt")]
     pub last_attempt_at: Option<String>,
     /// Set by an explicit unpublish, which keeps the lexicon out of
     /// auto-publish until someone publishes it by hand.
+    #[serde(serialize_with = "crate::db::serialize_timestamp_opt")]
     pub withdrawn_at: Option<String>,
 }
 

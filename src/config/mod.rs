@@ -224,6 +224,29 @@ pub fn utf8_env(
     entries.filter_map(|(k, v)| Some((k.into_string().ok()?, v.into_string().ok()?)))
 }
 
+/// `TRUSTED_PROXIES`: comma-separated IPs or CIDR ranges. An entry that
+/// parses as neither is logged and left out.
+fn parse_trusted_proxies(value: Option<&str>) -> Vec<ipnet::IpNet> {
+    value
+        .unwrap_or_default()
+        .split(',')
+        .map(str::trim)
+        .filter(|v| !v.is_empty())
+        .filter_map(|v| {
+            v.parse::<ipnet::IpNet>()
+                .ok()
+                .or_else(|| v.parse::<std::net::IpAddr>().ok().map(ipnet::IpNet::from))
+                .or_else(|| {
+                    tracing::warn!(
+                        entry = v,
+                        "TRUSTED_PROXIES entry is not an IP or CIDR range"
+                    );
+                    None
+                })
+        })
+        .collect()
+}
+
 #[derive(Clone, Debug)]
 pub struct Config {
     pub host: String,
@@ -254,6 +277,10 @@ pub struct Config {
     pub token_encryption_key_previous: Option<[u8; 32]>,
     pub default_rate_limit_capacity: u32,
     pub default_rate_limit_refill_rate: f64,
+    /// `TRUSTED_PROXIES`: the proxies, as IPs or CIDR ranges, whose
+    /// `X-Forwarded-For` names the client. Empty trusts none, and the
+    /// connection's own address is the client's.
+    pub trusted_proxies: Vec<ipnet::IpNet>,
     /// Where compiled plugin modules are kept between restarts, when there
     /// is a directory this instance owns. `None` keeps the cache in memory.
     pub plugin_cache_dir: Option<PathBuf>,
@@ -519,6 +546,7 @@ impl Config {
             default_rate_limit_refill_rate: var("DEFAULT_RATE_LIMIT_REFILL_RATE")
                 .and_then(|v| v.parse().ok())
                 .unwrap_or(2.0),
+            trusted_proxies: parse_trusted_proxies(var("TRUSTED_PROXIES").as_deref()),
             platform_api_key_hash: match parse_platform_api_key_hash(
                 var("PLATFORM_API_KEY_HASH").as_deref(),
             ) {
@@ -842,6 +870,7 @@ mod tests {
             token_encryption_key_previous: None,
             default_rate_limit_capacity: 100,
             default_rate_limit_refill_rate: 2.0,
+            trusted_proxies: Vec::new(),
             telemetry_collector_url: String::new(),
             telemetry_managed_by: None,
             plugin_cache_dir: None,
@@ -1300,6 +1329,7 @@ mod tests {
             token_encryption_key_previous: None,
             default_rate_limit_capacity: 100,
             default_rate_limit_refill_rate: 2.0,
+            trusted_proxies: Vec::new(),
             telemetry_collector_url: String::new(),
             telemetry_managed_by: None,
             plugin_cache_dir: None,
@@ -1341,6 +1371,7 @@ mod tests {
             token_encryption_key_previous: None,
             default_rate_limit_capacity: 100,
             default_rate_limit_refill_rate: 2.0,
+            trusted_proxies: Vec::new(),
             telemetry_collector_url: String::new(),
             telemetry_managed_by: None,
             plugin_cache_dir: None,
@@ -1382,6 +1413,7 @@ mod tests {
             token_encryption_key_previous: None,
             default_rate_limit_capacity: 100,
             default_rate_limit_refill_rate: 2.0,
+            trusted_proxies: Vec::new(),
             telemetry_collector_url: String::new(),
             telemetry_managed_by: None,
             plugin_cache_dir: None,
@@ -1423,6 +1455,7 @@ mod tests {
             token_encryption_key_previous: None,
             default_rate_limit_capacity: 100,
             default_rate_limit_refill_rate: 2.0,
+            trusted_proxies: Vec::new(),
             telemetry_collector_url: String::new(),
             telemetry_managed_by: None,
             plugin_cache_dir: None,
@@ -1494,6 +1527,7 @@ mod tests {
             token_encryption_key_previous: None,
             default_rate_limit_capacity: 100,
             default_rate_limit_refill_rate: 2.0,
+            trusted_proxies: Vec::new(),
             telemetry_collector_url: String::new(),
             telemetry_managed_by: None,
             plugin_cache_dir: None,

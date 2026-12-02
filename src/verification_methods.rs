@@ -22,6 +22,7 @@ pub struct VerificationMethod {
     pub fragment_id: String,
     pub key_type: String,
     pub public_key_multibase: String,
+    #[serde(serialize_with = "crate::db::serialize_timestamp")]
     pub created_at: String,
 }
 

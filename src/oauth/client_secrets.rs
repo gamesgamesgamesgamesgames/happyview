@@ -32,8 +32,11 @@ pub const MAX_LABEL_LEN: usize = 100;
 pub struct ClientSecret {
     pub id: String,
     pub label: String,
+    #[serde(serialize_with = "crate::db::serialize_timestamp")]
     pub created_at: String,
+    #[serde(serialize_with = "crate::db::serialize_timestamp_opt")]
     pub last_used_at: Option<String>,
+    #[serde(serialize_with = "crate::db::serialize_timestamp_opt")]
     pub revoked_at: Option<String>,
 }
 

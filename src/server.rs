@@ -27,6 +27,10 @@ pub fn router(state: AppState) -> Router {
                 ))
                 .layer(axum::middleware::from_fn_with_state(
                     state.clone(),
+                    crate::xrpc::space_rate_limit,
+                ))
+                .layer(axum::middleware::from_fn_with_state(
+                    state.clone(),
                     crate::feature_middleware::require_spaces,
                 )),
         )
@@ -38,6 +42,10 @@ pub fn router(state: AppState) -> Router {
                 .layer(axum::middleware::from_fn_with_state(
                     state.clone(),
                     crate::spaces::forward::forward_unhosted,
+                ))
+                .layer(axum::middleware::from_fn_with_state(
+                    state.clone(),
+                    crate::xrpc::space_rate_limit,
                 ))
                 .layer(axum::middleware::from_fn_with_state(
                     state.clone(),

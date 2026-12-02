@@ -86,6 +86,8 @@ ipld-core = { version = "0.4", features = ["serde"] }
 k256 = { version = "0.14", features = ["ecdsa"] }
 libsqlite3-sys = { version = "0.39", default-features = false }
 multibase = "0.9"
+zeroize = "1"
+time = "0.3"
 p256 = { version = "0.14", features = ["pkcs8", "ecdsa", "ecdh"] }
 uuid = { version = "1", features = ["v4"] }
 rand = "0.10"

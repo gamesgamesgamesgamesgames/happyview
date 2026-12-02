@@ -662,6 +662,12 @@ pub fn space_routes() -> Router<AppState> {
     ] {
         router = router.route(&format!("/xrpc/{PROTO_NS}.space.{name}"), handler);
     }
+    // Answered as a space's managing app, for a space another host now serves.
+    // An app's method rather than a host's, so not advertised.
+    router = router.route(
+        &format!("/xrpc/{}", crate::spaces::managing_app::CHECK_ACCESS),
+        get(crate::spaces::managing_app::check_access),
+    );
     // Nested spaces: a HappyView extension, served but not advertised.
     for (nsid, handler) in crate::spaces::nested::nested_method_table() {
         router = router.route(&format!("/xrpc/{nsid}"), handler);
@@ -898,8 +904,18 @@ async fn require_auth_or_credential(
 
     if let Some(token) = &claims.space_credential {
         let space_uri = crate::spaces::credential::peek_credential_sub(token)
-            .ok_or_else(|| AppError::Auth("invalid space credential".into()))?;
-        let space = service::resolve_space(state, &space_uri).await?;
+            .ok_or_else(service::invalid_space_credential)?;
+        // A space that doesn't exist is answered as a credential that doesn't
+        // verify, so the token's unverified claims learn nothing.
+        let space = service::resolve_space(state, &space_uri)
+            .await
+            .map_err(|e| match e {
+                AppError::Internal(_) => e,
+                _ => {
+                    service::check_credential_against_nothing(token);
+                    service::invalid_space_credential()
+                }
+            })?;
         let verified = service::verify_space_credential(state, &space, token).await?;
         return Ok(verified.sub);
     }

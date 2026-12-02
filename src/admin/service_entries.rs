@@ -198,8 +198,11 @@ pub(super) async fn sync_plc(
 
     // Fetch last PLC operation to get prev CID and preserve existing fields
     let plc_url = &state.config.plc_url;
-    let last_op = crate::plc::fetch_last_operation(&state.http, plc_url, did).await?;
-    let prev_cid = happyview_plc::extract_prev_cid(&last_op)?;
+    // `log/last` returns the operation without its CID, so the head comes
+    // from the audit log, which carries it.
+    let head = crate::plc::fetch_head(&state.http, plc_url, did).await?;
+    let prev_cid = head.cid;
+    let last_op = head.operation;
 
     // Preserve existing fields from the current DID document
     let rotation_keys: Vec<String> = last_op["rotationKeys"]
@@ -535,6 +538,92 @@ pub(super) async fn sync_plc_submit(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// A did_plc instance whose directory answers like a real one: `log/last`
+    /// carries no CID, so the update has to chain on the audit log's head.
+    #[tokio::test]
+    async fn sync_plc_chains_on_the_audit_logs_head() {
+        use base64::Engine;
+        use wiremock::matchers::{method, path};
+        use wiremock::{Mock, MockServer, ResponseTemplate};
+
+        let mut state = crate::test_support::test_state_with_pool(
+            crate::test_support::migrated_memory_pool().await,
+        );
+        let plc = MockServer::start().await;
+        state.config.plc_url = plc.uri();
+        state.config.public_url = "https://hv.example".into();
+
+        let rotation = [0x21u8; 32];
+        let sealed = crate::plugin::encryption::encrypt(
+            &crate::test_support::TEST_ENCRYPTION_KEY,
+            &rotation,
+        )
+        .unwrap();
+        let did = "did:plc:instance";
+        crate::service_identity::upsert_identity(
+            &state.db,
+            state.db_backend,
+            &IdentityMode::DidPlc,
+            Some(did),
+            None,
+            Some(&base64::engine::general_purpose::STANDARD.encode(sealed)),
+            None,
+        )
+        .await
+        .unwrap();
+
+        let op = serde_json::json!({
+            "type": "plc_operation",
+            "rotationKeys": [happyview_plc::private_key_to_did_key(&rotation).unwrap()],
+            "verificationMethods": {},
+            "alsoKnownAs": [],
+            "services": {},
+            "prev": null,
+            "sig": "genesis",
+        });
+        Mock::given(method("GET"))
+            .and(path(format!("/{did}/log/last")))
+            .respond_with(ResponseTemplate::new(200).set_body_json(&op))
+            .mount(&plc)
+            .await;
+        Mock::given(method("GET"))
+            .and(path(format!("/{did}/log/audit")))
+            .respond_with(
+                ResponseTemplate::new(200).set_body_json(serde_json::json!([{
+                    "did": did, "cid": "bafyreihead", "nullified": false,
+                    "createdAt": "2026-12-01T00:00:00.000Z", "operation": op,
+                }])),
+            )
+            .mount(&plc)
+            .await;
+        Mock::given(method("POST"))
+            .respond_with(ResponseTemplate::new(200))
+            .mount(&plc)
+            .await;
+
+        let auth = UserAuth {
+            did: "did:plc:admin".into(),
+            user_id: "u".into(),
+            is_super: true,
+            is_platform: false,
+            ticket: None,
+            permissions: Default::default(),
+            db: state.db.clone(),
+            db_backend: state.db_backend,
+        };
+        sync_plc(State(state), auth).await.unwrap();
+        let sent: Vec<serde_json::Value> = plc
+            .received_requests()
+            .await
+            .unwrap()
+            .into_iter()
+            .filter(|r| r.method.as_str() == "POST")
+            .map(|r| r.body_json().unwrap())
+            .collect();
+        assert_eq!(sent.len(), 1);
+        assert_eq!(sent[0]["prev"], "bafyreihead");
+    }
 
     #[test]
     fn merge_verification_methods_writes_did_keys() {

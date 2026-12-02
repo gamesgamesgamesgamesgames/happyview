@@ -31,6 +31,7 @@ mod service_entries;
 mod service_identity;
 pub mod settings;
 pub(crate) mod space_access;
+pub(crate) mod space_identity;
 mod spaces;
 pub mod spaces_migration;
 mod stats;
@@ -137,6 +138,23 @@ pub fn admin_routes(state: AppState) -> Router<AppState> {
         .route("/spaces/{id}", get(spaces::get_space))
         .route("/spaces/{id}/access", get(spaces::covering_grant))
         .route("/spaces/{id}/convert", post(spaces::convert_space))
+        .route(
+            "/spaces/identity-settings/{key}",
+            axum::routing::put(space_identity::put_setting),
+        )
+        .route("/spaces/{id}/identity", get(space_identity::get_identity))
+        .route(
+            "/spaces/{id}/identity/rotation-keys",
+            post(space_identity::add_rotation_key),
+        )
+        .route(
+            "/spaces/{id}/identity/operations",
+            post(space_identity::submit_operation),
+        )
+        .route(
+            "/spaces/{id}/identity/export-rotation-key",
+            post(space_identity::export_rotation_key),
+        )
         // Each of these records the read it serves, so a cookie only counts
         // on a request from the dashboard itself; see `csrf::audited_read`.
         .route(

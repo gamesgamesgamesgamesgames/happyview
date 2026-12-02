@@ -350,7 +350,7 @@ pub(super) async fn list_space_records(
                 "collection": r.collection,
                 "rkey": r.rkey,
                 "cid": r.cid,
-                "indexed_at": r.indexed_at,
+                "indexed_at": crate::db::rfc3339_timestamp(&r.indexed_at),
                 "record": r.record,
             }))
             .collect::<Vec<_>>(),
@@ -511,7 +511,7 @@ pub(super) async fn list_account_space_records(
                     "collection": r.collection,
                     "rkey": r.rkey,
                     "cid": r.cid,
-                    "indexed_at": r.indexed_at,
+                    "indexed_at": crate::db::rfc3339_timestamp(&r.indexed_at),
                     "record": r.record,
                     "space_id": r.space_id,
                     "space_uri": r.uri.strip_suffix(&suffix).unwrap_or(&r.uri),

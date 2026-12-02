@@ -71,6 +71,7 @@ pub struct ApiClientView {
     pub scopes: String,
     pub allowed_origins: Vec<String>,
     pub is_active: bool,
+    #[serde(serialize_with = "crate::db::serialize_timestamp")]
     pub created_at: String,
     /// Whether users must consent before this client reaches the spaces
     /// HappyView holds for them. Clients created here always must.

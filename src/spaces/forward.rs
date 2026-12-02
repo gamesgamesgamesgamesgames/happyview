@@ -246,8 +246,8 @@ async fn forward_unhosted_inner(
         return Ok(next.run(pass_on(parts, bytes)).await);
     }
 
-    // Only now is the caller authenticated: the handler that would otherwise
-    // do it isn't run, so a DPoP proof is checked once.
+    // The caller as the rate-limit middleware resolved it: the handler that
+    // would otherwise do it isn't run, and a DPoP proof is checked once.
     let claims = XrpcClaims::from_request_parts(&mut parts, state).await?;
     let Some(identity) = claims.identity else {
         return Ok(not_hosted(format!(

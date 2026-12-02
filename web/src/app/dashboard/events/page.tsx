@@ -510,6 +510,7 @@ export default function EventsPage() {
             { label: "Admin", value: "admin" },
             { label: "Backfill", value: "backfill" },
             { label: "Plugin", value: "plugin" },
+            { label: "Linked repo", value: "linked_repo" },
           ],
         },
       },

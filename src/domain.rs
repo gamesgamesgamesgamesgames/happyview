@@ -8,7 +8,9 @@ pub struct Domain {
     pub id: String,
     pub url: String,
     pub is_primary: bool,
+    #[serde(serialize_with = "crate::db::serialize_timestamp")]
     pub created_at: String,
+    #[serde(serialize_with = "crate::db::serialize_timestamp")]
     pub updated_at: String,
 }
 

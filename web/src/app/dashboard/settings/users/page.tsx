@@ -868,7 +868,7 @@ function AddUserDialog({
             <Label htmlFor="user-template">Template</Label>
             <Select value={template} onValueChange={setTemplate}>
               <SelectTrigger id="user-template">
-                <SelectValue placeholder="No template (no permissions)" />
+                <SelectValue placeholder="No template: Viewer" />
               </SelectTrigger>
               <SelectContent>
                 {templates.map((t) => (

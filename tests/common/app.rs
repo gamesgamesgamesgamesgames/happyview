@@ -152,8 +152,11 @@ impl TestApp {
             // Space writes need this to decrypt the `#atproto_space` signing key.
             token_encryption_key: Some(db::TEST_ENCRYPTION_KEY),
             token_encryption_key_previous: None,
-            default_rate_limit_capacity: 100,
+            // Far past what any test sends from one caller, so only a test that
+            // sets its own limits meets one.
+            default_rate_limit_capacity: 1_000_000,
             default_rate_limit_refill_rate: 2.0,
+            trusted_proxies: Vec::new(),
             telemetry_collector_url: String::new(),
             telemetry_managed_by: None,
             plugin_cache_dir: None,

@@ -269,41 +269,55 @@ pub async fn list_jobs_any(
     Ok(rows.into_iter().map(row_to_job).collect())
 }
 
+/// Separates a job's `created_at` from its id in a `list_jobs` cursor: a
+/// character neither one contains. The cursor as a whole still needs
+/// URL-encoding, since a timestamp's `+00:00` offset has a `+` in it.
+const CURSOR_SEPARATOR: char = '~';
+
+/// A `list_jobs` cursor: the last job's `created_at` and id. A cursor with no
+/// id is the timestamp-only form older versions issued, still accepted.
+fn parse_jobs_cursor(cursor: &str) -> (&str, Option<&str>) {
+    match cursor.split_once(CURSOR_SEPARATOR) {
+        Some((created_at, id)) => (created_at, Some(id)),
+        None => (cursor, None),
+    }
+}
+
+/// Jobs newest first, a page at a time. The cursor names the last job a page
+/// returned by `(created_at, id)`, so jobs created in the same instant are
+/// neither skipped nor repeated across a page boundary.
 pub async fn list_jobs(
     state: &AppState,
     status_filter: Option<&str>,
     limit: i64,
     cursor: Option<&str>,
 ) -> Result<(Vec<Job>, Option<String>), AppError> {
-    let sql = if status_filter.is_some() {
-        let base = if cursor.is_some() {
-            format!(
-                "SELECT {JOB_COLUMNS} FROM happyview_jobs WHERE status = ? AND created_at < ? ORDER BY created_at DESC LIMIT ?"
-            )
-        } else {
-            format!(
-                "SELECT {JOB_COLUMNS} FROM happyview_jobs WHERE status = ? ORDER BY created_at DESC LIMIT ?"
-            )
-        };
-        adapt_sql(&base, state.db_backend)
-    } else {
-        let base = if cursor.is_some() {
-            format!(
-                "SELECT {JOB_COLUMNS} FROM happyview_jobs WHERE created_at < ? ORDER BY created_at DESC LIMIT ?"
-            )
-        } else {
-            format!("SELECT {JOB_COLUMNS} FROM happyview_jobs ORDER BY created_at DESC LIMIT ?")
-        };
-        adapt_sql(&base, state.db_backend)
-    };
+    let cursor = cursor.map(parse_jobs_cursor);
+
+    let mut sql = format!("SELECT {JOB_COLUMNS} FROM happyview_jobs WHERE 1 = 1");
+    if status_filter.is_some() {
+        sql.push_str(" AND status = ?");
+    }
+    match cursor {
+        Some((_, Some(_))) => {
+            sql.push_str(" AND (created_at < ? OR (created_at = ? AND id < ?))");
+        }
+        Some((_, None)) => sql.push_str(" AND created_at < ?"),
+        None => {}
+    }
+    sql.push_str(" ORDER BY created_at DESC, id DESC LIMIT ?");
+    let sql = adapt_sql(&sql, state.db_backend);
 
     let mut query = crate::db::query_as::<JobRow>(&sql);
-
     if let Some(status) = status_filter {
         query = query.bind(status);
     }
-    if let Some(cursor) = cursor {
-        query = query.bind(cursor);
+    match cursor {
+        Some((created_at, Some(id))) => {
+            query = query.bind(created_at).bind(created_at).bind(id);
+        }
+        Some((created_at, None)) => query = query.bind(created_at),
+        None => {}
     }
     query = query.bind(limit + 1);
 
@@ -320,7 +334,8 @@ pub async fn list_jobs(
         .collect();
 
     let next_cursor = if has_more {
-        jobs.last().map(|j| j.created_at.clone())
+        jobs.last()
+            .map(|j| format!("{}{CURSOR_SEPARATOR}{}", j.created_at, j.id))
     } else {
         None
     };
@@ -1423,5 +1438,92 @@ mod lease_tests {
         assert_eq!(done.status, "completed");
         assert_eq!(done.result, Some(result));
         assert!(done.completed_at.is_some());
+    }
+}
+
+#[cfg(test)]
+mod list_tests {
+    use super::*;
+    use crate::test_support::{pre_upgrade_pools, test_state_with_pool_on};
+
+    async fn insert_job(state: &AppState, id: &str, created_at: &str) {
+        crate::db::query(&adapt_sql(
+            "INSERT INTO happyview_jobs (id, job_type, status, input, created_by, created_at) \
+             VALUES (?, 'test.page', 'pending', '{}', 'did:plc:pager', ?)",
+            state.db_backend,
+        ))
+        .bind(id)
+        .bind(created_at)
+        .execute(&state.db)
+        .await
+        .unwrap();
+    }
+
+    async fn every_page(state: &AppState, status: Option<&str>) -> Vec<String> {
+        let mut seen = Vec::new();
+        let mut cursor: Option<String> = None;
+        loop {
+            let (jobs, next) = list_jobs(state, status, 2, cursor.as_deref())
+                .await
+                .unwrap();
+            seen.extend(jobs.into_iter().map(|j| j.id));
+            match next {
+                Some(next) => cursor = Some(next),
+                None => return seen,
+            }
+        }
+    }
+
+    /// Jobs created in the same instant straddle page boundaries without
+    /// being skipped or repeated, with or without a status filter.
+    #[tokio::test]
+    async fn paging_returns_every_job_that_shares_a_created_at() {
+        // Own scratch databases: the listing reads every job in the table.
+        let dbs = pre_upgrade_pools().await;
+        for db in &dbs {
+            let state = test_state_with_pool_on(db.pool.clone(), db.backend);
+            let same = "2026-12-01T12:00:00+00:00";
+            for id in ["job-a", "job-b", "job-c", "job-d", "job-e"] {
+                insert_job(&state, id, same).await;
+            }
+            insert_job(&state, "job-new", "2026-12-01T12:00:01+00:00").await;
+            insert_job(&state, "job-old", "2026-12-01T11:59:59+00:00").await;
+
+            let want = [
+                "job-new", "job-e", "job-d", "job-c", "job-b", "job-a", "job-old",
+            ];
+            assert_eq!(every_page(&state, None).await, want, "{:?}", db.backend);
+            assert_eq!(
+                every_page(&state, Some("pending")).await,
+                want,
+                "{:?}",
+                db.backend
+            );
+        }
+        for db in dbs {
+            db.finish().await;
+        }
+    }
+
+    /// A timestamp-only cursor, the form older versions issued, still pages
+    /// from before that instant.
+    #[tokio::test]
+    async fn a_timestamp_only_cursor_is_still_accepted() {
+        let dbs = pre_upgrade_pools().await;
+        for db in &dbs {
+            let state = test_state_with_pool_on(db.pool.clone(), db.backend);
+            insert_job(&state, "job-new", "2026-12-01T12:00:01+00:00").await;
+            insert_job(&state, "job-old", "2026-12-01T11:59:59+00:00").await;
+
+            let (jobs, next) = list_jobs(&state, None, 10, Some("2026-12-01T12:00:01+00:00"))
+                .await
+                .unwrap();
+            let ids: Vec<_> = jobs.into_iter().map(|j| j.id).collect();
+            assert_eq!(ids, ["job-old"], "{:?}", db.backend);
+            assert!(next.is_none(), "{:?}", db.backend);
+        }
+        for db in dbs {
+            db.finish().await;
+        }
     }
 }
