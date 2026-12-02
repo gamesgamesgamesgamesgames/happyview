@@ -134,6 +134,9 @@ pub struct AppState {
     pub repo_event_held: Arc<repo_events::HeldCache>,
     /// Each `notifyRepoUpdate` sender's calls in its current hour and day.
     pub repo_update_senders: Arc<spaces::notifications::SenderLimits>,
+    /// `checkAccess` calls per space authority, when this instance is a
+    /// space's managing app.
+    pub managing_app_issuers: Arc<spaces::managing_app::IssuerLimits>,
     pub rate_limiter: Arc<RateLimiter>,
     pub oauth: Arc<auth::OAuthClientRegistry>,
     pub oauth_state_store: DbStateStore,

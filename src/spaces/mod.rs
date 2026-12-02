@@ -15,6 +15,7 @@ pub mod host_mode;
 pub mod http_signature;
 pub mod lifecycle;
 pub mod lthash;
+pub mod managing_app;
 pub mod members;
 pub mod memberspace;
 pub mod migration_trigger;

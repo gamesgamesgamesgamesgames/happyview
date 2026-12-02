@@ -411,6 +411,8 @@ pub struct ServiceAuthClaims {
     /// only for an account whose repo in that space this instance holds.
     pub repo_audience: Option<String>,
     pub aud_fragment: String,
+    /// The token's whole `aud`, as signed.
+    pub aud: String,
     /// The method the token is bound to, if it names one.
     pub lxm: Option<String>,
 }
@@ -705,6 +707,7 @@ async fn verify_service_auth(
                 space_audience: None,
                 repo_audience: Some(aud_did.to_string()),
                 aud_fragment,
+                aud: aud.clone(),
                 lxm: payload.lxm,
             });
         }
@@ -713,6 +716,7 @@ async fn verify_service_auth(
             space_audience: Some(aud_did.to_string()),
             repo_audience: None,
             aud_fragment,
+            aud: aud.clone(),
             lxm: payload.lxm,
         });
     };
@@ -740,6 +744,7 @@ async fn verify_service_auth(
         space_audience: None,
         repo_audience: None,
         aud_fragment: fragment,
+        aud,
         lxm: payload.lxm,
     })
 }

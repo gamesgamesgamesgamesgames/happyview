@@ -662,6 +662,12 @@ pub fn space_routes() -> Router<AppState> {
     ] {
         router = router.route(&format!("/xrpc/{PROTO_NS}.space.{name}"), handler);
     }
+    // Answered as a space's managing app, for a space another host now serves.
+    // An app's method rather than a host's, so not advertised.
+    router = router.route(
+        &format!("/xrpc/{}", crate::spaces::managing_app::CHECK_ACCESS),
+        get(crate::spaces::managing_app::check_access),
+    );
     // Nested spaces: a HappyView extension, served but not advertised.
     for (nsid, handler) in crate::spaces::nested::nested_method_table() {
         router = router.route(&format!("/xrpc/{nsid}"), handler);
