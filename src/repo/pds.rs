@@ -330,6 +330,109 @@ pub(crate) async fn pds_auth_for_claims(
     })
 }
 
+/// Headers for a body relayed from another server, or stored as its
+/// uploader sent it, whose content type that party chose, served from this
+/// instance's origin.
+///
+/// JSON (`application/json` or `application/<name>+json`) keeps its type, as
+/// does `text/plain`. Bytes the atproto and blob methods legitimately answer
+/// with (CBOR, CAR, STAR, PNG, JPEG, GIF, WebP and AVIF images, audio and
+/// video other than `+xml`, opaque bytes) keep theirs. A kept type is written
+/// back as its bare media type, with its charset if it named UTF-8, US-ASCII
+/// or ISO-8859-1. Anything else, HTML, SVG and XML among them, and
+/// any value naming more than one type, is relabelled
+/// `application/octet-stream`. Every such body is marked `nosniff` and given
+/// a sandboxing CSP, and anything but JSON and plain text is an attachment, so
+/// none is rendered as a page or run as script here. An attachment carries no
+/// filename from upstream.
+pub(crate) fn guard_relayed_body(headers: &mut axum::http::HeaderMap) {
+    use axum::http::{HeaderValue, header};
+    let declared = headers
+        .get(header::CONTENT_TYPE)
+        .and_then(|v| v.to_str().ok())
+        .unwrap_or_default()
+        .to_string();
+    // A comma separates several types, which a browser may read differently.
+    let parsed = (!declared.contains(',')).then(|| {
+        let mut params = declared.split(';');
+        let essence = params
+            .next()
+            .unwrap_or_default()
+            .trim()
+            .to_ascii_lowercase();
+        let charset = params.find_map(|p| {
+            let (k, v) = p.split_once('=')?;
+            let v = v.trim().trim_matches('"');
+            (k.trim().eq_ignore_ascii_case("charset")
+                && !v.is_empty()
+                && v.chars()
+                    .all(|c| c.is_ascii_alphanumeric() || "-_.:".contains(c)))
+            .then(|| v.to_ascii_lowercase())
+            .filter(|v| matches!(v.as_str(), "utf-8" | "us-ascii" | "iso-8859-1"))
+        });
+        (essence, charset)
+    });
+    let is_token = |t: &str| {
+        !t.is_empty()
+            && t.chars()
+                .all(|c| c.is_ascii_alphanumeric() || "!#$&-^_.+".contains(c))
+    };
+    let (kept, inline) = match &parsed {
+        Some((essence, _)) => {
+            let json = essence == "application/json"
+                || essence
+                    .strip_prefix("application/")
+                    .and_then(|rest| rest.strip_suffix("+json"))
+                    .is_some_and(is_token);
+            let text = essence == "text/plain";
+            let bytes = matches!(
+                essence.as_str(),
+                "application/cbor"
+                    | "application/vnd.ipld.car"
+                    | "application/vnd.dasl.star"
+                    | "application/octet-stream"
+            ) || essence
+                .strip_prefix("image/")
+                .is_some_and(|sub| matches!(sub, "png" | "jpeg" | "gif" | "webp" | "avif"))
+                || ["audio/", "video/"].iter().any(|top| {
+                    // A `+xml` type renders as a document, whatever its top level.
+                    essence
+                        .strip_prefix(top)
+                        .is_some_and(|sub| is_token(sub) && !sub.ends_with("+xml"))
+                });
+            (json || text || bytes, json || text)
+        }
+        None => (false, false),
+    };
+    let content_type = match (&parsed, kept) {
+        (Some((essence, Some(charset))), true) => format!("{essence}; charset={charset}"),
+        (Some((essence, None)), true) => essence.clone(),
+        _ => "application/octet-stream".to_string(),
+    };
+    headers.insert(
+        header::CONTENT_TYPE,
+        HeaderValue::from_str(&content_type)
+            .unwrap_or_else(|_| HeaderValue::from_static("application/octet-stream")),
+    );
+    headers.insert(
+        header::X_CONTENT_TYPE_OPTIONS,
+        HeaderValue::from_static("nosniff"),
+    );
+    headers.insert(
+        header::CONTENT_SECURITY_POLICY,
+        HeaderValue::from_static("default-src 'none'; sandbox"),
+    );
+    // A foreign filename isn't carried to the user's disk.
+    if inline {
+        headers.remove(header::CONTENT_DISPOSITION);
+    } else {
+        headers.insert(
+            header::CONTENT_DISPOSITION,
+            HeaderValue::from_static("attachment"),
+        );
+    }
+}
+
 /// Forward a PDS response back to the client, preserving status and body.
 pub(crate) async fn forward_pds_response(resp: reqwest::Response) -> Result<Response, AppError> {
     let status = resp.status();
@@ -341,12 +444,14 @@ pub(crate) async fn forward_pds_response(resp: reqwest::Response) -> Result<Resp
     let axum_status = StatusCode::from_u16(status.as_u16()).unwrap();
 
     if status.is_success() {
-        Ok((
+        let mut response = (
             axum_status,
             [(axum::http::header::CONTENT_TYPE, "application/json")],
             body,
         )
-            .into_response())
+            .into_response();
+        guard_relayed_body(response.headers_mut());
+        Ok(response)
     } else {
         let body_str = String::from_utf8_lossy(&body);
         tracing::warn!(status = %axum_status, body = %body_str, "PDS returned error");
@@ -472,6 +577,107 @@ pub(super) async fn pds_post_blob(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn relayed(content_type: Option<&str>, disposition: Option<&str>) -> axum::http::HeaderMap {
+        let mut headers = axum::http::HeaderMap::new();
+        if let Some(ct) = content_type {
+            headers.insert(axum::http::header::CONTENT_TYPE, ct.parse().unwrap());
+        }
+        if let Some(cd) = disposition {
+            headers.insert(axum::http::header::CONTENT_DISPOSITION, cd.parse().unwrap());
+        }
+        guard_relayed_body(&mut headers);
+        headers
+    }
+
+    #[test]
+    fn a_relayed_page_is_opaque_bytes() {
+        for ct in [
+            "text/html",
+            "text/html; charset=utf-8",
+            "image/svg+xml",
+            "application/xhtml+xml",
+            "application/xml",
+            "text/javascript",
+            "text/html+json",
+            "text/html,application/x+json",
+            "application/json, text/html",
+            "image/svg+xml; charset=utf-8",
+            "IMAGE/SVG+XML",
+            "image/x+xml",
+            "video/x+xml",
+            "image/x-icon",
+            "application/+json",
+            "",
+        ] {
+            let h = relayed(Some(ct), None);
+            assert_eq!(h["content-type"], "application/octet-stream", "{ct}");
+            assert_eq!(h["x-content-type-options"], "nosniff", "{ct}");
+            assert_eq!(
+                h["content-security-policy"], "default-src 'none'; sandbox",
+                "{ct}"
+            );
+            assert_eq!(h["content-disposition"], "attachment", "{ct}");
+        }
+    }
+
+    #[test]
+    fn relayed_json_and_text_keep_their_type_inline() {
+        for (ct, written) in [
+            ("application/json", "application/json"),
+            (
+                "Application/JSON; charset=UTF-8",
+                "application/json; charset=utf-8",
+            ),
+            ("application/did+json", "application/did+json"),
+            ("text/plain", "text/plain"),
+            (
+                "text/plain; charset=utf-8; x=y",
+                "text/plain; charset=utf-8",
+            ),
+        ] {
+            let h = relayed(Some(ct), Some("inline"));
+            assert_eq!(h["content-type"], written, "{ct}");
+            assert_eq!(h["x-content-type-options"], "nosniff");
+            assert_eq!(h["content-security-policy"], "default-src 'none'; sandbox");
+            assert!(h.get("content-disposition").is_none(), "{ct}");
+        }
+    }
+
+    #[test]
+    fn relayed_bytes_keep_their_type_as_attachments() {
+        for ct in [
+            "image/png",
+            "video/mp4",
+            "application/vnd.ipld.car",
+            "application/cbor",
+            "application/octet-stream",
+        ] {
+            let h = relayed(Some(ct), None);
+            assert_eq!(h["content-type"], ct);
+            assert_eq!(h["content-disposition"], "attachment", "{ct}");
+            assert_eq!(h["content-security-policy"], "default-src 'none'; sandbox");
+        }
+        // An inline disposition is overridden; an upstream filename is dropped.
+        assert_eq!(
+            relayed(Some("image/png"), Some("inline"))["content-disposition"],
+            "attachment"
+        );
+        assert_eq!(
+            relayed(Some("image/png"), Some("attachment; filename=\"a.html\""))["content-disposition"],
+            "attachment"
+        );
+        // Only a known charset is carried.
+        assert_eq!(
+            relayed(Some("text/plain; charset=utf-7"), None)["content-type"],
+            "text/plain"
+        );
+        // No type at all is opaque bytes.
+        assert_eq!(
+            relayed(None, None)["content-type"],
+            "application/octet-stream"
+        );
+    }
 
     #[test]
     fn proxy_header_splits_did_and_service_type() {
