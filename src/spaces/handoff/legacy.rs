@@ -604,14 +604,15 @@ async fn creator_repo(
 /// Whether a space at the move's address on the creator's PDS is the copy
 /// this move made: the move sent an import, the space names this instance's
 /// DID as its managing app (whatever fragment), and its writers are the ones
-/// sent. `None` when there is no space there. Never decided by an exact
-/// match of the policy, which a PDS may normalise.
+/// the import named. `None` when there is no space there. Never decided by
+/// an exact match of the policy, which a PDS may normalise.
 async fn copy_is_ours(
     state: &AppState,
     session: &AppSession,
     space: &Space,
-    import_sent: bool,
+    moved: &store::UserMove,
 ) -> Result<Option<bool>, AppError> {
+    let import_sent = moved.import_started_at.is_some();
     let space_ref = space_ref(space);
     let Some(policy) = session.get_space(state, &space_ref).await? else {
         return Ok(None);
@@ -629,11 +630,10 @@ async fn copy_is_ours(
     if !import_sent || !names_us {
         return Ok(Some(false));
     }
-    let sent: std::collections::BTreeSet<String> = archive_writers(state, space)
-        .await?
-        .into_iter()
-        .map(|w| w.repo_did)
-        .collect();
+    let sent = match &moved.writers_sent {
+        Some(sent) => sent.clone(),
+        None => writer_dids(state, space).await?,
+    };
     let listed = writers_there(state, session, space).await?;
     Ok(Some(sent == listed))
 }
@@ -687,10 +687,11 @@ async fn writers_there(
             .map_err(|e| AppError::BadGateway(format!("listWriters answered badly: {e}")))?;
         let repos = page["repos"].as_array().cloned().unwrap_or_default();
         for entry in &repos {
-            let removed = entry["$type"]
-                .as_str()
-                .is_some_and(|t| t.ends_with("#repoRemoved"))
-                || entry["repoRev"].is_null();
+            // A removal is typed; an untyped entry is one only without a rev.
+            let removed = match entry["$type"].as_str() {
+                Some(t) => t.ends_with("#repoRemoved"),
+                None => entry["repoRev"].is_null(),
+            };
             if let Some(repo) = entry["repo"].as_str()
                 && !removed
             {
@@ -703,6 +704,18 @@ async fn writers_there(
         }
     }
     Ok(listed)
+}
+
+/// The DIDs of [`archive_writers`].
+async fn writer_dids(
+    state: &AppState,
+    space: &Space,
+) -> Result<std::collections::BTreeSet<String>, AppError> {
+    Ok(archive_writers(state, space)
+        .await?
+        .into_iter()
+        .map(|w| w.repo_did)
+        .collect())
 }
 
 /// The archive's writers: every writer this instance knows, the creator
@@ -859,9 +872,11 @@ pub async fn advance(state: &AppState, id: &str) -> Result<Step, AppError> {
             return Err(stop("a member repo is hosted here again"));
         }
         let policy = crate::spaces::handoff::job::target_policy(state, &space).await?;
-        match copy_is_ours(state, &session, &space, moved.import_started_at.is_some()).await? {
+        match copy_is_ours(state, &session, &space, &moved).await? {
             None => {
                 let writers = archive_writers(state, &space).await?;
+                let dids = writers.iter().map(|w| w.repo_did.clone()).collect();
+                store::set_writers_sent(state, id, &dids).await?;
                 let archive = crate::spaces::space_meta::serialize_space_meta(
                     &space_ref,
                     &policy,
@@ -1065,8 +1080,6 @@ async fn switch(
     Ok(())
 }
 
-/// A move that can't finish: before the import it is unfrozen; after, the
-/// copy it made is deleted first. A space it can't delete (the session is
 /// A move that can't finish. Before its import it is simply unfrozen. After,
 /// the copy it made on the creator's PDS is deleted first, and only a copy
 /// shown to be its own: one that can't be shown, or can't be deleted, holds
@@ -1098,7 +1111,22 @@ async fn give_up(
             )
             .await);
         };
-        match copy_is_ours(state, &session, space, true).await? {
+        let ours = match copy_is_ours(state, &session, space, &moved).await {
+            Ok(ours) => ours,
+            // Retried while it may be passing; held for an admin once the
+            // move has been frozen long past its limit.
+            Err(e) if frozen_for(handoff) > chrono::Duration::minutes(2 * FREEZE_LIMIT_MINUTES) => {
+                return Err(hold_for_admin(
+                    state,
+                    handoff,
+                    space,
+                    &format!("the move stopped ({message}), and whether the space on the creator's PDS is the copy it made can't be checked: {e}"),
+                )
+                .await);
+            }
+            Err(e) => return Err(e),
+        };
+        match ours {
             None => {}
             Some(true) => {
                 session
@@ -1130,6 +1158,13 @@ async fn give_up(
         .await;
     }
     Ok(())
+}
+
+/// How long the move has been under way.
+fn frozen_for(handoff: &store::Handoff) -> chrono::Duration {
+    chrono::DateTime::parse_from_rfc3339(&handoff.created_at)
+        .map(|t| chrono::Utc::now() - t.with_timezone(&chrono::Utc))
+        .unwrap_or_default()
 }
 
 /// Hold the move for an admin, the space frozen, with a protected alert.
@@ -1243,10 +1278,7 @@ pub async fn run(state: &AppState, _job: &Job, id: &str) -> NativeOutcome {
             // Before or after its import: a move frozen too long gives up,
             // deleting its copy only once it is shown to be ours.
             let frozen_too_long = step <= Step::Meta
-                && chrono::DateTime::parse_from_rfc3339(&handoff.created_at).is_ok_and(|t| {
-                    chrono::Utc::now() - t.with_timezone(&chrono::Utc)
-                        > chrono::Duration::minutes(FREEZE_LIMIT_MINUTES)
-                });
+                && frozen_for(&handoff) > chrono::Duration::minutes(FREEZE_LIMIT_MINUTES);
             let permanent = is_stop(&e)
                 || matches!(
                     e,
@@ -1429,7 +1461,9 @@ pub async fn check_held(state: &AppState, space: &Space) -> Result<store::Handof
 
 /// An admin finishes a held move: the creator's PDS's repo is taken as it
 /// is, what the creator held here is kept as stranded records, and the move
-/// goes on to sync. Called holding the space's lock.
+/// goes on to sync. Only a move whose import landed, and whose space there
+/// is shown to be the copy it made, can be finished. Called holding the
+/// space's lock.
 pub async fn finish_held(
     state: &AppState,
     actor: &str,
@@ -1442,11 +1476,21 @@ pub async fn finish_held(
     else {
         return Err(AppError::Conflict("this move names no session".into()));
     };
+    if Step::parse(&handoff.step) != Step::Meta || moved.imported_at.is_none() {
+        return Err(AppError::Conflict(
+            "this move's import never landed on the creator's PDS; it can only be abandoned".into(),
+        ));
+    }
     let (session, _) = AppSession::load(state, client, key, &space.did)
         .await?
         .ok_or_else(|| {
             AppError::Conflict("the creator's app session can no longer be used".into())
         })?;
+    if copy_is_ours(state, &session, space, &moved).await? != Some(true) {
+        return Err(AppError::Conflict(
+            "the space on the creator's PDS can't be shown to be the copy this move made; it can only be abandoned".into(),
+        ));
+    }
     switch(state, &handoff, space, &session, true).await?;
     store::set_held(state, &handoff.id, false, None).await?;
     crate::spaces::handoff::control::audit(
@@ -1458,8 +1502,22 @@ pub async fn finish_held(
     )
     .await;
     drop(guard);
-    // Sync, as any move does after its switch.
-    advance(state, &handoff.id).await.map(|_| ())
+    // Sync, as any move does after its switch; the job takes over if that
+    // fails now.
+    if let Err(e) = advance(state, &handoff.id).await {
+        tracing::warn!(space = %space.id, error = %e, "a finished move isn't synced yet; its job retries");
+        crate::jobs::db::create_job(
+            state,
+            crate::spaces::handoff::job::JOB_TYPE,
+            &serde_json::json!({ "handoff_id": handoff.id }),
+            &space.creator_did,
+            false,
+            Some(client),
+            Some(key),
+        )
+        .await?;
+    }
+    Ok(())
 }
 
 /// An admin abandons a held move: the copy it made on the creator's PDS is

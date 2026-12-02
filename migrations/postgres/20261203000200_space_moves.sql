@@ -15,6 +15,9 @@ ALTER TABLE happyview_space_handoffs ADD COLUMN kind TEXT NOT NULL DEFAULT 'spac
 -- knows a space it finds there is ours.
 ALTER TABLE happyview_space_handoffs ADD COLUMN import_started_at TEXT;
 ALTER TABLE happyview_space_handoffs ADD COLUMN imported_at TEXT;
+-- The writers the import named, as a JSON array of DIDs: a space found
+-- there later is ours only if it lists the same ones.
+ALTER TABLE happyview_space_handoffs ADD COLUMN writers_sent TEXT;
 -- The creator's repo on their PDS isn't the one sent: the move waits for an
 -- admin to finish or abandon it.
 ALTER TABLE happyview_space_handoffs ADD COLUMN held_at TEXT;

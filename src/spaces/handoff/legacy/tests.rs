@@ -983,3 +983,205 @@ async fn a_write_through_the_router_waits_while_the_space_moves() {
         .unwrap();
     assert_eq!(resp.status(), StatusCode::SERVICE_UNAVAILABLE);
 }
+
+/// N1: an admin finishes only a move whose import landed. One held before
+/// it can only be abandoned.
+#[tokio::test]
+async fn a_move_held_before_its_import_landed_cant_be_finished() {
+    let w = world(Pds::default()).await;
+    let id = w.start().await.unwrap();
+    store::set_held(&w.state, &id, true, Some("held"))
+        .await
+        .unwrap();
+    let guard = crate::spaces::handoff::control::lock(&w.space.id).await;
+    let e = finish_held(&w.state, "did:plc:admin", &w.space, guard)
+        .await
+        .unwrap_err();
+    assert!(matches!(e, AppError::Conflict(_)), "{e:?}");
+    assert_ne!(w.hosting().await, Hosting::Delegated);
+}
+
+/// N1: nor one whose space there can't be shown to be the copy it made.
+#[tokio::test]
+async fn a_held_move_whose_copy_isnt_ours_cant_be_finished() {
+    let w = world(Pds {
+        stray_repo: true,
+        extra_writer: true,
+        ..Default::default()
+    })
+    .await;
+    let id = w.start().await.unwrap();
+    run(&w.state, &w.job().await, &id).await;
+    assert!(
+        store::user_move(&w.state, &id)
+            .await
+            .unwrap()
+            .held_at
+            .is_some()
+    );
+    let guard = crate::spaces::handoff::control::lock(&w.space.id).await;
+    let e = finish_held(&w.state, "did:plc:admin", &w.space, guard)
+        .await
+        .unwrap_err();
+    assert!(matches!(e, AppError::Conflict(_)), "{e:?}");
+    assert_eq!(w.hosting().await, Hosting::HandingOff);
+    let (stranded,): (i64,) = crate::db::query_as(
+        "SELECT COUNT(*) FROM happyview_space_stranded_records WHERE handoff_id = ?",
+    )
+    .bind(&id)
+    .fetch_one(&w.state.db)
+    .await
+    .unwrap();
+    assert_eq!(stranded, 0);
+}
+
+/// N4: a finished move whose sync fails at once is left to its job.
+#[tokio::test]
+async fn a_finished_move_that_cant_sync_yet_is_left_to_its_job() {
+    let w = world(Pds {
+        stray_repo: true,
+        ..Default::default()
+    })
+    .await;
+    let id = w.start().await.unwrap();
+    run(&w.state, &w.job().await, &id).await;
+    // The finish's own check gets its credential; the sync after it doesn't.
+    Mock::given(method("POST"))
+        .and(path("/xrpc/com.atproto.space.authorizeSpaceSync"))
+        .respond_with(ok(serde_json::json!({
+            "credential": "c",
+            "expiresAt": (chrono::Utc::now() + chrono::Duration::hours(1)).to_rfc3339(),
+        })))
+        .with_priority(1)
+        .up_to_n_times(1)
+        .mount(&w.pds)
+        .await;
+    on(
+        &w.pds,
+        "POST",
+        "com.atproto.space.authorizeSpaceSync",
+        ResponseTemplate::new(502).set_body_json(serde_json::json!({ "error": "Upstream" })),
+        2,
+    )
+    .await;
+    let guard = crate::spaces::handoff::control::lock(&w.space.id).await;
+    finish_held(&w.state, "did:plc:admin", &w.space, guard)
+        .await
+        .unwrap();
+    assert_eq!(w.hosting().await, Hosting::Delegated);
+    let handoff = store::get(&w.state, &id).await.unwrap().unwrap();
+    assert_eq!(handoff.state, store::ACTIVE);
+    assert_eq!(Step::parse(&handoff.step), Step::Switched);
+    let (jobs,): (i64,) = crate::db::query_as("SELECT COUNT(*) FROM happyview_jobs")
+        .fetch_one(&w.state.db)
+        .await
+        .unwrap();
+    assert_eq!(jobs, 2, "a job is queued to sync it");
+}
+
+/// N5: a writer added here after the import doesn't make the move's own
+/// copy look like someone else's.
+#[tokio::test]
+async fn a_writer_added_after_the_import_still_finds_our_copy() {
+    let w = world(Pds {
+        stray_repo: true,
+        ..Default::default()
+    })
+    .await;
+    let id = w.start().await.unwrap();
+    run(&w.state, &w.job().await, &id).await;
+    {
+        let mut conn = w.state.db.acquire().await.unwrap();
+        crate::spaces::writers::record(
+            &mut conn,
+            w.state.db_backend,
+            &w.space.id,
+            "did:plc:newmemberaaaaaaaaaaaaa",
+            &crate::tid::generate_tid(),
+            &[1u8; 32],
+        )
+        .await
+        .unwrap();
+    }
+    let guard = crate::spaces::handoff::control::lock(&w.space.id).await;
+    finish_held(&w.state, "did:plc:admin", &w.space, guard)
+        .await
+        .unwrap();
+    assert_eq!(w.hosting().await, Hosting::Delegated);
+}
+
+/// N3: a move that can't check its copy is retried for a while, then held
+/// for an admin, never retried forever.
+#[tokio::test]
+async fn a_copy_that_cant_be_checked_is_held_in_the_end() {
+    let w = world(Pds::default()).await;
+    on(
+        &w.pds,
+        "GET",
+        "com.atproto.space.getLatestCommit",
+        refused("RepoNotFound"),
+        1,
+    )
+    .await;
+    on(
+        &w.pds,
+        "POST",
+        "com.atproto.space.importRepo",
+        ResponseTemplate::new(502).set_body_json(serde_json::json!({ "error": "Upstream" })),
+        1,
+    )
+    .await;
+    on(
+        &w.pds,
+        "GET",
+        "com.atproto.space.listWriters",
+        ResponseTemplate::new(502).set_body_json(serde_json::json!({ "error": "Upstream" })),
+        1,
+    )
+    .await;
+    let id = w.start().await.unwrap();
+    run(&w.state, &w.job().await, &id).await;
+    let frozen_since = |minutes: i64| {
+        let state = w.state.clone();
+        let id = id.clone();
+        async move {
+            let at = (chrono::Utc::now() - chrono::Duration::minutes(minutes)).to_rfc3339();
+            crate::db::query("UPDATE happyview_space_handoffs SET created_at = ? WHERE id = ?")
+                .bind(&at)
+                .bind(&id)
+                .execute(&state.db)
+                .await
+                .unwrap();
+        }
+    };
+    // Past the freeze limit, it gives up, but can't check its copy yet.
+    frozen_since(FREEZE_LIMIT_MINUTES + 10).await;
+    let outcome = run(&w.state, &w.job().await, &id).await;
+    assert!(
+        matches!(outcome, NativeOutcome::RetryAt { .. }),
+        "{outcome:?}"
+    );
+    assert!(
+        store::user_move(&w.state, &id)
+            .await
+            .unwrap()
+            .held_at
+            .is_none()
+    );
+    // Long past it, it is held.
+    frozen_since(2 * FREEZE_LIMIT_MINUTES + 10).await;
+    let outcome = run(&w.state, &w.job().await, &id).await;
+    assert!(
+        matches!(outcome, NativeOutcome::Completed(_)),
+        "{outcome:?}"
+    );
+    assert!(
+        store::user_move(&w.state, &id)
+            .await
+            .unwrap()
+            .held_at
+            .is_some()
+    );
+    assert_eq!(w.calls("com.atproto.space.deleteSpace").await, 0);
+    assert_eq!(w.hosting().await, Hosting::HandingOff);
+}

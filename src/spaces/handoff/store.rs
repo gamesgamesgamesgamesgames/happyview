@@ -600,6 +600,8 @@ pub struct UserMove {
     pub held_at: Option<String>,
     pub api_client_id: Option<String>,
     pub dpop_key_id: Option<String>,
+    /// The writers the import named, once it was sent.
+    pub writers_sent: Option<std::collections::BTreeSet<String>>,
 }
 
 pub async fn user_move(state: &AppState, id: &str) -> Result<UserMove, AppError> {
@@ -610,10 +612,11 @@ pub async fn user_move(state: &AppState, id: &str) -> Result<UserMove, AppError>
         Option<String>,
         Option<String>,
         Option<String>,
+        Option<String>,
     );
-    let (kind, import_started_at, imported_at, held_at, api_client_id, dpop_key_id): Row =
+    let (kind, import_started_at, imported_at, held_at, api_client_id, dpop_key_id, writers_sent): Row =
         crate::db::query_as(&adapt_sql(
-            "SELECT kind, import_started_at, imported_at, held_at, api_client_id, dpop_key_id FROM happyview_space_handoffs WHERE id = ?",
+            "SELECT kind, import_started_at, imported_at, held_at, api_client_id, dpop_key_id, writers_sent FROM happyview_space_handoffs WHERE id = ?",
             state.db_backend,
         ))
         .bind(id)
@@ -627,6 +630,7 @@ pub async fn user_move(state: &AppState, id: &str) -> Result<UserMove, AppError>
         held_at,
         api_client_id,
         dpop_key_id,
+        writers_sent: writers_sent.and_then(|w| serde_json::from_str(&w).ok()),
     })
 }
 
@@ -691,6 +695,27 @@ pub async fn mark_import(state: &AppState, id: &str, answered: bool) -> Result<(
     .execute(&state.db)
     .await
     .map_err(db_err("record an import"))?;
+    Ok(())
+}
+
+/// Record the writers an import names, before it is sent.
+pub async fn set_writers_sent(
+    state: &AppState,
+    id: &str,
+    writers: &std::collections::BTreeSet<String>,
+) -> Result<(), AppError> {
+    let json = serde_json::to_string(writers)
+        .map_err(|e| AppError::Internal(format!("failed to record an import's writers: {e}")))?;
+    crate::db::query(&adapt_sql(
+        "UPDATE happyview_space_handoffs SET writers_sent = ?, updated_at = ? WHERE id = ?",
+        state.db_backend,
+    ))
+    .bind(json)
+    .bind(now_rfc3339())
+    .bind(id)
+    .execute(&state.db)
+    .await
+    .map_err(db_err("record an import's writers"))?;
     Ok(())
 }
 
