@@ -245,7 +245,10 @@ export function addNetworkLexicon(body: {
     authority_did: string;
     revision: number;
     backfill_job_id: string | null;
-  }>("/admin/network-lexicons", { method: "POST", body: JSON.stringify(body) });
+  }>(
+    "/admin/network-lexicons",
+    { method: "POST", body: JSON.stringify(body) },
+  );
 }
 
 export function deleteNetworkLexicon(nsid: string) {
@@ -259,10 +262,7 @@ export function getBackfillJobs() {
   return apiFetch<BackfillJob[]>("/admin/backfill/status");
 }
 
-export function createBackfillJob(body: {
-  collection?: string;
-  dids?: string[];
-}) {
+export function createBackfillJob(body: { collection?: string; dids?: string[] }) {
   return apiFetch<{ id: string; status: string }>("/admin/backfill", {
     method: "POST",
     body: JSON.stringify(body),
@@ -1450,7 +1450,11 @@ export function deleteScript(id: string) {
 // Setup
 export interface SetupStatus {
   identity_mode:
-    "did_web" | "did_plc" | "attach_account" | "not_exposed" | null;
+    | "did_web"
+    | "did_plc"
+    | "attach_account"
+    | "not_exposed"
+    | null;
   identity_configured: boolean;
   plc_verified: boolean;
   setup_complete: boolean;
