@@ -549,3 +549,63 @@ async fn an_ordinary_flow_fits_the_default_budget() {
         .unwrap();
     assert_eq!(status(&app, read).await, StatusCode::OK);
 }
+
+/// Everything logged at warn or above while the guard lives.
+#[derive(Clone, Default)]
+struct Logs(std::sync::Arc<std::sync::Mutex<Vec<u8>>>);
+
+impl std::io::Write for Logs {
+    fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
+        self.0.lock().unwrap().extend_from_slice(buf);
+        Ok(buf.len())
+    }
+    fn flush(&mut self) -> std::io::Result<()> {
+        Ok(())
+    }
+}
+
+impl<'a> tracing_subscriber::fmt::MakeWriter<'a> for Logs {
+    type Writer = Logs;
+    fn make_writer(&'a self) -> Logs {
+        self.clone()
+    }
+}
+
+/// A refused space call is logged by route and kind of budget, and never by
+/// the address it came from.
+#[tokio::test]
+#[serial]
+async fn a_refused_space_call_is_logged_by_route_and_budget_kind() {
+    common::require_db!();
+    let app = app_with_budget_of_one().await;
+    let logs = Logs::default();
+    let _guard = tracing::subscriber::set_default(
+        tracing_subscriber::fmt()
+            .with_writer(logs.clone())
+            .with_ansi(false)
+            .with_max_level(tracing::Level::WARN)
+            .finish(),
+    );
+
+    assert_ne!(
+        status(&app, get_space("203.0.113.50", None)).await,
+        StatusCode::TOO_MANY_REQUESTS
+    );
+    assert_eq!(
+        status(&app, get_space("203.0.113.50", None)).await,
+        StatusCode::TOO_MANY_REQUESTS
+    );
+
+    let text = String::from_utf8_lossy(&logs.0.lock().unwrap()).into_owned();
+    let line = text
+        .lines()
+        .find(|l| l.contains("rate limit reached"))
+        .unwrap_or_else(|| panic!("no refusal logged:\n{text}"));
+    assert!(line.contains("WARN"), "{line}");
+    assert!(
+        line.contains("route=\"com.atproto.space.getSpace\""),
+        "{line}"
+    );
+    assert!(line.contains("budget=\"ip\""), "{line}");
+    assert!(!line.contains("203.0.113.50"), "{line}");
+}

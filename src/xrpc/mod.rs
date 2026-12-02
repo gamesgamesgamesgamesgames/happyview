@@ -563,11 +563,13 @@ pub(crate) async fn space_rate_limit(
                     reset,
                 } = spend_space_budget(&state, &address_key, kind)
                 {
-                    return Err(AppError::RateLimited {
+                    return Err(over_budget(
+                        &method,
+                        &address_key,
                         retry_after,
                         limit,
                         reset,
-                    });
+                    ));
                 }
                 return Err(e);
             }
@@ -603,11 +605,13 @@ pub(crate) async fn space_rate_limit(
             reset,
         } = spend_space_budget(&state, &address_key, method_kind(&parts))
     {
-        return Err(AppError::RateLimited {
+        return Err(over_budget(
+            &method,
+            &address_key,
             retry_after,
             limit,
             reset,
-        });
+        ));
     }
     let check = spend_space_budget(&state, &rate_key, method_kind(&parts));
     if let CheckResult::Limited {
@@ -616,11 +620,7 @@ pub(crate) async fn space_rate_limit(
         reset,
     } = check
     {
-        return Err(AppError::RateLimited {
-            retry_after,
-            limit,
-            reset,
-        });
+        return Err(over_budget(&method, &rate_key, retry_after, limit, reset));
     }
     parts
         .extensions
@@ -637,6 +637,36 @@ pub(crate) async fn space_rate_limit(
         apply_rate_limit_headers(&mut response, remaining, limit, reset);
     }
     Ok(response)
+}
+
+/// The kind of budget a rate-limit key names, for logs: never the address or
+/// DID it is keyed on.
+pub(crate) fn budget_kind(key: &str) -> &'static str {
+    if key == ANONYMOUS_CLIENT_KEY {
+        "anonymous"
+    } else if key.starts_with("service:") {
+        "service"
+    } else if key.starts_with("user:") {
+        "user"
+    } else if key.starts_with("ip:") || key.starts_with("ip6:") {
+        "ip"
+    } else {
+        "client"
+    }
+}
+
+/// A space call refused for its budget, logged by route and kind of budget.
+fn over_budget(route: &str, key: &str, retry_after: u64, limit: u32, reset: u64) -> AppError {
+    tracing::warn!(
+        route,
+        budget = budget_kind(key),
+        "space call refused: rate limit reached"
+    );
+    AppError::RateLimited {
+        retry_after,
+        limit,
+        reset,
+    }
 }
 
 fn method_kind(parts: &Parts) -> &'static str {
@@ -1089,6 +1119,16 @@ pub async fn xrpc_post(
 
 #[cfg(test)]
 mod tests {
+
+    #[test]
+    fn a_budget_key_is_logged_only_by_its_kind() {
+        assert_eq!(super::budget_kind("anonymous"), "anonymous");
+        assert_eq!(super::budget_kind("service:did:plc:x"), "service");
+        assert_eq!(super::budget_kind("user:did:plc:x"), "user");
+        assert_eq!(super::budget_kind("ip:203.0.113.1"), "ip");
+        assert_eq!(super::budget_kind("ip6:2001:db8:0:0::/64"), "ip");
+        assert_eq!(super::budget_kind("hvc_0123"), "client");
+    }
 
     /// The proxy relays an upstream's page as opaque bytes, never as a page
     /// on this origin.
