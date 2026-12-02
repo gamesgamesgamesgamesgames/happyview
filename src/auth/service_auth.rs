@@ -169,20 +169,28 @@ const SIGNING_KEY_TTL: std::time::Duration = std::time::Duration::from_secs(300)
 /// then the rest.
 const SIGNING_KEY_CACHE_MAX: usize = 10_000;
 
-/// Signing keys by the URL their DID document was fetched from, with when.
-/// Keyed by URL rather than DID so instances pointed at different PLC
-/// directories never share an entry.
-static SIGNING_KEYS: std::sync::LazyLock<dashmap::DashMap<String, (Vec<u8>, std::time::Instant)>> =
-    std::sync::LazyLock::new(dashmap::DashMap::new);
+/// Signing keys by the URL their DID document was fetched from and the DID
+/// they were resolved for, with when. The URL keeps instances pointed at
+/// different PLC directories apart; the DID keeps a document from answering
+/// for any DID but the one it was checked against.
+#[derive(Default)]
+pub struct SigningKeyCache(dashmap::DashMap<(String, String), (Vec<u8>, std::time::Instant)>);
 
-fn remember_signing_key(url: String, key: Vec<u8>) {
-    if SIGNING_KEYS.len() >= SIGNING_KEY_CACHE_MAX {
-        SIGNING_KEYS.retain(|_, (_, at)| at.elapsed() < SIGNING_KEY_TTL);
-        if SIGNING_KEYS.len() >= SIGNING_KEY_CACHE_MAX {
-            SIGNING_KEYS.clear();
-        }
+impl SigningKeyCache {
+    fn get(&self, url: &str, did: &str) -> Option<Vec<u8>> {
+        let entry = self.0.get(&(url.to_string(), did.to_string()))?;
+        (entry.1.elapsed() < SIGNING_KEY_TTL).then(|| entry.0.clone())
     }
-    SIGNING_KEYS.insert(url, (key, std::time::Instant::now()));
+
+    fn remember(&self, url: String, did: String, key: Vec<u8>) {
+        if self.0.len() >= SIGNING_KEY_CACHE_MAX {
+            self.0.retain(|_, (_, at)| at.elapsed() < SIGNING_KEY_TTL);
+            if self.0.len() >= SIGNING_KEY_CACHE_MAX {
+                self.0.clear();
+            }
+        }
+        self.0.insert((url, did), (key, std::time::Instant::now()));
+    }
 }
 
 // DID resolution
@@ -210,11 +218,8 @@ async fn resolve_signing_key(
         )));
     };
 
-    if !fresh
-        && let Some(entry) = SIGNING_KEYS.get(&url)
-        && entry.1.elapsed() < SIGNING_KEY_TTL
-    {
-        return Ok(entry.0.clone());
+    if !fresh && let Some(key) = state.signing_keys.get(&url, did) {
+        return Ok(key);
     }
 
     let resp = state
@@ -251,7 +256,9 @@ async fn resolve_signing_key(
     })?;
 
     let key = decode_multibase_key(multibase, &vm.method_type)?;
-    remember_signing_key(url, key.clone());
+    state
+        .signing_keys
+        .remember(url, did.to_string(), key.clone());
     Ok(key)
 }
 
@@ -890,7 +897,7 @@ mod signing_key_cache_tests {
             .await
             .unwrap();
         let url = format!("{}/{did}", plc.uri());
-        if let Some(mut entry) = SIGNING_KEYS.get_mut(&url) {
+        if let Some(mut entry) = state.signing_keys.0.get_mut(&(url, did.to_string())) {
             entry.1 = std::time::Instant::now()
                 .checked_sub(SIGNING_KEY_TTL + std::time::Duration::from_secs(1))
                 .unwrap();
@@ -899,5 +906,92 @@ mod signing_key_cache_tests {
             .await
             .unwrap();
         assert_eq!(fetches(&plc).await, 2);
+    }
+
+    #[tokio::test]
+    async fn a_forged_signature_is_refused_after_one_fresh_fetch() {
+        let plc = MockServer::start().await;
+        let did = "did:plc:cacheforged";
+        let real = SigningKey::from_slice(&[0x44; 32]).unwrap();
+        let forger = SigningKey::from_slice(&[0x45; 32]).unwrap();
+        Mock::given(method("GET"))
+            .and(path(format!("/{did}")))
+            .respond_with(ResponseTemplate::new(200).set_body_json(did_doc(did, &real)))
+            .mount(&plc)
+            .await;
+        let state = state_with_plc(&plc).await;
+
+        ServiceAuth::from_bearer(&token(did, &real), &state)
+            .await
+            .unwrap();
+        assert!(
+            ServiceAuth::from_bearer(&token(did, &forger), &state)
+                .await
+                .is_err()
+        );
+        assert_eq!(fetches(&plc).await, 2);
+        // The real key is still what's cached.
+        ServiceAuth::from_bearer(&token(did, &real), &state)
+            .await
+            .unwrap();
+        assert_eq!(fetches(&plc).await, 2);
+    }
+
+    #[tokio::test]
+    async fn a_failed_fresh_fetch_refuses_the_token_and_keeps_the_cached_key() {
+        let plc = MockServer::start().await;
+        let did = "did:plc:cacherefetchfails";
+        let real = SigningKey::from_slice(&[0x55; 32]).unwrap();
+        let other = SigningKey::from_slice(&[0x56; 32]).unwrap();
+        Mock::given(method("GET"))
+            .and(path(format!("/{did}")))
+            .respond_with(ResponseTemplate::new(200).set_body_json(did_doc(did, &real)))
+            .up_to_n_times(1)
+            .mount(&plc)
+            .await;
+        Mock::given(method("GET"))
+            .and(path(format!("/{did}")))
+            .respond_with(ResponseTemplate::new(500))
+            .mount(&plc)
+            .await;
+        let state = state_with_plc(&plc).await;
+
+        ServiceAuth::from_bearer(&token(did, &real), &state)
+            .await
+            .unwrap();
+        assert!(
+            ServiceAuth::from_bearer(&token(did, &other), &state)
+                .await
+                .is_err()
+        );
+        // The cached key still answers for the DID.
+        ServiceAuth::from_bearer(&token(did, &real), &state)
+            .await
+            .unwrap();
+        assert_eq!(fetches(&plc).await, 2);
+    }
+
+    #[test]
+    fn a_cached_key_answers_only_for_its_own_did() {
+        let cache = SigningKeyCache::default();
+        cache.remember(
+            "https://example.com/.well-known/did.json".into(),
+            "did:web:example.com".into(),
+            vec![1],
+        );
+        assert_eq!(
+            cache.get(
+                "https://example.com/.well-known/did.json",
+                "did:web:example.com"
+            ),
+            Some(vec![1])
+        );
+        assert_eq!(
+            cache.get(
+                "https://example.com/.well-known/did.json",
+                "did:web:example%2Ecom"
+            ),
+            None
+        );
     }
 }
