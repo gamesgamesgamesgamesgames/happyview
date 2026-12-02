@@ -34,7 +34,7 @@ fn validate_scopes(input: &str) -> Result<String, AppError> {
 
 /// `GET /admin/linked-repos`'s filters, search, sort and page. See
 /// [`super::list_params`] for the parameters every list shares.
-#[derive(Debug, Default, Deserialize)]
+#[derive(Deserialize)]
 pub struct ListLinkedReposQuery {
     /// Matched against the handle, DID and reason.
     q: Option<String>,

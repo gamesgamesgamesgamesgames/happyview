@@ -214,7 +214,7 @@ pub(super) async fn list_api_clients(
     let (select_sql, parent_filter) = if let Some(ref parent_id) = query.parent_id {
         (
             adapt_sql(
-                "SELECT id, client_key, name, client_id_url, client_uri, redirect_uris, scopes, client_type, allowed_origins, rate_limit_enabled, rate_limit_capacity, rate_limit_refill_rate, is_active, created_by, created_at, updated_at, parent_client_id, owner_did, require_space_consent FROM happyview_api_clients WHERE parent_client_id = ? ORDER BY created_at DESC",
+                "SELECT id, client_key, name, client_id_url, client_uri, redirect_uris, scopes, client_type, allowed_origins, rate_limit_enabled, rate_limit_capacity, rate_limit_refill_rate, is_active, created_by, created_at, updated_at, parent_client_id, owner_did, require_space_consent FROM happyview_api_clients WHERE parent_client_id = ? ORDER BY created_at DESC, id DESC",
                 state.db_backend,
             ),
             Some(parent_id.clone()),
@@ -222,7 +222,7 @@ pub(super) async fn list_api_clients(
     } else {
         (
             adapt_sql(
-                "SELECT id, client_key, name, client_id_url, client_uri, redirect_uris, scopes, client_type, allowed_origins, rate_limit_enabled, rate_limit_capacity, rate_limit_refill_rate, is_active, created_by, created_at, updated_at, parent_client_id, owner_did, require_space_consent FROM happyview_api_clients ORDER BY created_at DESC",
+                "SELECT id, client_key, name, client_id_url, client_uri, redirect_uris, scopes, client_type, allowed_origins, rate_limit_enabled, rate_limit_capacity, rate_limit_refill_rate, is_active, created_by, created_at, updated_at, parent_client_id, owner_did, require_space_consent FROM happyview_api_clients ORDER BY created_at DESC, id DESC",
                 state.db_backend,
             ),
             None,

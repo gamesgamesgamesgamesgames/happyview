@@ -46,6 +46,18 @@ async fn with_clients(app: &TestApp) {
             .await;
         assert_eq!(status, 201, "{body}");
     }
+    for (name, created_at) in [
+        ("Zebra Reader", "2001-01-01T00:00:00Z"),
+        ("alpha writer", "2002-01-01T00:00:00Z"),
+        ("Mango Reader", "2003-01-01T00:00:00Z"),
+    ] {
+        set(
+            app,
+            "UPDATE happyview_api_clients SET created_at = ? WHERE name = ?",
+            &[created_at, name],
+        )
+        .await;
+    }
     set(
         app,
         "UPDATE happyview_api_clients SET is_active = 0 WHERE name = ?",
@@ -63,7 +75,11 @@ async fn api_clients_search_filter_sort_and_page() {
 
     let all = app.get_json("/admin/api-clients").await;
     assert!(all.is_array(), "the bare array it always was: {all}");
-    assert_eq!(names(&all, "name").len(), 3);
+    assert_eq!(
+        names(&all, "name"),
+        ["Mango Reader", "alpha writer", "Zebra Reader"],
+        "newest first, as before"
+    );
 
     let readers = app
         .get_json("/admin/api-clients?q=reader&sort=name&dir=asc")
@@ -116,6 +132,18 @@ async fn api_keys_search_filter_sort_and_page() {
             .await;
         ids.push(created["id"].as_str().expect("an id").to_string());
     }
+    for (id, created_at) in ids.iter().zip([
+        "2001-01-01T00:00:00Z",
+        "2002-01-01T00:00:00Z",
+        "2003-01-01T00:00:00Z",
+    ]) {
+        set(
+            &app,
+            "UPDATE happyview_api_keys SET created_at = ? WHERE id = ?",
+            &[created_at, id],
+        )
+        .await;
+    }
     let (status, _) = app
         .delete_json(&format!("/admin/api-keys/{}", ids[2]))
         .await;
@@ -123,6 +151,11 @@ async fn api_keys_search_filter_sort_and_page() {
 
     let all = app.get_json("/admin/api-keys").await;
     assert!(all.is_array(), "the bare array it always was: {all}");
+    assert_eq!(
+        names(&all, "name"),
+        ["ci monitor", "Backup", "ci deploy"],
+        "newest first, as before"
+    );
 
     let ci = app.get_json("/admin/api-keys?q=CI&sort=name").await;
     assert_eq!(names(&ci, "name"), ["ci deploy", "ci monitor"]);
@@ -144,10 +177,27 @@ async fn api_keys_search_filter_sort_and_page() {
     assert!(page["cursor"].is_string(), "{page}");
 
     // A key never used sorts after the ones that were, either way.
-    let (status, body) = app
-        .get_json_status("/admin/api-keys?sort=last_used_at&dir=desc")
-        .await;
-    assert_eq!(status, 200, "{body}");
+    set(
+        &app,
+        "UPDATE happyview_api_keys SET last_used_at = ? WHERE name = ?",
+        &["2001-01-01T00:00:00Z", "Backup"],
+    )
+    .await;
+    set(
+        &app,
+        "UPDATE happyview_api_keys SET last_used_at = ? WHERE name = ?",
+        &["2002-01-01T00:00:00Z", "ci monitor"],
+    )
+    .await;
+    for (dir, expected) in [
+        ("asc", ["Backup", "ci monitor", "ci deploy"]),
+        ("desc", ["ci monitor", "Backup", "ci deploy"]),
+    ] {
+        let used = app
+            .get_json(&format!("/admin/api-keys?sort=last_used_at&dir={dir}"))
+            .await;
+        assert_eq!(names(&used, "name"), expected, "dir={dir}");
+    }
 }
 
 #[tokio::test]
@@ -171,7 +221,7 @@ async fn linked_repos_search_filter_sort_and_page() {
     set(
         &app,
         "UPDATE happyview_linked_repos SET status = 'active', handle = ?, created_at = ? WHERE reason = ?",
-        &["mirror.example", "2026-12-01T00:00:00Z", "Mirror for backups"],
+        &["mirror.example", "2000-01-01T00:00:00Z", "Mirror for backups"],
     )
     .await;
 

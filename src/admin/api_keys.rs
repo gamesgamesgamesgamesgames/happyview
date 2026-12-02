@@ -131,7 +131,7 @@ pub(super) async fn list_api_keys(
         list_params::sort_key(query.sort.as_deref(), API_KEY_SORTS)?.or(query.dir.map(|_| "name"));
 
     let select_sql = adapt_sql(
-        "SELECT k.id, k.name, k.key_prefix, k.permissions, k.created_at, k.last_used_at, k.revoked_at FROM happyview_api_keys k JOIN happyview_users u ON u.id = k.user_id WHERE u.did = ? ORDER BY k.created_at DESC",
+        "SELECT k.id, k.name, k.key_prefix, k.permissions, k.created_at, k.last_used_at, k.revoked_at FROM happyview_api_keys k JOIN happyview_users u ON u.id = k.user_id WHERE u.did = ? ORDER BY k.created_at DESC, k.id DESC",
         state.db_backend,
     );
 
