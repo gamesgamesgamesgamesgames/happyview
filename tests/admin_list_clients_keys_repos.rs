@@ -1,0 +1,214 @@
+//! Search, filters, sort and pages on `GET /admin/api-clients`,
+//! `/admin/api-keys` and `/admin/linked-repos`, and the answers callers that
+//! ask for none of them have always had.
+
+mod common;
+
+use common::app::TestApp;
+use happyview::db::adapt_sql;
+use serde_json::{Value, json};
+use serial_test::serial;
+
+fn names<'a>(list: &'a Value, field: &str) -> Vec<&'a str> {
+    list.as_array()
+        .expect("a list")
+        .iter()
+        .filter_map(|item| item[field].as_str())
+        .collect()
+}
+
+async fn set(app: &TestApp, sql: &str, binds: &[&str]) {
+    let sql = adapt_sql(sql, app.state.db_backend);
+    let mut query = happyview::db::query(&sql);
+    for bind in binds {
+        query = query.bind(*bind);
+    }
+    query.execute(&app.state.db).await.unwrap();
+}
+
+async fn with_clients(app: &TestApp) {
+    for (name, client_type) in [
+        ("Zebra Reader", "public"),
+        ("alpha writer", "confidential"),
+        ("Mango Reader", "public"),
+    ] {
+        let (status, body) = app
+            .post_json_status(
+                "/admin/api-clients",
+                json!({
+                    "name": name,
+                    "client_id_url": format!("https://{}.example/client-metadata.json", name.replace(' ', "-").to_lowercase()),
+                    "client_uri": "https://apps.example",
+                    "redirect_uris": ["https://apps.example/callback"],
+                    "client_type": client_type,
+                }),
+            )
+            .await;
+        assert_eq!(status, 201, "{body}");
+    }
+    set(
+        app,
+        "UPDATE happyview_api_clients SET is_active = 0 WHERE name = ?",
+        &["Mango Reader"],
+    )
+    .await;
+}
+
+#[tokio::test]
+#[serial]
+async fn api_clients_search_filter_sort_and_page() {
+    common::require_db!();
+    let app = TestApp::new().await;
+    with_clients(&app).await;
+
+    let all = app.get_json("/admin/api-clients").await;
+    assert!(all.is_array(), "the bare array it always was: {all}");
+    assert_eq!(names(&all, "name").len(), 3);
+
+    let readers = app
+        .get_json("/admin/api-clients?q=reader&sort=name&dir=asc")
+        .await;
+    assert_eq!(names(&readers, "name"), ["Mango Reader", "Zebra Reader"]);
+
+    let live_public = app
+        .get_json("/admin/api-clients?client_type=public&active=true")
+        .await;
+    assert_eq!(names(&live_public, "name"), ["Zebra Reader"]);
+
+    let first = app.get_json("/admin/api-clients?sort=name&limit=2").await;
+    assert_eq!(
+        names(&first["api_clients"], "name"),
+        ["alpha writer", "Mango Reader"]
+    );
+    let cursor = first["cursor"].as_str().expect("a cursor");
+    let rest = app
+        .get_json(&format!(
+            "/admin/api-clients?sort=name&limit=2&cursor={cursor}"
+        ))
+        .await;
+    assert_eq!(names(&rest["api_clients"], "name"), ["Zebra Reader"]);
+    assert_eq!(rest["cursor"], Value::Null);
+
+    for query in ["sort=secret", "client_type=private"] {
+        let (status, body) = app
+            .get_json_status(&format!("/admin/api-clients?{query}"))
+            .await;
+        assert_eq!(status, 400, "{query}: {body}");
+    }
+}
+
+#[tokio::test]
+#[serial]
+async fn api_keys_search_filter_sort_and_page() {
+    common::require_db!();
+    let app = TestApp::new().await;
+    let mut ids = Vec::new();
+    for (name, permissions) in [
+        ("ci deploy", json!(["lexicons:create", "lexicons:read"])),
+        ("Backup", json!(["records:read"])),
+        ("ci monitor", json!(["stats:read"])),
+    ] {
+        let created = app
+            .post_json(
+                "/admin/api-keys",
+                json!({ "name": name, "permissions": permissions }),
+            )
+            .await;
+        ids.push(created["id"].as_str().expect("an id").to_string());
+    }
+    let (status, _) = app
+        .delete_json(&format!("/admin/api-keys/{}", ids[2]))
+        .await;
+    assert_eq!(status, 204);
+
+    let all = app.get_json("/admin/api-keys").await;
+    assert!(all.is_array(), "the bare array it always was: {all}");
+
+    let ci = app.get_json("/admin/api-keys?q=CI&sort=name").await;
+    assert_eq!(names(&ci, "name"), ["ci deploy", "ci monitor"]);
+
+    let live = app
+        .get_json("/admin/api-keys?revoked=false&sort=name")
+        .await;
+    assert_eq!(names(&live, "name"), ["Backup", "ci deploy"]);
+
+    let readers = app
+        .get_json("/admin/api-keys?permission=lexicons:read")
+        .await;
+    assert_eq!(names(&readers, "name"), ["ci deploy"]);
+
+    let page = app
+        .get_json("/admin/api-keys?sort=name&dir=desc&limit=1")
+        .await;
+    assert_eq!(names(&page["api_keys"], "name"), ["ci monitor"]);
+    assert!(page["cursor"].is_string(), "{page}");
+
+    // A key never used sorts after the ones that were, either way.
+    let (status, body) = app
+        .get_json_status("/admin/api-keys?sort=last_used_at&dir=desc")
+        .await;
+    assert_eq!(status, 200, "{body}");
+}
+
+#[tokio::test]
+#[serial]
+async fn linked_repos_search_filter_sort_and_page() {
+    common::require_db!();
+    let app = TestApp::new().await;
+    for reason in [
+        "Publishing lexicons",
+        "Mirror for backups",
+        "Publishing feeds",
+    ] {
+        let (status, body) = app
+            .post_json_status(
+                "/admin/linked-repos",
+                json!({ "reason": reason, "scopes": "atproto" }),
+            )
+            .await;
+        assert_eq!(status, 200, "{body}");
+    }
+    set(
+        &app,
+        "UPDATE happyview_linked_repos SET status = 'active', handle = ?, created_at = ? WHERE reason = ?",
+        &["mirror.example", "2026-12-01T00:00:00Z", "Mirror for backups"],
+    )
+    .await;
+
+    let all = app.get_json("/admin/linked-repos").await;
+    assert_eq!(all["linked_repos"].as_array().unwrap().len(), 3);
+    assert!(all.get("cursor").is_none(), "{all}");
+
+    let publishing = app.get_json("/admin/linked-repos?q=publishing").await;
+    assert_eq!(publishing["linked_repos"].as_array().unwrap().len(), 2);
+
+    let active = app.get_json("/admin/linked-repos?status=active").await;
+    assert_eq!(
+        names(&active["linked_repos"], "reason"),
+        ["Mirror for backups"]
+    );
+
+    let oldest = app
+        .get_json("/admin/linked-repos?sort=created_at&limit=1")
+        .await;
+    assert_eq!(
+        names(&oldest["linked_repos"], "reason"),
+        ["Mirror for backups"]
+    );
+    assert!(oldest["cursor"].is_string(), "{oldest}");
+
+    // Grants without a handle sort after the ones with one.
+    let by_handle = app
+        .get_json("/admin/linked-repos?sort=handle&dir=desc")
+        .await;
+    assert_eq!(
+        names(&by_handle["linked_repos"], "handle"),
+        ["mirror.example"]
+    );
+    assert_eq!(by_handle["linked_repos"][0]["reason"], "Mirror for backups");
+
+    let (status, body) = app
+        .get_json_status("/admin/linked-repos?status=revoked")
+        .await;
+    assert_eq!(status, 400, "{body}");
+}
