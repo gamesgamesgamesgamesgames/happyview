@@ -322,58 +322,92 @@ fn check_credential_lifetime(claims: &SpaceCredentialClaims, now: u64) -> Result
 /// Accepts `ES256` or `ES256K` according to the curve of the key. An authority
 /// on a stock PDS signs with its secp256k1 `#atproto` key, so accepting only
 /// `ES256` would reject every such credential.
+/// Why a credential failed: before its signature verified, when nothing in it
+/// can be trusted, or after, when it is the issuer's own.
+#[derive(Debug)]
+pub enum CredentialFailure {
+    Unverified(AppError),
+    Verified(AppError),
+}
+
+impl From<CredentialFailure> for AppError {
+    fn from(failure: CredentialFailure) -> Self {
+        match failure {
+            CredentialFailure::Unverified(e) | CredentialFailure::Verified(e) => e,
+        }
+    }
+}
+
 pub fn verify_credential_with_key(
     token: &str,
     key: &SpaceVerifyingKey,
 ) -> Result<SpaceCredentialClaims, AppError> {
+    Ok(verify_credential_staged(token, key)?)
+}
+
+/// [`verify_credential_with_key`], telling a failure before the signature
+/// verified from one after.
+pub fn verify_credential_staged(
+    token: &str,
+    key: &SpaceVerifyingKey,
+) -> Result<SpaceCredentialClaims, CredentialFailure> {
+    let unverified = CredentialFailure::Unverified;
+    let verified = CredentialFailure::Verified;
     let parts: Vec<&str> = token.split('.').collect();
     if parts.len() != 3 {
-        return Err(AppError::Auth("invalid credential format".into()));
+        return Err(unverified(AppError::Auth(
+            "invalid credential format".into(),
+        )));
     }
 
     let header_bytes = URL_SAFE_NO_PAD
         .decode(parts[0])
-        .map_err(|_| AppError::Auth("invalid credential header encoding".into()))?;
+        .map_err(|_| unverified(AppError::Auth("invalid credential header encoding".into())))?;
     let header: serde_json::Value = serde_json::from_slice(&header_bytes)
-        .map_err(|_| AppError::Auth("invalid credential header".into()))?;
+        .map_err(|_| unverified(AppError::Auth("invalid credential header".into())))?;
 
     let expected_alg = match key {
         SpaceVerifyingKey::P256(_) => "ES256",
         SpaceVerifyingKey::K256(_) => "ES256K",
     };
     if header["alg"].as_str() != Some(expected_alg) {
-        return Err(AppError::Auth(format!(
+        return Err(unverified(AppError::Auth(format!(
             "credential alg must be {expected_alg} for the issuer's signing key"
-        )));
+        ))));
     }
 
     if header["typ"].as_str() != Some(SPACE_CREDENTIAL_TYP) {
-        return Err(AppError::Auth(format!(
+        return Err(unverified(AppError::Auth(format!(
             "credential typ must be {SPACE_CREDENTIAL_TYP}"
-        )));
+        ))));
     }
 
     let message = format!("{}.{}", parts[0], parts[1]);
-    let sig_bytes = URL_SAFE_NO_PAD
-        .decode(parts[2])
-        .map_err(|_| AppError::Auth("invalid credential signature encoding".into()))?;
-    key.verify(message.as_bytes(), &sig_bytes)
-        .map_err(|_| AppError::Auth("credential signature verification failed".into()))?;
+    let sig_bytes = URL_SAFE_NO_PAD.decode(parts[2]).map_err(|_| {
+        unverified(AppError::Auth(
+            "invalid credential signature encoding".into(),
+        ))
+    })?;
+    key.verify(message.as_bytes(), &sig_bytes).map_err(|_| {
+        unverified(AppError::Auth(
+            "credential signature verification failed".into(),
+        ))
+    })?;
 
     let payload_bytes = URL_SAFE_NO_PAD
         .decode(parts[1])
-        .map_err(|_| AppError::Auth("invalid credential payload encoding".into()))?;
+        .map_err(|_| verified(AppError::Auth("invalid credential payload encoding".into())))?;
     let claims: SpaceCredentialClaims = serde_json::from_slice(&payload_bytes)
-        .map_err(|_| AppError::Auth("invalid credential payload".into()))?;
+        .map_err(|_| verified(AppError::Auth("invalid credential payload".into())))?;
 
     let now = std::time::SystemTime::now()
         .duration_since(std::time::UNIX_EPOCH)
         .unwrap()
         .as_secs();
     if now >= claims.exp {
-        return Err(AppError::Auth("credential has expired".into()));
+        return Err(verified(AppError::Auth("credential has expired".into())));
     }
-    check_credential_lifetime(&claims, now)?;
+    check_credential_lifetime(&claims, now).map_err(verified)?;
 
     Ok(claims)
 }
@@ -690,6 +724,35 @@ mod tests {
         let result = verify_credential(&token, &keypair.public_jwk);
         assert!(result.is_err());
         assert!(result.unwrap_err().to_string().contains("expired"));
+    }
+
+    #[test]
+    fn a_failure_after_the_signature_is_told_from_one_before() {
+        let key = p256::ecdsa::SigningKey::from_slice(&[3u8; 32]).unwrap();
+        let other = p256::ecdsa::SigningKey::from_slice(&[4u8; 32]).unwrap();
+        let verifying = SpaceVerifyingKey::P256(*key.verifying_key());
+        let now = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_secs();
+        let expired = SpaceCredentialClaims {
+            cnf: None,
+            iss: "did:plc:owner".into(),
+            sub: "at://did:plc:owner/space/com.example.test/main".into(),
+            iat: now - 7200,
+            exp: now - 3600,
+            jti: make_jti(),
+        };
+        let genuine = sign_credential_with_key(&expired, &key).unwrap();
+        assert!(matches!(
+            verify_credential_staged(&genuine, &verifying),
+            Err(CredentialFailure::Verified(e)) if e.to_string().contains("expired")
+        ));
+        let forged = sign_credential_with_key(&expired, &other).unwrap();
+        assert!(matches!(
+            verify_credential_staged(&forged, &verifying),
+            Err(CredentialFailure::Unverified(_))
+        ));
     }
 
     fn verify_with_times(
