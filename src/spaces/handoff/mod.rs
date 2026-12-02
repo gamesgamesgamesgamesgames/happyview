@@ -34,15 +34,14 @@ pub async fn undo_freeze(state: &AppState, handoff_id: &str) -> Result<(), AppEr
     let Some(handoff) = store::get(state, handoff_id).await? else {
         return Ok(());
     };
-    crate::db::query(&crate::db::adapt_sql(
-        "UPDATE happyview_space_authorities SET hosting = 'hosted', updated_at = ? WHERE did = ? AND hosting = 'handing_off'",
+    crate::spaces::hosting::set(
+        &state.db,
         state.db_backend,
-    ))
-    .bind(crate::db::now_rfc3339())
-    .bind(&handoff.did)
-    .execute(&state.db)
-    .await
-    .map_err(|e| AppError::Internal(format!("failed to unfreeze a space: {e}")))?;
+        &handoff.space_id,
+        crate::spaces::hosting::Hosting::Hosted,
+        &[crate::spaces::hosting::Hosting::HandingOff],
+    )
+    .await?;
     crate::spaces::publish::sync(state, &handoff.space_id, crate::spaces::publish::Scope::All).await
 }
 

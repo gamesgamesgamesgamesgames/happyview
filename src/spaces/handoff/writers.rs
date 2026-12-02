@@ -25,17 +25,7 @@ pub(crate) async fn hosting_on(
     backend: DatabaseBackend,
     space_id: &str,
 ) -> Result<Hosting, AppError> {
-    let row: Option<(String,)> = crate::db::query_as(&adapt_sql(
-        "SELECT a.hosting FROM happyview_spaces s JOIN happyview_space_authorities a ON a.did = s.authority_did WHERE s.id = ?",
-        backend,
-    ))
-    .bind(space_id)
-    .fetch_optional(&mut *conn)
-    .await
-    .map_err(|e| AppError::Internal(format!("failed to read a space's hosting: {e}")))?;
-    Ok(row
-        .map(|(h,)| Hosting::parse(&h))
-        .unwrap_or(Hosting::Hosted))
+    crate::spaces::hosting::on(conn, backend, space_id).await
 }
 
 async fn writers_of(

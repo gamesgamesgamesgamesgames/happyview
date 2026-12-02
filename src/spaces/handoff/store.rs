@@ -483,16 +483,15 @@ pub async fn stop_watching(state: &AppState, space_id: &str) -> Result<(), AppEr
 pub async fn switched(state: &AppState) -> Result<Vec<Handoff>, AppError> {
     let rows: Vec<Row> = crate::db::query_as(&adapt_sql(
         &format!(
-            "SELECT {} FROM happyview_space_handoffs h \
-             JOIN happyview_spaces s ON s.id = h.space_id \
-             JOIN happyview_space_authorities a ON a.did = s.authority_did \
-             WHERE h.switched_at IS NOT NULL AND h.state IN (?, ?) AND a.hosting = 'delegated' \
+            "SELECT {} FROM happyview_space_handoffs h {} \
+             AND h.switched_at IS NOT NULL AND h.state IN (?, ?) \
              ORDER BY h.created_at",
             COLUMNS
                 .split(", ")
                 .map(|c| format!("h.{c}"))
                 .collect::<Vec<_>>()
-                .join(", ")
+                .join(", "),
+            crate::spaces::hosting::DELEGATED_JOIN
         ),
         state.db_backend,
     ))

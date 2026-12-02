@@ -135,6 +135,10 @@ pub async fn issue_credential_as(
             crate::spaces::service::load_signing_key(pool, backend, encryption_key).await?;
         crate::spaces::credential::sign_credential_with_key(&claims, &signing_key)?
     } else {
+        // A space on its creator's DID that has moved to that creator's PDS
+        // is that PDS's to issue for. While it moves, this instance still
+        // issues, as it still serves reads.
+        refuse_if_delegated(pool, backend, space).await?;
         let private_jwk = get_or_create_signing_key(pool, backend, encryption_key, space).await?;
         sign_credential(&claims, &private_jwk)?
     };
@@ -854,6 +858,9 @@ pub(crate) async fn space_verifying_key(
         return crate::spaces::credential::multikey_to_space_key(&method.public_key_multibase);
     }
 
+    // Credentials this instance issued for a space since moved to its
+    // creator's PDS are no longer honoured here.
+    refuse_if_delegated(pool, backend, space).await?;
     let row: Option<(Vec<u8>,)> = crate::db::query_as(&adapt_sql(
         "SELECT signing_key_enc FROM happyview_space_dids WHERE space_id = ?",
         backend,
@@ -878,6 +885,19 @@ pub(crate) async fn space_verifying_key(
     Ok(crate::spaces::commit::SpaceVerifyingKey::P256(
         *signing_key.verifying_key(),
     ))
+}
+
+async fn refuse_if_delegated(
+    pool: &sqlx::AnyPool,
+    backend: DatabaseBackend,
+    space: &Space,
+) -> Result<(), AppError> {
+    if crate::spaces::hosting::of(pool, backend, &space.id).await?
+        == crate::spaces::hosting::Hosting::Delegated
+    {
+        return Err(crate::spaces::authority::space_delegated());
+    }
+    Ok(())
 }
 
 pub(crate) async fn is_instance_authority(

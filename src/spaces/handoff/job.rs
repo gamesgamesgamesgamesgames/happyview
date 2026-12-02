@@ -544,15 +544,14 @@ async fn mark_delegated(
     let mut tx = crate::db::begin_write(&state.db, state.db_backend)
         .await
         .map_err(|e| AppError::Internal(format!("failed to start a transaction: {e}")))?;
-    crate::db::query(&crate::db::adapt_sql(
-        "UPDATE happyview_space_authorities SET hosting = 'delegated', updated_at = ? WHERE did = ? AND hosting IN ('handing_off', 'delegated')",
+    crate::spaces::hosting::set(
+        &mut *tx,
         state.db_backend,
-    ))
-    .bind(crate::db::now_rfc3339())
-    .bind(&space.did)
-    .execute(&mut *tx)
-    .await
-    .map_err(|e| AppError::Internal(format!("failed to mark a space delegated: {e}")))?;
+        &space.id,
+        Hosting::Delegated,
+        &[Hosting::HandingOff, Hosting::Delegated],
+    )
+    .await?;
     crate::spaces::managing_app::record_delegation_for(
         &mut *tx,
         state.db_backend,

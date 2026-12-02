@@ -697,19 +697,13 @@ async fn a_second_start_is_refused_while_one_runs() {
             .await
             .is_err()
     );
-    crate::db::query("UPDATE happyview_space_authorities SET hosting = 'handing_off'")
-        .execute(&w.state.db)
-        .await
-        .unwrap();
+    crate::spaces::hosting::set_all(&w.state.db, w.state.db_backend, Hosting::HandingOff).await;
     assert!(
         control::check_start(&w.state, &w.space, &w.request())
             .await
             .is_err()
     );
-    crate::db::query("UPDATE happyview_space_authorities SET hosting = 'delegated'")
-        .execute(&w.state.db)
-        .await
-        .unwrap();
+    crate::spaces::hosting::set_all(&w.state.db, w.state.db_backend, Hosting::Delegated).await;
     assert!(
         control::check_start(&w.state, &w.space, &w.request())
             .await
@@ -1052,10 +1046,7 @@ async fn a_run_after_a_lost_answer_records_the_published_operation() {
     store::set_step(&w.state, &id, store::Step::Meta)
         .await
         .unwrap();
-    crate::db::query("UPDATE happyview_space_authorities SET hosting = 'handing_off'")
-        .execute(&w.state.db)
-        .await
-        .unwrap();
+    crate::spaces::hosting::set_all(&w.state.db, w.state.db_backend, Hosting::HandingOff).await;
     let genesis: serde_json::Value = w.plc.received_requests().await.unwrap()[0]
         .body_json()
         .unwrap();
@@ -1138,10 +1129,7 @@ async fn queued_removals_retry_then_alert_and_end_when_moot() {
     assert!(alerts >= 1);
 
     // Once the space is hosted here again, there's no host to tell.
-    crate::db::query("UPDATE happyview_space_authorities SET hosting = 'hosted'")
-        .execute(&w.state.db)
-        .await
-        .unwrap();
+    crate::spaces::hosting::set_all(&w.state.db, w.state.db_backend, Hosting::Hosted).await;
     crate::spaces::handoff::writers::drain(&w.state).await;
     assert_eq!(left().await, 0);
 }

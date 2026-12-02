@@ -38,10 +38,16 @@ pub const SERVICE_TYPE: &str = "HappyViewSpaces";
 /// The setting an operator names another fragment in.
 pub const FRAGMENT_SETTING: &str = "spaces.managing_app_fragment";
 
-/// `checkAccess` calls one authority may make per minute. A host asks on each
-/// credential it mints and each write it is notified of, so the limit is high;
-/// it is there to bound a misbehaving host, not to shape normal traffic.
+/// `checkAccess` calls one authority may make per minute about one space. A
+/// host asks on each credential it mints and each write it is notified of, so
+/// the limit is high; it is there to bound a misbehaving host, not to shape
+/// normal traffic.
 const CHECKS_PER_MINUTE: u32 = 1200;
+
+/// `checkAccess` calls one authority may make per minute across all its
+/// spaces. A creator's DID is the authority of every space it moved to its
+/// own PDS: each space gets its own budget, and together they stop here.
+const ISSUER_CHECKS_PER_MINUTE: u32 = 4 * CHECKS_PER_MINUTE;
 
 /// Issuers tracked at once before idle ones are dropped.
 const MAX_TRACKED_ISSUERS: usize = 10_000;
@@ -311,7 +317,7 @@ async fn answer(
     // Charged only once the issuer is the authority of a space handed off
     // here, so the limiter tracks real authorities and no one else can fill
     // it.
-    state.managing_app_issuers.charge(issuer)?;
+    state.managing_app_issuers.charge(issuer, &space.id)?;
     // Addressed to the managing app the space was handed to, which a later
     // change to the fragment setting doesn't move.
     if aud != delegation.managing_app {
@@ -360,14 +366,21 @@ pub struct IssuerLimits {
 }
 
 impl IssuerLimits {
-    pub fn charge(&self, issuer: &str) -> Result<(), AppError> {
-        self.charge_at(issuer, chrono::Utc::now().timestamp())
+    /// Charge one call by `issuer` about `space_id`: to that space's budget,
+    /// then to the issuer's ceiling.
+    pub fn charge(&self, issuer: &str, space_id: &str) -> Result<(), AppError> {
+        self.charge_space_at(issuer, space_id, chrono::Utc::now().timestamp())
+    }
+
+    fn charge_space_at(&self, issuer: &str, space_id: &str, now: i64) -> Result<(), AppError> {
+        self.charge_at(&format!("{issuer}\n{space_id}"), now, CHECKS_PER_MINUTE)?;
+        self.charge_at(issuer, now, ISSUER_CHECKS_PER_MINUTE)
     }
 
     /// A new issuer past [`MAX_TRACKED_ISSUERS`] first drops the issuers whose
     /// minute has ended, at most once a second. If the map is still full, it
     /// is refused rather than tracked, so the map never grows past the cap.
-    fn charge_at(&self, issuer: &str, now: i64) -> Result<(), AppError> {
+    fn charge_at(&self, issuer: &str, now: i64, limit: u32) -> Result<(), AppError> {
         if !self.issuers.contains_key(issuer) && self.issuers.len() >= MAX_TRACKED_ISSUERS {
             use std::sync::atomic::Ordering;
             let last = self.last_sweep.load(Ordering::Relaxed);
@@ -382,7 +395,7 @@ impl IssuerLimits {
             if self.issuers.len() >= MAX_TRACKED_ISSUERS {
                 return Err(AppError::RateLimited {
                     retry_after: 1,
-                    limit: CHECKS_PER_MINUTE,
+                    limit,
                     reset: (now + 1) as u64,
                 });
             }
@@ -393,11 +406,11 @@ impl IssuerLimits {
             *start = now;
             *count = 0;
         }
-        if *count >= CHECKS_PER_MINUTE {
+        if *count >= limit {
             let retry_after = (60 - (now - *start)).max(1) as u64;
             return Err(AppError::RateLimited {
                 retry_after,
-                limit: CHECKS_PER_MINUTE,
+                limit,
                 reset: (*start + 60) as u64,
             });
         }
@@ -843,33 +856,75 @@ mod tests {
     fn an_issuer_over_its_minute_is_rate_limited() {
         let limits = IssuerLimits::default();
         for _ in 0..CHECKS_PER_MINUTE {
-            limits.charge_at("did:plc:a", 1_000).unwrap();
+            limits
+                .charge_at("did:plc:a", 1_000, CHECKS_PER_MINUTE)
+                .unwrap();
         }
         assert!(matches!(
-            limits.charge_at("did:plc:a", 1_030),
+            limits.charge_at("did:plc:a", 1_030, CHECKS_PER_MINUTE),
             Err(AppError::RateLimited { .. })
         ));
         // Another issuer has its own window, and the next minute starts over.
-        limits.charge_at("did:plc:b", 1_030).unwrap();
-        limits.charge_at("did:plc:a", 1_060).unwrap();
+        limits
+            .charge_at("did:plc:b", 1_030, CHECKS_PER_MINUTE)
+            .unwrap();
+        limits
+            .charge_at("did:plc:a", 1_060, CHECKS_PER_MINUTE)
+            .unwrap();
+    }
+
+    /// One authority's spaces each get a budget, and together stop at the
+    /// authority's ceiling.
+    #[test]
+    fn each_space_has_a_budget_under_its_authoritys_ceiling() {
+        let limits = IssuerLimits::default();
+        for _ in 0..CHECKS_PER_MINUTE {
+            limits.charge_space_at("did:plc:a", "s1", 1_000).unwrap();
+        }
+        assert!(limits.charge_space_at("did:plc:a", "s1", 1_000).is_err());
+        // Another space of the same authority isn't starved.
+        limits.charge_space_at("did:plc:a", "s2", 1_000).unwrap();
+        // But the authority stops at its ceiling, however many spaces.
+        let mut space = 3;
+        let mut charged = CHECKS_PER_MINUTE + 1;
+        while charged < ISSUER_CHECKS_PER_MINUTE {
+            for _ in 0..CHECKS_PER_MINUTE.min(ISSUER_CHECKS_PER_MINUTE - charged) {
+                limits
+                    .charge_space_at("did:plc:a", &format!("s{space}"), 1_000)
+                    .unwrap();
+                charged += 1;
+            }
+            space += 1;
+        }
+        assert!(
+            limits
+                .charge_space_at("did:plc:a", "another", 1_000)
+                .is_err()
+        );
     }
 
     #[test]
     fn the_limiter_never_tracks_more_than_its_cap() {
         let limits = IssuerLimits::default();
         for i in 0..MAX_TRACKED_ISSUERS {
-            limits.charge_at(&format!("did:plc:{i}"), 1_000).unwrap();
+            limits
+                .charge_at(&format!("did:plc:{i}"), 1_000, CHECKS_PER_MINUTE)
+                .unwrap();
         }
         // Every window is still open, so a new issuer is refused, not added.
         assert!(matches!(
-            limits.charge_at("did:plc:new", 1_010),
+            limits.charge_at("did:plc:new", 1_010, CHECKS_PER_MINUTE),
             Err(AppError::RateLimited { .. })
         ));
         assert_eq!(limits.issuers.len(), MAX_TRACKED_ISSUERS);
         // A known issuer is still counted.
-        limits.charge_at("did:plc:0", 1_010).unwrap();
+        limits
+            .charge_at("did:plc:0", 1_010, CHECKS_PER_MINUTE)
+            .unwrap();
         // Once those windows end they are dropped, and new issuers fit.
-        limits.charge_at("did:plc:new", 1_100).unwrap();
+        limits
+            .charge_at("did:plc:new", 1_100, CHECKS_PER_MINUTE)
+            .unwrap();
         assert_eq!(limits.issuers.len(), 1);
     }
 
