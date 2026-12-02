@@ -307,6 +307,27 @@ async fn admin_feature_flags_requires_auth() {
     assert_eq!(resp.status(), StatusCode::UNAUTHORIZED);
 }
 
+/// Environment variables set for one test, removed when dropped, even when
+/// the test panics.
+struct EnvGuard(Vec<&'static str>);
+
+impl EnvGuard {
+    fn set(vars: &[(&'static str, &str)]) -> Self {
+        for (name, value) in vars {
+            unsafe { std::env::set_var(name, value) };
+        }
+        Self(vars.iter().map(|(name, _)| *name).collect())
+    }
+}
+
+impl Drop for EnvGuard {
+    fn drop(&mut self) {
+        for name in &self.0 {
+            unsafe { std::env::remove_var(name) };
+        }
+    }
+}
+
 async fn put_flag(app: &TestApp, name: &str, body: &Value) -> axum::response::Response {
     app.router
         .clone()
@@ -369,27 +390,103 @@ async fn a_flag_is_turned_on_and_off_and_each_change_is_recorded() {
 async fn turning_spaces_on_through_the_route_opens_the_space_routes() {
     common::require_db!();
     let app = TestApp::new().await;
+    let space_route_error = || async {
+        let resp = app
+            .router
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .uri("/xrpc/com.atproto.space.listSpaces")
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        json_body(resp).await["error"]
+            .as_str()
+            .unwrap_or_default()
+            .to_string()
+    };
+    assert_eq!(space_route_error().await, "FeatureDisabled");
+
     let resp = put_flag(&app, "feature.spaces_enabled", &json!({ "enabled": true })).await;
     assert_eq!(resp.status(), StatusCode::OK);
+    assert_ne!(space_route_error().await, "FeatureDisabled");
     let events = flag_events(&app, "feature.spaces_enabled").await;
     assert_eq!(events.len(), 1);
     assert_eq!(events[0].0, "feature_flag.enabled");
 
-    let listed = json_body(
-        app.router
-            .clone()
-            .oneshot(admin_get("/admin/feature-flags", app.admin_cookie()))
-            .await
-            .unwrap(),
-    )
-    .await;
-    let spaces = listed
-        .as_array()
-        .unwrap()
-        .iter()
-        .find(|f| f["key"] == "feature.spaces_enabled")
+    let resp = put_flag(&app, "feature.spaces_enabled", &json!({ "enabled": false })).await;
+    assert_eq!(resp.status(), StatusCode::OK);
+    assert_eq!(space_route_error().await, "FeatureDisabled");
+}
+
+/// A flag changed through the settings routes logs the same events: a put,
+/// and a delete back to no value.
+#[tokio::test]
+#[serial]
+async fn a_flag_changed_through_settings_logs_the_same_events() {
+    common::require_db!();
+    let app = TestApp::new().await;
+    let key = "feature.spaces_pds_migration";
+    let resp = app
+        .router
+        .clone()
+        .oneshot(admin_put(
+            &format!("/admin/settings/{key}"),
+            app.admin_cookie(),
+            &json!({ "value": "true" }),
+        ))
+        .await
         .unwrap();
-    assert_eq!(spaces["enabled"], true);
+    assert!(resp.status().is_success());
+    let resp = app
+        .router
+        .clone()
+        .oneshot(admin_delete(
+            &format!("/admin/settings/{key}"),
+            app.admin_cookie(),
+        ))
+        .await
+        .unwrap();
+    assert!(resp.status().is_success());
+    let types: Vec<_> = flag_events(&app, key)
+        .await
+        .into_iter()
+        .map(|(t, _)| t)
+        .filter(|t| t.starts_with("feature_flag."))
+        .collect();
+    assert_eq!(types, ["feature_flag.enabled", "feature_flag.disabled"]);
+}
+
+/// Deleting a flag's row when its environment variable turns it on leaves it
+/// on, and logs nothing.
+#[tokio::test]
+#[serial]
+async fn a_delete_that_falls_back_to_on_logs_nothing() {
+    common::require_db!();
+    let app = TestApp::new().await;
+    let _env = EnvGuard::set(&[("FEATURE_SPACES_ENABLED", "true")]);
+    let key = "feature.spaces_enabled";
+    let resp = put_flag(&app, key, &json!({ "enabled": true })).await;
+    assert_eq!(resp.status(), StatusCode::OK);
+    let resp = app
+        .router
+        .clone()
+        .oneshot(admin_delete(
+            &format!("/admin/settings/{key}"),
+            app.admin_cookie(),
+        ))
+        .await
+        .unwrap();
+    assert!(resp.status().is_success());
+    let types: Vec<_> = flag_events(&app, key)
+        .await
+        .into_iter()
+        .map(|(t, _)| t)
+        .filter(|t| t.starts_with("feature_flag."))
+        .collect();
+    assert!(types.is_empty(), "{types:?}");
 }
 
 /// The space inspector is listed, and turning it on records the inspector's
@@ -531,10 +628,10 @@ async fn changing_a_flag_needs_settings_manage() {
 async fn a_platform_fixed_flag_is_locked() {
     common::require_db!();
     let app = TestApp::new().await;
-    unsafe {
-        std::env::set_var("PLATFORM_LOCKED_SETTINGS", "feature.spaces_enabled");
-        std::env::set_var("FEATURE_SPACES_ENABLED", "true");
-    }
+    let env = EnvGuard::set(&[
+        ("PLATFORM_LOCKED_SETTINGS", "feature.spaces_enabled"),
+        ("FEATURE_SPACES_ENABLED", "true"),
+    ]);
     let resp = put_flag(&app, "feature.spaces_enabled", &json!({ "enabled": false })).await;
     let status = resp.status();
     let listed = json_body(
@@ -545,10 +642,7 @@ async fn a_platform_fixed_flag_is_locked() {
             .unwrap(),
     )
     .await;
-    unsafe {
-        std::env::remove_var("PLATFORM_LOCKED_SETTINGS");
-        std::env::remove_var("FEATURE_SPACES_ENABLED");
-    }
+    drop(env);
     assert_eq!(status, StatusCode::CONFLICT);
     let spaces = listed
         .as_array()
