@@ -56,6 +56,9 @@ pub const ACTIVE: &str = "active";
 pub const COMPLETED: &str = "completed";
 pub const FAILED: &str = "failed";
 pub const CANCELLED: &str = "cancelled";
+/// Being cancelled: the job stops at its next look, and a cancel that fails
+/// part way is retried from here.
+pub const CANCELLING: &str = "cancelling";
 
 /// An attempt, without its secrets.
 #[derive(Debug, Clone, serde::Serialize)]
@@ -304,7 +307,26 @@ pub async fn set_error(state: &AppState, id: &str, error: &str) -> Result<(), Ap
     Ok(())
 }
 
-/// End an active attempt as `outcome` (completed, failed or cancelled).
+/// Mark an active attempt as being cancelled. Answers whether it is now
+/// (it may already have been).
+pub async fn mark_cancelling(state: &AppState, id: &str) -> Result<bool, AppError> {
+    let r = crate::db::query(&adapt_sql(
+        "UPDATE happyview_space_handoffs SET state = ?, updated_at = ? WHERE id = ? AND state IN (?, ?)",
+        state.db_backend,
+    ))
+    .bind(CANCELLING)
+    .bind(now_rfc3339())
+    .bind(id)
+    .bind(ACTIVE)
+    .bind(CANCELLING)
+    .execute(&state.db)
+    .await
+    .map_err(db_err("mark a hand-off as cancelling"))?;
+    Ok(r.rows_affected() == 1)
+}
+
+/// End an active (or cancelling) attempt as `outcome` (completed, failed or
+/// cancelled).
 pub async fn finish(
     state: &AppState,
     id: &str,
@@ -312,7 +334,7 @@ pub async fn finish(
     error: Option<&str>,
 ) -> Result<(), AppError> {
     crate::db::query(&adapt_sql(
-        "UPDATE happyview_space_handoffs SET state = ?, error = ?, updated_at = ? WHERE id = ? AND state = ?",
+        "UPDATE happyview_space_handoffs SET state = ?, error = ?, updated_at = ? WHERE id = ? AND state IN (?, ?)",
         state.db_backend,
     ))
     .bind(outcome)
@@ -320,6 +342,7 @@ pub async fn finish(
     .bind(now_rfc3339())
     .bind(id)
     .bind(ACTIVE)
+    .bind(CANCELLING)
     .execute(&state.db)
     .await
     .map_err(db_err("finish a hand-off"))?;

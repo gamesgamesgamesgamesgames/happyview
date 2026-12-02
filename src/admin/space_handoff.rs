@@ -93,13 +93,9 @@ pub(super) async fn cancel(
     authorize_caller(&state, &auth, &headers, MIGRATE_SETTING).await?;
     let space = load_space(&state, &id).await?;
     confirm(&space, &body)?;
-    match store::get(&state, &handoff).await? {
-        Some(h) if h.space_id == space.id && h.state == store::ACTIVE => {}
-        Some(h) if h.space_id == space.id => {
-            return Err(AppError::Conflict("this hand-off has already ended".into()));
-        }
-        _ => return Err(AppError::NotFound("hand-off not found".into())),
-    }
+    control::check_cancel(&state, &space, &handoff).await?;
+    // Taken before the token is spent: a step holding it answers try-again.
+    let guard = control::try_lock(&space.id).await?;
     crate::auth::reauth::consume(
         &state,
         &key,
@@ -108,7 +104,7 @@ pub(super) async fn cancel(
         &headers,
     )
     .await?;
-    control::cancel(&state, &auth.did, &space, &handoff).await?;
+    control::cancel_locked(&state, &auth.did, &space, &handoff, guard).await?;
     Ok(StatusCode::NO_CONTENT)
 }
 
@@ -125,6 +121,7 @@ pub(super) async fn undelegate(
     let space = load_space(&state, &id).await?;
     confirm(&space, &body)?;
     control::check_undelegate(&state, &space).await?;
+    let guard = control::try_lock(&space.id).await?;
     crate::auth::reauth::consume(
         &state,
         &key,
@@ -133,6 +130,6 @@ pub(super) async fn undelegate(
         &headers,
     )
     .await?;
-    control::undelegate(&state, &auth.did, &space).await?;
+    control::undelegate_with(&state, &auth.did, &space, guard).await?;
     Ok(StatusCode::NO_CONTENT)
 }

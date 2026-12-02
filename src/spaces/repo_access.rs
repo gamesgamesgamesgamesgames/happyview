@@ -147,10 +147,34 @@ impl RepoAccess {
                 for (k, v) in send {
                     extra.insert(k, v);
                 }
+                // The credential names the space in the `at:space/` form, as
+                // this instance asked for it, so the space is always sent in
+                // that form. Another form couldn't match it, so a refusal of
+                // the form isn't passed on as one: retrying in the other form
+                // would only be refused again.
+                let params: Vec<(&str, String)> = params
+                    .iter()
+                    .map(|(k, v)| {
+                        if *k == "space" {
+                            (*k, crate::spaces::UriForm::AtSpace.write(v))
+                        } else {
+                            (*k, v.clone())
+                        }
+                    })
+                    .collect();
                 let resp = crate::spaces::native_client::credential_get(
-                    state, credential, key, author_did, pds, method, params, extra,
+                    state, credential, key, author_did, pds, method, &params, extra,
                 )
-                .await?;
+                .await
+                .map_err(|e| {
+                    if crate::spaces::pds_support::refuses_space_uri_form(&e) {
+                        AppError::BadGateway(format!(
+                            "{pds} refused the space in the form this instance's sync credential names"
+                        ))
+                    } else {
+                        e
+                    }
+                })?;
                 json_answer(resp).await
             }
         }
@@ -362,6 +386,18 @@ async fn syncer(
     let Some(held) = crate::spaces::handoff::store::sync_credential(state, &space.id).await? else {
         return Ok(None);
     };
+    // An expired credential would only be refused. The hand-off's watcher
+    // renews it before it runs out; one that lapsed anyway is left out until
+    // then, and the watcher alerts on a renewal that fails.
+    let expired = held
+        .expires_at
+        .as_deref()
+        .and_then(|e| chrono::DateTime::parse_from_rfc3339(e).ok())
+        .is_some_and(|e| e.with_timezone(&chrono::Utc) <= chrono::Utc::now());
+    if expired {
+        tracing::debug!(space_id = %space.id, "the sync credential has expired; waiting for its renewal");
+        return Ok(None);
+    }
     let pds = crate::profile::resolve_pds_endpoint(&state.http, &state.config.plc_url, author_did)
         .await?;
     Ok(Some(RepoAccess::Syncer {
@@ -1277,6 +1313,40 @@ mod tests {
             .await
             .expect_err("a host credential is read-only");
         assert!(matches!(err, AppError::Forbidden(_)), "{err:?}");
+    }
+
+    #[tokio::test]
+    async fn a_sync_credential_writes_nothing() {
+        let state = crate::test_support::test_state_with_pool(
+            crate::test_support::migrated_memory_pool().await,
+        );
+        let syncer = RepoAccess::Syncer {
+            pds: "https://pds.example".into(),
+            credential: zeroize::Zeroizing::new("credential".into()),
+            key: p256::ecdsa::SigningKey::from_slice(&[0x42u8; 32]).unwrap(),
+        };
+        let err = syncer
+            .post_blob(
+                &state,
+                "did:plc:a",
+                "image/png",
+                axum::body::Bytes::from_static(b"x"),
+            )
+            .await
+            .expect_err("a sync credential is read-only");
+        assert!(matches!(err, AppError::Forbidden(_)), "{err:?}");
+        let err = syncer
+            .post_json(
+                &state,
+                "did:plc:a",
+                "com.atproto.space.createRecord",
+                &serde_json::json!({}),
+            )
+            .await
+            .expect_err("a sync credential is read-only");
+        assert!(matches!(err, AppError::Forbidden(_)), "{err:?}");
+        // Nor does it print what it holds.
+        assert_eq!(format!("{syncer:?}"), "syncer-credential");
     }
 }
 

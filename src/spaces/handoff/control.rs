@@ -159,7 +159,7 @@ pub async fn check_start(
         }
     }
     if let Some(h) = store::latest(state, &space.id).await?
-        && h.state == store::ACTIVE
+        && (h.state == store::ACTIVE || h.state == store::CANCELLING)
     {
         return Err(AppError::Conflict(
             "this space is already being handed off".into(),
@@ -278,64 +278,94 @@ pub async fn start(
     Ok(id)
 }
 
-/// Cancel the active hand-off of `space`. Decided from the DID's operation
-/// in effect, under the space's lock: if it already points at the target the
-/// space has moved, and cancelling brings it back as an undelegate does;
-/// otherwise the hand-off ends before its operation and the space is hosted
-/// here again.
+/// How long a request waits for a space's lock, held by a running step,
+/// before answering try-again.
+pub const LOCK_WAIT: std::time::Duration = std::time::Duration::from_secs(5);
+
+/// The space's lock, if it comes free within [`LOCK_WAIT`]; otherwise a
+/// try-again, so a request never spends its reauth token waiting on a step.
+pub async fn try_lock(space_id: &str) -> Result<tokio::sync::OwnedMutexGuard<()>, AppError> {
+    tokio::time::timeout(LOCK_WAIT, lock(space_id))
+        .await
+        .map_err(|_| AppError::Unavailable {
+            code: "HandoffBusy",
+            message: "a step of this space's hand-off is running; try again in a moment".into(),
+            retry_after: 5,
+        })
+}
+
+/// Cancel the active hand-off of `space`, taking the space's lock.
 pub async fn cancel(
     state: &AppState,
     actor: &str,
     space: &Space,
     handoff_id: &str,
 ) -> Result<(), AppError> {
-    let _guard = lock(&space.id).await;
+    let guard = lock(&space.id).await;
+    cancel_locked(state, actor, space, handoff_id, guard).await
+}
+
+/// What a cancel of `handoff` would do, checked before anything is spent.
+pub async fn check_cancel(
+    state: &AppState,
+    space: &Space,
+    handoff_id: &str,
+) -> Result<store::Handoff, AppError> {
     let Some(handoff) = store::get(state, handoff_id).await? else {
         return Err(AppError::NotFound("hand-off not found".into()));
     };
     if handoff.space_id != space.id {
         return Err(AppError::NotFound("hand-off not found".into()));
     }
-    if handoff.state != store::ACTIVE {
+    if handoff.state != store::ACTIVE && handoff.state != store::CANCELLING {
         return Err(AppError::Conflict("this hand-off has already ended".into()));
     }
+    Ok(handoff)
+}
+
+/// Cancel, holding the space's lock. Decided from the DID's operation in
+/// effect, never from the job's recorded step: whether the DID points at
+/// the target or still here, the space is brought back here, signing only
+/// when the DID has moved. The hand-off is marked cancelling first, so the
+/// job stops, and a cancel that fails part way is retried from that mark,
+/// with nothing switched or activated again.
+pub async fn cancel_locked(
+    state: &AppState,
+    actor: &str,
+    space: &Space,
+    handoff_id: &str,
+    _guard: tokio::sync::OwnedMutexGuard<()>,
+) -> Result<(), AppError> {
+    let handoff = check_cancel(state, space, handoff_id).await?;
     if crate::spaces::identity::operation_pending(state, &space.did).await? {
         return Err(operation_pending());
     }
     let current = crate::spaces::identity::current_operation(state, &space.did).await?;
-    if job::points_at(&current, &handoff.target_pds) {
-        // Ended only once the DID is back: a cancel that fails here leaves
-        // the hand-off active, to cancel again.
-        undelegate_locked(state, actor, space, Some(&handoff)).await?;
-        store::finish(
-            state,
-            &handoff.id,
-            store::CANCELLED,
-            Some("cancelled after the switch"),
-        )
-        .await?;
-        return Ok(());
-    }
-    if crate::spaces::authority::space_hosting(&state.db, state.db_backend, space).await?
-        == Hosting::Delegated
-    {
-        // Delegated, but the DID points somewhere else now: not the move
-        // this hand-off made, so not one a cancel undoes.
+    let switched = job::points_at(&current, &handoff.target_pds);
+    if !switched && !job::points_at(&current, &state.config.public_url) {
+        // The DID points somewhere else now: not the move this hand-off
+        // made, so not one a cancel undoes.
         return Err(AppError::Conflict(
-            "the space's DID no longer points at the hand-off's target; undelegate it instead"
+            "the space's DID points neither here nor at the hand-off's target; undelegate it instead"
                 .into(),
         ));
     }
-    store::finish(state, &handoff.id, store::CANCELLED, None).await?;
-    super::undo_freeze(state, &handoff.id).await?;
-    // The account on the target never took over the DID; leave it
-    // deactivated, as createAccount left it.
+    store::mark_cancelling(state, &handoff.id).await?;
+    // The DID already pointing here signs nothing: this unfreezes.
+    undelegate_locked(state, actor, space, Some(&handoff)).await?;
+    store::finish(
+        state,
+        &handoff.id,
+        store::CANCELLED,
+        switched.then_some("cancelled after the switch"),
+    )
+    .await?;
     audit(
         state,
         EVENT_CANCELLED,
         Some(actor),
         space,
-        serde_json::json!({ "handoff": handoff.id }),
+        serde_json::json!({ "handoff": handoff.id, "afterSwitch": switched }),
     )
     .await;
     Ok(())
@@ -400,22 +430,32 @@ pub async fn check_undelegate(state: &AppState, space: &Space) -> Result<(), App
         Hosting::Hosted => Err(AppError::Conflict("this space is hosted here".into())),
         Hosting::Delegated => Ok(()),
         Hosting::HandingOff => match store::latest(state, &space.id).await? {
-            Some(h) if h.state == store::ACTIVE => Err(AppError::Conflict(
-                "this space is being handed off; cancel the hand-off instead".into(),
-            )),
+            Some(h) if h.state == store::ACTIVE || h.state == store::CANCELLING => {
+                Err(AppError::Conflict(
+                    "this space is being handed off; cancel the hand-off instead".into(),
+                ))
+            }
             _ => Ok(()),
         },
     }
 }
 
 pub async fn undelegate(state: &AppState, actor: &str, space: &Space) -> Result<(), AppError> {
-    let _guard = lock(&space.id).await;
+    let guard = lock(&space.id).await;
+    undelegate_with(state, actor, space, guard).await
+}
+
+/// [`undelegate`], holding the space's lock.
+pub async fn undelegate_with(
+    state: &AppState,
+    actor: &str,
+    space: &Space,
+    _guard: tokio::sync::OwnedMutexGuard<()>,
+) -> Result<(), AppError> {
     check_undelegate(state, space).await?;
     let handoff = store::latest(state, &space.id).await?;
     undelegate_locked(state, actor, space, handoff.as_ref()).await?;
-    if let Some(h) = &handoff
-        && h.state == store::ACTIVE
-    {
+    if let Some(h) = &handoff {
         store::finish(state, &h.id, store::CANCELLED, Some("undelegated")).await?;
     }
     Ok(())

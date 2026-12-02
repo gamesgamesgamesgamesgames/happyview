@@ -226,7 +226,12 @@ pub async fn poll(
             };
             // The space's own repo is the empty one it was imported with.
             if repo != space.did {
-                let removed = entry["repoRev"].is_null();
+                // The host lists a removed writer as `#repoRemoved`, which
+                // has no `repoRev`.
+                let removed = entry["$type"]
+                    .as_str()
+                    .is_some_and(|t| t.ends_with("#repoRemoved"))
+                    || entry["repoRev"].is_null();
                 let result = if removed {
                     drop_writer(state, space, repo).await
                 } else {
@@ -240,7 +245,9 @@ pub async fn poll(
                     // tries it again.
                     tracing::warn!(space = %space.id, repo, error = %e, "couldn't sync a repo of a handed-off space");
                     complete = false;
-                    if done_to.is_some() {
+                    // A full pass stores nothing until it finishes, so the
+                    // next one is full again and its drop pass still runs.
+                    if !full && done_to.is_some() {
                         store::set_sync_cursor(state, &handoff.id, done_to.as_deref()).await?;
                     }
                     break 'pages;
@@ -248,7 +255,9 @@ pub async fn poll(
             }
             done_to = rev.or(done_to);
         }
-        store::set_sync_cursor(state, &handoff.id, done_to.as_deref()).await?;
+        if !full {
+            store::set_sync_cursor(state, &handoff.id, done_to.as_deref()).await?;
+        }
         if done_to.is_some() {
             cursor = done_to;
         }
@@ -262,6 +271,9 @@ pub async fn poll(
                 drop_writer(state, space, &repo).await?;
             }
         }
+        // Only now does the pass count: its cursor is where the next,
+        // shorter one starts.
+        store::set_sync_cursor(state, &handoff.id, cursor.as_deref()).await?;
     }
     Ok(())
 }

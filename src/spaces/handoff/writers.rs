@@ -64,13 +64,28 @@ pub(crate) async fn before(
     let mut out = Vec::new();
     // Each space that takes this one's members is locked before its hosting
     // is read, so a freeze can't land between this read and the change.
-    // Sorted, as `revoke_lost_readers` takes the same locks.
+    // These are the locks `revoke_lost_readers` takes later in the same
+    // transaction, in the same order (the changed space first, then the
+    // others sorted), taken earlier. Spaces can take each other's members,
+    // so two changes can still lock the same pair in opposite orders, as they
+    // already could there; the database then fails one, which is answered as
+    // try-again rather than as an error.
     let mut others: Vec<&str> = delegating.iter().map(String::as_str).collect();
     others.sort();
     for id in &others {
         crate::spaces::db::lock_space_for_members(&mut *conn, backend, id)
             .await
-            .map_err(|e| AppError::Internal(format!("failed to lock a space: {e}")))?;
+            .map_err(|e| {
+                if crate::db::is_retryable_write_error(&e) {
+                    AppError::Unavailable {
+                        code: "TryAgain",
+                        message: "the space's members changed at the same moment; try again".into(),
+                        retry_after: 1,
+                    }
+                } else {
+                    AppError::Internal(format!("failed to lock a space: {e}"))
+                }
+            })?;
     }
     for id in std::iter::once(space_id).chain(others) {
         let hosting = hosting_on(conn, backend, id).await?;

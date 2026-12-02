@@ -517,7 +517,7 @@ mod cancel {
     }
 
     /// A cancel that finds the DID moved but can't bring it back leaves the
-    /// hand-off active, to cancel again; nothing is stranded.
+    /// hand-off cancelling, to cancel again; nothing is stranded.
     #[tokio::test]
     async fn a_cancel_that_cant_bring_the_did_back_leaves_the_hand_off_active() {
         let (state, plc, space, id, genesis) = handed_with(Hosting::HandingOff, 400).await;
@@ -536,8 +536,10 @@ mod cancel {
                 .is_err()
         );
         let h = store::get(&state, &id).await.unwrap().unwrap();
-        assert_eq!(h.state, store::ACTIVE);
+        assert_eq!(h.state, store::CANCELLING);
         assert_eq!(hosting_of(&state, &space).await, Hosting::HandingOff);
+        // A retry takes it from there.
+        control::check_cancel(&state, &space, &id).await.unwrap();
     }
 
     /// A space left handing off with no hand-off running can be brought
@@ -635,6 +637,77 @@ mod cancel {
         )
         .await;
         assert!(moved_or_pending(&state, &id).await.unwrap());
+    }
+
+    /// A cancel that fails after the restoring operation landed is retried
+    /// from its cancelling mark: the job, meanwhile, does nothing, and the
+    /// retry signs nothing again.
+    #[tokio::test]
+    async fn a_cancel_that_fails_after_the_restore_is_finished_by_a_retry() {
+        let (state, plc, space, id, genesis) = handed(Hosting::Delegated).await;
+        store::set_step(&state, &id, store::Step::Active)
+            .await
+            .unwrap();
+        let mut switched = genesis.clone();
+        switched["prev"] = "bafyreigenesis".into();
+        switched["services"]["atproto_pds"]["endpoint"] = TARGET.into();
+        log_is(
+            &plc,
+            &space.did,
+            vec![
+                ("bafyreigenesis", genesis.clone()),
+                ("bafyreiswitch", switched.clone()),
+            ],
+        )
+        .await;
+        // Bringing the space back here fails once the DID is restored: the
+        // delegation can't be dropped.
+        crate::db::query("ALTER TABLE happyview_space_delegations RENAME TO held_aside")
+            .execute(&state.db)
+            .await
+            .unwrap();
+        assert!(
+            control::cancel(&state, "did:plc:admin", &space, &id)
+                .await
+                .is_err()
+        );
+        let restore = updates(&plc).await;
+        assert_eq!(restore.len(), 1);
+        assert_eq!(
+            store::get(&state, &id).await.unwrap().unwrap().state,
+            store::CANCELLING
+        );
+
+        // The job stops at the mark: nothing switched or activated again.
+        let step = crate::spaces::handoff::job::advance(&state, &id)
+            .await
+            .unwrap();
+        assert_eq!(step, store::Step::Active);
+
+        // The directory now has the restoring operation.
+        Mock::given(method("GET"))
+            .and(path(format!("/{}/log/audit", space.did)))
+            .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!([
+                { "did": space.did, "cid": "bafyreigenesis", "nullified": false, "createdAt": "2026-12-01T00:00:00.000Z", "operation": genesis },
+                { "did": space.did, "cid": "bafyreiswitch", "nullified": false, "createdAt": "2026-12-01T00:00:01.000Z", "operation": switched },
+                { "did": space.did, "cid": "bafyreirestore", "nullified": false, "createdAt": "2026-12-01T00:00:02.000Z", "operation": restore[0] },
+            ])))
+            .with_priority(1)
+            .mount(&plc)
+            .await;
+        crate::db::query("ALTER TABLE held_aside RENAME TO happyview_space_delegations")
+            .execute(&state.db)
+            .await
+            .unwrap();
+        control::cancel(&state, "did:plc:admin", &space, &id)
+            .await
+            .unwrap();
+        assert_eq!(updates(&plc).await.len(), 1, "nothing signed again");
+        assert_eq!(hosting_of(&state, &space).await, Hosting::Hosted);
+        assert_eq!(
+            store::get(&state, &id).await.unwrap().unwrap().state,
+            store::CANCELLED
+        );
     }
 
     /// Only an active hand-off can be cancelled.
@@ -1002,4 +1075,87 @@ async fn a_delegated_space_is_read_with_the_sync_credential() {
     set_hosting(&state, Hosting::Hosted).await;
     let found = crate::spaces::repo_access::readers(&state, &space, MEMBER).await;
     assert!(found.iter().all(|a| a.kind() != "syncer-credential"));
+}
+
+/// A full pass over the writer set stores nothing until it finishes: one
+/// that fails part way is full again next time, and only a finished one
+/// drops the writers the host no longer lists.
+#[tokio::test]
+async fn a_full_relist_counts_only_once_it_finishes() {
+    use crate::spaces::handoff::{store, syncer};
+    use wiremock::matchers::{method, path};
+    use wiremock::{Mock, MockServer, ResponseTemplate};
+    const GONE: &str = "did:plc:gonewriter";
+    let (state, space) = space_in(Hosting::Delegated).await;
+    let host = MockServer::start().await;
+    let port = url::Url::parse(&host.uri()).unwrap().port().unwrap();
+    Mock::given(method("GET"))
+        .and(path("/xrpc/com.atproto.server.describeServer"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({
+            "did": format!("did:web:127.0.0.1%3a{port}"),
+            "availableUserDomains": [".test"],
+        })))
+        .mount(&host)
+        .await;
+    let id = store::insert(
+        &state,
+        &store::NewHandoff {
+            space_id: &space.id,
+            did: DID,
+            target_pds: &host.uri(),
+            target_did: &format!("did:web:127.0.0.1%3a{port}"),
+            handle: "space-x.test",
+            password: "pw",
+            email: None,
+            invite_code: None,
+            started_by: "did:plc:admin",
+        },
+    )
+    .await
+    .unwrap();
+    let key = crate::spaces::authority::random_key().unwrap();
+    let later = (chrono::Utc::now() + chrono::Duration::hours(1)).to_rfc3339();
+    store::store_sync_credential(&state, &id, "credential", &key, Some(&later))
+        .await
+        .unwrap();
+    {
+        let mut conn = state.db.acquire().await.unwrap();
+        crate::spaces::db::get_or_create_native_repo_state(
+            &mut conn,
+            state.db_backend,
+            &space.id,
+            GONE,
+        )
+        .await
+        .unwrap();
+    }
+    // The host lists one writer, whose repo can't be read from here.
+    Mock::given(method("GET"))
+        .and(path("/xrpc/com.atproto.space.listWriters"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({
+            "repos": [{
+                "$type": "com.atproto.space.defs#repoWrite",
+                "repo": MEMBER, "repoRev": "3lzzzzzzzzz22", "data": { "$bytes": "AA" }, "spaceRev": "3lzzzzzzzzz22",
+            }],
+            "cursor": "3lzzzzzzzzz22",
+        })))
+        .mount(&host)
+        .await;
+    let handoff = store::get(&state, &id).await.unwrap().unwrap();
+    syncer::poll(&state, &handoff, &space).await.unwrap();
+    assert_eq!(store::sync_cursor(&state, &id).await.unwrap().0, None);
+    assert!(
+        host_mode(&state, &space, GONE).await.is_some(),
+        "kept until a pass finishes"
+    );
+
+    // Now the host lists nobody, and the pass finishes.
+    Mock::given(method("GET"))
+        .and(path("/xrpc/com.atproto.space.listWriters"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({ "repos": [] })))
+        .with_priority(1)
+        .mount(&host)
+        .await;
+    syncer::poll(&state, &handoff, &space).await.unwrap();
+    assert!(host_mode(&state, &space, GONE).await.is_none(), "dropped");
 }
