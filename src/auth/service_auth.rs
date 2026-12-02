@@ -135,7 +135,9 @@ fn verify_service_jwt<'a>(
         // called.
 
         // Resolve the issuer's DID document to get their signing key.
-        let signing_key = resolve_signing_key(&payload.iss, state).await?;
+        // A cached key the first time; a fresh one on the retry, so a rotated
+        // key is picked up.
+        let signing_key = resolve_signing_key(&payload.iss, state, is_retry).await?;
 
         // Verify signature: message is "header.payload" as UTF-8 bytes.
         let msg = format!("{}.{}", parts[0], parts[1]);
@@ -159,8 +161,36 @@ fn verify_service_jwt<'a>(
     })
 }
 
+/// How long a resolved signing key is reused before its DID document is
+/// fetched again.
+const SIGNING_KEY_TTL: std::time::Duration = std::time::Duration::from_secs(300);
+
+/// The most signing keys held at once. Past it, expired entries go first,
+/// then the rest.
+const SIGNING_KEY_CACHE_MAX: usize = 10_000;
+
+/// Signing keys by the URL their DID document was fetched from, with when.
+/// Keyed by URL rather than DID so instances pointed at different PLC
+/// directories never share an entry.
+static SIGNING_KEYS: std::sync::LazyLock<dashmap::DashMap<String, (Vec<u8>, std::time::Instant)>> =
+    std::sync::LazyLock::new(dashmap::DashMap::new);
+
+fn remember_signing_key(url: String, key: Vec<u8>) {
+    if SIGNING_KEYS.len() >= SIGNING_KEY_CACHE_MAX {
+        SIGNING_KEYS.retain(|_, (_, at)| at.elapsed() < SIGNING_KEY_TTL);
+        if SIGNING_KEYS.len() >= SIGNING_KEY_CACHE_MAX {
+            SIGNING_KEYS.clear();
+        }
+    }
+    SIGNING_KEYS.insert(url, (key, std::time::Instant::now()));
+}
+
 // DID resolution
-async fn resolve_signing_key(did: &str, state: &AppState) -> Result<Vec<u8>, AppError> {
+async fn resolve_signing_key(
+    did: &str,
+    state: &AppState,
+    fresh: bool,
+) -> Result<Vec<u8>, AppError> {
     let url = if did.starts_with("did:plc:") {
         format!("{}/{did}", state.config.plc_url.trim_end_matches('/'))
     } else if did.starts_with("did:web:") {
@@ -179,6 +209,13 @@ async fn resolve_signing_key(did: &str, state: &AppState) -> Result<Vec<u8>, App
             "unsupported DID method: {did}"
         )));
     };
+
+    if !fresh
+        && let Some(entry) = SIGNING_KEYS.get(&url)
+        && entry.1.elapsed() < SIGNING_KEY_TTL
+    {
+        return Ok(entry.0.clone());
+    }
 
     let resp = state
         .http
@@ -213,7 +250,9 @@ async fn resolve_signing_key(did: &str, state: &AppState) -> Result<Vec<u8>, App
         AppError::Internal(format!("no publicKeyMultibase on #atproto key for {did}"))
     })?;
 
-    decode_multibase_key(multibase, &vm.method_type)
+    let key = decode_multibase_key(multibase, &vm.method_type)?;
+    remember_signing_key(url, key.clone());
+    Ok(key)
 }
 
 /// Decode a multibase-encoded public key from a DID document.
@@ -726,5 +765,139 @@ mod outbound_tests {
                 .await
                 .is_err()
         );
+    }
+}
+
+#[cfg(test)]
+mod signing_key_cache_tests {
+    use super::*;
+    use p256::ecdsa::{SigningKey, signature::Signer};
+    use wiremock::matchers::{method, path};
+    use wiremock::{Mock, MockServer, ResponseTemplate};
+
+    fn multikey(key: &SigningKey) -> String {
+        let point = key.verifying_key().to_sec1_point(true);
+        let mut bytes = vec![0x80, 0x24];
+        bytes.extend_from_slice(point.as_bytes());
+        multibase::encode(multibase::Base::Base58Btc, bytes)
+    }
+
+    fn did_doc(did: &str, key: &SigningKey) -> serde_json::Value {
+        serde_json::json!({
+            "id": did,
+            "verificationMethod": [{
+                "id": format!("{did}#atproto"),
+                "type": "Multikey",
+                "controller": did,
+                "publicKeyMultibase": multikey(key),
+            }],
+        })
+    }
+
+    fn token(did: &str, key: &SigningKey) -> String {
+        let now = chrono::Utc::now().timestamp() as u64;
+        let header = URL_SAFE_NO_PAD.encode(br#"{"alg":"ES256","typ":"JWT"}"#);
+        let payload = URL_SAFE_NO_PAD.encode(
+            serde_json::json!({ "iss": did, "aud": "did:web:hv.test", "exp": now + 60 })
+                .to_string(),
+        );
+        let msg = format!("{header}.{payload}");
+        let sig: p256::ecdsa::Signature = key.sign(msg.as_bytes());
+        format!("{msg}.{}", URL_SAFE_NO_PAD.encode(sig.to_bytes()))
+    }
+
+    async fn state_with_plc(plc: &MockServer) -> AppState {
+        let mut state = crate::test_support::test_state_with_pool(
+            crate::test_support::migrated_memory_pool().await,
+        );
+        state.config.plc_url = plc.uri();
+        state
+    }
+
+    async fn fetches(plc: &MockServer) -> usize {
+        plc.received_requests().await.unwrap_or_default().len()
+    }
+
+    #[tokio::test]
+    async fn a_second_call_within_the_ttl_reuses_the_key() {
+        let plc = MockServer::start().await;
+        let did = "did:plc:cachereuse";
+        let key = SigningKey::from_slice(&[0x11; 32]).unwrap();
+        Mock::given(method("GET"))
+            .and(path(format!("/{did}")))
+            .respond_with(ResponseTemplate::new(200).set_body_json(did_doc(did, &key)))
+            .mount(&plc)
+            .await;
+        let state = state_with_plc(&plc).await;
+
+        ServiceAuth::from_bearer(&token(did, &key), &state)
+            .await
+            .unwrap();
+        ServiceAuth::from_bearer(&token(did, &key), &state)
+            .await
+            .unwrap();
+        assert_eq!(fetches(&plc).await, 1);
+    }
+
+    #[tokio::test]
+    async fn a_rotated_key_is_picked_up_after_a_signature_failure() {
+        let plc = MockServer::start().await;
+        let did = "did:plc:cacherotate";
+        let old = SigningKey::from_slice(&[0x22; 32]).unwrap();
+        let new = SigningKey::from_slice(&[0x23; 32]).unwrap();
+        Mock::given(method("GET"))
+            .and(path(format!("/{did}")))
+            .respond_with(ResponseTemplate::new(200).set_body_json(did_doc(did, &old)))
+            .up_to_n_times(1)
+            .mount(&plc)
+            .await;
+        Mock::given(method("GET"))
+            .and(path(format!("/{did}")))
+            .respond_with(ResponseTemplate::new(200).set_body_json(did_doc(did, &new)))
+            .mount(&plc)
+            .await;
+        let state = state_with_plc(&plc).await;
+
+        ServiceAuth::from_bearer(&token(did, &old), &state)
+            .await
+            .unwrap();
+        // Signed by the rotated key: the cached one fails, a fresh fetch
+        // verifies it.
+        ServiceAuth::from_bearer(&token(did, &new), &state)
+            .await
+            .unwrap();
+        assert_eq!(fetches(&plc).await, 2);
+        // And the fresh key is what's cached now.
+        ServiceAuth::from_bearer(&token(did, &new), &state)
+            .await
+            .unwrap();
+        assert_eq!(fetches(&plc).await, 2);
+    }
+
+    #[tokio::test]
+    async fn an_expired_entry_is_fetched_again() {
+        let plc = MockServer::start().await;
+        let did = "did:plc:cacheexpiry";
+        let key = SigningKey::from_slice(&[0x33; 32]).unwrap();
+        Mock::given(method("GET"))
+            .and(path(format!("/{did}")))
+            .respond_with(ResponseTemplate::new(200).set_body_json(did_doc(did, &key)))
+            .mount(&plc)
+            .await;
+        let state = state_with_plc(&plc).await;
+
+        ServiceAuth::from_bearer(&token(did, &key), &state)
+            .await
+            .unwrap();
+        let url = format!("{}/{did}", plc.uri());
+        if let Some(mut entry) = SIGNING_KEYS.get_mut(&url) {
+            entry.1 = std::time::Instant::now()
+                .checked_sub(SIGNING_KEY_TTL + std::time::Duration::from_secs(1))
+                .unwrap();
+        }
+        ServiceAuth::from_bearer(&token(did, &key), &state)
+            .await
+            .unwrap();
+        assert_eq!(fetches(&plc).await, 2);
     }
 }
