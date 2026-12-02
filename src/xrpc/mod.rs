@@ -501,6 +501,169 @@ fn apply_rate_limit_headers(response: &mut Response, remaining: u32, limit: u32,
     headers.insert("RateLimit-Reset", reset.into());
 }
 
+/// The space credential exchange charges its own budget, before it parses
+/// anything, and takes a bearer token that isn't an XRPC session.
+const SELF_LIMITED_SPACE_METHODS: &[&str] = &[
+    "com.atproto.space.getSpaceCredential",
+    "com.atproto.space.authorizeSpaceSync",
+];
+
+/// The rate limit for the space routes, which are mounted beside the XRPC
+/// catch-all rather than behind it. The caller is resolved once, here, and
+/// the handler reuses it. A call refused here never reaches its handler.
+pub(crate) async fn space_rate_limit(
+    State(state): State<AppState>,
+    request: axum::extract::Request,
+    next: axum::middleware::Next,
+) -> Result<Response, AppError> {
+    let method = request
+        .uri()
+        .path()
+        .strip_prefix("/xrpc/")
+        .unwrap_or_default()
+        .to_string();
+    if SELF_LIMITED_SPACE_METHODS.contains(&method.as_str()) {
+        return Ok(next.run(request).await);
+    }
+    let (mut parts, body) = request.into_parts();
+    // The address's budget, which an unidentified caller spends, and which a
+    // request that fails to authenticate spends before it is refused: proving
+    // who one is costs this instance work, a DID resolution for service auth.
+    let address_key = {
+        let peer = parts
+            .extensions
+            .get::<axum::extract::ConnectInfo<std::net::SocketAddr>>()
+            .map(|info| info.0.ip());
+        // Every `X-Forwarded-For` line, in order: a proxy may add its own
+        // rather than append to the one it was sent.
+        let forwarded_for = parts
+            .headers
+            .get_all("x-forwarded-for")
+            .iter()
+            .filter_map(|v| v.to_str().ok())
+            .collect::<Vec<_>>()
+            .join(",");
+        let forwarded_for = (!forwarded_for.is_empty()).then_some(forwarded_for.as_str());
+        crate::rate_limit::client_ip(peer, forwarded_for, &state.config.trusted_proxies)
+            .map(crate::rate_limit::address_key)
+            .unwrap_or_else(|| ANONYMOUS_CLIENT_KEY.to_string())
+    };
+    let claims =
+        match <XrpcClaims as axum::extract::FromRequestParts<AppState>>::from_request_parts(
+            &mut parts, &state,
+        )
+        .await
+        {
+            Ok(claims) => claims,
+            Err(e) => {
+                let kind = method_kind(&parts);
+                if let CheckResult::Limited {
+                    retry_after,
+                    limit,
+                    reset,
+                } = spend_space_budget(&state, &address_key, kind)
+                {
+                    return Err(AppError::RateLimited {
+                        retry_after,
+                        limit,
+                        reset,
+                    });
+                }
+                return Err(e);
+            }
+        };
+    let params = parse_query_params(parts.uri.query().unwrap_or_default());
+    // Every caller spends a budget of its own: a registered API client its
+    // client's, anyone else one keyed on who they are, or, unidentified, on
+    // the address they call from, sized by the instance's defaults.
+    let rate_key = if let Some(sa) = &claims.service_auth {
+        format!("service:{}", sa.did)
+    } else {
+        let client = resolve_client_key(
+            &state.rate_limiter,
+            claims.identity.as_ref(),
+            &parts,
+            &params,
+            |id| record_secret_use(&state, id),
+        );
+        match (client, &claims.identity) {
+            (Ok(key), _) if key != ANONYMOUS_CLIENT_KEY => key,
+            (_, Some(identity)) => format!("user:{}", identity.did()),
+            (_, None) => address_key.clone(),
+        }
+    };
+    // A service DID this instance hasn't seen lately also spends its
+    // address's budget: verifying it took a DID resolution, and a caller
+    // minting a DID per call would otherwise have a fresh budget each time.
+    if claims.service_auth.is_some()
+        && !state.rate_limiter.has_bucket(&rate_key)
+        && let CheckResult::Limited {
+            retry_after,
+            limit,
+            reset,
+        } = spend_space_budget(&state, &address_key, method_kind(&parts))
+    {
+        return Err(AppError::RateLimited {
+            retry_after,
+            limit,
+            reset,
+        });
+    }
+    let check = spend_space_budget(&state, &rate_key, method_kind(&parts));
+    if let CheckResult::Limited {
+        retry_after,
+        limit,
+        reset,
+    } = check
+    {
+        return Err(AppError::RateLimited {
+            retry_after,
+            limit,
+            reset,
+        });
+    }
+    parts
+        .extensions
+        .insert(crate::auth::middleware::ResolvedXrpcClaims(claims));
+    let mut response = next
+        .run(axum::extract::Request::from_parts(parts, body))
+        .await;
+    if let CheckResult::Allowed {
+        remaining,
+        limit,
+        reset,
+    } = check
+    {
+        apply_rate_limit_headers(&mut response, remaining, limit, reset);
+    }
+    Ok(response)
+}
+
+fn method_kind(parts: &Parts) -> &'static str {
+    if parts.method == axum::http::Method::GET {
+        "query"
+    } else {
+        "procedure"
+    }
+}
+
+/// Spend one call of `kind` from `key`'s budget: its registered one, or one
+/// sized by the instance's defaults. With no address to key on, which only
+/// an in-process call lacks, the shared anonymous budget applies only if an
+/// operator set one.
+fn spend_space_budget(state: &AppState, key: &str, kind: &str) -> CheckResult {
+    let cost = state.rate_limiter.default_cost_for_type(key, kind);
+    if key == ANONYMOUS_CLIENT_KEY {
+        return state.rate_limiter.check(key, cost);
+    }
+    state.rate_limiter.check_or_default(
+        key,
+        cost,
+        state.config.default_rate_limit_capacity,
+        state.config.default_rate_limit_refill_rate,
+    )
+}
+
 /// Catch-all GET handler for XRPC queries.
 pub async fn xrpc_get(
     State(state): State<AppState>,

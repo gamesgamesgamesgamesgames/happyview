@@ -305,7 +305,12 @@ pub async fn run(command: crate::cli::Command, providers: Providers) -> std::pro
     };
     info!(%addr, "HappyView is listening");
 
-    axum::serve(listener, app).await.expect("server error");
+    axum::serve(
+        listener,
+        app.into_make_service_with_connect_info::<std::net::SocketAddr>(),
+    )
+    .await
+    .expect("server error");
     std::process::ExitCode::SUCCESS
 }
 

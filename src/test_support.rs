@@ -257,6 +257,7 @@ pub fn test_config(backend: crate::db::DatabaseBackend) -> Config {
         token_encryption_key_previous: None,
         default_rate_limit_capacity: 100,
         default_rate_limit_refill_rate: 2.0,
+        trusted_proxies: Vec::new(),
         telemetry_collector_url: String::new(),
         telemetry_managed_by: None,
         plugin_cache_dir: None,

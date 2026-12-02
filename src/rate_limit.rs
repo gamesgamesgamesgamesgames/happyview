@@ -112,6 +112,36 @@ impl RateLimiter {
             Some(cfg) => (cfg.capacity, cfg.refill_rate),
             None => return CheckResult::Disabled,
         };
+        self.spend(key, cost, capacity, refill_rate)
+    }
+
+    /// [`check`](Self::check), for a key that has no registered limit of its
+    /// own taking `capacity` and `refill_rate`: a budget created on first
+    /// use, per caller, rather than none.
+    pub fn check_or_default(
+        &self,
+        key: &str,
+        cost: u32,
+        capacity: u32,
+        refill_rate: f64,
+    ) -> CheckResult {
+        match self.client_configs.get(key) {
+            Some(cfg) => {
+                let (capacity, refill_rate) = (cfg.capacity, cfg.refill_rate);
+                drop(cfg);
+                self.spend(key, cost, capacity, refill_rate)
+            }
+            None => self.spend(key, cost, capacity, refill_rate),
+        }
+    }
+
+    /// Whether `key` has spent from its budget recently enough that its
+    /// bucket hasn't been swept as idle.
+    pub fn has_bucket(&self, key: &str) -> bool {
+        self.buckets.contains_key(key)
+    }
+
+    fn spend(&self, key: &str, cost: u32, capacity: u32, refill_rate: f64) -> CheckResult {
         let cost_f64 = cost as f64;
 
         let now = Instant::now();
@@ -326,9 +356,110 @@ impl RateLimiter {
     }
 }
 
+/// The budget key for a caller's address. An IPv6 address is keyed on its
+/// /64, which one subscriber is usually given whole; an IPv4 address mapped
+/// into IPv6 is keyed as IPv4.
+pub fn address_key(ip: std::net::IpAddr) -> String {
+    match ip.to_canonical() {
+        std::net::IpAddr::V4(v4) => format!("ip:{v4}"),
+        std::net::IpAddr::V6(v6) => {
+            let s = v6.segments();
+            format!("ip6:{:x}:{:x}:{:x}:{:x}::/64", s[0], s[1], s[2], s[3])
+        }
+    }
+}
+
+/// The address a request came from: the connection's peer, or, when that
+/// peer is a trusted proxy, the nearest address in `X-Forwarded-For` that
+/// isn't one. `None` when the connection's address isn't known.
+pub fn client_ip(
+    peer: Option<std::net::IpAddr>,
+    forwarded_for: Option<&str>,
+    trusted: &[ipnet::IpNet],
+) -> Option<std::net::IpAddr> {
+    let peer = peer?.to_canonical();
+    let is_trusted = |ip: &std::net::IpAddr| trusted.iter().any(|net| net.contains(ip));
+    if !is_trusted(&peer) {
+        return Some(peer);
+    }
+    let mut client = peer;
+    for hop in forwarded_for.unwrap_or_default().rsplit(',') {
+        let hop = hop.trim();
+        // An address, or one with a port, as some proxies write it.
+        let Some(ip) = hop
+            .parse::<std::net::IpAddr>()
+            .ok()
+            .or_else(|| hop.parse::<std::net::SocketAddr>().ok().map(|a| a.ip()))
+        else {
+            break;
+        };
+        let ip = ip.to_canonical();
+        client = ip;
+        if !is_trusted(&ip) {
+            break;
+        }
+    }
+    Some(client)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn the_client_address_is_the_nearest_untrusted_hop() {
+        let trusted: Vec<ipnet::IpNet> = vec!["10.0.0.0/8".parse().unwrap()];
+        let ip = |s: &str| s.parse::<std::net::IpAddr>().unwrap();
+        assert_eq!(
+            super::client_ip(Some(ip("203.0.113.1")), Some("1.2.3.4"), &trusted),
+            Some(ip("203.0.113.1"))
+        );
+        assert_eq!(
+            super::client_ip(Some(ip("10.0.0.2")), Some("1.2.3.4, 10.0.0.3"), &trusted),
+            Some(ip("1.2.3.4"))
+        );
+        assert_eq!(
+            super::client_ip(Some(ip("10.0.0.2")), None, &trusted),
+            Some(ip("10.0.0.2"))
+        );
+        assert_eq!(super::client_ip(None, Some("1.2.3.4"), &trusted), None);
+        // Every hop trusted: the farthest one.
+        assert_eq!(
+            super::client_ip(Some(ip("10.0.0.2")), Some("10.0.0.9, 10.0.0.3"), &trusted),
+            Some(ip("10.0.0.9"))
+        );
+        // A malformed hop stops the walk at the last trusted one.
+        assert_eq!(
+            super::client_ip(Some(ip("10.0.0.2")), Some("1.2.3.4, junk"), &trusted),
+            Some(ip("10.0.0.2"))
+        );
+        // IPv6, and IPv4 mapped into IPv6.
+        assert_eq!(
+            super::client_ip(Some(ip("2001:db8::1")), Some("1.2.3.4"), &trusted),
+            Some(ip("2001:db8::1"))
+        );
+        assert_eq!(
+            super::client_ip(Some(ip("::ffff:10.0.0.2")), Some("1.2.3.4"), &trusted),
+            Some(ip("1.2.3.4"))
+        );
+    }
+
+    #[test]
+    fn an_ipv6_address_is_keyed_on_its_64() {
+        let ip = |s: &str| s.parse::<std::net::IpAddr>().unwrap();
+        assert_eq!(
+            super::address_key(ip("2001:db8:1:2:aaaa::1")),
+            super::address_key(ip("2001:db8:1:2:bbbb::9"))
+        );
+        assert_ne!(
+            super::address_key(ip("2001:db8:1:2::1")),
+            super::address_key(ip("2001:db8:1:3::1"))
+        );
+        assert_eq!(
+            super::address_key(ip("::ffff:203.0.113.1")),
+            "ip:203.0.113.1"
+        );
+    }
 
     fn defaults() -> RateLimitDefaults {
         RateLimitDefaults {
