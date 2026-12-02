@@ -906,9 +906,16 @@ async fn migrate(state: &AppState, job: &Job, input: &Input) -> Result<NativeOut
             .acquire()
             .await
             .map_err(|e| AppError::Internal(format!("failed to acquire connection: {e}")))?;
-        db::get_space(&mut *conn, state.db_backend, &input.space_id)
-            .await?
-            .ok_or_else(|| AppError::NotFound(format!("space {} not found", input.space_id)))?
+        match db::get_space(&mut *conn, state.db_backend, &input.space_id).await? {
+            Some(space) => space,
+            // Deleted while the job waited: nothing to move, and its repo
+            // state went with it.
+            None => {
+                return Ok(NativeOutcome::Completed(serde_json::json!({
+                    "status": "space_deleted",
+                })));
+            }
+        }
     };
 
     // The space's own authority repo stays on HappyView, which hosts the
@@ -1161,7 +1168,7 @@ async fn migrate(state: &AppState, job: &Job, input: &Input) -> Result<NativeOut
         // that keeps changing has its writes held for the round, so the
         // next hand-off finds it as sent.
         let hold = round >= 1;
-        let now = match hand_off(state, job, input, &sent, commit.rev(), hold).await? {
+        let now = match hand_off(state, job, input, &sent, &commit, hold).await? {
             HandOff::Done => {
                 // Writes made on the PDS since the verified commit, and any
                 // notification of them dropped while the repo was migrating.
@@ -1546,6 +1553,23 @@ async fn post(
         }
         Err(e) => Err(AppError::Internal(format!("PDS request failed: {e}"))),
     }
+}
+
+/// The error for a blob the PDS refused. One it refused for its size gets a
+/// message saying so: every run would fail at it, as this instance allows
+/// larger blobs than the PDS does, and nothing short of a smaller blob or a
+/// larger limit there changes that.
+fn blob_refused(cid: &str, size: usize, status: u16, refusal: &str) -> AppError {
+    // By status, or by the error name a PDS answering 400 gives.
+    let lower = refusal.to_ascii_lowercase();
+    if status == 413 || lower.contains("blobtoolarge") || lower.contains("payloadtoolarge") {
+        return AppError::Internal(format!(
+            "the PDS refused blob {cid} ({size} bytes) as too large: this instance allows \
+             blobs larger than the user's PDS does, so this repo can't move there until the \
+             blob is smaller or the PDS's limit higher ({refusal})"
+        ));
+    }
+    AppError::Internal(format!("the PDS refused blob {cid}: {refusal}"))
 }
 
 /// The wait a 429 asked for, as [`AppError::RateLimited`]: `Retry-After` as
@@ -1949,6 +1973,7 @@ async fn upload_blobs(
         else {
             continue;
         };
+        let size = bytes.len();
         let session = match access {
             RepoAccess::OAuth(session) => session,
             RepoAccess::ApiClient {
@@ -1979,9 +2004,12 @@ async fn upload_blobs(
                 }
                 if !status.is_success() {
                     let detail = resp.text().await.unwrap_or_default();
-                    return Err(AppError::Internal(format!(
-                        "the PDS refused blob {cid}: {status} {detail}"
-                    )));
+                    return Err(blob_refused(
+                        &cid,
+                        size,
+                        status.as_u16(),
+                        &format!("{status} {detail}"),
+                    ));
                 }
                 continue;
             }
@@ -2007,11 +2035,11 @@ async fn upload_blobs(
             Err(atrium_xrpc::Error::XrpcResponse(e)) if e.status.as_u16() == 429 => {
                 return Err(rate_limited(&received));
             }
-            Err(e) => {
-                return Err(AppError::Internal(format!(
-                    "the PDS refused blob {cid}: {e}"
-                )));
+            Err(atrium_xrpc::Error::XrpcResponse(e)) => {
+                let status = e.status.as_u16();
+                return Err(blob_refused(&cid, size, status, &format!("{e:?}")));
             }
+            Err(e) => return Err(blob_refused(&cid, size, 0, &e.to_string())),
         }
     }
     Ok(())
@@ -2046,7 +2074,7 @@ async fn hand_off(
     job: &Job,
     input: &Input,
     sent: &[SpaceRecord],
-    rev: &str,
+    commit: &native_client::VerifiedCommit,
     hold_if_changed: bool,
 ) -> Result<HandOff, AppError> {
     use crate::spaces::service;
@@ -2100,7 +2128,10 @@ async fn hand_off(
         return Ok(HandOff::Changed(now));
     }
 
-    repo_state.sync_cursor = Some(rev.to_string());
+    // The PDS's commit, which describes exactly these records, becomes the
+    // repo's, as a sync adopts one: the index and its state match the host
+    // from the first moment the repo is native.
+    adopt_commit(&mut repo_state, commit, sent);
     repo_state.host_mode = HostMode::Native;
     db::update_repo_state(&mut *tx, state.db_backend, &repo_state).await?;
     // The PDS copy is the repo now, not something a migration left there:
@@ -2136,6 +2167,37 @@ struct Write<'a> {
     op: serde_json::Value,
     key: Key,
     record: Option<&'a SpaceRecord>,
+}
+
+/// Make `commit`, verified to describe exactly `records`, the repo's own:
+/// its rev (also the sync cursor) and hash, the fold of `records`, and, for a
+/// signed commit, its ikm, sig and mac. A MAC'd commit carries nothing that
+/// authenticates it at rest, so it leaves those empty rather than pair the
+/// previous commit's with a hash they don't cover.
+fn adopt_commit(
+    repo_state: &mut crate::spaces::types::RepoState,
+    commit: &native_client::VerifiedCommit,
+    records: &[SpaceRecord],
+) {
+    let mut fold = LtHashState::new();
+    for r in records {
+        fold.add(&lthash::record_element(&r.collection, &r.rkey, &r.cid));
+    }
+    repo_state.sync_cursor = Some(commit.rev().to_string());
+    repo_state.rev = Some(commit.rev().to_string());
+    repo_state.hash = Some(commit.hash().to_vec());
+    let (ikm, sig, mac) = match commit {
+        native_client::VerifiedCommit::Signed(c) => (
+            Some(c.ikm.to_vec()),
+            Some(c.sig.clone()),
+            Some(c.mac.to_vec()),
+        ),
+        native_client::VerifiedCommit::Mac(_) => (None, None, None),
+    };
+    repo_state.ikm = ikm;
+    repo_state.sig = sig;
+    repo_state.mac = mac;
+    repo_state.lthash_state = fold.as_bytes().to_vec();
 }
 
 /// The writes that take a host holding `before` to `after`: a create for each
@@ -3272,7 +3334,7 @@ mod tests {
         let (state, job, input) = migrating().await;
         ask(&state, &job, "cancelling").await;
 
-        let stopped_for = hand_off(&state, &job, &input, &[], "rev1", false)
+        let stopped_for = hand_off(&state, &job, &input, &[], &mac_commit("rev1"), false)
             .await
             .unwrap();
 
@@ -3294,7 +3356,7 @@ mod tests {
         .unwrap();
 
         assert!(matches!(
-            hand_off(&state, &job, &input, &[], "rev1", false)
+            hand_off(&state, &job, &input, &[], &mac_commit("rev1"), false)
                 .await
                 .unwrap(),
             HandOff::Done
@@ -3302,8 +3364,95 @@ mod tests {
         let repo = repo(&state, &input).await;
         assert_eq!(repo.host_mode, HostMode::Native);
         assert_eq!(repo.sync_cursor.as_deref(), Some("rev1"));
+        // A MAC'd commit carries nothing that authenticates it at rest.
+        assert_eq!((repo.ikm, repo.sig, repo.mac), (None, None, None));
         // The PDS copy is the repo now: nothing lists it as a leftover.
         assert!(sent_ledger(&state, &input).await.unwrap().is_empty());
+    }
+
+    /// A MAC'd commit at `rev`, as a host's would read once verified.
+    fn mac_commit(rev: &str) -> native_client::VerifiedCommit {
+        native_client::VerifiedCommit::Mac(crate::spaces::space_mac::Commit {
+            ver: 1,
+            repo: USER.into(),
+            space: "at://sp".into(),
+            rev: rev.into(),
+            data: [9u8; 32],
+        })
+    }
+
+    /// The hand-off makes the PDS's commit the repo's: its rev and hash, the
+    /// fold of the records it describes, and, for a signed commit, its ikm,
+    /// sig and mac.
+    #[tokio::test]
+    async fn the_handoff_adopts_the_pds_commit() {
+        let (state, job, input) = migrating().await;
+        let mut conn = state.db.acquire().await.unwrap();
+        let mine = record("com.example.note", "r1", "c1");
+        db::insert_space_record(&mut conn, state.db_backend, &mine)
+            .await
+            .unwrap();
+        drop(conn);
+        let signed = native_client::VerifiedCommit::Signed(crate::spaces::commit::SignedCommit {
+            ver: 1,
+            hash: expected_commit_hash(std::slice::from_ref(&mine)),
+            ikm: [1u8; 32],
+            sig: vec![2u8; 64],
+            mac: [3u8; 32],
+            rev: "3rev".into(),
+        });
+        assert!(matches!(
+            hand_off(
+                &state,
+                &job,
+                &input,
+                std::slice::from_ref(&mine),
+                &signed,
+                false
+            )
+            .await
+            .unwrap(),
+            HandOff::Done
+        ));
+        let repo = repo(&state, &input).await;
+        assert_eq!(repo.rev.as_deref(), Some("3rev"));
+        assert_eq!(repo.sync_cursor.as_deref(), Some("3rev"));
+        assert_eq!(repo.hash.as_deref(), Some(signed.hash().as_slice()));
+        assert_eq!(repo.ikm.as_deref(), Some([1u8; 32].as_slice()));
+        assert_eq!(repo.sig.as_deref(), Some([2u8; 64].as_slice()));
+        assert_eq!(repo.mac.as_deref(), Some([3u8; 32].as_slice()));
+        let lthash: [u8; 2048] = repo.lthash_state.as_slice().try_into().unwrap();
+        assert_eq!(LtHashState::from_bytes(lthash).hash(), *signed.hash());
+    }
+
+    /// A blob refused for its size says so, naming its size.
+    #[test]
+    fn a_blob_refused_as_too_large_says_so() {
+        for (status, refusal) in [
+            (413, "413 Payload Too Large"),
+            (400, "400 {\"error\":\"BlobTooLarge\"}"),
+        ] {
+            let e = blob_refused("bafyblob", 5_000_000, status, refusal).to_string();
+            assert!(
+                e.contains("too large") && e.contains("5000000 bytes"),
+                "{e}"
+            );
+        }
+        // A 413 in the text of another error is not a size refusal.
+        let other = blob_refused("bafyblob", 10, 500, "500 request 4130 failed").to_string();
+        assert!(!other.contains("as too large"), "{other}");
+    }
+
+    /// A space deleted while its migration waited ends the job cleanly.
+    #[tokio::test]
+    async fn a_migration_of_a_deleted_space_completes_cleanly() {
+        let (state, job, input) = migrating().await;
+        let gone = Input {
+            space_id: "no-such-space".into(),
+            ..input.clone()
+        };
+        let out = migrate(&state, &job, &gone).await.unwrap();
+        assert!(matches!(out, NativeOutcome::Completed(ref v) if v["status"] == "space_deleted"));
     }
 
     fn record(collection: &str, rkey: &str, cid: &str) -> SpaceRecord {
@@ -3558,7 +3707,7 @@ mod tests {
         enter_migrating(&state, &input).await.unwrap();
         assert_eq!(remote_copy_at(&state, &input).await.as_ref(), Some(&first));
         assert!(matches!(
-            hand_off(&state, &job, &input, &[], "rev1", false)
+            hand_off(&state, &job, &input, &[], &mac_commit("rev1"), false)
                 .await
                 .unwrap(),
             HandOff::Done
@@ -3692,7 +3841,7 @@ mod tests {
     async fn nothing_is_listed_for_a_repo_no_longer_migrating() {
         let (state, job, input) = migrating().await;
         assert!(matches!(
-            hand_off(&state, &job, &input, &[], "rev1", false)
+            hand_off(&state, &job, &input, &[], &mac_commit("rev1"), false)
                 .await
                 .unwrap(),
             HandOff::Done
@@ -3888,7 +4037,7 @@ mod tests {
         .unwrap();
         drop(conn);
 
-        let HandOff::Changed(now) = hand_off(&state, &job, &input, &[], "rev1", false)
+        let HandOff::Changed(now) = hand_off(&state, &job, &input, &[], &mac_commit("rev1"), false)
             .await
             .unwrap()
         else {
@@ -3902,7 +4051,7 @@ mod tests {
 
         // Sent, the same set hands off.
         assert!(matches!(
-            hand_off(&state, &job, &input, &now, "rev2", false)
+            hand_off(&state, &job, &input, &now, &mac_commit("rev2"), false)
                 .await
                 .unwrap(),
             HandOff::Done
@@ -3942,7 +4091,7 @@ mod tests {
         .unwrap();
         drop(conn);
 
-        let HandOff::Changed(now) = hand_off(&state, &job, &input, &[], "rev1", true)
+        let HandOff::Changed(now) = hand_off(&state, &job, &input, &[], &mac_commit("rev1"), true)
             .await
             .unwrap()
         else {
@@ -3961,7 +4110,7 @@ mod tests {
         assert!(response.headers().contains_key("Retry-After"));
 
         assert!(matches!(
-            hand_off(&state, &job, &input, &now, "rev2", true)
+            hand_off(&state, &job, &input, &now, &mac_commit("rev2"), true)
                 .await
                 .unwrap(),
             HandOff::Done
@@ -4048,7 +4197,7 @@ mod tests {
         let (state, job, input) = migrating().await;
         force_mode(&state, &input, HostMode::Native).await;
         assert!(matches!(
-            hand_off(&state, &job, &input, &[], "rev1", false)
+            hand_off(&state, &job, &input, &[], &mac_commit("rev1"), false)
                 .await
                 .unwrap(),
             HandOff::AlreadyNative
