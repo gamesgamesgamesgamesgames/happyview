@@ -630,7 +630,12 @@ pub async fn user_move(state: &AppState, id: &str) -> Result<UserMove, AppError>
         held_at,
         api_client_id,
         dpop_key_id,
-        writers_sent: writers_sent.and_then(|w| serde_json::from_str(&w).ok()),
+        writers_sent: writers_sent
+            .map(|w| serde_json::from_str(&w))
+            .transpose()
+            .map_err(|e| {
+                AppError::Internal(format!("a move's recorded writers are unreadable: {e}"))
+            })?,
     })
 }
 

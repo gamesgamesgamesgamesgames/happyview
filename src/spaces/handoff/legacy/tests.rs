@@ -1186,6 +1186,21 @@ async fn a_copy_that_cant_be_checked_is_held_in_the_end() {
     assert_eq!(w.hosting().await, Hosting::HandingOff);
 }
 
+/// Release a held move as the admin route does: checked, then released,
+/// under one hold of the lock.
+async fn release(w: &World, confirm_removed: bool) -> Release {
+    let guard = crate::spaces::handoff::control::lock(&w.space.id).await;
+    let found = what_remains(&w.state, &w.space, confirm_removed)
+        .await
+        .unwrap();
+    if matches!(found, Release::Gone { .. }) {
+        release_now(&w.state, "did:plc:admin", &w.space, &found, &guard)
+            .await
+            .unwrap();
+    }
+    found
+}
+
 /// N2: a held move whose copy isn't ours is released only once the space is
 /// gone from the creator's PDS; until then nothing changes and what's there
 /// comes back.
@@ -1206,35 +1221,27 @@ async fn a_move_is_released_only_once_its_copy_is_gone() {
             .await
             .unwrap_err()
     ));
-    let guard = crate::spaces::handoff::control::lock(&w.space.id).await;
-    match release_held(&w.state, "did:plc:admin", &w.space, &guard)
-        .await
-        .unwrap()
-    {
+    match release(&w, false).await {
         Release::CopyRemains(found) => {
             assert!(found["found"]["policy"].is_object(), "{found}");
             assert!(found["remove"].as_str().unwrap().contains("deleteSpace"));
         }
-        Release::Released => panic!("released while a copy is there"),
+        other => panic!("released while a copy is there: {other:?}"),
     }
     assert_eq!(w.hosting().await, Hosting::HandingOff);
-    drop(guard);
 
     // The creator deletes it at their PDS.
     on(
         &w.pds,
         "GET",
         "com.atproto.space.getSpace",
-        refused("SpaceNotFound"),
+        refused("SpaceDeleted"),
         1,
     )
     .await;
-    let guard = crate::spaces::handoff::control::lock(&w.space.id).await;
     assert!(matches!(
-        release_held(&w.state, "did:plc:admin", &w.space, &guard)
-            .await
-            .unwrap(),
-        Release::Released
+        release(&w, false).await,
+        Release::Gone { anonymous: false }
     ));
     assert_eq!(w.hosting().await, Hosting::Hosted);
     assert_eq!(
@@ -1244,10 +1251,11 @@ async fn a_move_is_released_only_once_its_copy_is_gone() {
     assert_eq!(w.calls("com.atproto.space.deleteSpace").await, 0);
 }
 
-/// N2: without the creator's session, only the PDS's own "no such space"
-/// releases the move; any other answer is a copy that may be there.
+/// N2: without the creator's session, a PDS's anonymous "no such space" is
+/// taken only with the admin's confirmation, and any other answer is a copy
+/// that may be there.
 #[tokio::test]
-async fn a_release_without_a_session_needs_the_pds_to_say_its_gone() {
+async fn a_release_without_a_session_needs_the_admins_word() {
     let w = world(Pds {
         stray_repo: true,
         ..Default::default()
@@ -1264,15 +1272,8 @@ async fn a_release_without_a_session_needs_the_pds_to_say_its_gone() {
         1,
     )
     .await;
-    let guard = crate::spaces::handoff::control::lock(&w.space.id).await;
-    assert!(matches!(
-        release_held(&w.state, "did:plc:admin", &w.space, &guard)
-            .await
-            .unwrap(),
-        Release::CopyRemains(_)
-    ));
+    assert!(matches!(release(&w, true).await, Release::CopyRemains(_)));
     assert_eq!(w.hosting().await, Hosting::HandingOff);
-    drop(guard);
     w.pds.reset().await;
     on(
         &w.pds,
@@ -1282,12 +1283,11 @@ async fn a_release_without_a_session_needs_the_pds_to_say_its_gone() {
         1,
     )
     .await;
-    let guard = crate::spaces::handoff::control::lock(&w.space.id).await;
+    assert!(matches!(release(&w, false).await, Release::CopyRemains(_)));
+    assert_eq!(w.hosting().await, Hosting::HandingOff);
     assert!(matches!(
-        release_held(&w.state, "did:plc:admin", &w.space, &guard)
-            .await
-            .unwrap(),
-        Release::Released
+        release(&w, true).await,
+        Release::Gone { anonymous: true }
     ));
     assert_eq!(w.hosting().await, Hosting::Hosted);
     assert_eq!(
@@ -1296,10 +1296,130 @@ async fn a_release_without_a_session_needs_the_pds_to_say_its_gone() {
     );
 }
 
+/// N2: an import sent and never answered may still land, so a release
+/// waits it out.
+#[tokio::test]
+async fn a_release_waits_out_an_unanswered_import() {
+    let w = world(Pds::default()).await;
+    let id = w.start().await.unwrap();
+    store::mark_import(&w.state, &id, false).await.unwrap();
+    store::set_held(&w.state, &id, true, Some("held"))
+        .await
+        .unwrap();
+    on(
+        &w.pds,
+        "GET",
+        "com.atproto.space.getSpace",
+        refused("SpaceNotFound"),
+        1,
+    )
+    .await;
+    let e = what_remains(&w.state, &w.space, false).await.unwrap_err();
+    assert!(matches!(e, AppError::Conflict(_)), "{e:?}");
+    let long_ago =
+        (chrono::Utc::now() - chrono::Duration::minutes(IMPORT_IN_FLIGHT_MINUTES + 1)).to_rfc3339();
+    crate::db::query("UPDATE happyview_space_handoffs SET import_started_at = ? WHERE id = ?")
+        .bind(&long_ago)
+        .bind(&id)
+        .execute(&w.state.db)
+        .await
+        .unwrap();
+    assert!(matches!(
+        release(&w, false).await,
+        Release::Gone { anonymous: false }
+    ));
+}
+
 /// N2: only a held move can be released.
 #[tokio::test]
 async fn only_a_held_move_can_be_released() {
     let w = world(Pds::default()).await;
     w.start().await.unwrap();
     assert!(check_release(&w.state, &w.space).await.is_err());
+}
+
+/// N3: a copy that can't be deleted is held in the end too, not retried
+/// forever.
+#[tokio::test]
+async fn a_copy_that_keeps_refusing_deletion_is_held_in_the_end() {
+    let w = world(Pds::default()).await;
+    on(
+        &w.pds,
+        "GET",
+        "com.atproto.space.getLatestCommit",
+        refused("RepoNotFound"),
+        1,
+    )
+    .await;
+    on(
+        &w.pds,
+        "POST",
+        "com.atproto.space.importRepo",
+        ResponseTemplate::new(502).set_body_json(serde_json::json!({ "error": "Upstream" })),
+        1,
+    )
+    .await;
+    on(
+        &w.pds,
+        "POST",
+        "com.atproto.space.deleteSpace",
+        ResponseTemplate::new(502).set_body_json(serde_json::json!({ "error": "Upstream" })),
+        1,
+    )
+    .await;
+    let id = w.start().await.unwrap();
+    run(&w.state, &w.job().await, &id).await;
+    let at = (chrono::Utc::now() - chrono::Duration::minutes(2 * FREEZE_LIMIT_MINUTES + 10))
+        .to_rfc3339();
+    crate::db::query("UPDATE happyview_space_handoffs SET created_at = ? WHERE id = ?")
+        .bind(&at)
+        .bind(&id)
+        .execute(&w.state.db)
+        .await
+        .unwrap();
+    let outcome = run(&w.state, &w.job().await, &id).await;
+    assert!(
+        matches!(outcome, NativeOutcome::Completed(_)),
+        "{outcome:?}"
+    );
+    assert!(
+        store::user_move(&w.state, &id)
+            .await
+            .unwrap()
+            .held_at
+            .is_some()
+    );
+    assert_eq!(w.hosting().await, Hosting::HandingOff);
+}
+
+/// N3: a writer is removed from the list only by a typed removal, or, with
+/// no type, by a missing rev.
+#[tokio::test]
+async fn only_a_removal_drops_a_writer_from_the_list() {
+    let w = world(Pds::default()).await;
+    on(
+        &w.pds,
+        "GET",
+        "com.atproto.space.listWriters",
+        ok(serde_json::json!({ "repos": [
+            { "$type": "com.atproto.space.defs#repoWrite", "repo": "did:plc:typedlive" },
+            { "$type": "com.atproto.space.defs#repoRemoved", "repo": "did:plc:typedgone", "repoRev": "3a" },
+            { "repo": "did:plc:untypedlive", "repoRev": "3a" },
+            { "repo": "did:plc:untypedgone" },
+        ] })),
+        1,
+    )
+    .await;
+    let (session, _) = AppSession::load(&w.state, &w.client(), KEY, CREATOR)
+        .await
+        .unwrap()
+        .unwrap();
+    let listed = writers_there(&w.state, &session, &w.space).await.unwrap();
+    assert_eq!(
+        listed,
+        ["did:plc:typedlive", "did:plc:untypedlive"]
+            .into_iter()
+            .map(String::from)
+            .collect()
+    );
 }

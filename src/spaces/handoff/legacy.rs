@@ -132,8 +132,9 @@ impl AppSession {
         let Some(keyring) = state.config.keyring() else {
             return Ok(None);
         };
-        // A refused grant is a session that's gone; anything else (the
-        // authorization server unreachable, say) is worth trying again.
+        // A refused grant, or a session no longer stored, is a session that's
+        // gone; anything else (the authorization server unreachable, say) is
+        // worth trying again.
         let granted = match crate::oauth::pds_write::verified_granted_scope(
             &state.http,
             &state.db,
@@ -148,7 +149,9 @@ impl AppSession {
         .await
         {
             Ok(granted) => granted,
-            Err(AppError::Auth(_) | AppError::Forbidden(_)) => return Ok(None),
+            Err(AppError::Auth(_) | AppError::Forbidden(_) | AppError::NotFound(_)) => {
+                return Ok(None);
+            }
             Err(e) => return Err(e),
         };
         let row: Option<(Option<String>,)> = crate::db::query_as(&crate::db::adapt_sql(
@@ -333,7 +336,9 @@ impl AppSession {
             .await
         {
             Ok(answer) => Ok(Some(answer["policy"].clone())),
-            Err(AppError::XrpcError { message, .. }) if message.contains("SpaceNotFound") => {
+            Err(AppError::XrpcError { message, .. })
+                if message.contains("SpaceNotFound") || message.contains("SpaceDeleted") =>
+            {
                 Ok(None)
             }
             Err(e) => Err(e),
@@ -1096,10 +1101,26 @@ async fn give_up(
     if moved.import_started_at.is_some()
         && let Some(space) = &space
     {
+        // Each failure below is retried while it may be passing, and held for
+        // an admin once the move has been frozen long past its limit.
+        let long_frozen = frozen_for(handoff) > chrono::Duration::minutes(2 * FREEZE_LIMIT_MINUTES);
+        let bounded = |e: AppError, what: &str| {
+            let why = format!("the move stopped ({message}), and {what}: {e}");
+            async move {
+                if long_frozen {
+                    hold_for_admin(state, handoff, space, &why).await
+                } else {
+                    e
+                }
+            }
+        };
         let session = match (moved.api_client_id.as_deref(), moved.dpop_key_id.as_deref()) {
-            (Some(c), Some(k)) => AppSession::load(state, c, k, &space.did)
-                .await?
-                .map(|(s, _)| s),
+            (Some(c), Some(k)) => match AppSession::load(state, c, k, &space.did).await {
+                Ok(found) => found.map(|(s, _)| s),
+                Err(e) => {
+                    return Err(bounded(e, "the creator's app session can't be checked").await);
+                }
+            },
             _ => None,
         };
         let Some(session) = session else {
@@ -1113,29 +1134,31 @@ async fn give_up(
         };
         let ours = match copy_is_ours(state, &session, space, &moved).await {
             Ok(ours) => ours,
-            // Retried while it may be passing; held for an admin once the
-            // move has been frozen long past its limit.
-            Err(e) if frozen_for(handoff) > chrono::Duration::minutes(2 * FREEZE_LIMIT_MINUTES) => {
-                return Err(hold_for_admin(
-                    state,
-                    handoff,
-                    space,
-                    &format!("the move stopped ({message}), and whether the space on the creator's PDS is the copy it made can't be checked: {e}"),
+            Err(e) => {
+                return Err(bounded(
+                    e,
+                    "whether the space on the creator's PDS is the copy it made can't be checked",
                 )
                 .await);
             }
-            Err(e) => return Err(e),
         };
         match ours {
             None => {}
             Some(true) => {
-                session
+                if let Err(e) = session
                     .post(
                         state,
                         "com.atproto.space.deleteSpace",
                         &serde_json::json!({ "space": space_ref(space) }),
                     )
-                    .await?;
+                    .await
+                {
+                    return Err(bounded(
+                        e,
+                        "the copy it made on the creator's PDS can't be deleted",
+                    )
+                    .await);
+                }
             }
             Some(false) => {
                 return Err(hold_for_admin(
@@ -1527,36 +1550,42 @@ pub const EVENT_RELEASED: &str = "space_handoff.user_move_released";
 /// What an admin's release found on the creator's PDS.
 #[derive(Debug)]
 pub enum Release {
-    /// The space was gone there, and is hosted here again.
-    Released,
-    /// A space is still at the move's address there: nothing changed.
+    /// No space is at the move's address there: the space can be hosted
+    /// here again. `anonymous` when the creator's session couldn't be used,
+    /// so only an anonymous check was made.
+    Gone { anonymous: bool },
+    /// A space is, or may be, still at the move's address there: nothing
+    /// changes.
     CopyRemains(serde_json::Value),
 }
 
-/// The space at the move's address on the creator's PDS: `None` only when
-/// the PDS answers that there is none. Asked with the creator's session when
-/// it can still be used, and without one otherwise; any other answer counts
-/// as a copy that may still be there.
+/// The import a move sent and never heard back from may still land for this
+/// long.
+const IMPORT_IN_FLIGHT_MINUTES: i64 = 10;
+
+/// What is at the move's address on the creator's PDS: `Ok(None)` only when
+/// the PDS answers that there is none, with whether that answer was to an
+/// anonymous call. Asked with the creator's session when it can still be
+/// used; any other answer counts as a copy that may be there.
 async fn space_there(
     state: &AppState,
     handoff: &store::Handoff,
     moved: &store::UserMove,
     space: &Space,
-) -> Result<Option<serde_json::Value>, AppError> {
+) -> Result<Result<bool, serde_json::Value>, AppError> {
     let space_ref = space_ref(space);
     let session = match (moved.api_client_id.as_deref(), moved.dpop_key_id.as_deref()) {
         (Some(c), Some(k)) => AppSession::load(state, c, k, &space.did)
-            .await
-            .ok()
-            .flatten()
+            .await?
             .map(|(s, _)| s),
         _ => None,
     };
     if let Some(session) = session {
-        return match session.get_space(state, &space_ref).await {
-            Ok(found) => Ok(found.map(|policy| serde_json::json!({ "policy": policy }))),
-            Err(e) => Ok(Some(serde_json::json!({ "unchecked": e.to_string() }))),
-        };
+        return Ok(match session.get_space(state, &space_ref).await {
+            Ok(None) => Ok(false),
+            Ok(Some(policy)) => Err(serde_json::json!({ "policy": policy })),
+            Err(e) => Err(serde_json::json!({ "unchecked": e.to_string() })),
+        });
     }
     let url = format!(
         "{}/xrpc/com.atproto.space.getSpace",
@@ -1570,22 +1599,22 @@ async fn space_there(
         .await
     {
         Ok(answer) => answer,
-        Err(e) => return Ok(Some(serde_json::json!({ "unchecked": e.to_string() }))),
+        Err(e) => return Ok(Err(serde_json::json!({ "unchecked": e.to_string() }))),
     };
     let status = answer.status();
     let body: serde_json::Value = answer.json().await.unwrap_or_default();
-    let gone = !status.is_success()
+    if !status.is_success()
         && matches!(
             body["error"].as_str(),
             Some("SpaceNotFound" | "SpaceDeleted")
-        );
-    if gone {
-        return Ok(None);
+        )
+    {
+        return Ok(Ok(true));
     }
     if status.is_success() {
-        return Ok(Some(serde_json::json!({ "policy": body["policy"] })));
+        return Ok(Err(serde_json::json!({ "policy": body["policy"] })));
     }
-    Ok(Some(serde_json::json!({
+    Ok(Err(serde_json::json!({
         "unchecked": format!("the PDS answered {status}"),
         "answer": body,
     })))
@@ -1602,37 +1631,71 @@ pub async fn check_release(state: &AppState, space: &Space) -> Result<store::Han
     Ok(handoff)
 }
 
-/// Whether a held move can be released now: [`Release::Released`] when the
-/// creator's PDS answers that no space is at the move's address. Read-only,
-/// so it runs before an admin's token is spent.
-pub async fn what_remains(state: &AppState, space: &Space) -> Result<Release, AppError> {
+/// Whether a held move can be released now. Read-only, so it runs, under
+/// the space's lock, before an admin's token is spent.
+///
+/// Only once the creator's PDS answers that no space is at the move's
+/// address: asked as the creator when their session can still be used. An
+/// anonymous "none" is taken only with `confirm_removed`, the admin's word
+/// that they checked the PDS, since a PDS may answer so to hide a space. An
+/// import sent and never answered is waited out first, as it may still land.
+pub async fn what_remains(
+    state: &AppState,
+    space: &Space,
+    confirm_removed: bool,
+) -> Result<Release, AppError> {
     let handoff = check_release(state, space).await?;
     let moved = store::user_move(state, &handoff.id).await?;
-    Ok(match space_there(state, &handoff, &moved, space).await? {
-        None => Release::Released,
-        Some(found) => Release::CopyRemains(serde_json::json!({
+    if moved.imported_at.is_none()
+        && let Some(started) = moved
+            .import_started_at
+            .as_deref()
+            .and_then(|t| chrono::DateTime::parse_from_rfc3339(t).ok())
+        && chrono::Utc::now() - started.with_timezone(&chrono::Utc)
+            < chrono::Duration::minutes(IMPORT_IN_FLIGHT_MINUTES)
+    {
+        return Err(AppError::Conflict(format!(
+            "this move's import was sent and never answered, and may still land; release it {IMPORT_IN_FLIGHT_MINUTES} minutes after it was sent"
+        )));
+    }
+    let remains = |found: serde_json::Value, remove: &str| {
+        Release::CopyRemains(serde_json::json!({
             "pds": handoff.target_pds,
             "space": space_ref(space),
             "found": found,
-            "remove": "Delete this space on the creator's PDS (com.atproto.space.deleteSpace, as the creator), then release the move again.",
-        })),
+            "remove": remove,
+        }))
+    };
+    Ok(match space_there(state, &handoff, &moved, space).await? {
+        Ok(false) => Release::Gone { anonymous: false },
+        Ok(true) if confirm_removed => Release::Gone { anonymous: true },
+        Ok(true) => remains(
+            serde_json::json!({ "unchecked": "the creator's app session can't be used, and the PDS's answer to an anonymous call may hide a space" }),
+            "Check that no space is at this address on the creator's PDS, then release the move again with confirmCopyRemoved.",
+        ),
+        Err(found) => remains(
+            found,
+            "Delete this space on the creator's PDS (com.atproto.space.deleteSpace, as the creator), then release the move again.",
+        ),
     })
 }
 
-/// An admin releases a held move whose copy couldn't be deleted: only once
-/// the creator's PDS answers that no space is at the move's address is the
-/// space hosted here again, so there are never two hosts. Until then nothing
-/// changes, and what is there comes back. Called holding the space's lock.
-pub async fn release_held(
+/// Host a released move's space here again and end the move as failed,
+/// once [`what_remains`] found it gone, under the same hold of the space's
+/// lock.
+pub async fn release_now(
     state: &AppState,
     actor: &str,
     space: &Space,
+    released: &Release,
     _guard: &tokio::sync::OwnedMutexGuard<()>,
-) -> Result<Release, AppError> {
+) -> Result<(), AppError> {
+    let Release::Gone { anonymous } = released else {
+        return Err(AppError::Conflict(
+            "a space is still at this address on the creator's PDS".into(),
+        ));
+    };
     let handoff = check_release(state, space).await?;
-    if let Release::CopyRemains(found) = what_remains(state, space).await? {
-        return Ok(Release::CopyRemains(found));
-    }
     unfreeze_failed(
         state,
         &handoff,
@@ -1644,10 +1707,14 @@ pub async fn release_held(
         EVENT_RELEASED,
         Some(actor),
         space,
-        serde_json::json!({ "handoff": handoff.id, "pds": handoff.target_pds }),
+        serde_json::json!({
+            "handoff": handoff.id,
+            "pds": handoff.target_pds,
+            "checked": if *anonymous { "anonymously, confirmed by the admin" } else { "as the creator" },
+        }),
     )
     .await;
-    Ok(Release::Released)
+    Ok(())
 }
 
 /// An admin abandons a held move: the copy it made on the creator's PDS is

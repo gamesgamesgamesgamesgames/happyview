@@ -196,6 +196,16 @@ async fn held_move(
     Ok(StatusCode::NO_CONTENT)
 }
 
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub(super) struct ReleaseBody {
+    confirm_did: Option<String>,
+    /// The admin checked that no space is at the move's address on the
+    /// creator's PDS, for when only an anonymous check can be made.
+    #[serde(default)]
+    confirm_copy_removed: bool,
+}
+
 /// POST /admin/spaces/{id}/move/release: host a held move's space here
 /// again, once the creator's PDS answers that no space is at its address.
 /// While one is, nothing changes and the answer shows what is there.
@@ -205,24 +215,29 @@ pub(super) async fn release_move(
     auth: UserAuth,
     headers: HeaderMap,
     Path(id): Path<String>,
-    Json(body): Json<ConfirmBody>,
+    Json(body): Json<ReleaseBody>,
 ) -> Result<axum::response::Response, AppError> {
     use crate::spaces::handoff::legacy;
     use axum::response::IntoResponse;
     authorize_caller(&state, &auth, &headers, MIGRATE_SETTING).await?;
     let space = load_space(&state, &id).await?;
-    confirm(&space, &body)?;
+    confirm(
+        &space,
+        &ConfirmBody {
+            confirm_did: body.confirm_did.clone(),
+        },
+    )?;
     legacy::check_release(&state, &space).await?;
+    // Held from the check through the release, so what was found stands.
     let guard = control::try_lock(&space.id).await?;
-    let copy_remains = |found: serde_json::Value| {
+    let released = legacy::what_remains(&state, &space, body.confirm_copy_removed).await?;
+    // Refused before the token is spent, which is left for the next try.
+    if let legacy::Release::CopyRemains(found) = released {
         let mut body = found;
         body["error"] = "CopyRemains".into();
-        body["message"] = "a space is still at this address on the creator's PDS".into();
-        (StatusCode::CONFLICT, Json(body)).into_response()
-    };
-    // Checked before the token is spent: a refusal leaves it for the next try.
-    if let legacy::Release::CopyRemains(found) = legacy::what_remains(&state, &space).await? {
-        return Ok(copy_remains(found));
+        body["message"] =
+            "a space is, or may be, still at this address on the creator's PDS".into();
+        return Ok((StatusCode::CONFLICT, Json(body)).into_response());
     }
     crate::auth::reauth::consume(
         &state,
@@ -232,12 +247,8 @@ pub(super) async fn release_move(
         &headers,
     )
     .await?;
-    Ok(
-        match legacy::release_held(&state, &auth.did, &space, &guard).await? {
-            legacy::Release::Released => StatusCode::NO_CONTENT.into_response(),
-            legacy::Release::CopyRemains(found) => copy_remains(found),
-        },
-    )
+    legacy::release_now(&state, &auth.did, &space, &released, &guard).await?;
+    Ok(StatusCode::NO_CONTENT.into_response())
 }
 
 /// POST /admin/spaces/{id}/move/cancel: cancel a move to the creator's PDS
