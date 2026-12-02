@@ -1,0 +1,31 @@
+-- Moving a space whose DID this instance created to another PDS (HAP-588).
+-- One row per attempt. The account's password, its email and the sync
+-- credential and its key are sealed with TOKEN_ENCRYPTION_KEY.
+CREATE TABLE happyview_space_handoffs (
+    id                     TEXT PRIMARY KEY,
+    space_id               TEXT NOT NULL REFERENCES happyview_spaces(id) ON DELETE CASCADE,
+    did                    TEXT NOT NULL,
+    target_pds             TEXT NOT NULL,
+    target_did             TEXT NOT NULL,
+    handle                 TEXT NOT NULL,
+    password_enc           BLOB NOT NULL,
+    email_enc              BLOB,
+    step                   TEXT NOT NULL,
+    state                  TEXT NOT NULL,
+    plc_op_id              TEXT,
+    error                  TEXT,
+    started_by             TEXT NOT NULL,
+    switched_at            TEXT,
+    client_id              TEXT,
+    sync_credential_enc    BLOB,
+    sync_key_enc           BLOB,
+    sync_expires_at        TEXT,
+    sync_checked_at        TEXT,
+    watch_until            TEXT,
+    watched_at             TEXT,
+    created_at             TEXT NOT NULL,
+    updated_at             TEXT NOT NULL
+);
+-- One attempt at a time per space.
+CREATE UNIQUE INDEX idx_space_handoffs_active ON happyview_space_handoffs (space_id) WHERE state = 'active';
+CREATE INDEX idx_space_handoffs_space ON happyview_space_handoffs (space_id, created_at);

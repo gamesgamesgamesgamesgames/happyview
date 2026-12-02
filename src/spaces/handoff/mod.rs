@@ -10,5 +10,7 @@
 //! `hosted`, `handing_off` (still hosted here, taking no writes) or
 //! `delegated` (hosted elsewhere).
 
+pub mod target;
+
 #[cfg(test)]
 mod tests;
