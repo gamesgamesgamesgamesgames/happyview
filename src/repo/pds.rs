@@ -427,13 +427,12 @@ pub(crate) async fn pds_auth_for_claims(
 /// instance's origin.
 ///
 /// JSON (`application/json` or `application/<name>+json`) keeps its type, as
-/// does `text/plain`. Bytes the atproto and blob methods legitimately answer
-/// with (CBOR, CAR, STAR, Wasm, gzip, zip, tar and zstd archives, PNG, JPEG,
-/// GIF, WebP and AVIF images, audio and
-/// video other than `+xml`, opaque bytes) keep theirs. A kept type is written
-/// back as its bare media type, with its charset if it named UTF-8, US-ASCII
-/// or ISO-8859-1. Anything else, HTML, SVG and XML among them, and
-/// any value naming more than one type, is relabelled
+/// does `text/plain`. Bytes the atproto, blob and plugin methods legitimately
+/// answer with (CBOR, CAR, STAR, Wasm, PNG, JPEG, GIF, WebP and AVIF images,
+/// audio and video other than `+xml`, opaque bytes) keep theirs. A kept type
+/// is written back as its bare media type, with its charset if it named
+/// UTF-8, US-ASCII or ISO-8859-1. Anything else, HTML, SVG and XML among
+/// them, and any value naming more than one type, is relabelled
 /// `application/octet-stream`. Every such body is marked `nosniff` and given
 /// a sandboxing CSP, and anything but JSON and plain text is an attachment, so
 /// none is rendered as a page or run as script here. An attachment carries no
@@ -484,14 +483,9 @@ pub(crate) fn guard_relayed_body(headers: &mut axum::http::HeaderMap) {
                     | "application/vnd.ipld.car"
                     | "application/vnd.dasl.star"
                     | "application/octet-stream"
-                    // Plugin modules and packages: no browser renders these as
-                    // a document, and `WebAssembly.instantiateStreaming` needs
-                    // the wasm type.
+                    // A plugin module: no browser renders it as a document, and
+                    // `WebAssembly.instantiateStreaming` needs the type.
                     | "application/wasm"
-                    | "application/gzip"
-                    | "application/zip"
-                    | "application/x-tar"
-                    | "application/zstd"
             ) || essence
                 .strip_prefix("image/")
                 .is_some_and(|sub| matches!(sub, "png" | "jpeg" | "gif" | "webp" | "avif"))
@@ -788,6 +782,7 @@ mod tests {
             "application/vnd.ipld.car",
             "application/cbor",
             "application/octet-stream",
+            "application/wasm",
         ] {
             let h = relayed(Some(ct), None);
             assert_eq!(h["content-type"], ct);
