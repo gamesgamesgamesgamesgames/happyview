@@ -1,6 +1,6 @@
--- Where a space is hosted. 'hosted' as before; 'handing_off' while it moves
--- to another PDS (this instance still hosts it, but takes no writes);
--- 'delegated' once the other PDS hosts it, with this instance as its
--- managing app. Kept per space: a user DID can author many spaces, and each
--- moves on its own.
-ALTER TABLE happyview_spaces ADD COLUMN hosting TEXT NOT NULL DEFAULT 'hosted';
+-- Whether this instance still hosts a space whose DID it created.
+-- 'hosted' as before; 'handing_off' while the space moves to another PDS
+-- (this instance still hosts it, but takes no writes); 'delegated' once its
+-- DID names the other PDS, which now hosts it, with this instance as its
+-- managing app.
+ALTER TABLE happyview_space_authorities ADD COLUMN hosting TEXT NOT NULL DEFAULT 'hosted';

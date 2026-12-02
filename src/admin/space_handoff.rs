@@ -148,8 +148,9 @@ pub(super) async fn finish_move(
     held_move(&state, &key, &auth, &headers, &id, &body, true).await
 }
 
-/// POST /admin/spaces/{id}/move/abandon: abandon a held move, deleting the
-/// copy it made on the creator's PDS and hosting the space here again.
+/// POST /admin/spaces/{id}/move/abandon: abandon a move to the creator's PDS
+/// that hasn't switched, held or not, deleting the copy it made there (once
+/// shown to be its own) and hosting the space here again.
 pub(super) async fn abandon_move(
     State(state): State<AppState>,
     State(key): State<Key>,
@@ -175,7 +176,11 @@ async fn held_move(
     authorize_caller(state, auth, headers, MIGRATE_SETTING).await?;
     let space = load_space(state, id).await?;
     confirm(&space, body)?;
-    legacy::check_held(state, &space).await?;
+    if finish {
+        legacy::check_held(state, &space).await?;
+    } else {
+        legacy::check_abandon(state, &space).await?;
+    }
     let guard = control::try_lock(&space.id).await?;
     let kind = if finish {
         "move-finish"
@@ -188,5 +193,33 @@ async fn held_move(
     } else {
         legacy::abandon_held(state, &auth.did, &space, guard).await?;
     }
+    Ok(StatusCode::NO_CONTENT)
+}
+
+/// POST /admin/spaces/{id}/move/cancel: cancel a move to the creator's PDS
+/// before its import is sent.
+pub(super) async fn cancel_move(
+    State(state): State<AppState>,
+    State(key): State<Key>,
+    auth: UserAuth,
+    headers: HeaderMap,
+    Path(id): Path<String>,
+    Json(body): Json<ConfirmBody>,
+) -> Result<StatusCode, AppError> {
+    use crate::spaces::handoff::legacy;
+    authorize_caller(&state, &auth, &headers, MIGRATE_SETTING).await?;
+    let space = load_space(&state, &id).await?;
+    confirm(&space, &body)?;
+    legacy::check_cancel(&state, &space).await?;
+    let guard = control::try_lock(&space.id).await?;
+    crate::auth::reauth::consume(
+        &state,
+        &key,
+        &auth.did,
+        &action("move-cancel", &space.id),
+        &headers,
+    )
+    .await?;
+    legacy::cancel(&state, &auth.did, &space, guard).await?;
     Ok(StatusCode::NO_CONTENT)
 }

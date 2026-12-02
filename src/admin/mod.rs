@@ -165,6 +165,7 @@ pub fn admin_routes(state: AppState) -> Router<AppState> {
             post(space_handoff::cancel),
         )
         .route("/spaces/{id}/undelegate", post(space_handoff::undelegate))
+        .route("/spaces/{id}/move/cancel", post(space_handoff::cancel_move))
         .route("/spaces/{id}/move/finish", post(space_handoff::finish_move))
         .route(
             "/spaces/{id}/move/abandon",

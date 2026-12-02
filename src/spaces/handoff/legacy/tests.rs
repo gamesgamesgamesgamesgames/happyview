@@ -19,6 +19,10 @@ struct Pds {
     space_there: Option<bool>,
     /// The creator already has a repo in the space there that isn't ours.
     stray_repo: bool,
+    /// The creator holds no records in the space here.
+    no_records: bool,
+    /// The space there lists a writer the move didn't send.
+    extra_writer: bool,
 }
 
 struct World {
@@ -146,7 +150,19 @@ async fn world(behaviour: Pds) -> World {
         &pds,
         "GET",
         "com.atproto.space.listWriters",
-        ok(serde_json::json!({ "repos": [] })),
+        ok(if behaviour.extra_writer {
+            serde_json::json!({ "repos": [{ "repo": "did:plc:someoneelse", "repoRev": "3a", "spaceRev": "3a" }] })
+        } else {
+            serde_json::json!({ "repos": [] })
+        }),
+        5,
+    )
+    .await;
+    on(
+        &pds,
+        "GET",
+        "com.atproto.space.getDelegationToken",
+        ok(serde_json::json!({ "token": "t" })),
         5,
     )
     .await;
@@ -187,18 +203,20 @@ async fn world(behaviour: Pds) -> World {
     let record = serde_json::json!({ "$type": "com.example.note", "text": "hi" });
     let cbor = crate::cid_verify::record_to_dag_cbor(&record).unwrap();
     let cid = crate::cid_verify::dag_cbor_cid(&cbor).unwrap().to_string();
-    crate::db::query(
-        "INSERT INTO happyview_space_records (uri, space_id, author_did, collection, rkey, record, cid, indexed_at) VALUES (?, ?, ?, 'com.example.note', 'r1', ?, ?, ?)",
-    )
-    .bind(format!("at://{CREATOR}/com.example.note/r1"))
-    .bind(&space.id)
-    .bind(CREATOR)
-    .bind(record.to_string())
-    .bind(&cid)
-    .bind(&now)
-    .execute(&state.db)
-    .await
-    .unwrap();
+    if !behaviour.no_records {
+        crate::db::query(
+            "INSERT INTO happyview_space_records (uri, space_id, author_did, collection, rkey, record, cid, indexed_at) VALUES (?, ?, ?, 'com.example.note', 'r1', ?, ?, ?)",
+        )
+        .bind(format!("at://{CREATOR}/com.example.note/r1"))
+        .bind(&space.id)
+        .bind(CREATOR)
+        .bind(record.to_string())
+        .bind(&cid)
+        .bind(&now)
+        .execute(&state.db)
+        .await
+        .unwrap();
+    }
     {
         let mut conn = state.db.acquire().await.unwrap();
         crate::spaces::db::get_or_create_repo_state(
@@ -665,4 +683,303 @@ async fn a_move_needs_the_creator_the_setting_and_the_scopes() {
         .unwrap();
     }
     assert!(w.start().await.is_err(), "a member repo hosted here");
+}
+
+/// H1: a copy is recognised as ours by what it names and holds, not by an
+/// exact match of a policy the PDS may normalise.
+#[tokio::test]
+async fn a_normalised_policy_is_still_our_copy() {
+    let w = world(Pds::default()).await;
+    let id = w.start().await.unwrap();
+    store::mark_import(&w.state, &id, false).await.unwrap();
+    let app = crate::spaces::managing_app::managing_app(&w.state)
+        .await
+        .unwrap();
+    // The PDS drops the default publishPolicy and adds a field of its own.
+    on(
+        &w.pds,
+        "GET",
+        "com.atproto.space.getSpace",
+        ok(serde_json::json!({ "policy": { "managingApp": app, "$type": "com.atproto.managedspace.policy", "extra": 1 } })),
+        1,
+    )
+    .await;
+    let outcome = run(&w.state, &w.job().await, &id).await;
+    assert!(
+        matches!(outcome, NativeOutcome::Completed(_)),
+        "{outcome:?}"
+    );
+    assert_eq!(w.calls("com.atproto.space.importSpaceMeta").await, 0);
+    assert_eq!(w.hosting().await, Hosting::Delegated);
+}
+
+/// H1/M4: a copy whose writers aren't the ones sent isn't shown to be ours:
+/// it is never deleted, and the move is held, frozen.
+#[tokio::test]
+async fn a_copy_with_other_writers_is_held_not_deleted() {
+    let w = world(Pds {
+        stray_repo: true,
+        extra_writer: true,
+        ..Default::default()
+    })
+    .await;
+    let id = w.start().await.unwrap();
+    run(&w.state, &w.job().await, &id).await;
+    let guard = crate::spaces::handoff::control::lock(&w.space.id).await;
+    let e = abandon_held(&w.state, "did:plc:admin", &w.space, guard)
+        .await
+        .unwrap_err();
+    assert!(is_held(&e), "{e:?}");
+    assert_eq!(w.calls("com.atproto.space.deleteSpace").await, 0);
+    assert_eq!(w.hosting().await, Hosting::HandingOff);
+    assert_eq!(
+        store::get(&w.state, &id).await.unwrap().unwrap().state,
+        store::ACTIVE
+    );
+}
+
+/// H1: a copy that can't be deleted (the creator's session is gone) keeps
+/// the space frozen, held for an admin.
+#[tokio::test]
+async fn a_copy_that_cant_be_deleted_keeps_the_space_frozen() {
+    let w = world(Pds {
+        stray_repo: true,
+        ..Default::default()
+    })
+    .await;
+    let id = w.start().await.unwrap();
+    run(&w.state, &w.job().await, &id).await;
+    FAKE_SESSIONS.remove(&(w.client(), KEY.to_string()));
+    let guard = crate::spaces::handoff::control::lock(&w.space.id).await;
+    assert!(
+        abandon_held(&w.state, "did:plc:admin", &w.space, guard)
+            .await
+            .is_err()
+    );
+    assert_eq!(w.hosting().await, Hosting::HandingOff);
+    assert!(
+        store::user_move(&w.state, &id)
+            .await
+            .unwrap()
+            .held_at
+            .is_some()
+    );
+}
+
+/// H2: an import the PDS refuses outright ends the move, hosted here again.
+#[tokio::test]
+async fn an_import_the_pds_refuses_ends_the_move() {
+    let w = world(Pds::default()).await;
+    on(
+        &w.pds,
+        "POST",
+        "com.atproto.space.importSpaceMeta",
+        refused("InvalidRequest"),
+        1,
+    )
+    .await;
+    let id = w.start().await.unwrap();
+    // Nothing there after the refusal.
+    on(
+        &w.pds,
+        "GET",
+        "com.atproto.space.getSpace",
+        refused("SpaceNotFound"),
+        1,
+    )
+    .await;
+    let outcome = run(&w.state, &w.job().await, &id).await;
+    assert!(matches!(outcome, NativeOutcome::Failed(_)), "{outcome:?}");
+    assert_eq!(w.hosting().await, Hosting::Hosted);
+    assert_eq!(
+        store::get(&w.state, &id).await.unwrap().unwrap().state,
+        store::FAILED
+    );
+}
+
+/// H2: the freeze limit applies after the import too: a move stuck past it
+/// gives up, deleting the copy it shows to be its own.
+#[tokio::test]
+async fn a_move_frozen_too_long_after_its_import_gives_up() {
+    let w = world(Pds::default()).await;
+    // The repo import keeps failing in a way worth retrying, so no repo
+    // ever lands there.
+    on(
+        &w.pds,
+        "GET",
+        "com.atproto.space.getLatestCommit",
+        refused("RepoNotFound"),
+        1,
+    )
+    .await;
+    on(
+        &w.pds,
+        "POST",
+        "com.atproto.space.importRepo",
+        ResponseTemplate::new(502).set_body_json(serde_json::json!({ "error": "Upstream" })),
+        1,
+    )
+    .await;
+    let id = w.start().await.unwrap();
+    assert!(matches!(
+        run(&w.state, &w.job().await, &id).await,
+        NativeOutcome::RetryAt { .. }
+    ));
+    assert_eq!(w.hosting().await, Hosting::HandingOff);
+    let long_ago = (chrono::Utc::now() - chrono::Duration::hours(2)).to_rfc3339();
+    crate::db::query("UPDATE happyview_space_handoffs SET created_at = ? WHERE id = ?")
+        .bind(&long_ago)
+        .bind(&id)
+        .execute(&w.state.db)
+        .await
+        .unwrap();
+    let outcome = run(&w.state, &w.job().await, &id).await;
+    assert!(matches!(outcome, NativeOutcome::Failed(_)), "{outcome:?}");
+    assert_eq!(w.calls("com.atproto.space.deleteSpace").await, 1);
+    assert_eq!(w.hosting().await, Hosting::Hosted);
+}
+
+/// H3: before its import a move can be cancelled; after, it can't.
+#[tokio::test]
+async fn a_move_is_cancelled_only_before_its_import() {
+    let w = world(Pds::default()).await;
+    let id = w.start().await.unwrap();
+    // Frozen, as the job's first step leaves it.
+    crate::spaces::publish::withdraw_and_freeze(&w.state, &w.space.id)
+        .await
+        .unwrap();
+    let guard = crate::spaces::handoff::control::lock(&w.space.id).await;
+    cancel(&w.state, CREATOR, &w.space, guard).await.unwrap();
+    assert_eq!(w.hosting().await, Hosting::Hosted);
+    assert_eq!(
+        store::get(&w.state, &id).await.unwrap().unwrap().state,
+        store::CANCELLED
+    );
+
+    let w = world(Pds::default()).await;
+    let id = w.start().await.unwrap();
+    store::mark_import(&w.state, &id, false).await.unwrap();
+    assert!(check_cancel(&w.state, &w.space).await.is_err());
+    // An admin can abandon it instead.
+    check_abandon(&w.state, &w.space).await.unwrap();
+}
+
+/// M1: a session that can't be checked right now is tried again, not given
+/// up on.
+#[tokio::test]
+async fn a_session_that_cant_be_checked_now_is_retried() {
+    let w = world(Pds::default()).await;
+    let id = w.start().await.unwrap();
+    FAKE_SESSIONS.insert(
+        (w.client(), KEY.into()),
+        (CREATOR.into(), w.pds.uri(), "!unreachable".into()),
+    );
+    let outcome = run(&w.state, &w.job().await, &id).await;
+    assert!(
+        matches!(outcome, NativeOutcome::RetryAt { .. }),
+        "{outcome:?}"
+    );
+    assert_eq!(
+        store::get(&w.state, &id).await.unwrap().unwrap().state,
+        store::ACTIVE
+    );
+}
+
+/// M2: no step past the freeze runs on a space that isn't frozen, and the
+/// switch rolls back unless it is.
+#[tokio::test]
+async fn steps_run_only_on_a_frozen_space() {
+    let w = world(Pds::default()).await;
+    let id = w.start().await.unwrap();
+    store::set_step(&w.state, &id, Step::Meta).await.unwrap();
+    // Hosted, not frozen.
+    let _ = run(&w.state, &w.job().await, &id).await;
+    assert_ne!(w.hosting().await, Hosting::Delegated);
+    assert!(
+        crate::spaces::managing_app::delegation(&w.state.db, w.state.db_backend, &w.space.id)
+            .await
+            .unwrap()
+            .is_none()
+    );
+}
+
+/// M3: only an `rpc:` scope naming the method counts as consent.
+#[test]
+fn a_blanket_grant_isnt_consent_to_move() {
+    let aud = "did:web:hv.example#happyview_spaces";
+    assert!(!consents_by_name("atproto transition:generic", METHOD, aud));
+    assert!(consents_by_name(
+        &format!("atproto rpc:{METHOD}?aud={}", aud.replace('#', "%23")),
+        METHOD,
+        aud
+    ));
+}
+
+/// L1: with nothing of the creator's to send, a repo of theirs already there
+/// still holds the move.
+#[tokio::test]
+async fn a_stray_repo_holds_the_move_even_with_nothing_to_send() {
+    let w = world(Pds {
+        stray_repo: true,
+        no_records: true,
+        ..Default::default()
+    })
+    .await;
+    let id = w.start().await.unwrap();
+    run(&w.state, &w.job().await, &id).await;
+    assert!(
+        store::user_move(&w.state, &id)
+            .await
+            .unwrap()
+            .held_at
+            .is_some()
+    );
+    assert_eq!(w.hosting().await, Hosting::HandingOff);
+}
+
+/// Through the router: a write to a creator's space that is moving waits.
+#[tokio::test]
+async fn a_write_through_the_router_waits_while_the_space_moves() {
+    use axum::body::Body;
+    use axum::http::{Request, StatusCode};
+    use tower::ServiceExt;
+    let w = world(Pds::default()).await;
+    crate::admin::settings::put_setting(
+        &w.state.db,
+        "feature.spaces_enabled",
+        "true",
+        w.state.db_backend,
+    )
+    .await
+    .unwrap();
+    w.state
+        .domain_cache
+        .insert(crate::domain::Domain {
+            id: "primary".into(),
+            url: "http://127.0.0.1".into(),
+            is_primary: true,
+            created_at: crate::db::now_rfc3339(),
+            updated_at: crate::db::now_rfc3339(),
+        })
+        .await;
+    crate::spaces::hosting::set_all(&w.state.db, w.state.db_backend, Hosting::HandingOff).await;
+    let req = Request::builder()
+        .method("POST")
+        .uri("/xrpc/com.atproto.space.createRecord")
+        .header("host", "127.0.0.1")
+        .header("content-type", "application/json")
+        .body(Body::from(
+            serde_json::json!({
+                "space": space_ref(&w.space),
+                "collection": "com.example.note",
+                "record": {},
+            })
+            .to_string(),
+        ))
+        .unwrap();
+    let resp = crate::testkit::app::router(&w.state)
+        .oneshot(req)
+        .await
+        .unwrap();
+    assert_eq!(resp.status(), StatusCode::SERVICE_UNAVAILABLE);
 }

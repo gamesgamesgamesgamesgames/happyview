@@ -113,6 +113,11 @@ impl AppSession {
             if fake_did != did {
                 return Ok(None);
             }
+            if granted == "!unreachable" {
+                return Err(AppError::BadGateway(
+                    "the authorization server didn't answer".into(),
+                ));
+            }
             return Ok(Some((
                 Self {
                     api_client_id: api_client_id.into(),
@@ -127,7 +132,9 @@ impl AppSession {
         let Some(keyring) = state.config.keyring() else {
             return Ok(None);
         };
-        let Ok(granted) = crate::oauth::pds_write::verified_granted_scope(
+        // A refused grant is a session that's gone; anything else (the
+        // authorization server unreachable, say) is worth trying again.
+        let granted = match crate::oauth::pds_write::verified_granted_scope(
             &state.http,
             &state.db,
             state.db_backend,
@@ -139,8 +146,10 @@ impl AppSession {
             dpop_key_id,
         )
         .await
-        else {
-            return Ok(None);
+        {
+            Ok(granted) => granted,
+            Err(AppError::Auth(_) | AppError::Forbidden(_)) => return Ok(None),
+            Err(e) => return Err(e),
         };
         let row: Option<(Option<String>,)> = crate::db::query_as(&crate::db::adapt_sql(
             "SELECT s.pds_url FROM happyview_dpop_sessions s \
@@ -174,6 +183,20 @@ impl AppSession {
     async fn answer(method: &str, resp: reqwest::Response) -> Result<serde_json::Value, AppError> {
         let status = resp.status();
         let body = resp.text().await.unwrap_or_default();
+        // An import the PDS refuses outright won't take on a retry.
+        let import = matches!(
+            method,
+            "com.atproto.space.importSpaceMeta" | "com.atproto.space.importRepo"
+        );
+        if import
+            && status.is_client_error()
+            && status != reqwest::StatusCode::TOO_MANY_REQUESTS
+            && status != reqwest::StatusCode::UNAUTHORIZED
+        {
+            return Err(stop(format!(
+                "the creator's PDS refused {method}: {status} {body}"
+            )));
+        }
         if !status.is_success() {
             return Err(refused(method, status, &body));
         }
@@ -578,6 +601,110 @@ async fn creator_repo(
     )))
 }
 
+/// Whether a space at the move's address on the creator's PDS is the copy
+/// this move made: the move sent an import, the space names this instance's
+/// DID as its managing app (whatever fragment), and its writers are the ones
+/// sent. `None` when there is no space there. Never decided by an exact
+/// match of the policy, which a PDS may normalise.
+async fn copy_is_ours(
+    state: &AppState,
+    session: &AppSession,
+    space: &Space,
+    import_sent: bool,
+) -> Result<Option<bool>, AppError> {
+    let space_ref = space_ref(space);
+    let Some(policy) = session.get_space(state, &space_ref).await? else {
+        return Ok(None);
+    };
+    let instance = crate::auth::service_auth::instance_did(
+        &state.db,
+        state.db_backend,
+        &state.config.public_url,
+    )
+    .await?;
+    let names_us = policy["managingApp"]
+        .as_str()
+        .and_then(|app| app.split_once('#'))
+        .is_some_and(|(did, _)| did == instance);
+    if !import_sent || !names_us {
+        return Ok(Some(false));
+    }
+    let sent: std::collections::BTreeSet<String> = archive_writers(state, space)
+        .await?
+        .into_iter()
+        .map(|w| w.repo_did)
+        .collect();
+    let listed = writers_there(state, session, space).await?;
+    Ok(Some(sent == listed))
+}
+
+/// The writer set of the space on the creator's PDS, read with a credential
+/// the creator's own delegation token gets.
+async fn writers_there(
+    state: &AppState,
+    session: &AppSession,
+    space: &Space,
+) -> Result<std::collections::BTreeSet<String>, AppError> {
+    let space_ref = space_ref(space);
+    let token = session
+        .get(
+            state,
+            "com.atproto.space.getDelegationToken",
+            &[("space", &space_ref)],
+        )
+        .await?["token"]
+        .as_str()
+        .map(str::to_owned)
+        .ok_or_else(|| AppError::BadGateway("the creator's PDS gave no delegation token".into()))?;
+    let key = crate::spaces::authority::random_key()?;
+    let key_did =
+        happyview_plc::private_key_to_did_key(&zeroize::Zeroizing::new(key.to_bytes().to_vec()))?;
+    let target = Target::open(&session.pds, &state.config.user_agent).await?;
+    let (credential, _) = target
+        .authorize_space_sync(&space_ref, &key_did, Some(&token), None)
+        .await?;
+    let mut listed = std::collections::BTreeSet::new();
+    let mut cursor: Option<String> = None;
+    loop {
+        let mut params = vec![("space", space_ref.clone()), ("limit", "1000".to_string())];
+        if let Some(c) = &cursor {
+            params.push(("cursor", c.clone()));
+        }
+        let resp = crate::spaces::native_client::credential_get(
+            state,
+            &credential,
+            &key,
+            &space.did,
+            &session.pds,
+            "com.atproto.space.listWriters",
+            &params,
+            axum::http::HeaderMap::new(),
+        )
+        .await?;
+        let page: serde_json::Value = resp
+            .json()
+            .await
+            .map_err(|e| AppError::BadGateway(format!("listWriters answered badly: {e}")))?;
+        let repos = page["repos"].as_array().cloned().unwrap_or_default();
+        for entry in &repos {
+            let removed = entry["$type"]
+                .as_str()
+                .is_some_and(|t| t.ends_with("#repoRemoved"))
+                || entry["repoRev"].is_null();
+            if let Some(repo) = entry["repo"].as_str()
+                && !removed
+            {
+                listed.insert(repo.to_string());
+            }
+        }
+        match page["cursor"].as_str() {
+            Some(c) if repos.len() >= 1000 => cursor = Some(c.to_string()),
+            _ => break,
+        }
+    }
+    Ok(listed)
+}
+
 /// The archive's writers: every writer this instance knows, the creator
 /// among them.
 async fn archive_writers(
@@ -690,14 +817,25 @@ pub async fn advance(state: &AppState, id: &str) -> Result<Step, AppError> {
     let space_ref = space_ref(&space);
     let mut step = Step::parse(&handoff.step);
 
+    let hosting = crate::spaces::hosting::of(&state.db, state.db_backend, &space.id).await?;
     if step == Step::Start {
-        if crate::spaces::hosting::of(&state.db, state.db_backend, &space.id).await?
-            == Hosting::Hosted
-        {
-            crate::spaces::publish::withdraw_and_freeze(state, &space.id).await?;
+        match hosting {
+            Hosting::Hosted => {
+                crate::spaces::publish::withdraw_and_freeze(state, &space.id).await?
+            }
+            Hosting::HandingOff => {}
+            Hosting::Delegated => return Err(stop("the space is already hosted elsewhere")),
         }
         crate::spaces::handoff::control::record_step(state, &handoff, &space, Step::Frozen).await?;
         step = Step::Frozen;
+    }
+
+    // Every step before the switch runs only on a frozen space.
+    if (step == Step::Frozen || step == Step::Meta)
+        && crate::spaces::hosting::of(&state.db, state.db_backend, &space.id).await?
+            != Hosting::HandingOff
+    {
+        return Err(stop("the space isn't frozen for a move"));
     }
 
     if step == Step::Frozen {
@@ -721,7 +859,7 @@ pub async fn advance(state: &AppState, id: &str) -> Result<Step, AppError> {
             return Err(stop("a member repo is hosted here again"));
         }
         let policy = crate::spaces::handoff::job::target_policy(state, &space).await?;
-        match session.get_space(state, &space_ref).await? {
+        match copy_is_ours(state, &session, &space, moved.import_started_at.is_some()).await? {
             None => {
                 let writers = archive_writers(state, &space).await?;
                 let archive = crate::spaces::space_meta::serialize_space_meta(
@@ -736,11 +874,11 @@ pub async fn advance(state: &AppState, id: &str) -> Result<Step, AppError> {
                     .await?;
                 store::mark_import(state, id, true).await?;
             }
-            // Ours only if this move sent an import, and it is what we sent.
-            Some(existing) if moved.import_started_at.is_some() && existing == policy => {
+            // An import whose answer was lost.
+            Some(true) => {
                 store::mark_import(state, id, true).await?;
             }
-            Some(_) => {
+            Some(false) => {
                 return Err(stop(
                     "a space this move didn't make is at this address on the creator's PDS",
                 ));
@@ -751,7 +889,15 @@ pub async fn advance(state: &AppState, id: &str) -> Result<Step, AppError> {
     }
 
     if step == Step::Meta {
-        if let Some((commit, records)) = creator_repo(state, &space).await? {
+        let local = creator_repo(state, &space).await?;
+        // With nothing of the creator's to send, any repo of theirs there is
+        // a stray all the same.
+        if local.is_none() && session.latest(state, &space_ref).await?.is_some() {
+            return Err(held(
+                "the creator already has a repo in this space on their PDS, and none was sent",
+            ));
+        }
+        if let Some((commit, records)) = local {
             match session
                 .latest(state, &space_ref)
                 .await?
@@ -842,7 +988,7 @@ async fn switch(
     let mut tx = crate::db::begin_write(&state.db, state.db_backend)
         .await
         .map_err(|e| AppError::Internal(format!("failed to start a transaction: {e}")))?;
-    crate::spaces::hosting::set(
+    let switched = crate::spaces::hosting::set(
         &mut *tx,
         state.db_backend,
         &space.id,
@@ -850,6 +996,10 @@ async fn switch(
         &[Hosting::HandingOff, Hosting::Delegated],
     )
     .await?;
+    // Dropped, and so rolled back, unless the space was still frozen.
+    if !switched {
+        return Err(stop("the space isn't frozen for a move"));
+    }
     crate::spaces::managing_app::record_delegation_for(
         &mut *tx,
         state.db_backend,
@@ -917,7 +1067,11 @@ async fn switch(
 
 /// A move that can't finish: before the import it is unfrozen; after, the
 /// copy it made is deleted first. A space it can't delete (the session is
-/// gone) stays frozen, with an alert, for an operator.
+/// A move that can't finish. Before its import it is simply unfrozen. After,
+/// the copy it made on the creator's PDS is deleted first, and only a copy
+/// shown to be its own: one that can't be shown, or can't be deleted, holds
+/// the move, frozen, for an admin, with an alert. The space is never hosted
+/// here again while a copy of it may still be live there.
 async fn give_up(
     state: &AppState,
     handoff: &store::Handoff,
@@ -936,39 +1090,37 @@ async fn give_up(
             _ => None,
         };
         let Some(session) = session else {
-            crate::spaces::handoff::job::alert(
+            return Err(hold_for_admin(
                 state,
+                handoff,
                 space,
-                &format!("a move to the creator's PDS stopped ({message}), and the copy it made there can't be deleted without the creator's session; the space stays frozen"),
+                &format!("the move stopped ({message}), and the copy it made on the creator's PDS can't be deleted without the creator's app session"),
             )
-            .await;
-            return Err(AppError::Internal(
-                "no session to delete the copy with".into(),
-            ));
+            .await);
         };
-        let space_ref = space_ref(space);
-        let ours = crate::spaces::handoff::job::target_policy(state, space).await?;
-        if session.get_space(state, &space_ref).await? == Some(ours) {
-            session
-                .post(
+        match copy_is_ours(state, &session, space, true).await? {
+            None => {}
+            Some(true) => {
+                session
+                    .post(
+                        state,
+                        "com.atproto.space.deleteSpace",
+                        &serde_json::json!({ "space": space_ref(space) }),
+                    )
+                    .await?;
+            }
+            Some(false) => {
+                return Err(hold_for_admin(
                     state,
-                    "com.atproto.space.deleteSpace",
-                    &serde_json::json!({ "space": space_ref }),
+                    handoff,
+                    space,
+                    &format!("the move stopped ({message}), and the space at its address on the creator's PDS can't be shown to be the copy it made"),
                 )
-                .await?;
+                .await);
+            }
         }
     }
-    crate::spaces::hosting::set(
-        &state.db,
-        state.db_backend,
-        &handoff.space_id,
-        Hosting::Hosted,
-        &[Hosting::HandingOff],
-    )
-    .await?;
-    crate::spaces::publish::sync(state, &handoff.space_id, crate::spaces::publish::Scope::All)
-        .await?;
-    store::finish(state, &handoff.id, store::FAILED, Some(message)).await?;
+    unfreeze_failed(state, handoff, message).await?;
     if let Some(space) = &space {
         crate::spaces::handoff::job::alert(
             state,
@@ -976,6 +1128,74 @@ async fn give_up(
             &format!("a move to the creator's PDS stopped and was undone: {message}. Anything written straight to the space on that PDS since the import was removed with it."),
         )
         .await;
+    }
+    Ok(())
+}
+
+/// Hold the move for an admin, the space frozen, with a protected alert.
+async fn hold_for_admin(
+    state: &AppState,
+    handoff: &store::Handoff,
+    space: &Space,
+    why: &str,
+) -> AppError {
+    let _ = store::set_held(state, &handoff.id, true, Some(why)).await;
+    crate::spaces::handoff::control::audit(
+        state,
+        EVENT_HELD,
+        None,
+        space,
+        serde_json::json!({ "handoff": handoff.id, "why": why }),
+    )
+    .await;
+    crate::spaces::handoff::job::alert(
+        state,
+        space,
+        &format!("a move to the creator's PDS is held for an admin: {why}"),
+    )
+    .await;
+    held(why)
+}
+
+/// Host the space here again and end the move as failed, in one
+/// transaction; then publish what the space publishes again.
+async fn unfreeze_failed(
+    state: &AppState,
+    handoff: &store::Handoff,
+    message: &str,
+) -> Result<(), AppError> {
+    let mut tx = crate::db::begin_write(&state.db, state.db_backend)
+        .await
+        .map_err(|e| AppError::Internal(format!("failed to start a transaction: {e}")))?;
+    crate::spaces::hosting::set(
+        &mut *tx,
+        state.db_backend,
+        &handoff.space_id,
+        Hosting::Hosted,
+        &[Hosting::HandingOff, Hosting::Hosted],
+    )
+    .await?;
+    crate::db::query(&crate::db::adapt_sql(
+        "UPDATE happyview_space_handoffs SET state = ?, error = ?, held_at = NULL, updated_at = ? WHERE id = ? AND state IN (?, ?)",
+        state.db_backend,
+    ))
+    .bind(store::FAILED)
+    .bind(message)
+    .bind(crate::db::now_rfc3339())
+    .bind(&handoff.id)
+    .bind(store::ACTIVE)
+    .bind(store::CANCELLING)
+    .execute(&mut *tx)
+    .await
+    .map_err(|e| AppError::Internal(format!("failed to end a move: {e}")))?;
+    tx.commit()
+        .await
+        .map_err(|e| AppError::Internal(format!("failed to end a move: {e}")))?;
+    if let Err(e) =
+        crate::spaces::publish::sync(state, &handoff.space_id, crate::spaces::publish::Scope::All)
+            .await
+    {
+        tracing::warn!(space = %handoff.space_id, error = %e, "couldn't publish a space again after its move stopped");
     }
     Ok(())
 }
@@ -1020,10 +1240,9 @@ pub async fn run(state: &AppState, _job: &Job, id: &str) -> NativeOutcome {
                     serde_json::json!({ "step": step.as_str(), "held": message }),
                 );
             }
-            let frozen_too_long = step <= Step::Frozen
-                && store::user_move(state, id)
-                    .await
-                    .is_ok_and(|m| m.import_started_at.is_none())
+            // Before or after its import: a move frozen too long gives up,
+            // deleting its copy only once it is shown to be ours.
+            let frozen_too_long = step <= Step::Meta
                 && chrono::DateTime::parse_from_rfc3339(&handoff.created_at).is_ok_and(|t| {
                     chrono::Utc::now() - t.with_timezone(&chrono::Utc)
                         > chrono::Duration::minutes(FREEZE_LIMIT_MINUTES)
@@ -1045,6 +1264,9 @@ pub async fn run(state: &AppState, _job: &Job, id: &str) -> NativeOutcome {
             let _guard = crate::spaces::handoff::control::lock(&handoff.space_id).await;
             match give_up(state, &handoff, &message).await {
                 Ok(()) => NativeOutcome::Failed(message),
+                Err(e) if is_held(&e) => NativeOutcome::Completed(
+                    serde_json::json!({ "step": step.as_str(), "held": e.to_string() }),
+                ),
                 Err(undo) => {
                     let _ =
                         store::set_error(state, id, &format!("{message}; undoing: {undo}")).await;
@@ -1056,6 +1278,93 @@ pub async fn run(state: &AppState, _job: &Job, id: &str) -> NativeOutcome {
             }
         }
     }
+}
+
+/// Whether `granted` names `method` for `aud` in an `rpc:` scope of its own.
+/// A blanket grant such as `transition:generic` isn't consent to move a
+/// space.
+pub fn consents_by_name(granted: &str, method: &str, aud: &str) -> bool {
+    granted
+        .split_whitespace()
+        .filter_map(happyview_scopes::RpcPermission::parse)
+        .any(|p| p.matches(method, aud))
+}
+
+/// The procedure a creator's app calls to cancel a move before its import.
+pub const CANCEL_METHOD: &str = "dev.happyview.space.cancelMoveToMyPds";
+/// A move was cancelled before its import.
+pub const EVENT_CANCELLED: &str = "space_handoff.user_move_cancelled";
+
+/// The active move of `space`, if it is a `user_authority` one.
+async fn active_move(
+    state: &AppState,
+    space: &Space,
+) -> Result<(store::Handoff, store::UserMove), AppError> {
+    let handoff = store::latest(state, &space.id)
+        .await?
+        .filter(|h| h.state == store::ACTIVE)
+        .ok_or_else(|| AppError::Conflict("this space has no move under way".into()))?;
+    let moved = store::user_move(state, &handoff.id).await?;
+    if moved.kind != store::KIND_USER_AUTHORITY {
+        return Err(AppError::Conflict(
+            "this space has no move under way".into(),
+        ));
+    }
+    Ok((handoff, moved))
+}
+
+/// Whether the move of `space` can be cancelled: under way, and its import
+/// never sent. After that the creator's PDS may be hosting the space, and
+/// only an admin's abandon (which deletes the copy) undoes it.
+pub async fn check_cancel(state: &AppState, space: &Space) -> Result<store::Handoff, AppError> {
+    let (handoff, moved) = active_move(state, space).await?;
+    if moved.import_started_at.is_some() {
+        return Err(AppError::Conflict(
+            "this move has already sent its import; an admin can abandon it".into(),
+        ));
+    }
+    Ok(handoff)
+}
+
+/// Cancel a move before its import, holding the space's lock: the space is
+/// hosted here again, and nothing was sent to the creator's PDS.
+pub async fn cancel(
+    state: &AppState,
+    actor: &str,
+    space: &Space,
+    _guard: tokio::sync::OwnedMutexGuard<()>,
+) -> Result<(), AppError> {
+    let handoff = check_cancel(state, space).await?;
+    unfreeze_failed(state, &handoff, "cancelled").await?;
+    crate::db::query(&crate::db::adapt_sql(
+        "UPDATE happyview_space_handoffs SET state = ? WHERE id = ?",
+        state.db_backend,
+    ))
+    .bind(store::CANCELLED)
+    .bind(&handoff.id)
+    .execute(&state.db)
+    .await
+    .map_err(|e| AppError::Internal(format!("failed to cancel a move: {e}")))?;
+    crate::spaces::handoff::control::audit(
+        state,
+        EVENT_CANCELLED,
+        Some(actor),
+        space,
+        serde_json::json!({ "handoff": handoff.id }),
+    )
+    .await;
+    Ok(())
+}
+
+/// A move an admin can abandon: under way, and not yet switched.
+pub async fn check_abandon(state: &AppState, space: &Space) -> Result<store::Handoff, AppError> {
+    let (handoff, _) = active_move(state, space).await?;
+    if Step::parse(&handoff.step) >= Step::Switched {
+        return Err(AppError::Conflict(
+            "this move has switched; the space is hosted on the creator's PDS".into(),
+        ));
+    }
+    Ok(handoff)
 }
 
 #[derive(serde::Deserialize)]
@@ -1089,7 +1398,7 @@ pub async fn move_to_my_pds(
         AppSession::load(&state, &api_client_id, dpop_key_id, identity.did()).await?
     {
         let aud = crate::spaces::managing_app::managing_app(&state).await?;
-        if !happyview_scopes::ScopePermissions::parse(&granted).allows_rpc(METHOD, &aud) {
+        if !consents_by_name(&granted, METHOD, &aud) {
             return Err(AppError::Forbidden(format!(
                 "this session needs rpc:{METHOD}?aud={aud}"
             )));
@@ -1162,7 +1471,7 @@ pub async fn abandon_held(
     space: &Space,
     _guard: tokio::sync::OwnedMutexGuard<()>,
 ) -> Result<(), AppError> {
-    let handoff = check_held(state, space).await?;
+    let handoff = check_abandon(state, space).await?;
     give_up(state, &handoff, "abandoned by an admin").await?;
     crate::spaces::handoff::control::audit(
         state,
@@ -1173,6 +1482,50 @@ pub async fn abandon_held(
     )
     .await;
     Ok(())
+}
+
+/// `POST /xrpc/dev.happyview.space.cancelMoveToMyPds`: a space's creator,
+/// through an app's session holding `rpc:dev.happyview.space.cancelMoveToMyPds`,
+/// cancels a move before its import is sent.
+pub async fn cancel_move_to_my_pds(
+    axum::extract::State(state): axum::extract::State<AppState>,
+    claims: crate::auth::XrpcClaims,
+    axum::Json(input): axum::Json<MoveInput>,
+) -> Result<axum::http::StatusCode, AppError> {
+    let identity = claims.identity.ok_or_else(|| {
+        AppError::Auth("cancelling a move needs the creator's app session".into())
+    })?;
+    let (Some(client_key), Some(dpop_key_id)) = (identity.client_key(), identity.dpop_key_id())
+    else {
+        return Err(AppError::Auth(
+            "cancelling a move needs the creator's app session".into(),
+        ));
+    };
+    let api_client_id = crate::repo::get_dpop_client_id(&state, client_key).await?;
+    let uri = crate::spaces::SpaceUri::parse(&input.space)?;
+    let space = crate::spaces::hosting::space_named(&state.db, state.db_backend, &uri)
+        .await?
+        .ok_or_else(|| AppError::NotFound("Space not found".into()))?;
+    if identity.did() != space.creator_did {
+        return Err(AppError::Forbidden(
+            "only the space's creator can cancel its move".into(),
+        ));
+    }
+    let (_, granted) = AppSession::load(&state, &api_client_id, dpop_key_id, identity.did())
+        .await?
+        .ok_or_else(|| {
+            AppError::Forbidden("this app's session can't be used; sign in again".into())
+        })?;
+    let aud = crate::spaces::managing_app::managing_app(&state).await?;
+    if !consents_by_name(&granted, CANCEL_METHOD, &aud) {
+        return Err(AppError::Forbidden(format!(
+            "this session needs rpc:{CANCEL_METHOD}?aud={aud}"
+        )));
+    }
+    check_cancel(&state, &space).await?;
+    let guard = crate::spaces::handoff::control::try_lock(&space.id).await?;
+    cancel(&state, identity.did(), &space, guard).await?;
+    Ok(axum::http::StatusCode::NO_CONTENT)
 }
 
 #[cfg(test)]
