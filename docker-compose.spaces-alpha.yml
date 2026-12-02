@@ -50,14 +50,11 @@ services:
     # The named volume mounts as root-owned; the image otherwise runs as uid
     # 1000 and cannot create its SQLite files. Fine for a throwaway dev PDS.
     user: root
-    # Served on 2583 inside the container too, so the PDS's own public URL
-    # (http://localhost:<PDS_PORT> in dev mode) is the address it is reached
-    # at: a space hand-off checks that the target names its own URL.
     ports:
-      - "2583:2583"
+      - "2583:3000"
     environment:
       PDS_HOSTNAME: localhost
-      PDS_PORT: "2583"
+      PDS_PORT: "3000"
       PDS_DEV_MODE: "true"
       PDS_DATA_DIRECTORY: /tmp/pds
       PDS_BLOBSTORE_DISK_LOCATION: /tmp/pds/blocks
@@ -71,7 +68,7 @@ services:
     volumes:
       - pds-data:/tmp/pds
     healthcheck:
-      test: ["CMD-SHELL", "wget -qO- http://127.0.0.1:2583/xrpc/_health || exit 1"]
+      test: ["CMD-SHELL", "wget -qO- http://127.0.0.1:3000/xrpc/_health || exit 1"]
       interval: 3s
       timeout: 3s
       retries: 60

@@ -2,9 +2,9 @@
 //!
 //! Ignored by default; it needs the stack running:
 //!
-//!   docker compose -f docker-compose.spaces-alpha.yml up -d --wait
+//!   docker compose --env-file interop/images.env -f docker-compose.spaces-ga.yml up -d --wait
 //!   cargo test --test spaces_handoff_interop -- --ignored --nocapture
-//!   docker compose -f docker-compose.spaces-alpha.yml down -v
+//!   docker compose -f docker-compose.spaces-ga.yml down -v
 //!
 //! `HANDOFF_INTEROP_PDS` and `HANDOFF_INTEROP_PLC` point it at another stack.
 //!
@@ -23,11 +23,11 @@ const MEMBER: &str = "did:plc:interopmember";
 const PUBLIC_URL: &str = "https://happyview.interop.test";
 
 fn pds() -> String {
-    std::env::var("HANDOFF_INTEROP_PDS").unwrap_or_else(|_| "http://localhost:2583".into())
+    std::env::var("HANDOFF_INTEROP_PDS").unwrap_or_else(|_| "http://localhost:2595".into())
 }
 
 fn plc() -> String {
-    std::env::var("HANDOFF_INTEROP_PLC").unwrap_or_else(|_| "http://localhost:2584".into())
+    std::env::var("HANDOFF_INTEROP_PLC").unwrap_or_else(|_| "http://localhost:2596".into())
 }
 
 async fn pds_endpoint(did: &str) -> String {
