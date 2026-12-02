@@ -98,7 +98,7 @@ async fn authorize(
         .chain(domain.as_ref().map(|d| d.0.url.clone()))
         .collect();
     let client_origins = match claims.client_key() {
-        Some(key) => client_origins(&app_state, key).await?,
+        Some(key) => client_origins(&app_state.db, app_state.db_backend, key).await?,
         None => Vec::new(),
     };
     if !return_allowed(&query.redirect_uri, &own, &client_origins) {
@@ -176,14 +176,18 @@ async fn authorize(
 
 /// The origins an API client registered: its `client_uri`, each of its
 /// `redirect_uris` and its `allowed_origins`.
-async fn client_origins(state: &AppState, client_key: &str) -> Result<Vec<url::Origin>, AppError> {
+async fn client_origins(
+    pool: &sqlx::AnyPool,
+    backend: crate::db::DatabaseBackend,
+    client_key: &str,
+) -> Result<Vec<url::Origin>, AppError> {
     let sql = crate::db::adapt_sql(
         "SELECT client_uri, redirect_uris, allowed_origins FROM happyview_api_clients WHERE client_key = ? AND is_active = 1",
-        state.db_backend,
+        backend,
     );
     let row: Option<(String, String, Option<String>)> = crate::db::query_as(&sql)
         .bind(client_key)
-        .fetch_optional(&state.db)
+        .fetch_optional(pool)
         .await
         .map_err(|e| AppError::Internal(format!("client lookup failed: {e}")))?;
     Ok(row
@@ -228,14 +232,26 @@ fn return_allowed(redirect: &str, own_origins: &[String], client_origins: &[url:
     })
 }
 
+/// `base_uri` with `params` added to its query, ahead of any fragment.
 fn redirect_with_params(base_uri: &str, params: &[(&str, &str)]) -> Redirect {
+    Redirect::to(&with_params(base_uri, params))
+}
+
+fn with_params(base_uri: &str, params: &[(&str, &str)]) -> String {
+    let (base_uri, fragment) = match base_uri.split_once('#') {
+        Some((before, after)) => (before, Some(after)),
+        None => (base_uri, None),
+    };
     let separator = if base_uri.contains('?') { "&" } else { "?" };
     let query: String = params
         .iter()
         .map(|(k, v)| format!("{}={}", urlencoding::encode(k), urlencoding::encode(v)))
         .collect::<Vec<_>>()
         .join("&");
-    Redirect::to(&format!("{}{}{}", base_uri, separator, query))
+    match fragment {
+        Some(fragment) => format!("{base_uri}{separator}{query}#{fragment}"),
+        None => format!("{base_uri}{separator}{query}"),
+    }
 }
 
 async fn callback(
@@ -557,6 +573,63 @@ mod tests {
         ] {
             assert!(!return_allowed(refused, &own, &app_origins()), "{refused}");
         }
+    }
+
+    #[tokio::test]
+    async fn only_an_active_clients_registrations_count() {
+        let pool = crate::test_support::migrated_memory_pool().await;
+        let backend = crate::db::DatabaseBackend::Sqlite;
+        for (id, active) in [("on", 1), ("off", 0)] {
+            crate::db::query(
+                "INSERT INTO happyview_api_clients (id, client_key, client_secret_hash, name, client_id_url, client_uri, redirect_uris, scopes, client_type, allowed_origins, is_active, created_by, created_at, updated_at) VALUES (?, ?, '', ?, ?, ?, ?, '', 'public', ?, ?, 'did:plc:u', '', '')",
+            )
+            .bind(id)
+            .bind(format!("hvc_{id}"))
+            .bind(id)
+            .bind(format!("https://{id}.example/client-metadata.json"))
+            .bind(format!("https://{id}.example"))
+            .bind(format!(r#"["https://{id}.example/callback"]"#))
+            .bind(format!(r#"["https://{id}-beta.example"]"#))
+            .bind(active)
+            .execute(&pool)
+            .await
+            .unwrap();
+        }
+
+        let origins = client_origins(&pool, backend, "hvc_on").await.unwrap();
+        let own = [OWN.to_string()];
+        assert!(return_allowed(
+            "https://on.example/settings",
+            &own,
+            &origins
+        ));
+        assert!(return_allowed("https://on-beta.example/", &own, &origins));
+
+        for key in ["hvc_off", "hvc_missing"] {
+            let origins = client_origins(&pool, backend, key).await.unwrap();
+            assert!(origins.is_empty(), "{key}: {origins:?}");
+        }
+    }
+
+    #[test]
+    fn the_outcome_goes_in_the_query_ahead_of_any_fragment() {
+        let outcome = [("auth", "success")];
+        assert_eq!(
+            with_params("https://a.example/s", &outcome),
+            "https://a.example/s?auth=success"
+        );
+        assert_eq!(
+            with_params("https://a.example/s?t=1", &outcome),
+            "https://a.example/s?t=1&auth=success"
+        );
+        assert_eq!(
+            with_params("https://a.example/s#tab", &outcome),
+            "https://a.example/s?auth=success#tab"
+        );
+        assert_eq!(
+            with_params("https://a.example/s?t=1#tab", &outcome),
+            "https://a.example/s?t=1&auth=success#tab"
+        );
     }
 
     #[test]
