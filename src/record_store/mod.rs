@@ -96,6 +96,48 @@ pub(crate) fn list_recent_sql(backend: DatabaseBackend, by_did: bool) -> String 
     )
 }
 
+/// What an admin listing of a collection narrows to. Every part is optional;
+/// with none it lists what [`list_recent_sql`] does.
+#[derive(Clone, Debug, Default)]
+pub struct RecordListFilter {
+    /// Only this account's records.
+    pub did: Option<String>,
+    /// Indexed at or after this many microseconds since the epoch.
+    pub after_us: Option<i64>,
+    /// Indexed before this many microseconds since the epoch.
+    pub before_us: Option<i64>,
+    /// A validated field expression from [`query::record_text_field_sql`]
+    /// and the text it must equal.
+    pub field: Option<(String, String)>,
+    /// Oldest arrival first, instead of newest.
+    pub oldest_first: bool,
+}
+
+/// [`list_recent_sql`] with a [`RecordListFilter`]'s conditions. The binds
+/// follow in order: collection, did, after, before, field value, limit,
+/// offset, each only when the filter has it.
+pub(crate) fn list_filtered_sql(backend: DatabaseBackend, filter: &RecordListFilter) -> String {
+    let mut conditions = format!("rec.collection_id = {COLLECTION_ID}");
+    if filter.did.is_some() {
+        conditions.push_str(&format!(" AND rec.did_id = {DID_ID}"));
+    }
+    if filter.after_us.is_some() {
+        conditions.push_str(" AND rec.indexed_at_us >= ?");
+    }
+    if filter.before_us.is_some() {
+        conditions.push_str(" AND rec.indexed_at_us < ?");
+    }
+    if let Some((field_sql, _)) = &filter.field {
+        conditions.push_str(&format!(" AND {field_sql} = ?"));
+    }
+    let dir = if filter.oldest_first { "ASC" } else { "DESC" };
+    format!(
+        "SELECT {STORED_COLUMNS} FROM {} WHERE {conditions} \
+         ORDER BY rec.indexed_at_us {dir} LIMIT ? OFFSET ?",
+        records_relation(backend)
+    )
+}
+
 /// A record ready to store: its identity, the JSON text exactly as it will be
 /// read back, its CID and, for a network record, its commit rev.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -1436,6 +1478,39 @@ impl RecordStore {
             .collect())
     }
 
+    /// A collection's records narrowed by `filter`, by offset.
+    pub async fn list_filtered(
+        &self,
+        collection: &str,
+        filter: &RecordListFilter,
+        limit: i64,
+        offset: i64,
+    ) -> Result<Vec<StoredRecord>, sqlx::Error> {
+        let route = self.read_route(Some(collection));
+        let sql = adapt_sql(&list_filtered_sql(route.backend, filter), route.backend);
+        let mut query = crate::db::query_as::<StoredRow>(&sql).bind(collection);
+        if let Some(did) = &filter.did {
+            query = query.bind(did.as_str());
+        }
+        if let Some(after) = filter.after_us {
+            query = query.bind(after);
+        }
+        if let Some(before) = filter.before_us {
+            query = query.bind(before);
+        }
+        if let Some((_, value)) = &filter.field {
+            query = query.bind(value.as_str());
+        }
+        Ok(query
+            .bind(limit)
+            .bind(offset)
+            .fetch_all(&route.pool)
+            .await?
+            .into_iter()
+            .map(StoredRecord::from)
+            .collect())
+    }
+
     pub async fn count_all(&self) -> Result<i64, CountError> {
         if self.external.is_some() {
             return Ok(self
@@ -2546,6 +2621,31 @@ mod tests {
                 };
                 let sql =
                     crate::test_support::inline_binds(&list_recent_sql(backend, by_did), literals);
+                let plan = crate::test_support::query_plan(&pool, backend, &sql).await;
+                crate::test_support::assert_index_without_sort(
+                    &plan,
+                    "idx_records_v2_collection_indexed_at",
+                    backend,
+                );
+            }
+        }
+    }
+
+    #[tokio::test]
+    async fn the_filtered_admin_listing_walks_the_collection_indexed_at_index() {
+        for (pool, backend) in crate::test_support::test_pools().await {
+            for oldest_first in [false, true] {
+                let filter = RecordListFilter {
+                    did: Some("did:plc:a".into()),
+                    after_us: Some(1),
+                    before_us: Some(2),
+                    field: None,
+                    oldest_first,
+                };
+                let sql = crate::test_support::inline_binds(
+                    &list_filtered_sql(backend, &filter),
+                    &["'app.test.post'", "'did:plc:a'", "1", "2", "50", "0"],
+                );
                 let plan = crate::test_support::query_plan(&pool, backend, &sql).await;
                 crate::test_support::assert_index_without_sort(
                     &plan,

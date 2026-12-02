@@ -11,13 +11,64 @@ use crate::db::{adapt_sql, now_rfc3339};
 use crate::error::AppError;
 
 use super::auth::UserAuth;
+use super::list_params::{self, Dir};
 use super::permissions::Permission;
+use crate::record_store::RecordListFilter;
 
 #[derive(Deserialize)]
 pub(super) struct ListRecordsParams {
     pub collection: String,
     pub limit: Option<i64>,
     pub cursor: Option<String>,
+    /// Only this account's records.
+    pub did: Option<String>,
+    /// Indexed at or after this RFC 3339 time.
+    pub after: Option<String>,
+    /// Indexed before this RFC 3339 time.
+    pub before: Option<String>,
+    /// A field path in the record, such as `title` or `subject.uri`, that
+    /// must equal `value`. Both or neither.
+    pub field: Option<String>,
+    pub value: Option<String>,
+    /// `indexed_at`, the only order a collection is listed in.
+    pub sort: Option<String>,
+    /// `desc` (newest first, the default) or `asc`.
+    pub dir: Option<Dir>,
+}
+
+impl ListRecordsParams {
+    fn filter(&self) -> Result<RecordListFilter, AppError> {
+        list_params::sort_key(self.sort.as_deref(), &["indexed_at"])?;
+        let micros = |name: &str, at: &Option<String>| -> Result<Option<i64>, AppError> {
+            at.as_deref()
+                .map(|at| {
+                    chrono::DateTime::parse_from_rfc3339(at)
+                        .map(|t| t.timestamp_micros())
+                        .map_err(|_| {
+                            AppError::BadRequest(format!("{name} must be an RFC 3339 time"))
+                        })
+                })
+                .transpose()
+        };
+        let field = match (&self.field, &self.value) {
+            (None, None) => None,
+            (Some(path), Some(value)) => Some((
+                crate::record_store::query::record_text_field_sql(path)
+                    .map_err(|_| AppError::BadRequest(format!("'{path}' is not a field path")))?,
+                value.clone(),
+            )),
+            _ => {
+                return Err(AppError::BadRequest("field and value go together".into()));
+            }
+        };
+        Ok(RecordListFilter {
+            did: self.did.clone(),
+            after_us: micros("after", &self.after)?,
+            before_us: micros("before", &self.before)?,
+            field,
+            oldest_first: self.dir == Some(Dir::Asc),
+        })
+    }
 }
 
 #[derive(Deserialize)]
@@ -62,7 +113,8 @@ type RecordRow = (
     String,
 );
 
-/// GET /admin/records?collection=X&limit=N&cursor=C — browse records by collection.
+/// GET /admin/records?collection=X — browse a collection's records, newest
+/// arrival first, narrowed by [`ListRecordsParams`]; `cursor` is an offset.
 pub(super) async fn list_records(
     State(state): State<AppState>,
     auth: UserAuth,
@@ -70,7 +122,8 @@ pub(super) async fn list_records(
 ) -> Result<Json<ListRecordsResponse>, AppError> {
     auth.require(Permission::RecordsRead).await?;
     let backend = state.db_backend;
-    let limit = params.limit.unwrap_or(20).min(100);
+    let filter = params.filter()?;
+    let limit = params.limit.unwrap_or(20).clamp(1, 100);
     let offset: i64 = params
         .cursor
         .as_deref()
@@ -79,7 +132,7 @@ pub(super) async fn list_records(
 
     let rows: Vec<RecordRow> = state
         .records
-        .list_recent(&params.collection, None, limit + 1, offset)
+        .list_filtered(&params.collection, &filter, limit + 1, offset)
         .await
         .map_err(|e| record_error(&state, Some(&params.collection), "list records", e))?
         .into_iter()
