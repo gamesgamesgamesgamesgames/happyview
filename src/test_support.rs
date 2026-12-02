@@ -431,6 +431,16 @@ pub fn unavailable(what: &str) {
 pub const NO_DATABASE: &str =
     "TEST_DATABASE_URL is not set (e.g. sqlite:///tmp/happyview-test.db?mode=rwc)";
 
+/// A fixed P-256 public key as a DID document's multikey: a `#atproto_kem`
+/// key for an account that tests treat as ready to receive its space repos.
+pub fn kem_multikey() -> String {
+    use p256::elliptic_curve::sec1::ToSec1Point;
+    let key = p256::SecretKey::from_slice(&[0x11u8; 32]).expect("a valid scalar");
+    let mut bytes = vec![0x80, 0x24];
+    bytes.extend_from_slice(key.public_key().to_sec1_point(true).as_bytes());
+    multibase::encode(multibase::Base::Base58Btc, bytes)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
