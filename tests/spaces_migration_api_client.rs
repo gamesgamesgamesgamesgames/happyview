@@ -18,7 +18,7 @@ use http_body_util::BodyExt;
 use serde_json::{Value, json};
 use serial_test::serial;
 use tower::ServiceExt;
-use wiremock::matchers::{method as http_method, path};
+use wiremock::matchers::{header, method as http_method, path};
 use wiremock::{Mock, MockServer, ResponseTemplate};
 
 use common::app::TestApp;
@@ -379,6 +379,87 @@ async fn a_migration_writes_with_the_session_it_was_enqueued_for() {
     let body: Value = serde_json::from_slice(&writes[0].body).unwrap();
     assert_eq!(body["repo"], DID);
     assert_eq!(body["writes"][0]["rkey"], "r1");
+}
+
+/// A token that lapses partway through a run is refreshed for the job's
+/// reads, as it is for its writes: the PDS takes the first read, then
+/// refuses the old token, and the run goes on with a fresh one.
+#[tokio::test]
+#[serial]
+async fn a_migration_whose_token_lapses_mid_run_reads_with_a_fresh_one() {
+    common::require_db!();
+    const FRESH: &str = "fresh-token";
+    let (app, named, _other, [issuer, _]) = environment().await;
+    Mock::given(http_method("POST"))
+        .and(path("/oauth/token"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(json!({
+            "access_token": FRESH,
+            "refresh_token": format!("{FRESH}-refresh"),
+            "token_type": "DPoP",
+            "expires_in": 3600,
+            "sub": DID,
+            "scope": GRANT,
+        })))
+        .with_priority(1)
+        .mount(&issuer)
+        .await;
+    let refused = || {
+        ResponseTemplate::new(401)
+            .insert_header("www-authenticate", r#"DPoP error="invalid_token""#)
+            .set_body_json(json!({ "error": "invalid_token", "message": "token expired" }))
+    };
+    let old = format!("DPoP {TOKEN}");
+    // The first read goes with the old token. Every read after it is refused
+    // with that token.
+    Mock::given(http_method("GET"))
+        .and(path(format!(
+            "/pds/{DID}/xrpc/com.atproto.space.listRepoOps"
+        )))
+        .and(header("authorization", old.as_str()))
+        .respond_with(ResponseTemplate::new(200).set_body_json(json!({ "ops": [] })))
+        .up_to_n_times(1)
+        .with_priority(1)
+        .mount(&app.mock_server)
+        .await;
+    for method in ["listRepoOps", "getLatestCommit"] {
+        Mock::given(http_method("GET"))
+            .and(path(format!("/pds/{DID}/xrpc/com.atproto.space.{method}")))
+            .and(header("authorization", old.as_str()))
+            .respond_with(refused())
+            .with_priority(2)
+            .mount(&app.mock_server)
+            .await;
+    }
+    let space = polyfill_repo(&app).await;
+    let job_id = enqueue(&app, &space, named).await;
+
+    let workers = Workers::one(&app.state);
+    let (status, result, error) = finished(&app, &job_id).await;
+    workers.stop().await;
+    // The run reaches verification with the fresh token, where this PDS has
+    // no commit to show: the same end as a run whose token never lapsed.
+    assert_eq!(status, "failed", "{result:?} {error:?}");
+    assert!(
+        error.as_deref().unwrap_or_default().contains("404"),
+        "{error:?}"
+    );
+    let requests = pds_requests(&app).await;
+    assert!(
+        requests
+            .iter()
+            .any(|(p, auth)| p.ends_with("getLatestCommit") && auth == &format!("DPoP {FRESH}")),
+        "{requests:?}"
+    );
+    let refreshes = issuer
+        .received_requests()
+        .await
+        .unwrap()
+        .iter()
+        .filter(|r| r.url.path() == "/oauth/token")
+        .count();
+    // The cleanup after the failed run confirms its grant, and may refresh
+    // again; the run's own reads need one.
+    assert!(refreshes >= 1, "the lapsed token was refreshed");
 }
 
 /// A session whose app was deactivated writes nothing: the run skips for

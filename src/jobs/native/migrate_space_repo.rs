@@ -18,6 +18,7 @@ use crate::AppState;
 use crate::error::AppError;
 use crate::spaces::host_mode::{HostMode, can_transition};
 use crate::spaces::lthash::{self, LtHashState};
+use crate::spaces::repo_access::TokenRefresh;
 use crate::spaces::types::SpaceRecord;
 use crate::spaces::{db, native_client};
 
@@ -1250,6 +1251,7 @@ async fn migrate(state: &AppState, job: &Job, input: &Input) -> Result<NativeOut
             &space,
             &space_uri,
             &input.author_did,
+            TokenRefresh::OwnSession,
         )
         .await?;
 
@@ -1351,6 +1353,7 @@ async fn host_records(state: &AppState, target: &Target<'_>) -> Result<HostSet, 
         target.space_uri,
         &target.input.author_did,
         None,
+        TokenRefresh::OwnSession,
     )
     .await?;
     Ok(native_client::latest_op_per_record(&ops)

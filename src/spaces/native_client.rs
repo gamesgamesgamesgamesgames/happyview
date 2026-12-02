@@ -290,11 +290,13 @@ pub async fn get_verified_commit_with(
     space: &crate::spaces::types::Space,
     space_uri: &str,
     author_did: &str,
+    refresh: crate::spaces::repo_access::TokenRefresh,
 ) -> Result<VerifiedCommit, AppError> {
     verified_commit_via(state, space_uri, author_did, |space_ref, want| async move {
         let params = [("space", space_ref), ("repo", author_did.to_string())];
         access
-            .get_json(
+            .get_json_with(
+                refresh,
                 state,
                 space,
                 author_did,
@@ -720,6 +722,7 @@ pub async fn list_repo_ops(
     space_uri: &str,
     author_did: &str,
     since: Option<&str>,
+    refresh: crate::spaces::repo_access::TokenRefresh,
 ) -> Result<Vec<RepoOp>, AppError> {
     // The host the access calls.
     let pds = access.pds();
@@ -731,7 +734,8 @@ pub async fn list_repo_ops(
         since,
         |params| async move {
             access
-                .get_json(
+                .get_json_with(
+                    refresh,
                     state,
                     space,
                     author_did,

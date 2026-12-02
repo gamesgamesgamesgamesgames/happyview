@@ -48,6 +48,16 @@ pub enum RepoAccess {
     Host { pds: String, key: HostKey },
 }
 
+/// Whether a read may refresh an API-client session's tokens.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum TokenRefresh {
+    /// Never. The session may be another app's, as one from [`readers`] is.
+    Never,
+    /// Refresh as a write does. The caller holds this session to act with,
+    /// as a migration job holds the session it was enqueued for.
+    OwnSession,
+}
+
 impl std::fmt::Debug for RepoAccess {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         f.write_str(self.kind())
@@ -131,6 +141,30 @@ impl RepoAccess {
         }
     }
 
+    /// [`Self::get_json`] or [`Self::get_json_refreshing`], as `refresh` says.
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) async fn get_json_with(
+        &self,
+        refresh: TokenRefresh,
+        state: &AppState,
+        space: &Space,
+        author_did: &str,
+        method: &str,
+        params: &[(&str, String)],
+        send: Vec<(HeaderName, HeaderValue)>,
+    ) -> Result<(serde_json::Value, HeaderMap), AppError> {
+        match refresh {
+            TokenRefresh::Never => {
+                self.get_json(state, space, author_did, method, params, send)
+                    .await
+            }
+            TokenRefresh::OwnSession => {
+                self.get_json_refreshing(state, space, author_did, method, params, send)
+                    .await
+            }
+        }
+    }
+
     /// [`Self::get_json`], refreshing an API-client session's tokens as a
     /// write does: first when the access token has expired or its expiry
     /// isn't known, and again if the PDS refuses it as invalid or expired.
@@ -138,8 +172,6 @@ impl RepoAccess {
     /// job, whose reads must not fail when a token lapses mid-run. Never for
     /// a session from [`readers`], which may be another app's.
     #[allow(clippy::too_many_arguments)]
-    // Its caller, the migration job's reads, lands separately.
-    #[allow(dead_code)]
     pub(crate) async fn get_json_refreshing(
         &self,
         state: &AppState,
@@ -1413,26 +1445,20 @@ mod refresh_tests {
             [("space", "at:space/x".into()), ("repo", self.did.clone())]
         }
 
-        async fn read(&self, refreshing: bool) -> Result<serde_json::Value, AppError> {
+        async fn read(&self, refresh: TokenRefresh) -> Result<serde_json::Value, AppError> {
             let (space, params) = (space(&self.did), self.params());
-            let method = "com.atproto.space.listRepoOps";
-            let answer = if refreshing {
-                self.access
-                    .get_json_refreshing(
-                        &self.state,
-                        &space,
-                        &self.did,
-                        method,
-                        &params,
-                        Vec::new(),
-                    )
-                    .await
-            } else {
-                self.access
-                    .get_json(&self.state, &space, &self.did, method, &params, Vec::new())
-                    .await
-            };
-            answer.map(|(body, _)| body)
+            self.access
+                .get_json_with(
+                    refresh,
+                    &self.state,
+                    &space,
+                    &self.did,
+                    "com.atproto.space.listRepoOps",
+                    &params,
+                    Vec::new(),
+                )
+                .await
+                .map(|(body, _)| body)
         }
 
         async fn refreshes(&self) -> usize {
@@ -1471,10 +1497,10 @@ mod refresh_tests {
                 expired(),
             )
             .await;
-            assert!(f.read(false).await.is_err(), "{backend:?}");
+            assert!(f.read(TokenRefresh::Never).await.is_err(), "{backend:?}");
             assert_eq!(f.refreshes().await, 0);
             assert_eq!(
-                f.read(true).await.unwrap(),
+                f.read(TokenRefresh::OwnSession).await.unwrap(),
                 serde_json::json!({ "ops": [] })
             );
             assert_eq!(f.refreshes().await, 1, "{backend:?}");
@@ -1496,7 +1522,7 @@ mod refresh_tests {
                 )
                 .await;
                 assert_eq!(
-                    f.read(true).await.unwrap(),
+                    f.read(TokenRefresh::OwnSession).await.unwrap(),
                     serde_json::json!({ "ops": [] })
                 );
                 assert_eq!(f.refreshes().await, 1, "{expiry:?} on {backend:?}");
@@ -1504,6 +1530,24 @@ mod refresh_tests {
                 let expires_at = chrono::DateTime::parse_from_rfc3339(&expires_at).unwrap();
                 assert!(expires_at > chrono::Utc::now());
             }
+        }
+    }
+
+    /// A read that may not refresh leaves an expired token as it is, even
+    /// when that means the read fails: the session may be another app's.
+    #[tokio::test]
+    async fn a_read_that_may_not_refresh_never_does() {
+        for (pool, backend) in crate::test_support::test_pools().await {
+            let f = fixture(
+                pool,
+                backend,
+                Some(LONG_AGO),
+                token_response(SECOND),
+                expired(),
+            )
+            .await;
+            assert!(f.read(TokenRefresh::Never).await.is_err(), "{backend:?}");
+            assert_eq!(f.refreshes().await, 0, "{backend:?}");
         }
     }
 
@@ -1519,10 +1563,10 @@ mod refresh_tests {
                 expired(),
             )
             .await;
-            f.read(true).await.unwrap();
+            f.read(TokenRefresh::OwnSession).await.unwrap();
             let after_first = f.refreshes().await;
             for _ in 0..3 {
-                f.read(true).await.unwrap();
+                f.read(TokenRefresh::OwnSession).await.unwrap();
             }
             assert_eq!(f.refreshes().await, after_first, "{backend:?}");
         }
@@ -1540,7 +1584,8 @@ mod refresh_tests {
                 expired(),
             )
             .await;
-            let reads = futures::future::join_all((0..5).map(|_| f.read(true))).await;
+            let reads =
+                futures::future::join_all((0..5).map(|_| f.read(TokenRefresh::OwnSession))).await;
             for read in reads {
                 assert_eq!(read.unwrap(), serde_json::json!({ "ops": [] }));
             }
@@ -1558,7 +1603,7 @@ mod refresh_tests {
                 "error_description": "refresh token revoked",
             }));
             let f = fixture(pool, backend, Some(LONG_AGO), refused, expired()).await;
-            let err = f.read(true).await.unwrap_err();
+            let err = f.read(TokenRefresh::OwnSession).await.unwrap_err();
             assert!(matches!(err, AppError::Auth(_)), "{err:?}");
             assert!(err.to_string().contains("re-authenticate"), "{err}");
             let (sessions,): (i64,) = crate::db::query_as(&adapt_sql(
@@ -1590,7 +1635,7 @@ mod refresh_tests {
                 insufficient,
             )
             .await;
-            let err = f.read(true).await.unwrap_err();
+            let err = f.read(TokenRefresh::OwnSession).await.unwrap_err();
             assert!(err.to_string().contains("InsufficientScope"), "{err}");
             assert_eq!(f.refreshes().await, 0, "{backend:?}");
         }

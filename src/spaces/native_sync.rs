@@ -13,7 +13,7 @@ use crate::error::AppError;
 use crate::spaces::host_mode::HostMode;
 use crate::spaces::lthash::{self, LtHashState};
 use crate::spaces::native_client::OpAction;
-use crate::spaces::repo_access::{self, RepoAccess};
+use crate::spaces::repo_access::{self, RepoAccess, TokenRefresh};
 use crate::spaces::types::{Space, SpaceRecord};
 use crate::spaces::{db, native_client};
 
@@ -124,8 +124,15 @@ pub async fn sync_repo(
 
     // Check the index against the host's commit. Incremental sync can miss ops
     // if a notification is lost, and the commit hash detects that.
-    let commit =
-        native_client::get_verified_commit_with(state, &access, space, &uri, author_did).await?;
+    let commit = native_client::get_verified_commit_with(
+        state,
+        &access,
+        space,
+        &uri,
+        author_did,
+        TokenRefresh::Never,
+    )
+    .await?;
 
     let records =
         db::list_all_space_records(&state.db, state.db_backend, &space.id, author_did).await?;
@@ -191,7 +198,17 @@ async fn list_ops_with_any(
 ) -> Result<(RepoAccess, Vec<native_client::RepoOp>), AppError> {
     let mut errors = Vec::new();
     for access in repo_access::readers(state, space, author_did).await {
-        match native_client::list_repo_ops(state, &access, space, uri, author_did, since).await {
+        match native_client::list_repo_ops(
+            state,
+            &access,
+            space,
+            uri,
+            author_did,
+            since,
+            TokenRefresh::Never,
+        )
+        .await
+        {
             Ok(ops) => return Ok((access, ops)),
             Err(e) => {
                 tracing::debug!(
