@@ -53,6 +53,7 @@ pub fn router(state: AppState) -> Router {
                 )),
         )
         .nest("/auth", crate::auth::routes::routes())
+        .nest("/owner", crate::spaces::owner_key::routes())
         .route(
             "/auth/linked-repo/start",
             get(crate::linked_repos::flow::start_handler),

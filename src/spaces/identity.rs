@@ -901,6 +901,7 @@ async fn reserve(
     state: &AppState,
     actor_did: &str,
     prepared: &Prepared,
+    claim: Option<&OwnerClaim<'_>>,
 ) -> Result<String, AppError> {
     let backend = state.db_backend;
     let mut tx = crate::db::begin_write(&state.db, backend)
@@ -927,6 +928,43 @@ async fn reserve(
     .await?;
     if recent >= OPS_PER_HOUR {
         return Err(rate_limited(3600, OPS_PER_HOUR as u32));
+    }
+    if let Some(claim) = claim {
+        // Under the DID's lock: no other operation was reserved on the head
+        // this one was built over since it was read.
+        let on_same_head = count(
+            &mut tx,
+            backend,
+            "SELECT COUNT(*) FROM happyview_space_plc_ops WHERE did = ? AND prev = ? AND state <> ?",
+            &[&prepared.did, &prepared.prev, OP_FAILED],
+        )
+        .await?;
+        if on_same_head > 0 {
+            return Err(AppError::Conflict(
+                "the space's DID changed while this was being prepared; try again".into(),
+            ));
+        }
+        let claimed = crate::db::query(&adapt_sql(
+            "INSERT INTO happyview_owner_key_adds (did, intent_id, rotation_key, actor_did, created_at) VALUES (?, ?, ?, ?, ?)",
+            backend,
+        ))
+        .bind(&prepared.did)
+        .bind(claim.intent_id)
+        .bind(claim.rotation_key)
+        .bind(actor_did)
+        .bind(now_rfc3339())
+        .execute(&mut *tx)
+        .await;
+        if let Err(e) = claimed {
+            return Err(
+                match e.as_database_error().map(|d| d.is_unique_violation()) {
+                    Some(true) => AppError::Conflict(
+                        "a key has already been added to this space's DID this way".into(),
+                    ),
+                    _ => AppError::Internal(format!("failed to claim the owner's key: {e}")),
+                },
+            );
+        }
     }
     let id = uuid::Uuid::new_v4().to_string();
     let summary = serde_json::to_string(&prepared.summary)
@@ -975,16 +1013,38 @@ pub async fn commit_with_id(
     actor_did: &str,
     prepared: Prepared,
 ) -> (Result<Summary, AppError>, Option<String>) {
-    match commit_inner(state, actor_did, prepared).await {
+    match commit_inner(state, actor_did, prepared, None).await {
         Ok((result, id)) => (result, Some(id)),
         Err(e) => (Err(e), None),
     }
+}
+
+/// The one rotation key a space's creator may add from HappyView's page,
+/// claimed for the DID in the transaction that reserves its operation.
+pub struct OwnerClaim<'a> {
+    pub intent_id: &'a str,
+    pub rotation_key: &'a str,
+}
+
+/// [`commit`], claiming the DID's one owner-added key as the operation is
+/// reserved. Refused when the key was already claimed, or when another
+/// operation was reserved on the same head since `prepared` read it.
+pub async fn commit_owner_add(
+    state: &AppState,
+    actor_did: &str,
+    prepared: Prepared,
+    claim: OwnerClaim<'_>,
+) -> Result<Summary, AppError> {
+    commit_inner(state, actor_did, prepared, Some(&claim))
+        .await?
+        .0
 }
 
 async fn commit_inner(
     state: &AppState,
     actor_did: &str,
     prepared: Prepared,
+    claim: Option<&OwnerClaim<'_>>,
 ) -> Result<(Result<Summary, AppError>, String), AppError> {
     if prepared.dry_run {
         return Err(AppError::Internal(
@@ -992,7 +1052,7 @@ async fn commit_inner(
         ));
     }
     settle_prepared(state, &prepared.did).await?;
-    let id = reserve(state, actor_did, &prepared).await?;
+    let id = reserve(state, actor_did, &prepared, claim).await?;
     let did = prepared.did.as_str();
 
     let submitted =
@@ -1079,6 +1139,19 @@ pub async fn operation_pending(state: &AppState, did: &str) -> Result<bool, AppE
     .await
     .map_err(|e| AppError::Internal(format!("failed to list prepared operations: {e}")))?;
     Ok(count > 0)
+}
+
+/// Whether the DID's one owner-added key has been claimed.
+pub async fn owner_key_claimed(state: &AppState, did: &str) -> Result<bool, AppError> {
+    let row: Option<(String,)> = crate::db::query_as(&adapt_sql(
+        "SELECT did FROM happyview_owner_key_adds WHERE did = ?",
+        state.db_backend,
+    ))
+    .bind(did)
+    .fetch_optional(&state.db)
+    .await
+    .map_err(|e| AppError::Internal(format!("failed to read an owner's key claim: {e}")))?;
+    Ok(row.is_some())
 }
 
 /// HappyView's own rotation key for `did`, and the `#atproto` and
