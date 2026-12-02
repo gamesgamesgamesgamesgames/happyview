@@ -111,6 +111,83 @@ async fn only_auth_plugins_are_sign_in_providers() {
     }
 }
 
+/// How many sign-ins to `plugin_id` are waiting for their callback.
+async fn pending_sign_ins(app: &TestApp, plugin_id: &str) -> i64 {
+    let sql = happyview::db::adapt_sql(
+        "SELECT COUNT(*) FROM happyview_external_auth_state WHERE plugin_id = ?",
+        app.state.db_backend,
+    );
+    let (count,): (i64,) = happyview::db::query_as(&sql)
+        .bind(plugin_id)
+        .fetch_one(&app.state.db)
+        .await
+        .unwrap();
+    count
+}
+
+/// An app's signed-in user: the app's client key, and a DPoP key and access
+/// token for `did`. The app registered `https://test.example.com`.
+async fn app_session(app: &TestApp, did: &str) -> (String, Value, String) {
+    let (client_key, client_secret, _id) = app.create_api_client("confidential", None).await;
+    let with_client = |uri: &str, body: Value| {
+        Request::builder()
+            .method("POST")
+            .uri(uri)
+            .header("content-type", "application/json")
+            .header("host", "127.0.0.1")
+            .header("x-client-key", &client_key)
+            .header("x-client-secret", &client_secret)
+            .body(Body::from(serde_json::to_vec(&body).unwrap()))
+            .unwrap()
+    };
+
+    let resp = app
+        .router
+        .clone()
+        .oneshot(with_client("/oauth/dpop-keys", json!({})))
+        .await
+        .unwrap();
+    assert_eq!(resp.status(), 201);
+    let bytes = resp.into_body().collect().await.unwrap().to_bytes();
+    let keys: Value = serde_json::from_slice(&bytes).unwrap();
+
+    let auth_server = wiremock::MockServer::start().await;
+    wiremock::Mock::given(wiremock::matchers::path(
+        "/.well-known/oauth-authorization-server",
+    ))
+    .respond_with(wiremock::ResponseTemplate::new(200).set_body_json(json!({
+        "issuer": auth_server.uri(),
+        "token_endpoint": format!("{}/oauth/token", auth_server.uri()),
+    })))
+    .mount(&auth_server)
+    .await;
+    app.mock_session_verification(did, did).await;
+    app.mock_pds_names_issuer(did, &auth_server.uri()).await;
+    let access_token = "return-access-token".to_string();
+    let resp = app
+        .router
+        .clone()
+        .oneshot(with_client(
+            "/oauth/sessions",
+            json!({
+                "provision_id": keys["provision_id"],
+                "did": did,
+                "access_token": access_token,
+                "refresh_token": "return-refresh-token",
+                "scopes": "atproto",
+                "pds_url": "https://pds.example.com",
+                "issuer": auth_server.uri(),
+            }),
+        ))
+        .await
+        .unwrap();
+    let status = resp.status();
+    let bytes = resp.into_body().collect().await.unwrap().to_bytes();
+    assert_eq!(status, 201, "{}", String::from_utf8_lossy(&bytes));
+
+    (client_key, keys["dpop_key"].clone(), access_token)
+}
+
 #[tokio::test]
 #[serial]
 async fn a_sign_in_returns_only_to_this_instance_or_the_calling_app() {
@@ -120,20 +197,59 @@ async fn a_sign_in_returns_only_to_this_instance_or_the_calling_app() {
         .plugin_registry
         .register(plugin("return_auth", "auth"))
         .await;
+    let authorize = "/external-auth/return_auth/authorize";
+    let before = pending_sign_ins(&app, "return_auth").await;
 
+    // Signed in to HappyView itself: only this instance's own pages.
     let (status, body) = get_status(
         &app,
-        "/external-auth/return_auth/authorize?redirect_uri=https://other.example/back",
+        &format!("{authorize}?redirect_uri=https://test.example.com/back"),
     )
     .await;
     assert_eq!(status, 400, "{body}");
+    assert_eq!(pending_sign_ins(&app, "return_auth").await, before);
 
-    // A page on this instance passes the check and reaches the module, which
-    // exports nothing.
-    let (status, body) = get_status(
+    get_status(
         &app,
-        "/external-auth/return_auth/authorize?redirect_uri=http://127.0.0.1:0/settings",
+        &format!("{authorize}?redirect_uri=http://127.0.0.1:0/settings"),
     )
     .await;
-    assert_eq!(status, 500, "{body}");
+    assert_eq!(pending_sign_ins(&app, "return_auth").await, before + 1);
+
+    // Signed in through an app: the app's registered origin as well.
+    let (client_key, dpop_key, access_token) = app_session(&app, "did:plc:returner").await;
+    let from_app = |redirect: &str| {
+        let proof = happyview::oauth::pds_write::generate_dpop_proof(
+            &dpop_key,
+            "GET",
+            &format!("http://127.0.0.1{authorize}"),
+            &access_token,
+            None,
+        )
+        .unwrap();
+        Request::builder()
+            .uri(format!("{authorize}?redirect_uri={redirect}"))
+            .header("host", "127.0.0.1")
+            .header("x-client-key", &client_key)
+            .header("authorization", format!("DPoP {access_token}"))
+            .header("dpop", proof)
+            .body(Body::empty())
+            .unwrap()
+    };
+
+    let resp = app
+        .router
+        .clone()
+        .oneshot(from_app("https://other.example/back"))
+        .await
+        .unwrap();
+    assert_eq!(resp.status(), 400);
+    assert_eq!(pending_sign_ins(&app, "return_auth").await, before + 1);
+
+    app.router
+        .clone()
+        .oneshot(from_app("https://test.example.com/settings/accounts"))
+        .await
+        .unwrap();
+    assert_eq!(pending_sign_ins(&app, "return_auth").await, before + 2);
 }

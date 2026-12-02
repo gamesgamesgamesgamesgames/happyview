@@ -219,17 +219,41 @@ fn registered_origins(
 
 /// Whether the callback may send the user to `redirect`: a page on this
 /// instance's own origin or one of its domains, or on an origin the calling
-/// app registered.
+/// app registered. A path from the root is read against the first own origin.
 fn return_allowed(redirect: &str, own_origins: &[String], client_origins: &[url::Origin]) -> bool {
-    own_origins.iter().any(|own| {
-        let Ok(base) = url::Url::parse(own) else {
-            return false;
-        };
-        crate::auth::reauth::checked_redirect(redirect, &base).is_some_and(|url| {
-            let origin = url.origin();
-            origin == base.origin() || client_origins.contains(&origin)
-        })
-    })
+    let own: Vec<url::Url> = own_origins
+        .iter()
+        .filter_map(|o| url::Url::parse(o).ok())
+        .collect();
+    let Some(base) = own.first() else {
+        return false;
+    };
+    let Some(url) = crate::auth::reauth::checked_redirect(redirect, base) else {
+        return false;
+    };
+    let origin = url.origin();
+    own.iter().any(|o| o.origin() == origin)
+        || client_origins
+            .iter()
+            .any(|registered| app_origin_matches(registered, &origin))
+}
+
+/// A registered origin matches the same scheme, host and port. On a loopback
+/// host (`localhost`, `127.0.0.1`, `[::1]`) any port matches, since a native
+/// or development app's loopback port changes from run to run (RFC 8252).
+fn app_origin_matches(registered: &url::Origin, origin: &url::Origin) -> bool {
+    use url::{Host, Origin};
+    match (registered, origin) {
+        (Origin::Tuple(rs, rh, rp), Origin::Tuple(s, h, p)) => {
+            let loopback = match rh {
+                Host::Domain(d) => d.eq_ignore_ascii_case("localhost"),
+                Host::Ipv4(a) => a.is_loopback(),
+                Host::Ipv6(a) => a.is_loopback(),
+            };
+            rs == s && rh == h && (rp == p || loopback)
+        }
+        _ => false,
+    }
 }
 
 /// `base_uri` with `params` added to its query, ahead of any fragment.
@@ -630,6 +654,44 @@ mod tests {
             with_params("https://a.example/s?t=1#tab", &outcome),
             "https://a.example/s?t=1&auth=success#tab"
         );
+    }
+
+    #[test]
+    fn a_registered_loopback_origin_matches_any_port() {
+        let own = [OWN.to_string()];
+        let origins = registered_origins(
+            "http://localhost:3000",
+            r#"["http://127.0.0.1:8080/cb","http://[::1]/cb"]"#,
+            None,
+        );
+        for ok in [
+            "http://localhost:4123/settings",
+            "http://localhost/settings",
+            "http://127.0.0.1:61234/cb",
+            "http://[::1]:5173/",
+        ] {
+            assert!(return_allowed(ok, &own, &origins), "{ok}");
+        }
+        for refused in [
+            "https://localhost:4123/",
+            "http://127.0.0.2:8080/",
+            "http://localhost.other.example:3000/",
+        ] {
+            assert!(!return_allowed(refused, &own, &origins), "{refused}");
+        }
+    }
+
+    #[test]
+    fn a_registered_origin_elsewhere_matches_its_port_exactly() {
+        let own = [OWN.to_string()];
+        let origins = registered_origins("https://app.example:8443", "[]", None);
+        assert!(return_allowed("https://app.example:8443/s", &own, &origins));
+        assert!(!return_allowed("https://app.example/s", &own, &origins));
+        assert!(!return_allowed(
+            "https://app.example:9443/s",
+            &own,
+            &origins
+        ));
     }
 
     #[test]
