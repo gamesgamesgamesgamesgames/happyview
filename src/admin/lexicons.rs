@@ -278,7 +278,14 @@ const LEXICON_SORTS: &[&str] = &[
     "updated_at",
     "record_count",
 ];
-const LEXICON_TYPES: &[&str] = &["record", "query", "procedure", "space", "definitions"];
+const LEXICON_TYPES: &[&str] = &[
+    "record",
+    "query",
+    "procedure",
+    "space",
+    "definitions",
+    "unknown",
+];
 const LEXICON_LAYERS: &[&str] = &["project", "manual", "network"];
 const MAX_LEXICON_PAGE: i64 = 500;
 
