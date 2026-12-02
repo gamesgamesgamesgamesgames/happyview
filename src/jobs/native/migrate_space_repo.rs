@@ -2013,7 +2013,7 @@ async fn upload_blobs(
                 }
                 continue;
             }
-            RepoAccess::Host { .. } => {
+            RepoAccess::Host { .. } | RepoAccess::Syncer { .. } => {
                 return Err(AppError::Forbidden(
                     "a host credential reads a repo and cannot write to it".into(),
                 ));
