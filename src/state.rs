@@ -95,6 +95,7 @@ pub fn state_with_pool_on(
         repo_event_held: Arc::default(),
         repo_update_senders: Arc::default(),
         signing_keys: Arc::default(),
+        list_caches: Arc::default(),
         managing_app_issuers: Arc::default(),
         rate_limiter: crate::rate_limit::RateLimiter::new(crate::rate_limit::RateLimitDefaults {
             query_cost: 1,

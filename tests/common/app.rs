@@ -924,6 +924,20 @@ impl TestApp {
         Self::response_json(resp).await
     }
 
+    /// GET `path` as the admin user, returning the status code and the
+    /// response body as JSON.
+    pub async fn get_json_status(&self, path: &str) -> (u16, Value) {
+        let cookie = self.admin_cookie();
+        let req = Request::builder()
+            .uri(path)
+            .header(cookie.0, cookie.1)
+            .body(Body::empty())
+            .unwrap();
+        let resp = self.router.clone().oneshot(req).await.unwrap();
+        let status = resp.status().as_u16();
+        (status, Self::response_json(resp).await)
+    }
+
     /// DELETE `path` as the admin user, returning the status code and the
     /// response body as JSON (`Value::Null` for an empty body).
     pub async fn delete_json(&self, path: &str) -> (u16, Value) {

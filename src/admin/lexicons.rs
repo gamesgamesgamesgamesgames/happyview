@@ -11,6 +11,7 @@ use crate::event_log::{EventLog, Severity, log_event};
 use crate::lexicon::LexiconType;
 
 use super::auth::UserAuth;
+use super::list_params::{self, Dir};
 use super::permissions::Permission;
 use super::types::{LexiconSummary, UploadLexiconBody};
 
@@ -246,21 +247,111 @@ fn refused_declarations(state: &AppState) -> Vec<String> {
         .unwrap_or_default()
 }
 
-/// GET /admin/lexicons — list all lexicons.
+/// `GET /admin/lexicons`'s search, sort, filters and page. See
+/// [`super::list_params`] for the parameters every list shares.
+#[derive(Debug, Default, Deserialize)]
+pub(super) struct ListLexiconsQuery {
+    /// Matched against the id and `defs.main.description`.
+    q: Option<String>,
+    /// `id`, `type`, `layer`, `created_at`, `updated_at` or `record_count`.
+    /// Left out, the catalog's own order.
+    sort: Option<String>,
+    dir: Option<Dir>,
+    #[serde(rename = "type")]
+    lexicon_type: Option<String>,
+    layer: Option<String>,
+    indexed: Option<bool>,
+    /// Adds `record_count` to each record lexicon, from counts kept for a
+    /// minute and refreshed in the background.
+    #[serde(default)]
+    counts: bool,
+    limit: Option<i64>,
+    cursor: Option<String>,
+}
+
+const LEXICON_SORTS: &[&str] = &[
+    "id",
+    "type",
+    "layer",
+    "created_at",
+    "updated_at",
+    "record_count",
+];
+const MAX_LEXICON_PAGE: i64 = 500;
+
+/// GET /admin/lexicons — list the lexicons.
 pub(super) async fn list_lexicons(
     State(state): State<AppState>,
     auth: UserAuth,
-) -> Result<Json<Vec<LexiconSummary>>, AppError> {
+    Query(query): Query<ListLexiconsQuery>,
+) -> Result<Json<Value>, AppError> {
     auth.require(Permission::LexiconsRead).await?;
+    let sort = list_params::sort_key(query.sort.as_deref(), LEXICON_SORTS)?;
+    if (query.counts || sort == Some("record_count")) && !auth.has(Permission::RecordsRead) {
+        return Err(AppError::Forbidden(
+            "record counts need the records:read permission".into(),
+        ));
+    }
     let listings = state.lexicons.list(&state.db, state.db_backend).await?;
     let declared = refused_declarations(&state);
     let marks = crate::project::deploy::edited_marks(&state).await;
-    Ok(Json(
-        listings
-            .into_iter()
-            .map(|l| summarize(&state, &declared, &marks, l))
-            .collect(),
-    ))
+    let q = list_params::normalized_q(query.q.as_deref());
+    let mut lexicons: Vec<LexiconSummary> = listings
+        .into_iter()
+        .map(|l| summarize(&state, &declared, &marks, l))
+        .filter(|l| list_params::matches_q(&q, [Some(l.id.as_str()), l.description.as_deref()]))
+        .filter(|l| {
+            query
+                .lexicon_type
+                .as_deref()
+                .is_none_or(|t| l.lexicon_type == t)
+        })
+        .filter(|l| {
+            query
+                .layer
+                .as_deref()
+                .is_none_or(|layer| l.layer.as_str() == layer)
+        })
+        .filter(|l| query.indexed.is_none_or(|indexed| l.indexed == indexed))
+        .collect();
+
+    if query.counts || sort == Some("record_count") {
+        let counts = state.list_caches.collection_counts(&state).await?;
+        for lexicon in lexicons.iter_mut().filter(|l| l.lexicon_type == "record") {
+            lexicon.record_count = Some(counts.get(&lexicon.id).copied().unwrap_or(0));
+        }
+    }
+
+    if let Some(sort) = sort {
+        let dir = query.dir.unwrap_or(Dir::Asc);
+        lexicons.sort_by(|a, b| {
+            let by = match sort {
+                "type" => a.lexicon_type.cmp(&b.lexicon_type),
+                "layer" => a.layer.as_str().cmp(b.layer.as_str()),
+                "created_at" => a.created_at.cmp(&b.created_at),
+                "updated_at" => a.updated_at.cmp(&b.updated_at),
+                "record_count" => a.record_count.cmp(&b.record_count),
+                _ => std::cmp::Ordering::Equal,
+            };
+            dir.apply(by.then_with(|| a.id.cmp(&b.id)))
+        });
+    }
+    if !query.counts {
+        for lexicon in &mut lexicons {
+            lexicon.record_count = None;
+        }
+    }
+
+    let paged = query.limit.is_some() || query.cursor.is_some();
+    let (lexicons, cursor) = list_params::page(
+        lexicons,
+        query.limit,
+        query.cursor.as_deref(),
+        MAX_LEXICON_PAGE,
+    )?;
+    Ok(Json(list_params::listed(
+        "lexicons", lexicons, paged, cursor,
+    )?))
 }
 
 /// GET /admin/lexicons/:id — get a single lexicon.

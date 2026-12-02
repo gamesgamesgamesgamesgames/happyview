@@ -136,6 +136,8 @@ pub struct AppState {
     pub repo_update_senders: Arc<spaces::notifications::SenderLimits>,
     /// Service-auth issuers' signing keys, as their DID documents gave them.
     pub signing_keys: Arc<auth::service_auth::SigningKeyCache>,
+    /// Record counts and lexicon DNS answers the admin lists show.
+    pub list_caches: Arc<admin::list_caches::ListCaches>,
     /// `checkAccess` calls per space authority, when this instance is a
     /// space's managing app.
     pub managing_app_issuers: Arc<spaces::managing_app::IssuerLimits>,
