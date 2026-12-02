@@ -172,9 +172,7 @@ pub async fn consume(
 
 /// Whether a reauth sign-in may return to `redirect`: this instance's
 /// dashboard, at `{base_path}/dashboard/`, on its own origin or one of its
-/// domains. Anything the browser could read as another site is refused:
-/// backslashes, whitespace and control characters, and percent-encoding
-/// before the query.
+/// domains.
 pub fn redirect_allowed(redirect: &str, own_origins: &[String], base_path: Option<&str>) -> bool {
     let dashboard = format!(
         "{}/dashboard/",
@@ -183,35 +181,39 @@ pub fn redirect_allowed(redirect: &str, own_origins: &[String], base_path: Optio
     if redirect.is_empty() {
         return true;
     }
+    own_origins.iter().any(|own| {
+        let Ok(base) = url::Url::parse(own) else {
+            return false;
+        };
+        checked_redirect(redirect, &base)
+            .is_some_and(|url| url.origin() == base.origin() && url.path().starts_with(&dashboard))
+    })
+}
+
+/// `redirect` as the browser would follow it from `base`, or `None` when it
+/// could be read as something else: neither a path from the root nor an
+/// absolute http(s) address, a backslash, whitespace or control character,
+/// percent-encoding before the query, or a user name or password.
+pub fn checked_redirect(redirect: &str, base: &url::Url) -> Option<url::Url> {
     // A path from the root, or an absolute address: a relative one would be
     // followed from the callback's path, not checked as it is.
     let rooted = redirect.starts_with('/') && !redirect.starts_with("//");
     let absolute = redirect.starts_with("https://") || redirect.starts_with("http://");
     if !rooted && !absolute {
-        return false;
+        return None;
     }
     if redirect
         .chars()
         .any(|c| c == '\\' || c.is_control() || c.is_whitespace())
     {
-        return false;
+        return None;
     }
     let before_query = redirect.split(['?', '#']).next().unwrap_or("");
     if before_query.contains('%') {
-        return false;
+        return None;
     }
-    own_origins.iter().any(|own| {
-        let Ok(base) = url::Url::parse(own) else {
-            return false;
-        };
-        let Ok(url) = base.join(redirect) else {
-            return false;
-        };
-        url.origin() == base.origin()
-            && url.username().is_empty()
-            && url.password().is_none()
-            && url.path().starts_with(&dashboard)
-    })
+    let url = base.join(redirect).ok()?;
+    (url.username().is_empty() && url.password().is_none()).then_some(url)
 }
 
 #[cfg(test)]

@@ -94,6 +94,19 @@ async fn authorize(
 ) -> Result<Json<serde_json::Value>, AppError> {
     auth_plugin(&app_state, &plugin_id).await?;
 
+    let own: Vec<String> = std::iter::once(app_state.config.public_url.clone())
+        .chain(domain.as_ref().map(|d| d.0.url.clone()))
+        .collect();
+    let client_origins = match claims.client_key() {
+        Some(key) => client_origins(&app_state, key).await?,
+        None => Vec::new(),
+    };
+    if !return_allowed(&query.redirect_uri, &own, &client_origins) {
+        return Err(AppError::BadRequest(
+            "redirect_uri must be on this instance or the calling app's origin".into(),
+        ));
+    }
+
     // Generate state parameter for CSRF protection
     let state_param = uuid::Uuid::new_v4().to_string();
 
@@ -159,6 +172,60 @@ async fn authorize(
         "authorize_url": authorize_url,
         "state": state_param
     })))
+}
+
+/// The origins an API client registered: its `client_uri`, each of its
+/// `redirect_uris` and its `allowed_origins`.
+async fn client_origins(state: &AppState, client_key: &str) -> Result<Vec<url::Origin>, AppError> {
+    let sql = crate::db::adapt_sql(
+        "SELECT client_uri, redirect_uris, allowed_origins FROM happyview_api_clients WHERE client_key = ? AND is_active = 1",
+        state.db_backend,
+    );
+    let row: Option<(String, String, Option<String>)> = crate::db::query_as(&sql)
+        .bind(client_key)
+        .fetch_optional(&state.db)
+        .await
+        .map_err(|e| AppError::Internal(format!("client lookup failed: {e}")))?;
+    Ok(row
+        .map(|(client_uri, redirect_uris, allowed_origins)| {
+            registered_origins(&client_uri, &redirect_uris, allowed_origins.as_deref())
+        })
+        .unwrap_or_default())
+}
+
+/// The origins in an API client's row: `client_uri`, and each entry of the
+/// `redirect_uris` and `allowed_origins` JSON lists.
+fn registered_origins(
+    client_uri: &str,
+    redirect_uris: &str,
+    allowed_origins: Option<&str>,
+) -> Vec<url::Origin> {
+    let listed = |json: Option<&str>| -> Vec<String> {
+        json.and_then(|j| serde_json::from_str(j).ok())
+            .unwrap_or_default()
+    };
+    std::iter::once(client_uri.to_string())
+        .chain(listed(Some(redirect_uris)))
+        .chain(listed(allowed_origins))
+        .filter_map(|u| url::Url::parse(&u).ok())
+        .map(|u| u.origin())
+        .filter(|o| o.is_tuple())
+        .collect()
+}
+
+/// Whether the callback may send the user to `redirect`: a page on this
+/// instance's own origin or one of its domains, or on an origin the calling
+/// app registered.
+fn return_allowed(redirect: &str, own_origins: &[String], client_origins: &[url::Origin]) -> bool {
+    own_origins.iter().any(|own| {
+        let Ok(base) = url::Url::parse(own) else {
+            return false;
+        };
+        crate::auth::reauth::checked_redirect(redirect, &base).is_some_and(|url| {
+            let origin = url.origin();
+            origin == base.origin() || client_origins.contains(&origin)
+        })
+    })
 }
 
 fn redirect_with_params(base_uri: &str, params: &[(&str, &str)]) -> Redirect {
@@ -421,4 +488,80 @@ async fn refresh(
         "refreshed": refreshed,
         "expires_at": outcome.tokens().expires_at,
     })))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    const OWN: &str = "https://hv.example";
+
+    fn app_origins() -> Vec<url::Origin> {
+        registered_origins(
+            "https://app.example",
+            r#"["https://app.example/callback","http://127.0.0.1:5173/cb"]"#,
+            Some(r#"["https://beta.app.example"]"#),
+        )
+    }
+
+    #[test]
+    fn a_page_on_this_instance_is_allowed() {
+        let own = [OWN.to_string(), "https://custom.example".to_string()];
+        for ok in [
+            "/dashboard/settings",
+            "https://hv.example/anywhere?x=1",
+            "https://custom.example/settings/accounts",
+        ] {
+            assert!(return_allowed(ok, &own, &[]), "{ok}");
+        }
+    }
+
+    #[test]
+    fn a_page_on_the_calling_apps_origin_is_allowed() {
+        let own = [OWN.to_string()];
+        for ok in [
+            "https://app.example/settings/accounts",
+            "http://127.0.0.1:5173/settings",
+            "https://beta.app.example/",
+        ] {
+            assert!(return_allowed(ok, &own, &app_origins()), "{ok}");
+        }
+    }
+
+    #[test]
+    fn anything_else_is_refused() {
+        let own = [OWN.to_string()];
+        for refused in [
+            "",
+            "https://other.example/back",
+            "https://app.example/back",
+            "//other.example/back",
+            "relative/path",
+            "javascript:alert(1)",
+            "data:text/html,x",
+            "https://hv.example@other.example/",
+            "https://user:pw@hv.example/",
+            "/\\other.example",
+            "https://hv.example%2eother.example/",
+            "https://hv.example/ back",
+            "http://hv.example/",
+            "https://hv.example:8443/",
+        ] {
+            assert!(!return_allowed(refused, &own, &[]), "{refused}");
+        }
+        // An app's origins never stretch to a sibling or another scheme.
+        for refused in [
+            "https://evil.app.example/",
+            "http://app.example/",
+            "https://app.example.other.example/",
+        ] {
+            assert!(!return_allowed(refused, &own, &app_origins()), "{refused}");
+        }
+    }
+
+    #[test]
+    fn unusable_registrations_add_no_origin() {
+        let origins = registered_origins("not a url", "not json", Some(r#"["file:///x"]"#));
+        assert!(origins.is_empty(), "{origins:?}");
+    }
 }

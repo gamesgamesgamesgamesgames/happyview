@@ -110,3 +110,30 @@ async fn only_auth_plugins_are_sign_in_providers() {
         );
     }
 }
+
+#[tokio::test]
+#[serial]
+async fn a_sign_in_returns_only_to_this_instance_or_the_calling_app() {
+    common::require_db!();
+    let app = TestApp::new_with_encryption().await;
+    app.state
+        .plugin_registry
+        .register(plugin("return_auth", "auth"))
+        .await;
+
+    let (status, body) = get_status(
+        &app,
+        "/external-auth/return_auth/authorize?redirect_uri=https://other.example/back",
+    )
+    .await;
+    assert_eq!(status, 400, "{body}");
+
+    // A page on this instance passes the check and reaches the module, which
+    // exports nothing.
+    let (status, body) = get_status(
+        &app,
+        "/external-auth/return_auth/authorize?redirect_uri=http://127.0.0.1:0/settings",
+    )
+    .await;
+    assert_eq!(status, 500, "{body}");
+}
