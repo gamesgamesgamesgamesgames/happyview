@@ -80,6 +80,12 @@ pub fn random_password() -> zeroize::Zeroizing<String> {
     zeroize::Zeroizing::new(base64::engine::general_purpose::URL_SAFE_NO_PAD.encode(bytes.as_ref()))
 }
 
+/// The methods only a host from before the Oct 29 text offers.
+const LEGACY_SPACE_METHODS: &[&str] = &[
+    "com.atproto.simplespace.createSpace",
+    "com.atproto.simplespace.putMember",
+];
+
 pub fn normalize_url(raw: &str) -> Result<url::Url, AppError> {
     let bad = |why: &str| AppError::BadRequest(format!("targetPds {why}"));
     let url = url::Url::parse(raw.trim()).map_err(|_| bad("isn't a URL"))?;
@@ -275,7 +281,25 @@ impl Target {
     /// credentials, a PDS that has `importSpaceMeta` asks for them, and one
     /// that doesn't says it has no such method.
     pub async fn takes_spaces(&self) -> Result<bool, AppError> {
-        let method = "com.atproto.space.importSpaceMeta";
+        self.serves("com.atproto.space.importSpaceMeta").await
+    }
+
+    /// Whether the PDS still serves the spaces methods from before the
+    /// Oct 29 text (`com.atproto.simplespace.*`), whose syncers find a space
+    /// by its `#atproto_space` key and `#atproto_space_host` endpoint.
+    pub async fn serves_legacy_spaces(&self) -> Result<bool, AppError> {
+        for method in LEGACY_SPACE_METHODS {
+            if self.serves(method).await? {
+                return Ok(true);
+            }
+        }
+        Ok(false)
+    }
+
+    /// Whether the PDS has the procedure `method`: asked without
+    /// credentials, one that has it asks for them, and one that doesn't says
+    /// it has no such method.
+    async fn serves(&self, method: &str) -> Result<bool, AppError> {
         let resp = self
             .http
             .post(self.xrpc(method))

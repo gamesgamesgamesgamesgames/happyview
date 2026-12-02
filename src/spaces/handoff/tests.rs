@@ -430,6 +430,7 @@ async fn the_sync_credential_reads_in_its_own_form() {
             password: "pw",
             email: None,
             invite_code: None,
+            legacy_entries: "repoint",
             started_by: "did:plc:admin",
         },
     )
@@ -535,6 +536,7 @@ mod cancel {
                 password: "pw",
                 email: None,
                 invite_code: None,
+                legacy_entries: "repoint",
                 started_by: "did:plc:admin",
             },
         )
@@ -1169,6 +1171,7 @@ async fn a_delegated_space_is_read_with_the_sync_credential() {
             password: "pw",
             email: None,
             invite_code: None,
+            legacy_entries: "repoint",
             started_by: "did:plc:admin",
         },
     )
@@ -1235,6 +1238,7 @@ mod syncer_pass {
                 password: "pw",
                 email: None,
                 invite_code: None,
+                legacy_entries: "repoint",
                 started_by: "did:plc:admin",
             },
         )

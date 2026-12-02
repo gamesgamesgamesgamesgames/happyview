@@ -32,8 +32,31 @@ pub enum LegacyEntries {
     Drop,
 }
 
-/// The current decision: legacy entries are repointed.
-pub const LEGACY_ENTRIES: LegacyEntries = LegacyEntries::Repoint;
+impl LegacyEntries {
+    /// Repointed for a target that still serves the older spaces methods,
+    /// whose syncers look the entries up; dropped otherwise.
+    pub fn for_target(serves_legacy: bool) -> Self {
+        if serves_legacy {
+            Self::Repoint
+        } else {
+            Self::Drop
+        }
+    }
+
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Repoint => "repoint",
+            Self::Drop => "drop",
+        }
+    }
+
+    pub fn parse(value: &str) -> Self {
+        match value {
+            "drop" => Self::Drop,
+            _ => Self::Repoint,
+        }
+    }
+}
 
 const RETRY_MS: i64 = 2 * 60 * 1000;
 
@@ -478,7 +501,8 @@ async fn switch(
         }
         let (ours, _, _) = crate::spaces::identity::genesis_keys(state, &space.did).await?;
         let recommended = target.recommended_credentials(session).await?;
-        let changes = handoff_changes(&current, &ours, &target.url, &recommended, LEGACY_ENTRIES)?;
+        let legacy = LegacyEntries::parse(&handoff.legacy_entries);
+        let changes = handoff_changes(&current, &ours, &target.url, &recommended, legacy)?;
         crate::spaces::identity::check_limit(state, &space.did).await?;
         let prepared = crate::spaces::identity::prepare(
             state,

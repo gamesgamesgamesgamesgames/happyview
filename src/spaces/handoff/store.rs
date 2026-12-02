@@ -79,6 +79,9 @@ pub struct Handoff {
     pub watch_until: Option<String>,
     pub created_at: String,
     pub updated_at: String,
+    /// `repoint` or `drop`: what the hand-off's operation does with the
+    /// legacy `#atproto_space` and `#atproto_space_host` entries.
+    pub legacy_entries: String,
 }
 
 type Row = (
@@ -97,9 +100,10 @@ type Row = (
     Option<String>,
     String,
     String,
+    String,
 );
 
-const COLUMNS: &str = "id, space_id, did, target_pds, target_did, handle, step, state, plc_op_id, error, started_by, switched_at, watch_until, created_at, updated_at";
+const COLUMNS: &str = "id, space_id, did, target_pds, target_did, handle, step, state, plc_op_id, error, started_by, switched_at, watch_until, created_at, updated_at, legacy_entries";
 
 fn from_row(r: Row) -> Handoff {
     Handoff {
@@ -118,6 +122,7 @@ fn from_row(r: Row) -> Handoff {
         watch_until: r.12,
         created_at: r.13,
         updated_at: r.14,
+        legacy_entries: r.15,
     }
 }
 
@@ -157,6 +162,7 @@ pub struct NewHandoff<'a> {
     pub password: &'a str,
     pub email: Option<&'a str>,
     pub invite_code: Option<&'a str>,
+    pub legacy_entries: &'a str,
     pub started_by: &'a str,
 }
 
@@ -173,8 +179,8 @@ pub async fn insert(state: &AppState, new: &NewHandoff<'_>) -> Result<String, Ap
         .map(|c| seal(state, c.as_bytes()))
         .transpose()?;
     crate::db::query(&adapt_sql(
-        "INSERT INTO happyview_space_handoffs (id, space_id, did, target_pds, target_did, handle, password_enc, email_enc, invite_code_enc, step, state, started_by, created_at, updated_at) \
-         VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
+        "INSERT INTO happyview_space_handoffs (id, space_id, did, target_pds, target_did, handle, password_enc, email_enc, invite_code_enc, step, state, started_by, created_at, updated_at, legacy_entries) \
+         VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
         state.db_backend,
     ))
     .bind(&id)
@@ -191,6 +197,7 @@ pub async fn insert(state: &AppState, new: &NewHandoff<'_>) -> Result<String, Ap
     .bind(new.started_by)
     .bind(&now)
     .bind(&now)
+    .bind(new.legacy_entries)
     .execute(&state.db)
     .await
     .map_err(|e| match e.as_database_error().map(|d| d.is_unique_violation()) {

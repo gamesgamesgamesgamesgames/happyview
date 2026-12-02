@@ -87,6 +87,9 @@ pub struct Checked {
     pub target: Target,
     pub handle: String,
     pub email: String,
+    /// What the operation does with the legacy entries, as the target's
+    /// methods decide.
+    pub legacy_entries: job::LegacyEntries,
 }
 
 /// Count the member repos this instance still hosts in `space`, which must
@@ -235,10 +238,12 @@ pub async fn check_start(
         ));
     }
     let handle = format!("{name}.{}", target.handle_domain);
+    let legacy_entries = job::LegacyEntries::for_target(target.serves_legacy_spaces().await?);
     Ok(Checked {
         target,
         handle,
         email,
+        legacy_entries,
     })
 }
 
@@ -262,6 +267,7 @@ pub async fn start(
             password: &password,
             email: Some(&checked.email),
             invite_code: req.invite_code.as_deref(),
+            legacy_entries: checked.legacy_entries.as_str(),
             started_by: actor,
         },
     )
@@ -273,7 +279,12 @@ pub async fn start(
         EVENT_STARTED,
         Some(actor),
         space,
-        serde_json::json!({ "handoff": id, "target": checked.target.url, "targetDid": checked.target.did }),
+        serde_json::json!({
+            "handoff": id,
+            "target": checked.target.url,
+            "targetDid": checked.target.did,
+            "legacyEntries": checked.legacy_entries.as_str(),
+        }),
     )
     .await;
     Ok(id)

@@ -38,6 +38,8 @@ struct Pds {
     remove_writer: Option<u16>,
     /// activateAccount says the account is already active.
     already_active: bool,
+    /// The PDS still serves the spaces methods from before the Oct 29 text.
+    legacy_spaces: bool,
 }
 
 struct World {
@@ -246,6 +248,15 @@ async fn fake_pds(behaviour: Pds) -> MockServer {
         ok(serde_json::json!({ "repos": [] })),
     )
     .await;
+    if behaviour.legacy_spaces {
+        on(
+            &pds,
+            "POST",
+            "com.atproto.simplespace.createSpace",
+            refused(401, "AuthMissing"),
+        )
+        .await;
+    }
     pds
 }
 
@@ -1286,4 +1297,41 @@ fn secrets_never_print() {
         refresh: zeroize::Zeroizing::new("secret-refresh".into()),
     };
     assert!(!format!("{session:?}").contains("secret"));
+}
+
+/// The target decides the legacy entries: one that still serves the older
+/// spaces methods gets them pointed at it; one that doesn't, none. The
+/// choice is kept on the hand-off and in its audit event.
+#[tokio::test]
+async fn the_legacy_entries_follow_what_the_target_serves() {
+    for (legacy_spaces, expected) in [(true, "repoint"), (false, "drop")] {
+        let w = world(Pds {
+            legacy_spaces,
+            ..Default::default()
+        })
+        .await;
+        let id = w.start().await;
+        let h = store::get(&w.state, &id).await.unwrap().unwrap();
+        assert_eq!(h.legacy_entries, expected);
+        let (detail,): (String,) =
+            crate::db::query_as("SELECT detail FROM happyview_event_logs WHERE event_type = ?")
+                .bind(control::EVENT_STARTED)
+                .fetch_one(&w.state.db)
+                .await
+                .unwrap();
+        let detail: serde_json::Value = serde_json::from_str(&detail).unwrap();
+        assert_eq!(detail["legacyEntries"], expected);
+
+        w.run().await;
+        let op = w.plc_updates().await.remove(0);
+        let methods = &op["verificationMethods"];
+        let services = &op["services"];
+        if legacy_spaces {
+            assert_eq!(methods["atproto_space"], methods["atproto"]);
+            assert_eq!(services["atproto_space_host"]["endpoint"], w.pds.uri());
+        } else {
+            assert!(methods.get("atproto_space").is_none(), "{op}");
+            assert!(services.get("atproto_space_host").is_none(), "{op}");
+        }
+    }
 }

@@ -8,6 +8,9 @@ CREATE TABLE happyview_space_handoffs (
     target_pds             TEXT NOT NULL,
     target_did             TEXT NOT NULL,
     handle                 TEXT NOT NULL,
+    -- How the legacy #atproto_space / #atproto_space_host entries are carried:
+    -- repoint (the target serves the older spaces methods) or drop.
+    legacy_entries         TEXT NOT NULL,
     password_enc           BLOB NOT NULL,
     email_enc              BLOB,
     invite_code_enc        BLOB,
