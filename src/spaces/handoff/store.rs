@@ -597,6 +597,7 @@ pub struct UserMove {
     pub kind: String,
     pub import_started_at: Option<String>,
     pub imported_at: Option<String>,
+    pub held_at: Option<String>,
     pub api_client_id: Option<String>,
     pub dpop_key_id: Option<String>,
 }
@@ -608,10 +609,11 @@ pub async fn user_move(state: &AppState, id: &str) -> Result<UserMove, AppError>
         Option<String>,
         Option<String>,
         Option<String>,
+        Option<String>,
     );
-    let (kind, import_started_at, imported_at, api_client_id, dpop_key_id): Row =
+    let (kind, import_started_at, imported_at, held_at, api_client_id, dpop_key_id): Row =
         crate::db::query_as(&adapt_sql(
-            "SELECT kind, import_started_at, imported_at, api_client_id, dpop_key_id FROM happyview_space_handoffs WHERE id = ?",
+            "SELECT kind, import_started_at, imported_at, held_at, api_client_id, dpop_key_id FROM happyview_space_handoffs WHERE id = ?",
             state.db_backend,
         ))
         .bind(id)
@@ -622,6 +624,7 @@ pub async fn user_move(state: &AppState, id: &str) -> Result<UserMove, AppError>
         kind,
         import_started_at,
         imported_at,
+        held_at,
         api_client_id,
         dpop_key_id,
     })
@@ -688,5 +691,26 @@ pub async fn mark_import(state: &AppState, id: &str, answered: bool) -> Result<(
     .execute(&state.db)
     .await
     .map_err(db_err("record an import"))?;
+    Ok(())
+}
+
+/// Hold a move for an admin (`held`), or let it go on.
+pub async fn set_held(
+    state: &AppState,
+    id: &str,
+    held: bool,
+    why: Option<&str>,
+) -> Result<(), AppError> {
+    crate::db::query(&adapt_sql(
+        "UPDATE happyview_space_handoffs SET held_at = ?, error = COALESCE(?, error), updated_at = ? WHERE id = ?",
+        state.db_backend,
+    ))
+    .bind(held.then(now_rfc3339))
+    .bind(why)
+    .bind(now_rfc3339())
+    .bind(id)
+    .execute(&state.db)
+    .await
+    .map_err(db_err("hold a move"))?;
     Ok(())
 }

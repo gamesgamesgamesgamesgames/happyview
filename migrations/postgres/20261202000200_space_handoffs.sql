@@ -39,6 +39,9 @@ CREATE TABLE happyview_space_handoffs (
     import_started_at      TEXT,
     imported_at            TEXT,
     -- user_authority: the creator's app session the move runs with.
+    -- user_authority: the creator's repo on their PDS isn't the one sent;
+    -- the move waits for an admin to finish or abandon it.
+    held_at                TEXT,
     api_client_id          TEXT,
     dpop_key_id            TEXT,
     created_at             TEXT NOT NULL,
@@ -47,3 +50,19 @@ CREATE TABLE happyview_space_handoffs (
 -- One attempt at a time per space.
 CREATE UNIQUE INDEX idx_space_handoffs_active ON happyview_space_handoffs (space_id) WHERE state = 'active';
 CREATE INDEX idx_space_handoffs_space ON happyview_space_handoffs (space_id, created_at);
+
+-- Records a space's creator held here that a finished move didn't carry to
+-- their PDS (an admin finished it over a repo already there). Kept for
+-- recovery.
+CREATE TABLE happyview_space_stranded_records (
+    uri         TEXT NOT NULL,
+    space_id    TEXT NOT NULL REFERENCES happyview_spaces(id) ON DELETE CASCADE,
+    author_did  TEXT NOT NULL,
+    collection  TEXT NOT NULL,
+    rkey        TEXT NOT NULL,
+    record      TEXT NOT NULL,
+    cid         TEXT NOT NULL,
+    handoff_id  TEXT NOT NULL,
+    stranded_at TEXT NOT NULL,
+    PRIMARY KEY (handoff_id, uri)
+);

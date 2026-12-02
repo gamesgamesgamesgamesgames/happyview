@@ -465,10 +465,9 @@ async fn a_lost_import_answer_resumes_without_importing_again() {
 }
 
 /// Must-fix 3: an import replaces whatever repo is there, so it is never
-/// sent over one. The move stops, deletes the copy it made, and the space is
-/// hosted here again.
+/// sent over one. The move is held, frozen, for an admin.
 #[tokio::test]
-async fn a_repo_already_there_is_never_imported_over() {
+async fn a_repo_already_there_is_never_imported_over_and_holds_the_move() {
     let w = world(Pds {
         stray_repo: true,
         ..Default::default()
@@ -476,13 +475,49 @@ async fn a_repo_already_there_is_never_imported_over() {
     .await;
     let id = w.start().await.unwrap();
     let outcome = run(&w.state, &w.job().await, &id).await;
-    assert!(matches!(outcome, NativeOutcome::Failed(_)), "{outcome:?}");
+    assert!(
+        matches!(outcome, NativeOutcome::Completed(_)),
+        "{outcome:?}"
+    );
     assert_eq!(w.calls("com.atproto.space.importSpaceMeta").await, 1);
     assert_eq!(
         w.calls("com.atproto.space.importRepo").await,
         0,
         "never over a repo"
     );
+    assert_eq!(w.calls("com.atproto.space.deleteSpace").await, 0);
+    assert!(
+        store::user_move(&w.state, &id)
+            .await
+            .unwrap()
+            .held_at
+            .is_some()
+    );
+    assert_eq!(
+        store::get(&w.state, &id).await.unwrap().unwrap().state,
+        store::ACTIVE
+    );
+    assert_eq!(w.hosting().await, Hosting::HandingOff, "still frozen");
+    // A run while held does nothing.
+    run(&w.state, &w.job().await, &id).await;
+    assert_eq!(w.calls("com.atproto.space.importSpaceMeta").await, 1);
+}
+
+/// An admin abandons a held move: the copy it made is deleted, and the
+/// space is hosted here again.
+#[tokio::test]
+async fn an_admin_abandons_a_held_move() {
+    let w = world(Pds {
+        stray_repo: true,
+        ..Default::default()
+    })
+    .await;
+    let id = w.start().await.unwrap();
+    run(&w.state, &w.job().await, &id).await;
+    let guard = crate::spaces::handoff::control::lock(&w.space.id).await;
+    abandon_held(&w.state, "did:plc:admin", &w.space, guard)
+        .await
+        .unwrap();
     assert_eq!(
         w.calls("com.atproto.space.deleteSpace").await,
         1,
@@ -493,6 +528,52 @@ async fn a_repo_already_there_is_never_imported_over() {
         store::FAILED
     );
     assert_eq!(w.hosting().await, Hosting::Hosted);
+}
+
+/// An admin finishes a held move: the PDS's repo is taken as it is, and
+/// what the creator held here is kept, stranded, for recovery.
+#[tokio::test]
+async fn an_admin_finishes_a_held_move_keeping_the_records_stranded() {
+    let w = world(Pds {
+        stray_repo: true,
+        ..Default::default()
+    })
+    .await;
+    let id = w.start().await.unwrap();
+    run(&w.state, &w.job().await, &id).await;
+    let guard = crate::spaces::handoff::control::lock(&w.space.id).await;
+    finish_held(&w.state, "did:plc:admin", &w.space, guard)
+        .await
+        .unwrap();
+    assert_eq!(w.hosting().await, Hosting::Delegated);
+    assert_eq!(
+        store::get(&w.state, &id).await.unwrap().unwrap().state,
+        store::COMPLETED
+    );
+    let (stranded,): (i64,) = crate::db::query_as(
+        "SELECT COUNT(*) FROM happyview_space_stranded_records WHERE handoff_id = ?",
+    )
+    .bind(&id)
+    .fetch_one(&w.state.db)
+    .await
+    .unwrap();
+    assert_eq!(stranded, 1);
+    let mut conn = w.state.db.acquire().await.unwrap();
+    let row =
+        crate::spaces::db::read_repo_state(&mut conn, w.state.db_backend, &w.space.id, CREATOR)
+            .await
+            .unwrap()
+            .unwrap();
+    assert_eq!(row.host_mode.as_str(), "native");
+    assert_eq!(row.rev.as_deref(), Some("3zzz"), "the PDS's repo, as it is");
+}
+
+/// Neither admin action applies to a move that isn't held.
+#[tokio::test]
+async fn only_a_held_move_can_be_finished_or_abandoned() {
+    let w = world(Pds::default()).await;
+    w.start().await.unwrap();
+    assert!(check_held(&w.state, &w.space).await.is_err());
 }
 
 /// Must-fix 4: while a space on its creator's DID moves, every write waits,

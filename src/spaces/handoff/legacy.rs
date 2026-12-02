@@ -624,6 +624,34 @@ fn is_stop(e: &AppError) -> bool {
     )
 }
 
+/// A move that must wait for an admin: the creator's repo on their PDS isn't
+/// the one sent. The space stays frozen until an admin finishes or abandons
+/// the move.
+fn held(message: impl Into<String>) -> AppError {
+    AppError::XrpcError {
+        status: axum::http::StatusCode::CONFLICT,
+        code: "MoveHeld",
+        message: message.into(),
+    }
+}
+
+fn is_held(e: &AppError) -> bool {
+    matches!(
+        e,
+        AppError::XrpcError {
+            code: "MoveHeld",
+            ..
+        }
+    )
+}
+
+/// A move held for an admin.
+pub const EVENT_HELD: &str = "space_handoff.user_move_held";
+/// An admin finished a held move, accepting the creator's PDS's repo.
+pub const EVENT_FINISHED: &str = "space_handoff.user_move_finished";
+/// An admin abandoned a held move.
+pub const EVENT_ABANDONED: &str = "space_handoff.user_move_abandoned";
+
 /// Take the move `id` as far as it goes, under the space's lock.
 pub async fn advance(state: &AppState, id: &str) -> Result<Step, AppError> {
     let Some(handoff) = store::get(state, id).await? else {
@@ -637,6 +665,10 @@ pub async fn advance(state: &AppState, id: &str) -> Result<Step, AppError> {
         return Ok(Step::parse(&handoff.step));
     }
     let moved = store::user_move(state, id).await?;
+    // Held for an admin: nothing moves until one acts.
+    if moved.held_at.is_some() {
+        return Ok(Step::parse(&handoff.step));
+    }
     let space = crate::spaces::db::get_space(&state.db, state.db_backend, &handoff.space_id)
         .await?
         .ok_or_else(|| AppError::NotFound("Space not found".into()))?;
@@ -735,7 +767,7 @@ pub async fn advance(state: &AppState, id: &str) -> Result<Step, AppError> {
                         .await?
                         .map(|(_, data)| data);
                     if landed.as_deref() != Some(&commit.data[..]) {
-                        return Err(stop(
+                        return Err(held(
                             "the creator's repo on their PDS doesn't match what was sent",
                         ));
                     }
@@ -744,13 +776,13 @@ pub async fn advance(state: &AppState, id: &str) -> Result<Step, AppError> {
                 Some(data) if data == commit.data => {}
                 // An import replaces whatever is there: never over a repo.
                 Some(_) => {
-                    return Err(stop(
+                    return Err(held(
                         "the creator already has a repo in this space on their PDS that isn't the one being moved",
                     ));
                 }
             }
         }
-        switch(state, &handoff, &space, &session).await?;
+        switch(state, &handoff, &space, &session, false).await?;
         step = Step::Switched;
     }
 
@@ -792,19 +824,21 @@ async fn switch(
     handoff: &store::Handoff,
     space: &Space,
     session: &AppSession,
+    accept_theirs: bool,
 ) -> Result<(), AppError> {
     let managing_app = crate::spaces::managing_app::managing_app(state).await?;
     let client_id = crate::spaces::handoff::syncer::client_id(state);
     let creator = creator_repo(state, space).await?;
-    // The PDS gives the imported repo a rev of its own.
-    let landed_rev = match &creator {
-        Some(_) => session
-            .latest(state, &space_ref(space))
-            .await?
-            .map(|(rev, _)| rev)
-            .filter(|rev| !rev.is_empty()),
+    // The PDS gives the imported repo a rev of its own; an admin finishing a
+    // held move takes the PDS's repo as it is.
+    let landed = match &creator {
+        Some(_) => session.latest(state, &space_ref(space)).await?,
         None => None,
     };
+    let landed_rev = landed
+        .as_ref()
+        .map(|(rev, _)| rev.clone())
+        .filter(|rev| !rev.is_empty());
     let mut tx = crate::db::begin_write(&state.db, state.db_backend)
         .await
         .map_err(|e| AppError::Internal(format!("failed to start a transaction: {e}")))?;
@@ -825,12 +859,39 @@ async fn switch(
         Some(&client_id),
     )
     .await?;
-    if let Some((commit, _)) = &creator {
+    if let Some((commit, records)) = &creator {
+        let data = match (&landed, accept_theirs) {
+            (Some((_, theirs)), true) => theirs.clone(),
+            _ => commit.data.to_vec(),
+        };
+        if accept_theirs {
+            // Kept for recovery: what the creator held here that their PDS's
+            // repo doesn't carry.
+            let now = crate::db::now_rfc3339();
+            for r in records {
+                crate::db::query(&crate::db::adapt_sql(
+                    "INSERT INTO happyview_space_stranded_records (uri, space_id, author_did, collection, rkey, record, cid, handoff_id, stranded_at) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)",
+                    state.db_backend,
+                ))
+                .bind(&r.uri)
+                .bind(&space.id)
+                .bind(&r.author_did)
+                .bind(&r.collection)
+                .bind(&r.rkey)
+                .bind(r.record.to_string())
+                .bind(&r.cid)
+                .bind(&handoff.id)
+                .bind(&now)
+                .execute(&mut *tx)
+                .await
+                .map_err(|e| AppError::Internal(format!("failed to keep a stranded record: {e}")))?;
+            }
+        }
         crate::db::query(&crate::db::adapt_sql(
             "UPDATE happyview_space_repo_state SET host_mode = 'native', hash = ?, rev = COALESCE(?, rev), updated_at = ? WHERE space_id = ? AND author_did = ?",
             state.db_backend,
         ))
-        .bind(commit.data.to_vec())
+        .bind(data)
         .bind(landed_rev)
         .bind(crate::db::now_rfc3339())
         .bind(&space.id)
@@ -934,6 +995,31 @@ pub async fn run(state: &AppState, _job: &Job, id: &str) -> NativeOutcome {
                 );
             }
             let step = Step::parse(&handoff.step);
+            if is_held(&e) {
+                let _ = store::set_held(state, id, true, Some(&message)).await;
+                if let Ok(Some(space)) =
+                    crate::spaces::db::get_space(&state.db, state.db_backend, &handoff.space_id)
+                        .await
+                {
+                    crate::spaces::handoff::control::audit(
+                        state,
+                        EVENT_HELD,
+                        None,
+                        &space,
+                        serde_json::json!({ "handoff": id, "why": message }),
+                    )
+                    .await;
+                    crate::spaces::handoff::job::alert(
+                        state,
+                        &space,
+                        &format!("a move to the creator's PDS is held for an admin to finish or abandon: {message}"),
+                    )
+                    .await;
+                }
+                return NativeOutcome::Completed(
+                    serde_json::json!({ "step": step.as_str(), "held": message }),
+                );
+            }
             let frozen_too_long = step <= Step::Frozen
                 && store::user_move(state, id)
                     .await
@@ -1015,6 +1101,78 @@ pub async fn move_to_my_pds(
         "id": id,
         "message": "Your space is moving to your PDS. Writes to it wait until the move finishes.",
     })))
+}
+
+/// A held move, checked before an admin's token is spent.
+pub async fn check_held(state: &AppState, space: &Space) -> Result<store::Handoff, AppError> {
+    let handoff = store::latest(state, &space.id)
+        .await?
+        .filter(|h| h.state == store::ACTIVE)
+        .ok_or_else(|| AppError::Conflict("this space has no move waiting".into()))?;
+    let moved = store::user_move(state, &handoff.id).await?;
+    if moved.kind != store::KIND_USER_AUTHORITY || moved.held_at.is_none() {
+        return Err(AppError::Conflict(
+            "this space has no move held for an admin".into(),
+        ));
+    }
+    Ok(handoff)
+}
+
+/// An admin finishes a held move: the creator's PDS's repo is taken as it
+/// is, what the creator held here is kept as stranded records, and the move
+/// goes on to sync. Called holding the space's lock.
+pub async fn finish_held(
+    state: &AppState,
+    actor: &str,
+    space: &Space,
+    guard: tokio::sync::OwnedMutexGuard<()>,
+) -> Result<(), AppError> {
+    let handoff = check_held(state, space).await?;
+    let moved = store::user_move(state, &handoff.id).await?;
+    let (Some(client), Some(key)) = (moved.api_client_id.as_deref(), moved.dpop_key_id.as_deref())
+    else {
+        return Err(AppError::Conflict("this move names no session".into()));
+    };
+    let (session, _) = AppSession::load(state, client, key, &space.did)
+        .await?
+        .ok_or_else(|| {
+            AppError::Conflict("the creator's app session can no longer be used".into())
+        })?;
+    switch(state, &handoff, space, &session, true).await?;
+    store::set_held(state, &handoff.id, false, None).await?;
+    crate::spaces::handoff::control::audit(
+        state,
+        EVENT_FINISHED,
+        Some(actor),
+        space,
+        serde_json::json!({ "handoff": handoff.id }),
+    )
+    .await;
+    drop(guard);
+    // Sync, as any move does after its switch.
+    advance(state, &handoff.id).await.map(|_| ())
+}
+
+/// An admin abandons a held move: the copy it made on the creator's PDS is
+/// deleted, and the space is hosted here again. Called holding the space's
+/// lock.
+pub async fn abandon_held(
+    state: &AppState,
+    actor: &str,
+    space: &Space,
+    _guard: tokio::sync::OwnedMutexGuard<()>,
+) -> Result<(), AppError> {
+    let handoff = check_held(state, space).await?;
+    give_up(state, &handoff, "abandoned by an admin").await?;
+    crate::spaces::handoff::control::audit(
+        state,
+        EVENT_ABANDONED,
+        Some(actor),
+        space,
+        serde_json::json!({ "handoff": handoff.id }),
+    )
+    .await;
+    Ok(())
 }
 
 #[cfg(test)]
