@@ -608,6 +608,8 @@ pub(crate) async fn begin_space_write(
 /// A migration whose repo keeps changing holds its writes for the last
 /// catch-up round ([`hold_writes`]). Those answer `503` with `Retry-After`.
 ///
+/// A space handing off, or handed off, to another host takes no write here.
+///
 /// Called first thing in the write's transaction. A refused write was not
 /// applied.
 pub(crate) async fn ensure_still_hosted_here(
@@ -616,6 +618,17 @@ pub(crate) async fn ensure_still_hosted_here(
     space_id: &str,
     author_did: &str,
 ) -> Result<(), AppError> {
+    // A space moving to another host takes no writes here, and one that has
+    // moved is written to there.
+    match crate::spaces::handoff::writers::hosting_on(&mut *conn, backend, space_id).await? {
+        crate::spaces::authority::Hosting::Hosted => {}
+        crate::spaces::authority::Hosting::HandingOff => {
+            return Err(crate::spaces::handoff::writers::handing_off());
+        }
+        crate::spaces::authority::Hosting::Delegated => {
+            return Err(crate::spaces::authority::space_delegated());
+        }
+    }
     let moved = db::read_repo_state(&mut *conn, backend, space_id, author_did)
         .await?
         .is_some_and(|s| !s.host_mode.is_authoritative_here());
@@ -1383,6 +1396,9 @@ pub(crate) struct Readers {
     space_id: String,
     readers: std::collections::HashSet<String>,
     delegating: Vec<String>,
+    /// Writers of those of the spaces not hosted here; see
+    /// [`crate::spaces::handoff::writers`].
+    writers: crate::spaces::handoff::writers::WritersBefore,
 }
 
 /// The DIDs a space's member list admits to a credential, resolved through
@@ -1438,10 +1454,13 @@ pub(crate) async fn readers_before(
         }
         Err(e) => return Err(e),
     };
+    let writers =
+        crate::spaces::handoff::writers::before(conn, backend, space_id, &delegating).await?;
     Ok(Readers {
         space_id: space_id.to_string(),
         readers,
         delegating,
+        writers,
     })
 }
 
@@ -1474,7 +1493,7 @@ pub(crate) type Revoked = Vec<(Space, Vec<String>)>;
 pub(crate) async fn revoke_lost_readers(
     conn: &mut sqlx::AnyConnection,
     backend: DatabaseBackend,
-    before: Readers,
+    mut before: Readers,
 ) -> Result<Result<Revoked, AppError>, sqlx::Error> {
     // Errors other than the database's own (a lock wait it gives up on,
     // which the caller's retry takes) are the request's.
@@ -1486,6 +1505,10 @@ pub(crate) async fn revoke_lost_readers(
             }
         };
     }
+    app!(
+        crate::spaces::handoff::writers::after(conn, backend, std::mem::take(&mut before.writers))
+            .await
+    );
     let now = app!(db::get_space(&mut *conn, backend, &before.space_id).await);
     let after = match &now {
         Some(_) => app!(readers_or_none(conn, backend, &before.space_id).await),
@@ -2008,6 +2031,18 @@ pub(crate) async fn delete_space(
     let (delegated, remote_repos, live_jtis) = crate::db::retry_on_busy(|| async {
         let mut tx = crate::db::begin_write(&state.db, backend).await?;
         db::lock_space_for_members(&mut *tx, backend, &space.id).await?;
+        // A space moving or moved to another host is deleted there, or
+        // brought back first.
+        match crate::spaces::handoff::writers::hosting_on(&mut tx, backend, &space.id).await {
+            Ok(crate::spaces::authority::Hosting::Hosted) => {}
+            Ok(crate::spaces::authority::Hosting::HandingOff) => {
+                return Ok(Err(crate::spaces::handoff::writers::handing_off()));
+            }
+            Ok(crate::spaces::authority::Hosting::Delegated) => {
+                return Ok(Err(crate::spaces::authority::space_delegated()));
+            }
+            Err(e) => return Ok(Err(e)),
+        }
         // The hosts holding the space's repos, and the credentials in force,
         // read under the lock (so none is issued or moved in between) and
         // before the deletion takes the rows that name them. Those hosts

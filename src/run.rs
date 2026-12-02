@@ -1285,6 +1285,7 @@ async fn boot(
     // Staged OAuth client keys take over when they come due. In the boot,
     // rather than in `run`, so `boot_for_test` exercises it too.
     tokio::spawn(crate::oauth::rotation::run_key_promotion(state.clone()));
+    tokio::spawn(crate::spaces::handoff::watch::run(state.clone()));
 
     // Where `jetstream::spawn` stood: live ingest starts after the project
     // is installed and before anything else is spawned.

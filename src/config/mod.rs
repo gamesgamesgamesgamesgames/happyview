@@ -257,6 +257,10 @@ pub struct Config {
     /// The largest space blob HappyView keeps a copy of, from
     /// `SPACES_BLOB_MAX_BYTES` (see `spaces::blob_store`).
     pub space_blob_max_bytes: u64,
+    /// The mailbox a handed-off space's account gets its email address from,
+    /// plus-addressed per space, from `SPACE_HANDOFF_ACCOUNT_MAILBOX`. A PDS
+    /// may require an email to create an account.
+    pub space_handoff_mailbox: Option<String>,
     pub public_url: String,
     pub user_agent: String,
     pub session_secret: String,
@@ -504,6 +508,9 @@ impl Config {
             space_blob_max_bytes: crate::spaces::blob_store::parse_max_bytes(
                 var(crate::spaces::blob_store::MAX_BYTES_VAR).as_deref(),
             ),
+            space_handoff_mailbox: var("SPACE_HANDOFF_ACCOUNT_MAILBOX")
+                .map(|m| m.trim().to_string())
+                .filter(|m| !m.is_empty()),
             user_agent: build_user_agent(var("HAPPYVIEW_USER_AGENT"), &public_url),
             public_url,
             // Not required and never defaulted to a placeholder: an unset,
@@ -856,6 +863,7 @@ mod tests {
             database_backend: DatabaseBackend::Postgres,
             sqlite_journal_size_limit: crate::db::DEFAULT_JOURNAL_SIZE_LIMIT,
             space_blob_max_bytes: crate::spaces::blob_store::DEFAULT_MAX_BYTES,
+            space_handoff_mailbox: None,
             public_url: String::new(),
             user_agent: String::new(),
             session_secret: String::new(),
@@ -1315,6 +1323,7 @@ mod tests {
             database_backend: DatabaseBackend::Postgres,
             sqlite_journal_size_limit: crate::db::DEFAULT_JOURNAL_SIZE_LIMIT,
             space_blob_max_bytes: crate::spaces::blob_store::DEFAULT_MAX_BYTES,
+            space_handoff_mailbox: None,
             public_url: "https://example.com".into(),
             user_agent: String::new(),
             session_secret: String::new(),
@@ -1357,6 +1366,7 @@ mod tests {
             database_backend: DatabaseBackend::Postgres,
             sqlite_journal_size_limit: crate::db::DEFAULT_JOURNAL_SIZE_LIMIT,
             space_blob_max_bytes: crate::spaces::blob_store::DEFAULT_MAX_BYTES,
+            space_handoff_mailbox: None,
             public_url: "https://example.com".into(),
             user_agent: String::new(),
             session_secret: String::new(),
@@ -1399,6 +1409,7 @@ mod tests {
             database_backend: DatabaseBackend::Postgres,
             sqlite_journal_size_limit: crate::db::DEFAULT_JOURNAL_SIZE_LIMIT,
             space_blob_max_bytes: crate::spaces::blob_store::DEFAULT_MAX_BYTES,
+            space_handoff_mailbox: None,
             public_url: "https://example.com/".into(),
             user_agent: String::new(),
             session_secret: String::new(),
@@ -1441,6 +1452,7 @@ mod tests {
             database_backend: DatabaseBackend::Postgres,
             sqlite_journal_size_limit: crate::db::DEFAULT_JOURNAL_SIZE_LIMIT,
             space_blob_max_bytes: crate::spaces::blob_store::DEFAULT_MAX_BYTES,
+            space_handoff_mailbox: None,
             public_url: String::new(),
             user_agent: String::new(),
             session_secret: String::new(),
@@ -1513,6 +1525,7 @@ mod tests {
             database_backend: DatabaseBackend::Postgres,
             sqlite_journal_size_limit: crate::db::DEFAULT_JOURNAL_SIZE_LIMIT,
             space_blob_max_bytes: crate::spaces::blob_store::DEFAULT_MAX_BYTES,
+            space_handoff_mailbox: None,
             public_url: String::new(),
             user_agent: String::new(),
             session_secret: String::new(),

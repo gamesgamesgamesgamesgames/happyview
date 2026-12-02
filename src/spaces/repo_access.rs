@@ -46,6 +46,13 @@ pub enum RepoAccess {
     },
     /// A space credential HappyView issues itself as the space's host.
     Host { pds: String, key: HostKey },
+    /// The space credential the host of a space HappyView handed to another
+    /// PDS gave it as a syncer, with the key it is bound to. Read-only.
+    Syncer {
+        pds: String,
+        credential: zeroize::Zeroizing<String>,
+        key: p256::ecdsa::SigningKey,
+    },
 }
 
 impl std::fmt::Debug for RepoAccess {
@@ -61,6 +68,7 @@ impl RepoAccess {
             Self::OAuth(_) => "oauth-session",
             Self::ApiClient { .. } => "api-client-session",
             Self::Host { .. } => "host-credential",
+            Self::Syncer { .. } => "syncer-credential",
         }
     }
 
@@ -68,7 +76,9 @@ impl RepoAccess {
     pub fn pds(&self) -> String {
         let pds = match self {
             Self::OAuth(session) => atrium_xrpc::XrpcClient::base_uri(session.as_ref()),
-            Self::ApiClient { pds, .. } | Self::Host { pds, .. } => pds.clone(),
+            Self::ApiClient { pds, .. } | Self::Host { pds, .. } | Self::Syncer { pds, .. } => {
+                pds.clone()
+            }
         };
         pds.trim_end_matches('/').to_string()
     }
@@ -126,6 +136,45 @@ impl RepoAccess {
                     state, space, key, author_did, pds, method, params, extra,
                 )
                 .await?;
+                json_answer(resp).await
+            }
+            Self::Syncer {
+                pds,
+                credential,
+                key,
+            } => {
+                let mut extra = HeaderMap::new();
+                for (k, v) in send {
+                    extra.insert(k, v);
+                }
+                // The credential names the space in the `at:space/` form, as
+                // this instance asked for it, so the space is always sent in
+                // that form. Another form couldn't match it, so a refusal of
+                // the form isn't passed on as one: retrying in the other form
+                // would only be refused again.
+                let params: Vec<(&str, String)> = params
+                    .iter()
+                    .map(|(k, v)| {
+                        if *k == "space" {
+                            (*k, crate::spaces::UriForm::AtSpace.write(v))
+                        } else {
+                            (*k, v.clone())
+                        }
+                    })
+                    .collect();
+                let resp = crate::spaces::native_client::credential_get(
+                    state, credential, key, author_did, pds, method, &params, extra,
+                )
+                .await
+                .map_err(|e| {
+                    if crate::spaces::pds_support::refuses_space_uri_form(&e) {
+                        AppError::BadGateway(format!(
+                            "{pds} refused the space in the form this instance's sync credential names"
+                        ))
+                    } else {
+                        e
+                    }
+                })?;
                 json_answer(resp).await
             }
         }
@@ -230,8 +279,8 @@ impl RepoAccess {
                 )
                 .await
             }
-            Self::Host { .. } => Err(AppError::Forbidden(
-                "a host credential reads a repo and cannot write to it".into(),
+            Self::Host { .. } | Self::Syncer { .. } => Err(AppError::Forbidden(
+                "a space credential reads a repo and cannot write to it".into(),
             )),
         }
     }
@@ -296,9 +345,9 @@ impl RepoAccess {
                     .map_err(|e| AppError::Internal(format!("failed to read PDS response: {e}")))?;
                 (status, body)
             }
-            Self::Host { .. } => {
+            Self::Host { .. } | Self::Syncer { .. } => {
                 return Err(AppError::Forbidden(
-                    "a host credential reads a repo and cannot write to it".into(),
+                    "a space credential reads a repo and cannot write to it".into(),
                 ));
             }
         };
@@ -325,6 +374,37 @@ fn header_pairs(headers: &[(HeaderName, HeaderValue)]) -> Vec<(String, String)> 
         .iter()
         .filter_map(|(k, v)| Some((k.to_string(), v.to_str().ok()?.to_string())))
         .collect()
+}
+
+/// The sync credential for a space this instance handed to another PDS,
+/// pointed at `author_did`'s PDS.
+async fn syncer(
+    state: &AppState,
+    space: &Space,
+    author_did: &str,
+) -> Result<Option<RepoAccess>, AppError> {
+    let Some(held) = crate::spaces::handoff::store::sync_credential(state, &space.id).await? else {
+        return Ok(None);
+    };
+    // An expired credential would only be refused. The hand-off's watcher
+    // renews it before it runs out; one that lapsed anyway is left out until
+    // then, and the watcher alerts on a renewal that fails.
+    let expired = held
+        .expires_at
+        .as_deref()
+        .and_then(|e| chrono::DateTime::parse_from_rfc3339(e).ok())
+        .is_some_and(|e| e.with_timezone(&chrono::Utc) <= chrono::Utc::now());
+    if expired {
+        tracing::debug!(space_id = %space.id, "the sync credential has expired; waiting for its renewal");
+        return Ok(None);
+    }
+    let pds = crate::profile::resolve_pds_endpoint(&state.http, &state.config.plc_url, author_did)
+        .await?;
+    Ok(Some(RepoAccess::Syncer {
+        pds: pds.trim_end_matches('/').to_string(),
+        credential: held.credential,
+        key: held.key,
+    }))
 }
 
 async fn json_answer(resp: reqwest::Response) -> Result<(serde_json::Value, HeaderMap), AppError> {
@@ -566,6 +646,17 @@ pub async fn readers(state: &AppState, space: &Space, author_did: &str) -> Vec<R
                 key,
             }),
             Err(e) => tracing::debug!(author_did, error = %e, "the author's PDS can't be resolved"),
+        },
+        // A space handed to another PDS: the credential its new host gave
+        // this instance as a syncer.
+        Err(AppError::XrpcError {
+            code: "SpaceMoved", ..
+        }) => match syncer(state, space, author_did).await {
+            Ok(Some(access)) => out.push(access),
+            Ok(None) => tracing::debug!(space_id = %space.id, "no sync credential for the space"),
+            Err(e) => {
+                tracing::debug!(space_id = %space.id, error = %e, "no sync credential for the space")
+            }
         },
         Err(e) => {
             tracing::debug!(space_id = %space.id, error = %e, "no host credential for the space")
@@ -1222,6 +1313,40 @@ mod tests {
             .await
             .expect_err("a host credential is read-only");
         assert!(matches!(err, AppError::Forbidden(_)), "{err:?}");
+    }
+
+    #[tokio::test]
+    async fn a_sync_credential_writes_nothing() {
+        let state = crate::test_support::test_state_with_pool(
+            crate::test_support::migrated_memory_pool().await,
+        );
+        let syncer = RepoAccess::Syncer {
+            pds: "https://pds.example".into(),
+            credential: zeroize::Zeroizing::new("credential".into()),
+            key: p256::ecdsa::SigningKey::from_slice(&[0x42u8; 32]).unwrap(),
+        };
+        let err = syncer
+            .post_blob(
+                &state,
+                "did:plc:a",
+                "image/png",
+                axum::body::Bytes::from_static(b"x"),
+            )
+            .await
+            .expect_err("a sync credential is read-only");
+        assert!(matches!(err, AppError::Forbidden(_)), "{err:?}");
+        let err = syncer
+            .post_json(
+                &state,
+                "did:plc:a",
+                "com.atproto.space.createRecord",
+                &serde_json::json!({}),
+            )
+            .await
+            .expect_err("a sync credential is read-only");
+        assert!(matches!(err, AppError::Forbidden(_)), "{err:?}");
+        // Nor does it print what it holds.
+        assert_eq!(format!("{syncer:?}"), "syncer-credential");
     }
 }
 

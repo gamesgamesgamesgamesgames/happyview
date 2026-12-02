@@ -624,7 +624,6 @@ pub(crate) async fn host_get(
         .find(|(k, _)| *k == "space")
         .map(|(_, v)| v.clone())
         .ok_or_else(|| AppError::Internal("a host read names no space".into()))?;
-    let url = format!("{}/xrpc/{method}", pds.trim_end_matches('/'));
 
     let bound = crate::spaces::authority::random_key()?;
     let now = std::time::SystemTime::now()
@@ -643,6 +642,35 @@ pub(crate) async fn host_get(
     };
     let token =
         crate::spaces::credential::sign_credential_with_kid(&claims, &host_key.key, host_key.kid)?;
+    credential_get(
+        state, &token, &bound, author_did, pds, method, params, extra,
+    )
+    .await
+}
+
+/// A GET of a space query on `pds` with a space credential already held,
+/// bound to `bound`: the request is signed with it, addressed to
+/// `author_did`. The newer scheme first, then the `Atproto-Space` one for a
+/// host from before it. Answers as [`host_get`] does.
+#[allow(clippy::too_many_arguments)]
+pub(crate) async fn credential_get(
+    state: &AppState,
+    token: &str,
+    bound: &p256::ecdsa::SigningKey,
+    author_did: &str,
+    pds: &str,
+    method: &str,
+    params: &[(&str, String)],
+    extra: axum::http::HeaderMap,
+) -> Result<reqwest::Response, AppError> {
+    crate::testing::identity::refuse_forged_pds(pds, "reading a space repo").map_err(
+        |message| AppError::XrpcError {
+            status: axum::http::StatusCode::NOT_IMPLEMENTED,
+            code: "MethodNotImplemented",
+            message,
+        },
+    )?;
+    let url = format!("{}/xrpc/{method}", pds.trim_end_matches('/'));
     // The Nov 12 scheme first. A host from before it names the credential
     // `Atproto-Space`, signed as simplespace syncers sign, and refuses the
     // newer scheme by name.
@@ -653,9 +681,9 @@ pub(crate) async fn host_get(
             format!("Atproto-Space-Credential {token}")
         };
         let mut headers = if legacy {
-            crate::spaces::http_signature::sign_legacy(&bound, &authorization, Some(author_did))
+            crate::spaces::http_signature::sign_legacy(bound, &authorization, Some(author_did))
         } else {
-            crate::spaces::http_signature::sign(&bound, &authorization, author_did)
+            crate::spaces::http_signature::sign(bound, &authorization, author_did)
         };
         for (name, value) in &extra {
             headers.insert(name.clone(), value.clone());

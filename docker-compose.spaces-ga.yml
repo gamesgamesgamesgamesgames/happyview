@@ -1,0 +1,85 @@
+# The Bluesky reference PDS at the spaces GA spec, for what only a host on it
+# can do: taking a space handed to it (importSpaceMeta, getSpace,
+# authorizeSpaceSync). docker-compose.spaces-alpha.yml keeps the older build
+# the rest of the reference suite runs against.
+#
+#   docker compose --env-file interop/images.env -f docker-compose.spaces-ga.yml up -d --wait
+#   cargo test --test spaces_handoff_interop -- --ignored --nocapture
+#   docker compose -f docker-compose.spaces-ga.yml down -v
+#
+# Isolated from the dev, test and e2e stacks — see the note in docker-compose.yml.
+name: happyview-spaces-ga
+
+services:
+  postgres:
+    image: postgres:17
+    environment:
+      POSTGRES_USER: plc
+      POSTGRES_PASSWORD: plc
+      POSTGRES_DB: plc
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U plc -d plc"]
+      interval: 3s
+      timeout: 3s
+      retries: 20
+
+  plc:
+    # Built nightly by happyproto/pds-test; built from source only when it
+    # cannot be pulled.
+    image: ${PLC_IMAGE:-ghcr.io/happyproto/pds-test/plc:latest}
+    build:
+      context: https://github.com/did-method-plc/did-method-plc.git
+      dockerfile: packages/server/Dockerfile
+    environment:
+      DB_CREDS_JSON: '{"username":"plc","password":"plc","host":"postgres","port":"5432","database":"plc"}'
+      ENABLE_MIGRATIONS: "true"
+      DB_MIGRATE_CREDS_JSON: '{"username":"plc","password":"plc","host":"postgres","port":"5432","database":"plc"}'
+      PORT: "2582"
+    # 2596, so this stack can run alongside the other interop stacks.
+    ports:
+      - "2596:2582"
+    depends_on:
+      postgres:
+        condition: service_healthy
+
+  pds-spaces-alpha:
+    # Bluesky's own image by default. CI runs the happyproto/pds-test mirror
+    # pinned in interop/images.env as PDS_SPACES_GA_IMAGE.
+    image: ${PDS_SPACES_GA_IMAGE:-ghcr.io/bluesky-social/atproto:pds-spaces-alpha}
+    # amd64-only image; runs under emulation on Apple Silicon.
+    platform: linux/amd64
+    # The named volume mounts as root-owned; the image otherwise runs as uid
+    # 1000 and cannot create its SQLite files. Fine for a throwaway dev PDS.
+    user: root
+    # Served on 2595 inside the container too, so the PDS's own public URL
+    # (http://localhost:<PDS_PORT> in dev mode) is the address it is reached
+    # at: a hand-off checks that the target names its own URL.
+    ports:
+      - "2595:2595"
+    environment:
+      PDS_HOSTNAME: localhost
+      PDS_PORT: "2595"
+      PDS_DEV_MODE: "true"
+      PDS_DATA_DIRECTORY: /tmp/pds
+      PDS_BLOBSTORE_DISK_LOCATION: /tmp/pds/blocks
+      PDS_JWT_SECRET: dev-secret-not-for-production
+      PDS_ADMIN_PASSWORD: admin
+      PDS_DID_PLC_URL: http://plc:2582
+      PDS_SERVICE_HANDLE_DOMAINS: .test
+      PDS_INVITE_REQUIRED: "false"
+      # Throwaway dev key, regenerate with `openssl rand -hex 32`.
+      PDS_PLC_ROTATION_KEY_K256_PRIVATE_KEY_HEX: ee69c68a213e447d2c0881ef7a8a3e821c9500344bbaafe8011f057597eb8d58
+    volumes:
+      - pds-data:/tmp/pds
+    healthcheck:
+      test: ["CMD-SHELL", "wget -qO- http://127.0.0.1:2595/xrpc/_health || exit 1"]
+      interval: 3s
+      timeout: 3s
+      retries: 60
+      start_period: 5s
+    depends_on:
+      plc:
+        condition: service_started
+
+volumes:
+  pds-data:

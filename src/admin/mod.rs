@@ -31,6 +31,7 @@ mod service_entries;
 mod service_identity;
 pub mod settings;
 pub(crate) mod space_access;
+mod space_handoff;
 pub(crate) mod space_identity;
 mod spaces;
 pub mod spaces_migration;
@@ -155,6 +156,15 @@ pub fn admin_routes(state: AppState) -> Router<AppState> {
             "/spaces/{id}/identity/export-rotation-key",
             post(space_identity::export_rotation_key),
         )
+        .route(
+            "/spaces/{id}/handoff",
+            get(space_handoff::status).post(space_handoff::start),
+        )
+        .route(
+            "/spaces/{id}/handoff/{handoff}/cancel",
+            post(space_handoff::cancel),
+        )
+        .route("/spaces/{id}/undelegate", post(space_handoff::undelegate))
         // Each of these records the read it serves, so a cookie only counts
         // on a request from the dashboard itself; see `csrf::audited_read`.
         .route(
