@@ -177,7 +177,19 @@ pub fn router(state: AppState) -> Router {
             state.clone(),
             crate::telemetry_middleware::count_http_bytes,
         ))
+        .layer(axum::middleware::from_fn(nosniff))
         .with_state(state)
+}
+
+/// The outermost layer, so every response carries `nosniff`, preflights and
+/// caught panics included. A route that sets the header itself keeps its own.
+async fn nosniff(req: axum::extract::Request, next: axum::middleware::Next) -> Response {
+    let mut response = next.run(req).await;
+    response
+        .headers_mut()
+        .entry(header::X_CONTENT_TYPE_OPTIONS)
+        .or_insert(axum::http::HeaderValue::from_static("nosniff"));
+    response
 }
 
 /// A handler that panics answers as an internal error does: a logged detail and
@@ -735,5 +747,62 @@ mod panic_tests {
             .unwrap()
             .to_bytes();
         assert!(!String::from_utf8_lossy(&body).contains("internal detail"));
+    }
+}
+
+#[cfg(test)]
+mod nosniff_tests {
+    use super::*;
+    use tower::ServiceExt;
+
+    async fn get_from(app: Router, uri: &str) -> Response {
+        app.oneshot(
+            axum::http::Request::get(uri)
+                .body(axum::body::Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap()
+    }
+
+    #[tokio::test]
+    async fn refusals_and_misses_carry_nosniff() {
+        async fn refused(
+            axum::extract::Query(_): axum::extract::Query<std::collections::HashMap<String, u32>>,
+        ) -> &'static str {
+            "ok"
+        }
+        let app = Router::new()
+            .route("/q", get(refused))
+            .layer(axum::middleware::from_fn(nosniff));
+
+        let response = get_from(app.clone(), "/q?n=%3Cb%3E").await;
+        assert_eq!(response.status(), axum::http::StatusCode::BAD_REQUEST);
+        assert_eq!(
+            response.headers()[header::X_CONTENT_TYPE_OPTIONS],
+            "nosniff"
+        );
+
+        let missing = get_from(app, "/nowhere").await;
+        assert_eq!(missing.status(), axum::http::StatusCode::NOT_FOUND);
+        assert_eq!(missing.headers()[header::X_CONTENT_TYPE_OPTIONS], "nosniff");
+    }
+
+    #[tokio::test]
+    async fn a_route_that_sets_the_header_keeps_its_own() {
+        let app = Router::new()
+            .route(
+                "/",
+                get(|| async { ([(header::X_CONTENT_TYPE_OPTIONS, "nosniff")], "ok") }),
+            )
+            .layer(axum::middleware::from_fn(nosniff));
+
+        let response = get_from(app, "/").await;
+        let values: Vec<_> = response
+            .headers()
+            .get_all(header::X_CONTENT_TYPE_OPTIONS)
+            .iter()
+            .collect();
+        assert_eq!(values, ["nosniff"]);
     }
 }

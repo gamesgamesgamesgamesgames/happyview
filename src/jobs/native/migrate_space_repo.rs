@@ -2117,7 +2117,7 @@ async fn upload_blobs(
             }
             RepoAccess::Host { .. } | RepoAccess::Syncer { .. } => {
                 return Err(AppError::Forbidden(
-                    "a host credential reads a repo and cannot write to it".into(),
+                    "a space credential reads a repo and cannot write to it".into(),
                 ));
             }
         };
