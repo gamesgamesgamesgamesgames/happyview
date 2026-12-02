@@ -454,3 +454,98 @@ async fn a_new_service_did_spends_its_address_budget() {
         StatusCode::TOO_MANY_REQUESTS
     );
 }
+
+/// With the shipped defaults (DEFAULT_RATE_LIMIT_CAPACITY 100, refilling 2 a
+/// second), an ordinary session's flow fits its budget: creating a space,
+/// writing to it and reading it back.
+#[tokio::test]
+#[serial]
+async fn an_ordinary_flow_fits_the_default_budget() {
+    common::require_db!();
+    let mut app = TestApp::new_with_encryption().await;
+    app.state.config.default_rate_limit_capacity = 100;
+    app.state.config.default_rate_limit_refill_rate = 2.0;
+    app.rebuild_router();
+    let (name, value) = app.admin_cookie();
+    let enable = Request::builder()
+        .method("PUT")
+        .uri("/admin/settings/feature.spaces_enabled")
+        .header(name, value)
+        .header("content-type", "application/json")
+        .body(Body::from(json!({ "value": "true" }).to_string()))
+        .unwrap();
+    assert!(
+        app.router
+            .clone()
+            .oneshot(enable)
+            .await
+            .unwrap()
+            .status()
+            .is_success()
+    );
+
+    let user = "did:plc:ordinaryflow";
+    let (name, value) = common::auth::admin_cookie_header(user, &app.state.cookie_key);
+    let post = |nsid: &str, body: serde_json::Value| {
+        Request::builder()
+            .method("POST")
+            .uri(format!("/xrpc/{nsid}"))
+            .header(name.clone(), value.clone())
+            .header("content-type", "application/json")
+            .extension(ConnectInfo(
+                "203.0.113.40:4000".parse::<SocketAddr>().unwrap(),
+            ))
+            .body(Body::from(body.to_string()))
+            .unwrap()
+    };
+    let created = app
+        .router
+        .clone()
+        .oneshot(post(
+            "com.atproto.space.createSpace",
+            json!({
+                "spaceType": "com.example.ordinary",
+                "skey": "flow",
+                "policy": { "$type": "com.atproto.memberspace.policy" },
+            }),
+        ))
+        .await
+        .unwrap();
+    assert!(created.status().is_success(), "{}", created.status());
+    let body: serde_json::Value = serde_json::from_slice(
+        &http_body_util::BodyExt::collect(created.into_body())
+            .await
+            .unwrap()
+            .to_bytes(),
+    )
+    .unwrap();
+    let space = body["uri"].as_str().unwrap().to_string();
+
+    for i in 0..50 {
+        let status = status(
+            &app,
+            post(
+                "com.atproto.space.createRecord",
+                json!({
+                    "space": space,
+                    "collection": "com.example.note",
+                    "record": { "$type": "com.example.note", "text": format!("note {i}") },
+                }),
+            ),
+        )
+        .await;
+        assert!(status.is_success(), "write {i}: {status}");
+    }
+    let read = Request::builder()
+        .uri(format!(
+            "/xrpc/com.atproto.space.listRecords?space={}&repo={user}&collection=com.example.note",
+            urlencoding::encode(&space)
+        ))
+        .header(name.clone(), value.clone())
+        .extension(ConnectInfo(
+            "203.0.113.40:4000".parse::<SocketAddr>().unwrap(),
+        ))
+        .body(Body::empty())
+        .unwrap();
+    assert_eq!(status(&app, read).await, StatusCode::OK);
+}
