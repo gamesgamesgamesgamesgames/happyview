@@ -14,15 +14,34 @@ use crate::error::AppError;
 use crate::event_log::{EventLog, Severity, log_event};
 
 use super::auth::UserAuth;
+use super::list_params::{self, Dir, Listed};
 use super::permissions::Permission;
 use super::types::{
     ApiClientSummary, CreateApiClientBody, CreateApiClientResponse, UpdateApiClientBody,
 };
 
+/// `GET /admin/api-clients`'s filters, search, sort and page. See
+/// [`super::list_params`] for the parameters every list shares.
 #[derive(Deserialize)]
 pub(super) struct ListApiClientsQuery {
     pub(super) parent_id: Option<String>,
+    /// Matched against the name, client key, client ID URL, client URI and
+    /// owner DID.
+    q: Option<String>,
+    /// `public` or `confidential`.
+    client_type: Option<String>,
+    /// `true` for clients that can sign in, `false` for deactivated ones.
+    active: Option<bool>,
+    /// `name`, `client_type`, `created_at` or `updated_at`. Left out, newest
+    /// first, as before, or by name when `dir` is given.
+    sort: Option<String>,
+    dir: Option<Dir>,
+    limit: Option<i64>,
+    cursor: Option<String>,
 }
+
+const API_CLIENT_SORTS: &[&str] = &["name", "client_type", "created_at", "updated_at"];
+const MAX_API_CLIENT_PAGE: i64 = 500;
 
 /// POST /admin/api-clients — create a new API client.
 pub(super) async fn create_api_client(
@@ -182,13 +201,20 @@ pub(super) async fn list_api_clients(
     State(state): State<AppState>,
     auth: UserAuth,
     Query(query): Query<ListApiClientsQuery>,
-) -> Result<Json<Vec<ApiClientSummary>>, AppError> {
+) -> Result<Json<Listed<ApiClientSummary>>, AppError> {
     auth.require(Permission::ApiClientsView).await?;
+    let sort = list_params::sort_key(query.sort.as_deref(), API_CLIENT_SORTS)?
+        .or(query.dir.map(|_| "name"));
+    list_params::one_of(
+        "client_type",
+        query.client_type.as_deref(),
+        &["public", "confidential"],
+    )?;
 
     let (select_sql, parent_filter) = if let Some(ref parent_id) = query.parent_id {
         (
             adapt_sql(
-                "SELECT id, client_key, name, client_id_url, client_uri, redirect_uris, scopes, client_type, allowed_origins, rate_limit_enabled, rate_limit_capacity, rate_limit_refill_rate, is_active, created_by, created_at, updated_at, parent_client_id, owner_did, require_space_consent FROM happyview_api_clients WHERE parent_client_id = ? ORDER BY created_at DESC",
+                "SELECT id, client_key, name, client_id_url, client_uri, redirect_uris, scopes, client_type, allowed_origins, rate_limit_enabled, rate_limit_capacity, rate_limit_refill_rate, is_active, created_by, created_at, updated_at, parent_client_id, owner_did, require_space_consent FROM happyview_api_clients WHERE parent_client_id = ? ORDER BY created_at DESC, id DESC",
                 state.db_backend,
             ),
             Some(parent_id.clone()),
@@ -196,7 +222,7 @@ pub(super) async fn list_api_clients(
     } else {
         (
             adapt_sql(
-                "SELECT id, client_key, name, client_id_url, client_uri, redirect_uris, scopes, client_type, allowed_origins, rate_limit_enabled, rate_limit_capacity, rate_limit_refill_rate, is_active, created_by, created_at, updated_at, parent_client_id, owner_did, require_space_consent FROM happyview_api_clients ORDER BY created_at DESC",
+                "SELECT id, client_key, name, client_id_url, client_uri, redirect_uris, scopes, client_type, allowed_origins, rate_limit_enabled, rate_limit_capacity, rate_limit_refill_rate, is_active, created_by, created_at, updated_at, parent_client_id, owner_did, require_space_consent FROM happyview_api_clients ORDER BY created_at DESC, id DESC",
                 state.db_backend,
             ),
             None,
@@ -215,7 +241,7 @@ pub(super) async fn list_api_clients(
         .await
         .map_err(|e| AppError::Internal(format!("failed to list api clients: {e}")))?;
 
-    let clients: Vec<ApiClientSummary> = rows
+    let mut clients: Vec<ApiClientSummary> = rows
         .into_iter()
         .map(|row| {
             let redirect_uris_json: String = row.get("redirect_uris");
@@ -255,7 +281,49 @@ pub(super) async fn list_api_clients(
         })
         .collect();
 
-    Ok(Json(clients))
+    let q = list_params::normalized_q(query.q.as_deref());
+    clients.retain(|c| {
+        list_params::matches_q(
+            &q,
+            [
+                Some(c.name.as_str()),
+                Some(c.client_key.as_str()),
+                Some(c.client_id_url.as_str()),
+                Some(c.client_uri.as_str()),
+                c.owner_did.as_deref(),
+            ],
+        ) && query
+            .client_type
+            .as_deref()
+            .is_none_or(|t| c.client_type == t)
+            && query.active.is_none_or(|active| c.is_active == active)
+    });
+    if let Some(sort) = sort {
+        let dir = query.dir.unwrap_or(Dir::Asc);
+        let at = |t: &str| list_params::time(Some(t));
+        clients.sort_by(|a, b| {
+            let by = match sort {
+                "client_type" => dir.apply(a.client_type.cmp(&b.client_type)),
+                "created_at" => {
+                    list_params::compare_present(&at(&a.created_at), &at(&b.created_at), dir)
+                }
+                "updated_at" => {
+                    list_params::compare_present(&at(&a.updated_at), &at(&b.updated_at), dir)
+                }
+                _ => dir.apply(a.name.to_lowercase().cmp(&b.name.to_lowercase())),
+            };
+            by.then_with(|| a.id.cmp(&b.id))
+        });
+    }
+
+    let paged = query.limit.is_some() || query.cursor.is_some();
+    let (clients, cursor) = list_params::page(
+        clients,
+        query.limit,
+        query.cursor.as_deref(),
+        MAX_API_CLIENT_PAGE,
+    )?;
+    Ok(Json(Listed::new("api_clients", clients, paged, cursor)))
 }
 
 /// GET /admin/api-clients/:id — get a single API client.
