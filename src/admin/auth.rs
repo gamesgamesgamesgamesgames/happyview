@@ -370,9 +370,6 @@ impl UserAuth {
     }
 }
 
-/// Parse a stored key permission list (JSON strings) into a permission set,
-/// dropping any unrecognized entries. Used for super-user keys, whose owner
-/// implicitly holds every permission so no intersection is needed.
 /// Whether the user `did` holds `permission`, a super user holding every
 /// one. `false` for a DID that is no user.
 pub(crate) async fn user_holds(
@@ -402,6 +399,9 @@ pub(crate) async fn user_holds(
     )
 }
 
+/// Parse a stored key permission list (JSON strings) into a permission set,
+/// dropping any unrecognized entries. Used for super-user keys, whose owner
+/// implicitly holds every permission so no intersection is needed.
 fn parse_permissions(key_permissions: &[String]) -> HashSet<Permission> {
     key_permissions
         .iter()

@@ -628,6 +628,8 @@ async fn logout(
     removal.set_same_site(same_site);
     removal.set_secure(secure);
     let jar = jar.remove(removal);
+    // A note left by an attached account's sign-in goes with the session.
+    let jar = crate::setup::clear_attach_signer(jar);
     Ok(jar)
 }
 

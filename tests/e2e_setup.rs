@@ -563,7 +563,11 @@ async fn attach_auth_confirm_restores_cookie() {
 
     // The attached account's session, and the note its sign-in left of the
     // admin who began verifying it (simulating post-OAuth state).
-    let noted = format!("{} {}", app.admin_did, chrono::Utc::now().timestamp() + 600);
+    let noted = happyview::setup::attach_signer_note(
+        &app.admin_did,
+        attached_did,
+        chrono::Utc::now().timestamp() + 600,
+    );
     let attached_cookie = crate::common::auth::signed_cookies_header(
         &[
             (happyview::auth::COOKIE_NAME, attached_did),

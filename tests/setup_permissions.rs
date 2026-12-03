@@ -100,9 +100,10 @@ async fn changing_the_service_identity_needs_settings_manage() {
     assert_eq!(status.status(), StatusCode::OK);
 }
 
-/// The note's value, as the sign-in writes it: the DID and when it runs out.
-fn noted(did: &str) -> String {
-    format!("{did} {}", chrono::Utc::now().timestamp() + 600)
+/// A note, as the attached account's sign-in writes it, returning to
+/// `signer` from `attached` for the next ten minutes.
+fn noted(signer: &str, attached: &str) -> String {
+    happyview::setup::attach_signer_note(signer, attached, chrono::Utc::now().timestamp() + 600)
 }
 
 async fn with_attached_account(app: &TestApp, attached: &str) {
@@ -139,7 +140,7 @@ async fn confirming_the_attached_account_returns_to_the_user_who_began() {
             (happyview::auth::COOKIE_NAME, attached),
             (
                 happyview::setup::ATTACH_SIGNER_COOKIE,
-                &noted(&app.admin_did),
+                &noted(&app.admin_did, attached),
             ),
         ],
         &app.state.cookie_key,
@@ -195,7 +196,7 @@ async fn confirming_without_a_noted_user_or_for_someone_else_is_refused() {
             (happyview::auth::COOKIE_NAME, attached),
             (
                 happyview::setup::ATTACH_SIGNER_COOKIE,
-                &noted("did:plc:nosettings"),
+                &noted("did:plc:nosettings", attached),
             ),
         ],
         &app.state.cookie_key,
@@ -229,7 +230,11 @@ async fn a_note_past_its_time_is_refused() {
     let app = TestApp::new().await;
     let attached = "did:plc:attachedexpired";
     with_attached_account(&app, attached).await;
-    let stale = format!("{} {}", app.admin_did, chrono::Utc::now().timestamp() - 1);
+    let stale = happyview::setup::attach_signer_note(
+        &app.admin_did,
+        attached,
+        chrono::Utc::now().timestamp() - 1,
+    );
     let cookies = signed_cookies_header(
         &[
             (happyview::auth::COOKIE_NAME, attached),
@@ -237,6 +242,17 @@ async fn a_note_past_its_time_is_refused() {
         ],
         &app.state.cookie_key,
     );
+    // Read as no note at all: nothing is returned to the admin.
+    let resp = send(
+        &app,
+        "POST",
+        "/api/setup/attach-auth/confirm",
+        cookies.clone(),
+        json!({ "original_did": &app.admin_did }),
+    )
+    .await;
+    assert_eq!(resp.status(), StatusCode::FORBIDDEN);
+    assert!(!session_set_for(&resp));
     let resp = send(
         &app,
         "POST",
@@ -245,5 +261,166 @@ async fn a_note_past_its_time_is_refused() {
         json!({}),
     )
     .await;
+    assert!(!session_set_for(&resp), "no session is made");
+}
+
+fn session_set_for(resp: &axum::response::Response) -> bool {
+    set_cookies(resp).iter().any(|c| {
+        c.starts_with(&format!("{}=", happyview::auth::COOKIE_NAME)) && !c.contains("Max-Age=0")
+    })
+}
+
+#[tokio::test]
+#[serial]
+async fn an_operator_verifying_their_own_account_finishes_without_a_note() {
+    common::require_db!();
+    let app = TestApp::new().await;
+    // The admin attaches their own account: the sign-in leaves no note, and
+    // the session is already theirs.
+    with_attached_account(&app, &app.admin_did).await;
+    for body in [json!({}), json!({ "original_did": &app.admin_did })] {
+        let resp = send(
+            &app,
+            "POST",
+            "/api/setup/attach-auth/confirm",
+            app.admin_cookie(),
+            body.clone(),
+        )
+        .await;
+        assert_eq!(resp.status(), StatusCode::NO_CONTENT, "{body}");
+        assert!(!session_set_for(&resp), "no session is made: {body}");
+    }
+    // Naming anyone else still needs a note.
+    user_with(&app, "did:plc:otheradmin", &["settings:manage"]).await;
+    let resp = send(
+        &app,
+        "POST",
+        "/api/setup/attach-auth/confirm",
+        app.admin_cookie(),
+        json!({ "original_did": "did:plc:otheradmin" }),
+    )
+    .await;
     assert_eq!(resp.status(), StatusCode::FORBIDDEN);
+    assert!(!session_set_for(&resp));
+}
+
+#[tokio::test]
+#[serial]
+async fn a_note_counts_only_signed_for_this_account_and_in_its_form() {
+    common::require_db!();
+    let app = TestApp::new().await;
+    let attached = "did:plc:attachedform";
+    with_attached_account(&app, attached).await;
+    let future = chrono::Utc::now().timestamp() + 600;
+    for (what, note) in [
+        (
+            "for another account",
+            happyview::setup::attach_signer_note(&app.admin_did, "did:plc:elsewhere", future),
+        ),
+        (
+            "without its prefix",
+            format!("{} {attached} {future}", app.admin_did),
+        ),
+        ("malformed", "attach-signer:".to_string()),
+        (
+            "with a trailing part",
+            format!(
+                "{} extra",
+                happyview::setup::attach_signer_note(&app.admin_did, attached, future)
+            ),
+        ),
+    ] {
+        let cookies = signed_cookies_header(
+            &[
+                (happyview::auth::COOKIE_NAME, attached),
+                (happyview::setup::ATTACH_SIGNER_COOKIE, &note),
+            ],
+            &app.state.cookie_key,
+        );
+        let resp = send(
+            &app,
+            "POST",
+            "/api/setup/attach-auth/confirm",
+            cookies,
+            json!({ "original_did": &app.admin_did }),
+        )
+        .await;
+        assert_eq!(resp.status(), StatusCode::FORBIDDEN, "{what}");
+        assert!(!session_set_for(&resp), "{what}");
+    }
+
+    // A note signed with another key isn't read at all.
+    let other_key = axum_extra::extract::cookie::Key::generate();
+    let foreign = signed_cookies_header(
+        &[(
+            happyview::setup::ATTACH_SIGNER_COOKIE,
+            &happyview::setup::attach_signer_note(&app.admin_did, attached, future),
+        )],
+        &other_key,
+    );
+    let session = session_cookie_header(attached, &app.state.cookie_key);
+    let both = format!(
+        "{}; {}",
+        session.1.to_str().unwrap(),
+        foreign.1.to_str().unwrap()
+    );
+    let resp = send(
+        &app,
+        "POST",
+        "/api/setup/attach-auth/confirm",
+        (session.0, axum::http::HeaderValue::from_str(&both).unwrap()),
+        json!({ "original_did": &app.admin_did }),
+    )
+    .await;
+    assert_eq!(resp.status(), StatusCode::FORBIDDEN);
+    assert!(!session_set_for(&resp));
+
+    // A session that isn't the attached account's gets nothing, note or not.
+    let wrong_session = signed_cookies_header(
+        &[
+            (happyview::auth::COOKIE_NAME, "did:plc:someoneelse"),
+            (
+                happyview::setup::ATTACH_SIGNER_COOKIE,
+                &happyview::setup::attach_signer_note(&app.admin_did, attached, future),
+            ),
+        ],
+        &app.state.cookie_key,
+    );
+    let resp = send(
+        &app,
+        "POST",
+        "/api/setup/attach-auth/confirm",
+        wrong_session,
+        json!({}),
+    )
+    .await;
+    assert_eq!(resp.status(), StatusCode::UNAUTHORIZED);
+    assert!(!session_set_for(&resp));
+}
+
+#[tokio::test]
+#[serial]
+async fn signing_out_clears_a_note() {
+    common::require_db!();
+    let app = TestApp::new().await;
+    let attached = "did:plc:attachedlogout";
+    with_attached_account(&app, attached).await;
+    let cookies = signed_cookies_header(
+        &[
+            (happyview::auth::COOKIE_NAME, &app.admin_did),
+            (
+                happyview::setup::ATTACH_SIGNER_COOKIE,
+                &noted(&app.admin_did, attached),
+            ),
+        ],
+        &app.state.cookie_key,
+    );
+    let resp = send(&app, "POST", "/auth/logout", cookies, json!({})).await;
+    assert!(
+        set_cookies(&resp)
+            .iter()
+            .any(|c| c.starts_with(&format!("{}=", happyview::setup::ATTACH_SIGNER_COOKIE))),
+        "{:?}",
+        set_cookies(&resp)
+    );
 }
