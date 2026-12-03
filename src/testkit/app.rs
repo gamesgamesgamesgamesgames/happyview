@@ -237,10 +237,20 @@ pub fn admin_cookie_header(did: &str, cookie_key: &Key) -> (HeaderName, HeaderVa
 /// A Cookie header carrying a signed session cookie holding `value`, as the
 /// OAuth callback writes it: a DID, or a DID and an API client key on two lines.
 pub fn session_cookie_header(value: &str, cookie_key: &Key) -> (HeaderName, HeaderValue) {
-    let jar = SignedCookieJar::new(cookie_key.clone());
-    let mut cookie = Cookie::new(crate::auth::COOKIE_NAME, value.to_string());
-    cookie.set_path("/");
-    let jar = jar.add(cookie);
+    signed_cookies_header(&[(crate::auth::COOKIE_NAME, value)], cookie_key)
+}
+
+/// A Cookie header carrying each `(name, value)` as a signed cookie.
+pub fn signed_cookies_header(
+    cookies: &[(&str, &str)],
+    cookie_key: &Key,
+) -> (HeaderName, HeaderValue) {
+    let mut jar = SignedCookieJar::new(cookie_key.clone());
+    for (name, value) in cookies {
+        let mut cookie = Cookie::new(name.to_string(), value.to_string());
+        cookie.set_path("/");
+        jar = jar.add(cookie);
+    }
 
     // Build a response to extract the Set-Cookie header with the signed value,
     // then convert it to a Cookie request header.

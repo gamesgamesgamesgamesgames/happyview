@@ -561,9 +561,22 @@ async fn attach_auth_confirm_restores_cookie() {
     .await
     .unwrap();
 
-    // Build a cookie as the attached account (simulating post-OAuth state)
-    let attached_cookie =
-        crate::common::auth::admin_cookie_header(attached_did, &app.state.cookie_key);
+    // The attached account's session, and the note its sign-in left of the
+    // admin who began verifying it (simulating post-OAuth state).
+    let attached_cookie = happyview::testkit::app::signed_cookies_header(
+        &[
+            (happyview::auth::COOKIE_NAME, attached_did),
+            (
+                happyview::setup::ATTACH_SIGNER_COOKIE,
+                &happyview::setup::attach_signer_note(
+                    &app.admin_did,
+                    attached_did,
+                    chrono::Utc::now().timestamp() + 600,
+                ),
+            ),
+        ],
+        &app.state.cookie_key,
+    );
 
     // POST attach-auth/confirm to restore the admin's cookie
     let resp = app
@@ -601,7 +614,7 @@ async fn attach_auth_confirm_restores_cookie() {
 
 #[tokio::test]
 #[serial]
-async fn attach_auth_confirm_rejects_invalid_original_did() {
+async fn attach_auth_confirm_refuses_without_a_noted_user() {
     common::require_db!();
     let app = TestApp::new().await;
 
@@ -644,8 +657,8 @@ async fn attach_auth_confirm_rejects_invalid_original_did() {
 
     assert_eq!(
         resp.status(),
-        StatusCode::BAD_REQUEST,
-        "invalid original_did should be rejected"
+        StatusCode::FORBIDDEN,
+        "with no user noted at the sign-in, nothing is restored"
     );
 }
 
