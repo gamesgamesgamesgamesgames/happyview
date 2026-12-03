@@ -55,26 +55,27 @@ impl ProgressSummary {
     }
 }
 
+/// A whole number at `key`. A script's numbers may arrive as floats (Lua
+/// has one number type), so `3.0` reads as 3.
 fn int(raw: &Value, key: &str) -> Option<i64> {
-    raw.get(key).and_then(Value::as_i64)
+    let value = raw.get(key)?;
+    value.as_i64().or_else(|| {
+        value
+            .as_f64()
+            .filter(|f| f.is_finite())
+            .map(|f| f.trunc() as i64)
+    })
 }
 
 fn text(raw: &Value, key: &str) -> Option<String> {
     raw.get(key).and_then(Value::as_str).map(str::to_string)
 }
 
-/// The counts a job's progress reports, whatever its form: `(processed,
-/// total)`. What feeds the job's rate and ETA.
-pub fn counts(raw: &Value) -> Option<(i64, Option<i64>)> {
-    // A reconcile's progress has `deleted` beside `dids_done`; it counts
-    // accounts, so `dids_done` comes before `deleted`.
-    let processed = ["processed", "dids_done", "records_written", "deleted"]
-        .iter()
-        .find_map(|key| int(raw, key))?;
-    let total = ["total", "records_total", "dids_total"]
-        .iter()
-        .find_map(|key| int(raw, key));
-    Some((processed, total))
+/// The `(processed, total)` a job of `job_type` reports in `raw`, as its
+/// summary reads them: what feeds the job's rate and ETA.
+pub fn counts(job_type: &str, raw: &Value) -> Option<(i64, Option<i64>)> {
+    let summary = summarize(job_type, raw)?;
+    Some((summary.processed?, summary.total))
 }
 
 /// `raw`, the progress a job of `job_type` wrote, as a summary; `None` when
@@ -321,17 +322,31 @@ mod tests {
     }
 
     #[test]
-    fn counts_read_every_native_form() {
+    fn counts_are_read_the_way_the_summary_reads_them() {
         assert_eq!(
-            counts(&json!({ "deleted": 3, "total": 9 })),
+            counts(
+                "happyview.delete-collection",
+                &json!({ "deleted": 3, "total": 9 })
+            ),
             Some((3, Some(9)))
         );
-        assert_eq!(counts(&json!({ "dids_done": 1 })), Some((1, None)));
-        // A reconcile counts accounts, not the records it deleted.
+        // A reconcile counts accounts, not the records it deleted, as it
+        // writes them.
         assert_eq!(
-            counts(&json!({ "dids_done": 3, "dids_total": 8, "missing": 1, "deleted": 40 })),
+            counts(
+                "happyview.reconcile-collection",
+                &json!({ "dids_done": 3, "dids_total": 8, "missing": 1, "deleted": 40 })
+            ),
             Some((3, Some(8)))
         );
-        assert_eq!(counts(&json!({ "stores": [] })), None);
+        assert_eq!(counts("happyview.reseal", &json!({ "stores": [] })), None);
+        // A Lua script's whole numbers arrive as floats.
+        assert_eq!(
+            counts(
+                "com.example.sync",
+                &json!({ "processed": 3.0, "total": 10.0 })
+            ),
+            Some((3, Some(10)))
+        );
     }
 }

@@ -172,7 +172,7 @@ async fn a_backfill_row_says_what_it_is_doing() {
         app.state.db_backend,
     );
     happyview::db::query(&sql)
-        .execute(&app.state.db)
+        .execute(&app.state.backfill_db)
         .await
         .unwrap();
     let list = app.get_json("/admin/jobs?include=backfills").await;
@@ -189,4 +189,46 @@ async fn a_backfill_row_says_what_it_is_doing() {
         (&json!(4100), &json!(6400), &json!("repos"))
     );
     assert_eq!(summary["records_written"], 0);
+}
+
+fn post(rkey: &str, text: &str, job: &str) -> SourceEvent {
+    SourceEvent::Record(RecordEvent {
+        key: RecordKey {
+            did: "did:plc:progress".to_string(),
+            collection: POST.to_string(),
+            rkey: rkey.to_string(),
+        },
+        action: Action::Create,
+        cid: None,
+        rev: None,
+        body: Some(json!({ "$type": POST, "text": text })),
+        time_us: None,
+        origin: Origin::Backfill {
+            job_id: job.to_string(),
+        },
+        stored: false,
+    })
+}
+
+#[tokio::test]
+#[serial]
+async fn a_record_written_twice_in_one_batch_counts_once_and_single_writes_count_too() {
+    common::require_db!();
+    let app = with_lexicon().await;
+    // The same key twice in one run: stored once, as its last copy.
+    happyview::ingest::apply_batch(
+        &app.state,
+        vec![post("dup", "a", "dup-job"), post("dup", "b", "dup-job")],
+    )
+    .await;
+    let stats = app.state.metrics.job_stats("dup-job").unwrap();
+    assert_eq!((stats.done, stats.written), (2, Some(1)));
+
+    // One record at a time takes the single-write path.
+    for _ in 0..2 {
+        let outcome = happyview::ingest::apply(&app.state, post("one", "a", "single-job")).await;
+        assert_eq!(outcome, happyview_provider::IngestOutcome::Matched);
+    }
+    let stats = app.state.metrics.job_stats("single-job").unwrap();
+    assert_eq!((stats.done, stats.written), (2, Some(1)));
 }

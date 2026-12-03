@@ -395,4 +395,17 @@ mod tests {
         assert!(job.is_live(T0 + 1_000 + KEPT_MS - 1));
         assert!(!job.is_live(T0 + 1_000 + KEPT_MS));
     }
+
+    #[test]
+    fn records_written_by_a_store_that_doesnt_say_leave_written_unknown() {
+        let mut job = JobStats::new(T0);
+        let mut known = record(RecordDecision::Proceed, 1, None);
+        known.changed = Some(true);
+        job.add(T0, &known);
+        assert_eq!(job.stats(T0).written, Some(1));
+        let mut unknown = record(RecordDecision::Proceed, 1, None);
+        unknown.changed = None;
+        job.add(T0, &unknown);
+        assert_eq!(job.stats(T0).written, None);
+    }
 }
