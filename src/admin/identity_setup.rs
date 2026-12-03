@@ -145,7 +145,7 @@ pub(super) async fn status(
 /// Whether a session is stored for the attached account `did` that can do
 /// what the PLC steps ask: one granting `identity:*`. A dashboard sign-in's
 /// narrower session doesn't count.
-async fn attached_session_stored(state: &AppState, did: &str) -> Result<bool, AppError> {
+pub(crate) async fn attached_session_stored(state: &AppState, did: &str) -> Result<bool, AppError> {
     use atrium_common::store::Store;
     let Ok(did) = atrium_api::types::string::Did::new(did.to_string()) else {
         return Ok(false);

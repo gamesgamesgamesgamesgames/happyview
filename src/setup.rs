@@ -367,17 +367,26 @@ pub(crate) async fn plc_register(
 
     crate::plc::submit_genesis(&state.http, &state.config.plc_url, &did, &signed).await?;
 
-    // Update service_identity with the newly registered DID
-    service_identity::upsert_identity(
-        &state.db,
+    // Keep the DID only on the identity it was registered from: still
+    // did:plc, still without a DID, still these keys. A mode change made
+    // while the directory answered must not be overwritten.
+    let kept = crate::db::query(&crate::db::adapt_sql(
+        "UPDATE happyview_service_identity SET did = ?, updated_at = ? \
+         WHERE id = 1 AND mode = 'did_plc' AND did IS NULL AND signing_key_enc = ?",
         state.db_backend,
-        &IdentityMode::DidPlc,
-        Some(&did),
-        Some(signing_key_enc),
-        Some(&rotation_key_enc),
-        None,
-    )
-    .await?;
+    ))
+    .bind(&did)
+    .bind(crate::db::now_rfc3339())
+    .bind(signing_key_enc.as_str())
+    .execute(&state.db)
+    .await
+    .map_err(|e| AppError::Internal(format!("failed to store the registered DID: {e}")))?;
+    if kept.rows_affected() == 0 {
+        tracing::warn!(did = %did, "a DID was registered, but the identity changed meanwhile; not kept");
+        return Err(AppError::Conflict(format!(
+            "the identity changed while {did} was being registered, so it wasn't kept; look again before registering"
+        )));
+    }
 
     tracing::info!(did = %did, "PLC identity registered");
 
@@ -412,6 +421,12 @@ pub(crate) async fn plc_request(
             ));
         }
     };
+
+    // A session that can't sign PLC operations (one from a dashboard
+    // sign-in, say) needs the attached account to sign in again.
+    if !crate::admin::identity_setup::attached_session_stored(&state, &account_did).await? {
+        return Err(pds_reauth_error());
+    }
 
     // Restore OAuth session for the attached account
     let session = crate::repo::session::get_oauth_session(&state, &account_did)
