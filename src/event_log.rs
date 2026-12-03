@@ -58,6 +58,7 @@ pub const PROTECTED_EVENT_TYPES: &[&str] = &[
     crate::spaces::handoff::legacy::EVENT_ABANDONED,
     crate::spaces::handoff::legacy::EVENT_RELEASED,
     crate::spaces::handoff::legacy::EVENT_CANCELLED,
+    crate::spaces::owner_key::EVENT_ADDED,
 ];
 
 /// Setting key for how long protected events are kept before retention

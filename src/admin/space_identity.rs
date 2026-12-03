@@ -41,6 +41,7 @@ pub const SETTINGS: &[&str] = &[
     KEY_EXPORT_SETTING,
     MIGRATE_SETTING,
     crate::spaces::handoff::legacy::SETTING,
+    crate::spaces::owner_key::SETTING,
 ];
 
 /// The protected audit event a change to one of [`SETTINGS`] writes.
@@ -313,7 +314,8 @@ pub(super) async fn put_setting(
     let value = body.value.trim();
     // Creators' own settings are `off` or `on`; they never take `admin`,
     // and the admin settings never take `on`.
-    let creators = key == crate::spaces::handoff::legacy::SETTING;
+    let creators =
+        key == crate::spaces::handoff::legacy::SETTING || key == crate::spaces::owner_key::SETTING;
     let allowed: &[&str] = if creators {
         &["off", "on"]
     } else {

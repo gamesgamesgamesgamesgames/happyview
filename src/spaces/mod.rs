@@ -27,6 +27,7 @@ pub mod native_sync;
 pub mod nested;
 pub mod notifications;
 pub mod oplog;
+pub mod owner_key;
 pub mod pds_support;
 pub mod policy;
 pub mod polyfill_consent;

@@ -191,6 +191,18 @@ async fn login(
         ));
     }
 
+    // A creator's own-key sign-in is started only by its own page's
+    // `start`, which runs the authorization itself; never from here.
+    if query
+        .reauth_for
+        .as_deref()
+        .is_some_and(crate::spaces::owner_key::is_action)
+    {
+        return Err(AppError::BadRequest(
+            "this sign-in can only be started from the space's identity page".into(),
+        ));
+    }
+
     // A reauth sign-in returns only to this instance's own dashboard. Checked
     // before anything reaches the network.
     if query.reauth {
@@ -334,6 +346,51 @@ async fn login(
     }
 
     Ok((jar, Json(serde_json::json!({ "url": url }))))
+}
+
+/// Start the sign-in a space's creator confirms adding their own key with:
+/// this instance's own OAuth client, plain `atproto`, a fresh login asked
+/// for, and `action` carried in the OAuth state. Answers the URL to send the
+/// browser to.
+pub(crate) async fn start_owner_sign_in(
+    state: &AppState,
+    handle: &str,
+    action: &str,
+) -> Result<String, AppError> {
+    let client_id = state.config.instance_client_id_url();
+    let (oauth_client, authorize_kid) = state.oauth.get_or_default_with_kid(Some(&client_id));
+    let _authorize_guard = state.oauth_state_store.authorize_lock.lock().await;
+    let options = AuthorizeOptions {
+        scopes: vec![Scope::Known(KnownScope::Atproto)],
+        prompt: Some(atrium_oauth::AuthorizeOptionPrompt::Login),
+        state: Some(reauth_state(action)),
+        ..Default::default()
+    };
+    let url = crate::auth::atrium_panic::catch(oauth_client.authorize(handle, options))
+        .await
+        .map_err(|panic| {
+            tracing::warn!(panic = %panic, "OAuth authorize panicked");
+            AppError::BadGateway(crate::auth::atrium_panic::NO_PAR_ENDPOINT.into())
+        })?
+        .map_err(|e| {
+            AppError::BadRequest(format!("couldn't start a sign-in for that handle: {e}"))
+        })?;
+    let oauth_state = state
+        .oauth_state_store
+        .take_last_state_key()
+        .ok_or_else(|| AppError::Internal("no state key captured from OAuth authorize".into()))?;
+    drop(_authorize_guard);
+    store_login_redirect(
+        state,
+        &oauth_state,
+        "",
+        Some(&client_id),
+        authorize_kid.as_deref(),
+        Some(action),
+    )
+    .await
+    .map_err(|e| AppError::Internal(format!("failed to store the sign-in: {e}")))?;
+    Ok(url)
 }
 
 /// What a sign-in leaves of the account's stored session once its exchange
@@ -556,6 +613,15 @@ async fn callback(
         None => reauth_for,
     };
 
+    // A space creator's own-key sign-in is checked against the browser that
+    // started it before its code is exchanged.
+    if let Some(action) = reauth_for.as_deref()
+        && crate::spaces::owner_key::is_action(action)
+        && let Err(e) = crate::spaces::owner_key::check_binding(&state, &jar, action).await
+    {
+        return Ok(crate::spaces::owner_key::no_store(e.into_response()));
+    }
+
     let params = atrium_oauth::CallbackParams {
         code: query.code,
         state: query.state,
@@ -616,6 +682,20 @@ async fn callback(
         exchange_kid.as_deref(),
     )
     .await;
+
+    // A space creator's own-key sign-in: no users-table check and no
+    // dashboard session. Its page takes it from here.
+    if let Some(action) = reauth_for.as_deref()
+        && crate::spaces::owner_key::is_action(action)
+    {
+        return Ok(
+            match crate::spaces::owner_key::finish_sign_in(&state, jar, action, did.as_ref()).await
+            {
+                Ok(response) => response,
+                Err(e) => crate::spaces::owner_key::no_store(e.into_response()),
+            },
+        );
+    }
 
     // Check if the user is authorized to access the dashboard.
     // Allow login when no users exist yet (first user will be bootstrapped as admin).
