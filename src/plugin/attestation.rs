@@ -838,10 +838,10 @@ mod tests {
         for (pool, backend) in crate::test_support::test_pools().await {
             let sql = match backend {
                 crate::db::DatabaseBackend::Postgres => include_str!(
-                    "../../migrations/postgres/20261202000500_attestation_sig_type.sql"
+                    "../../migrations/postgres/20261203001000_attestation_sig_type.sql"
                 ),
                 crate::db::DatabaseBackend::Sqlite => {
-                    include_str!("../../migrations/sqlite/20261202000500_attestation_sig_type.sql")
+                    include_str!("../../migrations/sqlite/20261203001000_attestation_sig_type.sql")
                 }
             };
             for (value, expected) in [
