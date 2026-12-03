@@ -7,14 +7,33 @@ use crate::error::AppError;
 use crate::jobs;
 
 use super::auth::UserAuth;
+use super::list_params::{self, Dir};
 use super::permissions::Permission;
 
+/// `GET /admin/jobs`'s filters, search, order and page. See
+/// [`super::list_params`] for the parameters every list shares.
 #[derive(Deserialize)]
 pub struct ListJobsQuery {
     pub status: Option<String>,
     pub limit: Option<i64>,
     pub cursor: Option<String>,
+    /// Only jobs of this type, such as `happyview.delete-collection`, or
+    /// `happyview.backfill` for backfills.
+    #[serde(rename = "type")]
+    pub job_type: Option<String>,
+    /// Matched, ignoring case, against the id, the type and the error.
+    pub q: Option<String>,
+    /// `created_at`, the only order jobs are listed in.
+    pub sort: Option<String>,
+    /// `desc` (newest first, the default) or `asc`.
+    pub dir: Option<Dir>,
+    /// `backfills` lists the record source's backfills among the jobs.
+    /// Needs `backfill:read`.
+    pub include: Option<String>,
 }
+
+/// The `job_type` a backfill is listed under.
+const BACKFILL_TYPE: &str = "happyview.backfill";
 
 pub async fn list_jobs(
     State(state): State<AppState>,
@@ -22,20 +41,144 @@ pub async fn list_jobs(
     Query(query): Query<ListJobsQuery>,
 ) -> Result<Json<serde_json::Value>, AppError> {
     auth.require(Permission::JobsRead).await?;
+    list_params::sort_key(query.sort.as_deref(), &["created_at"])?;
+    let with_backfills = match query.include.as_deref() {
+        None => false,
+        Some("backfills") => true,
+        Some(_) => return Err(AppError::BadRequest("include must be backfills".into())),
+    };
+    if with_backfills {
+        auth.require(Permission::BackfillRead).await?;
+    }
+    let q = query.q.as_deref().map(str::trim).filter(|q| !q.is_empty());
+    let filter = jobs::db::JobListFilter {
+        status: query.status.as_deref(),
+        job_type: query.job_type.as_deref(),
+        q,
+        oldest_first: query.dir == Some(Dir::Asc),
+    };
 
     let limit = query.limit.unwrap_or(50).clamp(1, 100);
-    let (jobs_list, cursor) = jobs::db::list_jobs(
-        &state,
-        query.status.as_deref(),
-        limit,
-        query.cursor.as_deref(),
-    )
-    .await?;
+    let (jobs_list, cursor) =
+        jobs::db::list_jobs_filtered(&state, &filter, limit, query.cursor.as_deref()).await?;
+    let mut rows: Vec<(String, String, serde_json::Value)> = jobs_list
+        .into_iter()
+        .map(|job| {
+            let key = (job.created_at.clone(), job.id.clone());
+            (key.0, key.1, serde_json::to_value(job).unwrap_or_default())
+        })
+        .collect();
 
+    let cursor = if with_backfills && filter.job_type.is_none_or(|t| t == BACKFILL_TYPE) {
+        // A page of jobs and the backfills that fall in the same stretch,
+        // merged by `(created_at, id)`; the cursor works across both.
+        let after = query.cursor.as_deref().map(jobs::db::parse_jobs_cursor);
+        let backfills = state
+            .source
+            .backfill_jobs()
+            .await
+            .map_err(|e| AppError::Internal(format!("failed to list backfills: {e}")))?;
+        let jobs_had_more = cursor.is_some();
+        for backfill in backfills {
+            let Some(row) = backfill_row(backfill, &filter, state.db_backend) else {
+                continue;
+            };
+            if let Some((at, id)) = after {
+                let beyond = if filter.oldest_first {
+                    (row.0.as_str(), row.1.as_str()) > (at, id.unwrap_or("\u{10FFFF}"))
+                } else {
+                    (row.0.as_str(), row.1.as_str()) < (at, id.unwrap_or(""))
+                };
+                if !beyond {
+                    continue;
+                }
+            }
+            rows.push(row);
+        }
+        rows.sort_by(|a, b| {
+            let by = (a.0.as_str(), a.1.as_str()).cmp(&(b.0.as_str(), b.1.as_str()));
+            if filter.oldest_first {
+                by
+            } else {
+                by.reverse()
+            }
+        });
+        // When the jobs' own page is full it holds exactly `limit` jobs, so
+        // the first `limit` merged rows end at or before the last of them,
+        // and no job not yet fetched falls inside this page.
+        let more = rows.len() > limit as usize || jobs_had_more;
+        rows.truncate(limit as usize);
+        if more {
+            rows.last().map(|(at, id, _)| jobs::db::jobs_cursor(at, id))
+        } else {
+            None
+        }
+    } else {
+        cursor
+    };
+
+    let jobs: Vec<serde_json::Value> = rows.into_iter().map(|(_, _, row)| row).collect();
     Ok(Json(serde_json::json!({
-        "jobs": jobs_list,
+        "jobs": jobs,
         "cursor": cursor,
     })))
+}
+
+/// A backfill as a job-list row keyed for merging, or `None` when `filter`
+/// leaves it out. Its `created_at` is written the way jobs' are, so the two
+/// sort and page together.
+fn backfill_row(
+    backfill: happyview_provider::SourceJob,
+    filter: &jobs::db::JobListFilter<'_>,
+    backend: crate::db::DatabaseBackend,
+) -> Option<(String, String, serde_json::Value)> {
+    if filter.status.is_some_and(|s| s != backfill.status)
+        || filter.job_type.is_some_and(|t| t != backfill.job_type)
+    {
+        return None;
+    }
+    if let Some(q) = filter.q {
+        let fold = |text: &str| jobs::db::fold_like_the_database(text, backend);
+        let q = fold(q);
+        let hit = [
+            Some(&backfill.id),
+            Some(&backfill.job_type),
+            backfill.error.as_ref(),
+        ]
+        .into_iter()
+        .flatten()
+        .any(|field| fold(field).contains(&q));
+        if !hit {
+            return None;
+        }
+    }
+    let created_at = match crate::db::read_timestamp(&backfill.created_at) {
+        Some(at) => at.to_rfc3339(),
+        None => {
+            tracing::warn!(backfill = %backfill.id, created_at = %backfill.created_at, "a backfill's created_at isn't a time; listing it as written");
+            backfill.created_at.clone()
+        }
+    };
+    let job = jobs::Job {
+        id: backfill.id.clone(),
+        job_type: backfill.job_type,
+        status: backfill.status,
+        input: backfill.input,
+        progress: backfill.progress,
+        result: None,
+        error: backfill.error,
+        created_by: String::new(),
+        started_at: backfill.started_at,
+        completed_at: backfill.completed_at,
+        created_at: created_at.clone(),
+        inherit_auth: false,
+        api_client_id: None,
+        dpop_key_id: None,
+        attempt: 1,
+    };
+    let mut row = serde_json::to_value(job).ok()?;
+    row["backfill"] = backfill.detail;
+    Some((created_at, backfill.id, row))
 }
 
 pub async fn get_job(

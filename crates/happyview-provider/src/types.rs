@@ -225,6 +225,54 @@ impl ResolveError {
     }
 }
 
+/// One of a source's own jobs, such as a backfill, in the shape the host's
+/// job list shows: what it was asked to do, how far it has got, and when.
+///
+/// Times are as the source stored them, in any form the host's
+/// `read_timestamp` reads (RFC 3339, or `YYYY-MM-DD HH:MM:SS` in UTC); the
+/// host rewrites them as RFC 3339 before sorting and paging. Build one with
+/// [`SourceJob::new`], so a field added later doesn't break a source.
+#[derive(Clone, Debug, PartialEq, Serialize)]
+#[non_exhaustive]
+pub struct SourceJob {
+    pub id: String,
+    /// The job list's `job_type` for it, such as `happyview.backfill`.
+    pub job_type: String,
+    pub status: String,
+    pub input: serde_json::Value,
+    pub progress: serde_json::Value,
+    pub error: Option<String>,
+    pub created_at: String,
+    pub started_at: Option<String>,
+    pub completed_at: Option<String>,
+    /// The source's own full record of the job, as its own routes give it.
+    pub detail: serde_json::Value,
+}
+
+impl SourceJob {
+    /// A job with no times beyond its creation, no error, and an empty
+    /// detail; set the rest on the value it returns.
+    pub fn new(
+        id: impl Into<String>,
+        job_type: impl Into<String>,
+        status: impl Into<String>,
+        created_at: impl Into<String>,
+    ) -> Self {
+        Self {
+            id: id.into(),
+            job_type: job_type.into(),
+            status: status.into(),
+            input: serde_json::Value::Null,
+            progress: serde_json::Value::Null,
+            error: None,
+            created_at: created_at.into(),
+            started_at: None,
+            completed_at: None,
+            detail: serde_json::Value::Null,
+        }
+    }
+}
+
 #[derive(Debug, thiserror::Error)]
 pub enum ProviderError {
     #[error("contract version {found} is not {expected}")]
