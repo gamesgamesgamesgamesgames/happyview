@@ -12,6 +12,7 @@ use rand::Rng;
 use serde::Deserialize;
 
 use crate::admin::auth::UserAuth;
+use crate::admin::permissions::Permission;
 use crate::auth::COOKIE_NAME;
 use crate::auth::middleware::PageClaims;
 use crate::event_log::{EventLog, Severity, log_event};
@@ -69,6 +70,54 @@ async fn require_setup_incomplete(state: &AppState) -> Result<(), AppError> {
     Ok(())
 }
 
+/// The signed cookie naming who began verifying the attached account: the
+/// user `attach-auth/confirm` returns the session to.
+pub const ATTACH_SIGNER_COOKIE: &str = "hv_attach_signer";
+
+/// How long the confirm step has, after the attached account signs in.
+const ATTACH_SIGNER_TTL: time::Duration = time::Duration::minutes(15);
+
+/// At the sign-in of `did`: when it is the configured attached account and
+/// the request still carries the session of another user who holds
+/// `settings:manage`, note that user in [`ATTACH_SIGNER_COOKIE`].
+pub(crate) async fn note_attach_signer(
+    state: &AppState,
+    jar: SignedCookieJar<Key>,
+    did: &str,
+) -> SignedCookieJar<Key> {
+    let attached = crate::db::query_as::<(i32,)>(&crate::db::adapt_sql(
+        "SELECT 1 FROM happyview_service_identity WHERE attached_account_did = ?",
+        state.db_backend,
+    ))
+    .bind(did)
+    .fetch_optional(&state.db)
+    .await
+    .ok()
+    .flatten()
+    .is_some();
+    if !attached {
+        return jar;
+    }
+    let Some(signer) = jar
+        .get(COOKIE_NAME)
+        .map(|c| c.value().split('\n').next().unwrap_or_default().to_string())
+        .filter(|signer| !signer.is_empty() && signer != did)
+    else {
+        return jar;
+    };
+    match crate::admin::auth::user_holds(state, &signer, Permission::SettingsManage).await {
+        Ok(true) => {}
+        _ => return jar,
+    }
+    let mut cookie = axum_extra::extract::cookie::Cookie::new(ATTACH_SIGNER_COOKIE, signer);
+    cookie.set_path("/");
+    cookie.set_http_only(true);
+    cookie.set_same_site(axum_extra::extract::cookie::SameSite::Lax);
+    cookie.set_secure(state.config.public_url.starts_with("https://"));
+    cookie.set_max_age(ATTACH_SIGNER_TTL);
+    jar.add(cookie)
+}
+
 pub fn routes() -> Router<AppState> {
     Router::new()
         .route("/status", get(status))
@@ -103,10 +152,11 @@ struct PlcSubmitBody {
 }
 
 async fn set_identity(
-    _auth: UserAuth,
+    auth: UserAuth,
     State(state): State<AppState>,
     Json(body): Json<SetIdentityRequest>,
 ) -> Result<StatusCode, AppError> {
+    auth.require(Permission::SettingsManage).await?;
     require_setup_incomplete(&state).await?;
     let mode = IdentityMode::parse(&body.mode)
         .ok_or_else(|| AppError::BadRequest(format!("invalid identity mode: {}", body.mode)))?;
@@ -187,9 +237,10 @@ struct PlcRegisterResponse {
 /// 6. Submits the signed operation to the PLC directory
 /// 7. Updates the service_identity row with the new DID
 async fn plc_register(
-    _auth: UserAuth,
+    auth: UserAuth,
     State(state): State<AppState>,
 ) -> Result<Json<PlcRegisterResponse>, AppError> {
+    auth.require(Permission::SettingsManage).await?;
     require_setup_incomplete(&state).await?;
     let identity = service_identity::get_identity(&state.db, state.db_backend).await?;
     let identity = identity.ok_or_else(|| AppError::BadRequest("no identity configured".into()))?;
@@ -284,9 +335,10 @@ async fn plc_register(
 }
 
 async fn plc_request(
-    _auth: UserAuth,
+    auth: UserAuth,
     State(state): State<AppState>,
 ) -> Result<StatusCode, AppError> {
+    auth.require(Permission::SettingsManage).await?;
     require_setup_incomplete(&state).await?;
     let identity = service_identity::get_identity(&state.db, state.db_backend).await?;
     let identity = identity.ok_or_else(|| AppError::BadRequest("no identity configured".into()))?;
@@ -333,10 +385,11 @@ async fn plc_request(
 }
 
 async fn plc_submit(
-    _auth: UserAuth,
+    auth: UserAuth,
     State(state): State<AppState>,
     Json(body): Json<PlcSubmitBody>,
 ) -> Result<StatusCode, AppError> {
+    auth.require(Permission::SettingsManage).await?;
     require_setup_incomplete(&state).await?;
     let identity = service_identity::get_identity(&state.db, state.db_backend).await?;
     let identity = identity.ok_or_else(|| AppError::BadRequest("no identity configured".into()))?;
@@ -510,7 +563,8 @@ fn lists_every_entry(
 /// setup continues as it would after a submit. With no service entries there
 /// is nothing for it to list, so the step is done too. Otherwise it answers
 /// 409, and the operator submits again.
-async fn plc_check(_auth: UserAuth, State(state): State<AppState>) -> Result<StatusCode, AppError> {
+async fn plc_check(auth: UserAuth, State(state): State<AppState>) -> Result<StatusCode, AppError> {
+    auth.require(Permission::SettingsManage).await?;
     require_setup_incomplete(&state).await?;
     let identity = service_identity::get_identity(&state.db, state.db_backend)
         .await?
@@ -550,6 +604,9 @@ async fn plc_check(_auth: UserAuth, State(state): State<AppState>) -> Result<Sta
 
 #[derive(Debug, Deserialize)]
 struct AttachAuthConfirmBody {
+    /// Checked against the user noted at the attached account's sign-in
+    /// when sent; that user is who the session returns to either way.
+    #[serde(default)]
     original_did: String,
 }
 
@@ -596,28 +653,34 @@ async fn attach_auth_confirm(
         )));
     }
 
-    // Restore the admin's cookie
-    let original_did = body.original_did.trim().to_string();
-    if original_did.is_empty() || !original_did.starts_with("did:") {
-        return Err(AppError::BadRequest("invalid original_did".into()));
+    // Restore the session of the user who began verifying the account, as
+    // noted at its sign-in. A request without that note is refused.
+    let signer = jar
+        .get(ATTACH_SIGNER_COOKIE)
+        .map(|c| c.value().to_string())
+        .filter(|signer| !signer.is_empty())
+        .ok_or_else(|| {
+            AppError::Forbidden(
+                "start verifying the attached account from the dashboard, signed in as a user who can manage settings".into(),
+            )
+        })?;
+    let asked = body.original_did.trim();
+    if !asked.is_empty() && asked != signer {
+        return Err(AppError::Forbidden(
+            "original_did is not the user who began verifying the attached account".into(),
+        ));
+    }
+    if !crate::admin::auth::user_holds(&state, &signer, Permission::SettingsManage).await? {
+        return Err(AppError::Forbidden(
+            "the user who began verifying the attached account can no longer manage settings"
+                .into(),
+        ));
     }
 
-    // Verify the original DID is a known admin user
-    let user_exists: Option<(i32,)> = crate::db::query_as(&crate::db::adapt_sql(
-        "SELECT 1 FROM happyview_users WHERE did = ?",
-        state.db_backend,
-    ))
-    .bind(&original_did)
-    .fetch_optional(&state.db)
-    .await
-    .map_err(|e| AppError::Internal(format!("user lookup failed: {e}")))?;
-
-    if user_exists.is_none() {
-        return Err(AppError::Auth("original_did is not a known user".into()));
-    }
-
-    let jar = jar.add(crate::auth::session_cookie(
-        original_did,
+    let mut spent = axum_extra::extract::cookie::Cookie::from(ATTACH_SIGNER_COOKIE);
+    spent.set_path("/");
+    let jar = jar.remove(spent).add(crate::auth::session_cookie(
+        signer,
         &state.config.public_url,
     ));
 
@@ -625,9 +688,10 @@ async fn attach_auth_confirm(
 }
 
 async fn export_rotation_key(
-    _auth: UserAuth,
+    auth: UserAuth,
     State(state): State<AppState>,
 ) -> Result<impl IntoResponse, AppError> {
+    auth.require(Permission::SettingsManage).await?;
     require_setup_incomplete(&state).await?;
     use base64::Engine;
 
@@ -678,7 +742,8 @@ async fn export_rotation_key(
     ))
 }
 
-async fn complete(_auth: UserAuth, State(state): State<AppState>) -> Result<StatusCode, AppError> {
+async fn complete(auth: UserAuth, State(state): State<AppState>) -> Result<StatusCode, AppError> {
+    auth.require(Permission::SettingsManage).await?;
     require_setup_incomplete(&state).await?;
     service_identity::mark_setup_complete(&state.db, state.db_backend).await?;
 
@@ -757,6 +822,91 @@ mod tests {
         fn serialize<S: serde::Serializer>(&self, _: S) -> Result<S::Ok, S::Error> {
             Err(serde::ser::Error::custom("no"))
         }
+    }
+
+    async fn user(state: &AppState, did: &str, is_super: bool, permissions: &[&str]) {
+        let id = uuid::Uuid::new_v4().to_string();
+        crate::db::query(&crate::db::adapt_sql(
+            "INSERT INTO happyview_users (id, did, is_super, created_at) VALUES (?, ?, ?, ?)",
+            state.db_backend,
+        ))
+        .bind(&id)
+        .bind(did)
+        .bind(i32::from(is_super))
+        .bind(crate::db::now_rfc3339())
+        .execute(&state.db)
+        .await
+        .unwrap();
+        for permission in permissions {
+            crate::db::query(&crate::db::adapt_sql(
+                "INSERT INTO happyview_user_permissions (user_id, permission, granted_at) VALUES (?, ?, ?)",
+                state.db_backend,
+            ))
+            .bind(&id)
+            .bind(*permission)
+            .bind(crate::db::now_rfc3339())
+            .execute(&state.db)
+            .await
+            .unwrap();
+        }
+    }
+
+    fn jar_with_session(state: &AppState, did: &str) -> SignedCookieJar<Key> {
+        let jar = SignedCookieJar::new(state.cookie_key.clone());
+        jar.add(axum_extra::extract::cookie::Cookie::new(
+            COOKIE_NAME,
+            did.to_string(),
+        ))
+    }
+
+    /// Only the attached account's sign-in, over the session of someone who
+    /// may manage settings, notes who to return to.
+    #[tokio::test]
+    async fn only_a_settings_manager_is_noted_at_the_attached_accounts_sign_in() {
+        let Some(state) = crate::test_support::test_state_from_env().await else {
+            return;
+        };
+        let attached = format!("did:plc:attached{}", uuid::Uuid::new_v4().simple());
+        service_identity::upsert_identity(
+            &state.db,
+            state.db_backend,
+            &IdentityMode::AttachAccount,
+            None,
+            None,
+            None,
+            Some(&attached),
+        )
+        .await
+        .unwrap();
+        let manager = format!("did:plc:manager{}", uuid::Uuid::new_v4().simple());
+        let viewer = format!("did:plc:viewer{}", uuid::Uuid::new_v4().simple());
+        let owner = format!("did:plc:super{}", uuid::Uuid::new_v4().simple());
+        user(&state, &manager, false, &["settings:manage"]).await;
+        user(&state, &viewer, false, &["lexicons:read"]).await;
+        user(&state, &owner, true, &[]).await;
+
+        let noted = |jar: &SignedCookieJar<Key>| {
+            jar.get(ATTACH_SIGNER_COOKIE).map(|c| c.value().to_string())
+        };
+        for (signer, expected) in [
+            (&manager, Some(manager.clone())),
+            (&owner, Some(owner.clone())),
+            (&viewer, None),
+        ] {
+            let jar = note_attach_signer(&state, jar_with_session(&state, signer), &attached).await;
+            assert_eq!(noted(&jar), expected, "{signer}");
+        }
+        // Any other account's sign-in notes nothing.
+        let jar = note_attach_signer(&state, jar_with_session(&state, &manager), &viewer).await;
+        assert_eq!(noted(&jar), None);
+        // Nor does a sign-in with no session behind it.
+        let jar = note_attach_signer(
+            &state,
+            SignedCookieJar::new(state.cookie_key.clone()),
+            &attached,
+        )
+        .await;
+        assert_eq!(noted(&jar), None);
     }
 
     #[test]

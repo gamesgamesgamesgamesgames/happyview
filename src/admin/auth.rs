@@ -466,6 +466,35 @@ impl FromRequestParts<AppState> for UserAuth {
 /// principal through `AdminUser`); a refusal it marks with
 /// [`PermissionDenied`](happyview_provider::PermissionDenied) is logged here
 /// as `UserAuth::require` logs one.
+/// Whether the user `did` holds `permission`, a super user holding every
+/// one. `false` for a DID that is no user.
+pub(crate) async fn user_holds(
+    state: &AppState,
+    did: &str,
+    permission: Permission,
+) -> Result<bool, AppError> {
+    let sql = adapt_sql(
+        "SELECT id, is_super FROM happyview_users WHERE did = ?",
+        state.db_backend,
+    );
+    let found: Option<(String, i32)> = crate::db::query_as(&sql)
+        .bind(did)
+        .fetch_optional(&state.db)
+        .await
+        .map_err(|e| AppError::Internal(format!("user lookup failed: {e}")))?;
+    let Some((user_id, is_super)) = found else {
+        return Ok(false);
+    };
+    if is_super != 0 {
+        return Ok(true);
+    }
+    Ok(
+        UserAuth::load_permissions(&state.db, &user_id, state.db_backend)
+            .await?
+            .contains(&permission),
+    )
+}
+
 pub(crate) async fn require_admin_caller(
     axum::extract::State(state): axum::extract::State<AppState>,
     request: axum::extract::Request,
