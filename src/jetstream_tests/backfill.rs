@@ -5255,27 +5255,31 @@ async fn a_spent_budget_holds_the_next_request_until_the_reset() {
     let state = pipeline_state(&mock, &[POST]).await;
     mount_plc(&mock).await;
     set_setting(&state, "backfill_concurrent_dids_per_pds", "1").await;
-    let value = serde_json::json!({"$type": POST, "text": "first"});
-    let cid = crate::cid_verify::compute_record_cid(&value)
-        .expect("cid")
-        .to_string();
-    let reset = chrono::Utc::now().timestamp() + 2;
-    Mock::given(method("GET"))
-        .and(path("/xrpc/com.atproto.repo.listRecords"))
-        .and(query_param("repo", "did:plc:first"))
-        .respond_with(
-            ResponseTemplate::new(200)
-                .insert_header("ratelimit-limit", "3000")
-                .insert_header("ratelimit-remaining", "0")
-                .insert_header("ratelimit-reset", reset.to_string())
-                .set_body_json(serde_json::json!({
-                    "records": [{"uri": format!("at://did:plc:first/{POST}/r0"), "cid": cid, "value": value}]
-                })),
-        )
-        .expect(1)
-        .mount(&mock)
-        .await;
-    mount_records(&mock, "did:plc:second", POST, 1).await;
+    // Both accounts answer with the budget spent, so whichever the job asks
+    // first holds the other until the reset, in whatever order it takes them.
+    // The pacer adds a second to the reset, so the hold is at least a second.
+    let reset = chrono::Utc::now().timestamp() + 3;
+    for did in ["did:plc:first", "did:plc:second"] {
+        let value = serde_json::json!({"$type": POST, "text": did});
+        let cid = crate::cid_verify::compute_record_cid(&value)
+            .expect("cid")
+            .to_string();
+        Mock::given(method("GET"))
+            .and(path("/xrpc/com.atproto.repo.listRecords"))
+            .and(query_param("repo", did))
+            .respond_with(
+                ResponseTemplate::new(200)
+                    .insert_header("ratelimit-limit", "3000")
+                    .insert_header("ratelimit-remaining", "0")
+                    .insert_header("ratelimit-reset", reset.to_string())
+                    .set_body_json(serde_json::json!({
+                        "records": [{"uri": format!("at://{did}/{POST}/r0"), "cid": cid, "value": value}]
+                    })),
+            )
+            .expect(1)
+            .mount(&mock)
+            .await;
+    }
     forbid_other_record_fetches(&mock).await;
 
     let job_id = create_backfill_job(
