@@ -205,6 +205,16 @@ async fn login(
 
     // A reauth sign-in returns only to this instance's own dashboard. Checked
     // before anything reaches the network.
+    if query
+        .redirect_uri
+        .as_deref()
+        .is_some_and(|uri| uri.starts_with(crate::admin::identity_setup::ATTACH_REDIRECT_PREFIX))
+    {
+        return Err(AppError::BadRequest(
+            "this sign-in can only be started from the identity settings".into(),
+        ));
+    }
+
     if query.reauth {
         let own: Vec<String> = std::iter::once(state.config.public_url.clone())
             .chain(domain.as_ref().map(|d| d.0.url.clone()))
@@ -352,6 +362,53 @@ async fn login(
 /// this instance's own OAuth client, plain `atproto`, a fresh login asked
 /// for, and `action` carried in the OAuth state. Answers the URL to send the
 /// browser to.
+/// Start `identifier`'s sign-in as the attached account, for the admin API's
+/// attach step `attach`: the scopes the attached account works with, its
+/// session stored when it finishes, and the callback handing the browser to
+/// [`crate::admin::identity_setup::finish_attach`].
+pub(crate) async fn start_attach_sign_in(
+    state: &AppState,
+    identifier: &str,
+    attach: &str,
+) -> Result<String, AppError> {
+    let client_id = state.config.instance_client_id_url();
+    let (oauth_client, authorize_kid) = state.oauth.get_or_default_with_kid(Some(&client_id));
+    let _authorize_guard = state.oauth_state_store.authorize_lock.lock().await;
+    let options = AuthorizeOptions {
+        scopes: parse_scope_string(&crate::admin::identity_setup::attached_account_scope()),
+        prompt: Some(atrium_oauth::AuthorizeOptionPrompt::Login),
+        ..Default::default()
+    };
+    let url = crate::auth::atrium_panic::catch(oauth_client.authorize(identifier, options))
+        .await
+        .map_err(|panic| {
+            tracing::warn!(panic = %panic, "OAuth authorize panicked");
+            AppError::BadGateway(crate::auth::atrium_panic::NO_PAR_ENDPOINT.into())
+        })?
+        .map_err(|e| {
+            AppError::BadRequest(format!("couldn't start a sign-in for that account: {e}"))
+        })?;
+    let oauth_state = state
+        .oauth_state_store
+        .take_last_state_key()
+        .ok_or_else(|| AppError::Internal("no state key captured from OAuth authorize".into()))?;
+    drop(_authorize_guard);
+    store_login_redirect(
+        state,
+        &oauth_state,
+        &format!(
+            "{}{attach}",
+            crate::admin::identity_setup::ATTACH_REDIRECT_PREFIX
+        ),
+        Some(&client_id),
+        authorize_kid.as_deref(),
+        None,
+    )
+    .await
+    .map_err(|e| AppError::Internal(format!("failed to store the sign-in: {e}")))?;
+    Ok(url)
+}
+
 pub(crate) async fn start_owner_sign_in(
     state: &AppState,
     handle: &str,
@@ -695,6 +752,16 @@ async fn callback(
                 Err(e) => crate::spaces::owner_key::no_store(e.into_response()),
             },
         );
+    }
+
+    // An attached account's sign-in started through the admin API: its
+    // session is stored above, and the browser goes back to the dashboard
+    // that started it, with no HappyView session of its own.
+    if let Some(attach) = redirect_url
+        .as_deref()
+        .and_then(|uri| uri.strip_prefix(crate::admin::identity_setup::ATTACH_REDIRECT_PREFIX))
+    {
+        return Ok(crate::admin::identity_setup::finish_attach(&state, attach, did.as_ref()).await);
     }
 
     // Check if the user is authorized to access the dashboard.

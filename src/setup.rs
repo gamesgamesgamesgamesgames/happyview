@@ -62,7 +62,21 @@ fn pds_reauth_error() -> AppError {
     )
 }
 
-async fn require_setup_incomplete(state: &AppState) -> Result<(), AppError> {
+/// Note that a PLC operation code was asked for (`true`) or used (`false`),
+/// so a reloaded setup page knows whether one is waiting. Best effort: the
+/// note only spares the operator a second email.
+pub(crate) async fn set_plc_code_requested(state: &AppState, requested: bool) {
+    let at = requested.then(crate::db::now_rfc3339);
+    let sql = crate::db::adapt_sql(
+        "UPDATE happyview_service_identity SET plc_code_requested_at = ? WHERE id = 1",
+        state.db_backend,
+    );
+    if let Err(e) = crate::db::query(&sql).bind(at).execute(&state.db).await {
+        tracing::warn!("could not note the PLC code request: {e}");
+    }
+}
+
+pub(crate) async fn require_setup_incomplete(state: &AppState) -> Result<(), AppError> {
     let status = service_identity::get_setup_status(&state.db, state.db_backend).await?;
     if status.setup_complete {
         return Err(AppError::Forbidden("setup is already complete".into()));
@@ -167,7 +181,7 @@ pub fn routes() -> Router<AppState> {
         .route("/attach-auth/confirm", post(attach_auth_confirm))
 }
 
-async fn status(
+pub(crate) async fn status(
     _auth: PageClaims,
     State(state): State<AppState>,
 ) -> Result<Json<service_identity::SetupStatus>, AppError> {
@@ -182,7 +196,7 @@ struct SetIdentityRequest {
 }
 
 #[derive(Debug, Deserialize)]
-struct PlcSubmitBody {
+pub(crate) struct PlcSubmitBody {
     token: String,
 }
 
@@ -232,7 +246,7 @@ async fn set_identity(
     Ok(StatusCode::NO_CONTENT)
 }
 
-fn generate_encrypted_signing_key(state: &AppState) -> Result<String, AppError> {
+pub(crate) fn generate_encrypted_signing_key(state: &AppState) -> Result<String, AppError> {
     use base64::Engine;
     use p256::ecdsa::SigningKey;
 
@@ -256,8 +270,8 @@ fn generate_encrypted_signing_key(state: &AppState) -> Result<String, AppError> 
 }
 
 #[derive(Debug, serde::Serialize)]
-struct PlcRegisterResponse {
-    did: String,
+pub(crate) struct PlcRegisterResponse {
+    pub(crate) did: String,
 }
 
 /// Register a new did:plc identity by creating and submitting a genesis operation
@@ -271,7 +285,7 @@ struct PlcRegisterResponse {
 /// 5. Derives the DID from the signed operation
 /// 6. Submits the signed operation to the PLC directory
 /// 7. Updates the service_identity row with the new DID
-async fn plc_register(
+pub(crate) async fn plc_register(
     auth: UserAuth,
     State(state): State<AppState>,
 ) -> Result<Json<PlcRegisterResponse>, AppError> {
@@ -369,7 +383,7 @@ async fn plc_register(
     Ok(Json(PlcRegisterResponse { did }))
 }
 
-async fn plc_request(
+pub(crate) async fn plc_request(
     auth: UserAuth,
     State(state): State<AppState>,
 ) -> Result<StatusCode, AppError> {
@@ -416,10 +430,12 @@ async fn plc_request(
             AppError::Internal(format!("requestPlcOperationSignature failed: {e}"))
         })?;
 
+    set_plc_code_requested(&state, true).await;
+
     Ok(StatusCode::NO_CONTENT)
 }
 
-async fn plc_submit(
+pub(crate) async fn plc_submit(
     auth: UserAuth,
     State(state): State<AppState>,
     Json(body): Json<PlcSubmitBody>,
@@ -573,6 +589,8 @@ async fn plc_submit(
     )
     .await?;
 
+    set_plc_code_requested(&state, false).await;
+
     Ok(StatusCode::NO_CONTENT)
 }
 
@@ -598,7 +616,10 @@ fn lists_every_entry(
 /// setup continues as it would after a submit. With no service entries there
 /// is nothing for it to list, so the step is done too. Otherwise it answers
 /// 409, and the operator submits again.
-async fn plc_check(auth: UserAuth, State(state): State<AppState>) -> Result<StatusCode, AppError> {
+pub(crate) async fn plc_check(
+    auth: UserAuth,
+    State(state): State<AppState>,
+) -> Result<StatusCode, AppError> {
     auth.require(Permission::SettingsManage).await?;
     require_setup_incomplete(&state).await?;
     let identity = service_identity::get_identity(&state.db, state.db_backend)
@@ -633,6 +654,8 @@ async fn plc_check(auth: UserAuth, State(state): State<AppState>) -> Result<Stat
         Some(&account_did),
     )
     .await?;
+
+    set_plc_code_requested(&state, false).await;
 
     Ok(StatusCode::NO_CONTENT)
 }
@@ -732,7 +755,7 @@ async fn attach_auth_confirm(
     Ok((jar, StatusCode::NO_CONTENT))
 }
 
-async fn export_rotation_key(
+pub(crate) async fn export_rotation_key(
     auth: UserAuth,
     State(state): State<AppState>,
 ) -> Result<impl IntoResponse, AppError> {
@@ -787,7 +810,10 @@ async fn export_rotation_key(
     ))
 }
 
-async fn complete(auth: UserAuth, State(state): State<AppState>) -> Result<StatusCode, AppError> {
+pub(crate) async fn complete(
+    auth: UserAuth,
+    State(state): State<AppState>,
+) -> Result<StatusCode, AppError> {
     auth.require(Permission::SettingsManage).await?;
     require_setup_incomplete(&state).await?;
     service_identity::mark_setup_complete(&state.db, state.db_backend).await?;

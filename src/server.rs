@@ -534,6 +534,39 @@ fn extract_public_key_multibase(
     Ok(encoded)
 }
 
+/// The did:web document for `host`, as `/.well-known/did.json` serves it.
+pub(crate) async fn did_web_document(
+    state: &AppState,
+    identity: &crate::service_identity::ServiceIdentity,
+    host: &str,
+) -> Result<serde_json::Value, AppError> {
+    let entries = crate::service_entries::list_entries(&state.db, state.db_backend).await?;
+    let entry_pairs: Vec<(String, String)> = entries
+        .iter()
+        .map(|e| (e.fragment_id.clone(), e.service_type.clone()))
+        .collect();
+
+    let extra_vms = crate::verification_methods::list_methods(&state.db, state.db_backend)
+        .await?
+        .into_iter()
+        .map(|m| (m.fragment_id, m.key_type, m.public_key_multibase))
+        .collect::<Vec<_>>();
+
+    let service_endpoint = format!("https://{host}");
+
+    let signing_key_multibase = extract_public_key_multibase(identity, state)?;
+
+    crate::service_identity::generate_did_document(
+        identity,
+        host,
+        &signing_key_multibase,
+        &entry_pairs,
+        &service_endpoint,
+        &extra_vms,
+    )
+    .ok_or_else(|| AppError::NotFound("DID document not available".into()))
+}
+
 async fn well_known_did_json(
     State(state): State<AppState>,
     headers: axum::http::HeaderMap,
@@ -553,32 +586,7 @@ async fn well_known_did_json(
         .and_then(|v| v.to_str().ok())
         .ok_or_else(|| AppError::BadRequest("missing Host header".into()))?;
 
-    let entries = crate::service_entries::list_entries(&state.db, state.db_backend).await?;
-    let entry_pairs: Vec<(String, String)> = entries
-        .iter()
-        .map(|e| (e.fragment_id.clone(), e.service_type.clone()))
-        .collect();
-
-    let extra_vms = crate::verification_methods::list_methods(&state.db, state.db_backend)
-        .await?
-        .into_iter()
-        .map(|m| (m.fragment_id, m.key_type, m.public_key_multibase))
-        .collect::<Vec<_>>();
-
-    let service_endpoint = format!("https://{host}");
-
-    let signing_key_multibase = extract_public_key_multibase(&identity, &state)?;
-
-    let doc = crate::service_identity::generate_did_document(
-        &identity,
-        host,
-        &signing_key_multibase,
-        &entry_pairs,
-        &service_endpoint,
-        &extra_vms,
-    )
-    .ok_or_else(|| AppError::NotFound("DID document not available".into()))?;
-
+    let doc = did_web_document(&state, &identity, host).await?;
     Ok(Json(doc))
 }
 
