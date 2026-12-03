@@ -209,6 +209,7 @@ async fn set_identity(
     require_setup_incomplete(&state).await?;
     let mode = IdentityMode::parse(&body.mode)
         .ok_or_else(|| AppError::BadRequest(format!("invalid identity mode: {}", body.mode)))?;
+    crate::admin::identity_setup::require_mode_allowed(&state, &mode).await?;
 
     let (did, signing_key_enc, rotation_key_enc, attached_account_did) = match &mode {
         IdentityMode::DidWeb => {

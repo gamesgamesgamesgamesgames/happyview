@@ -191,6 +191,17 @@ async fn login(
         ));
     }
 
+    // An attach step's sign-in is started only by the admin API.
+    if query
+        .redirect_uri
+        .as_deref()
+        .is_some_and(|uri| uri.starts_with(crate::admin::identity_setup::ATTACH_REDIRECT_PREFIX))
+    {
+        return Err(AppError::BadRequest(
+            "this sign-in can only be started from the identity settings".into(),
+        ));
+    }
+
     // A creator's own-key sign-in is started only by its own page's
     // `start`, which runs the authorization itself; never from here.
     if query
@@ -205,15 +216,6 @@ async fn login(
 
     // A reauth sign-in returns only to this instance's own dashboard. Checked
     // before anything reaches the network.
-    if query
-        .redirect_uri
-        .as_deref()
-        .is_some_and(|uri| uri.starts_with(crate::admin::identity_setup::ATTACH_REDIRECT_PREFIX))
-    {
-        return Err(AppError::BadRequest(
-            "this sign-in can only be started from the identity settings".into(),
-        ));
-    }
 
     if query.reauth {
         let own: Vec<String> = std::iter::once(state.config.public_url.clone())
@@ -358,10 +360,6 @@ async fn login(
     Ok((jar, Json(serde_json::json!({ "url": url }))))
 }
 
-/// Start the sign-in a space's creator confirms adding their own key with:
-/// this instance's own OAuth client, plain `atproto`, a fresh login asked
-/// for, and `action` carried in the OAuth state. Answers the URL to send the
-/// browser to.
 /// Start `identifier`'s sign-in as the attached account, for the admin API's
 /// attach step `attach`: the scopes the attached account works with, its
 /// session stored when it finishes, and the callback handing the browser to
@@ -377,6 +375,10 @@ pub(crate) async fn start_attach_sign_in(
     let options = AuthorizeOptions {
         scopes: parse_scope_string(&crate::admin::identity_setup::attached_account_scope()),
         prompt: Some(atrium_oauth::AuthorizeOptionPrompt::Login),
+        state: Some(format!(
+            "{}{attach}",
+            crate::admin::identity_setup::ATTACH_REDIRECT_PREFIX
+        )),
         ..Default::default()
     };
     let url = crate::auth::atrium_panic::catch(oauth_client.authorize(identifier, options))
@@ -409,6 +411,10 @@ pub(crate) async fn start_attach_sign_in(
     Ok(url)
 }
 
+/// Start the sign-in a space's creator confirms adding their own key with:
+/// this instance's own OAuth client, plain `atproto`, a fresh login asked
+/// for, and `action` carried in the OAuth state. Answers the URL to send the
+/// browser to.
 pub(crate) async fn start_owner_sign_in(
     state: &AppState,
     handle: &str,
@@ -655,20 +661,26 @@ async fn callback(
     // Whether this sign-in re-authenticates, and for what, comes from its
     // OAuth state, which atrium consumes in the exchange below: a lapsed
     // redirect row must not turn a reauth into an ordinary sign-in.
-    let reauth_for = match &query.state {
+    let oauth_app_state = match &query.state {
         Some(key) => {
             use atrium_common::store::Store;
-            let app_state = state
+            state
                 .oauth_state_store
                 .get(key)
                 .await
                 .ok()
                 .flatten()
-                .and_then(|s| s.app_state);
-            reauth_from_state(app_state.as_deref()).or(reauth_for)
+                .and_then(|s| s.app_state)
         }
-        None => reauth_for,
+        None => None,
     };
+    let reauth_for = reauth_from_state(oauth_app_state.as_deref()).or(reauth_for);
+    // An attach step's sign-in, by its OAuth state: that outlives the
+    // redirect row, so a slow sign-in is still handed back as one.
+    let attach_from_state = oauth_app_state
+        .as_deref()
+        .and_then(|s| s.strip_prefix(crate::admin::identity_setup::ATTACH_REDIRECT_PREFIX))
+        .map(str::to_string);
 
     // A space creator's own-key sign-in is checked against the browser that
     // started it before its code is exchanged.
@@ -757,11 +769,15 @@ async fn callback(
     // An attached account's sign-in started through the admin API: its
     // session is stored above, and the browser goes back to the dashboard
     // that started it, with no HappyView session of its own.
-    if let Some(attach) = redirect_url
-        .as_deref()
-        .and_then(|uri| uri.strip_prefix(crate::admin::identity_setup::ATTACH_REDIRECT_PREFIX))
-    {
-        return Ok(crate::admin::identity_setup::finish_attach(&state, attach, did.as_ref()).await);
+    if let Some(attach) = attach_from_state.or_else(|| {
+        redirect_url
+            .as_deref()
+            .and_then(|uri| uri.strip_prefix(crate::admin::identity_setup::ATTACH_REDIRECT_PREFIX))
+            .map(str::to_string)
+    }) {
+        return Ok(
+            crate::admin::identity_setup::finish_attach(&state, &attach, did.as_ref()).await,
+        );
     }
 
     // Check if the user is authorized to access the dashboard.

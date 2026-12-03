@@ -271,8 +271,15 @@ async fn the_did_document_is_the_primary_domains() {
     )
     .await;
     assert_eq!(status, StatusCode::OK, "{body}");
+    // The primary domain as a request to it names it, port included, as
+    // `/.well-known/did.json` sees it in the Host header.
     let primary = app.state.domain_cache.primary().await.unwrap();
-    assert_eq!(body["id"], format!("did:web:{}", primary.host()));
+    let url = url::Url::parse(&primary.url).unwrap();
+    let host = match url.port() {
+        Some(port) => format!("{}%3A{port}", url.host_str().unwrap()),
+        None => url.host_str().unwrap().to_string(),
+    };
+    assert_eq!(body["id"], format!("did:web:{host}"));
 }
 
 #[tokio::test]
@@ -395,4 +402,186 @@ async fn an_ordinary_sign_in_cant_carry_an_attach_marker() {
         .await
         .unwrap();
     assert_eq!(resp.status(), StatusCode::BAD_REQUEST);
+}
+
+async fn set_code_requested(app: &TestApp) {
+    happyview::db::query(&adapt_sql(
+        "UPDATE happyview_service_identity SET plc_code_requested_at = ? WHERE id = 1",
+        app.state.db_backend,
+    ))
+    .bind(now_rfc3339())
+    .execute(&app.state.db)
+    .await
+    .unwrap();
+}
+
+#[tokio::test]
+#[serial]
+async fn a_mode_change_covers_every_starting_point() {
+    common::require_db!();
+    let app = TestApp::new_with_encryption().await;
+
+    // No identity yet: the change makes one.
+    let (status, body) = admin(
+        &app,
+        "PUT",
+        "/admin/service-identity/mode",
+        json!({ "mode": "did_web" }),
+    )
+    .await;
+    assert_eq!(status, StatusCode::NO_CONTENT, "{body}");
+    let first_key = happyview::service_identity::get_identity(&app.state.db, app.state.db_backend)
+        .await
+        .unwrap()
+        .unwrap()
+        .signing_key_enc;
+    assert!(first_key.is_some());
+
+    // The same mode again changes nothing: the key stays.
+    let (status, _) = admin(
+        &app,
+        "PUT",
+        "/admin/service-identity/mode",
+        json!({ "mode": "did_web" }),
+    )
+    .await;
+    assert_eq!(status, StatusCode::NO_CONTENT);
+    let again = happyview::service_identity::get_identity(&app.state.db, app.state.db_backend)
+        .await
+        .unwrap()
+        .unwrap()
+        .signing_key_enc;
+    assert_eq!(again, first_key);
+
+    // Leaving an attached account with a DID needs the DID typed back, and
+    // the wrong one won't do; moving to another account counts as leaving.
+    set_identity(
+        &app,
+        IdentityMode::AttachAccount,
+        Some("did:plc:acct"),
+        Some("did:plc:acct"),
+    )
+    .await;
+    set_code_requested(&app).await;
+    for body in [
+        json!({ "mode": "not_exposed" }),
+        json!({ "mode": "not_exposed", "confirm_did": "did:plc:wrong" }),
+        json!({ "mode": "attach_account", "attached_account_did": "did:plc:other" }),
+    ] {
+        let (status, answer) =
+            admin(&app, "PUT", "/admin/service-identity/mode", body.clone()).await;
+        assert_eq!(status, StatusCode::CONFLICT, "{body}: {answer}");
+        assert_eq!(answer["current_did"], "did:plc:acct");
+    }
+    let (_, status_body) = admin(&app, "GET", "/admin/service-identity/setup", json!({})).await;
+    assert_eq!(status_body["attach"]["code_requested"], true);
+
+    let (status, body) = admin(
+        &app,
+        "PUT",
+        "/admin/service-identity/mode",
+        json!({ "mode": "attach_account", "attached_account_did": "did:plc:other", "confirm_did": "did:plc:acct" }),
+    )
+    .await;
+    assert_eq!(status, StatusCode::NO_CONTENT, "{body}");
+    let (_, status_body) = admin(&app, "GET", "/admin/service-identity/setup", json!({})).await;
+    assert_eq!(
+        status_body["attach"]["attached_account_did"],
+        "did:plc:other"
+    );
+    assert_eq!(
+        status_body["attach"]["code_requested"], false,
+        "the old code is gone"
+    );
+    // An attached identity's DID is the account's own.
+    assert_eq!(status_body["did"], "did:plc:other");
+
+    // An attached account must be a DID.
+    let (status, _) = admin(
+        &app,
+        "PUT",
+        "/admin/service-identity/mode",
+        json!({ "mode": "attach_account", "attached_account_did": "did:" }),
+    )
+    .await;
+    assert_eq!(status, StatusCode::BAD_REQUEST);
+}
+
+#[tokio::test]
+#[serial]
+async fn the_older_identity_routes_keep_to_the_same_rules() {
+    common::require_db!();
+    let mut app = TestApp::new_with_encryption().await;
+
+    // A finished did:plc setup, updated within its mode, stays finished, so
+    // the rotation key isn't offered again.
+    set_identity(&app, IdentityMode::DidPlc, Some("did:plc:done"), None).await;
+    happyview::service_identity::mark_setup_complete(&app.state.db, app.state.db_backend)
+        .await
+        .unwrap();
+    let (status, body) = admin(
+        &app,
+        "PUT",
+        "/admin/service-identity",
+        json!({ "mode": "did_plc", "did": "did:plc:done" }),
+    )
+    .await;
+    assert_eq!(status, StatusCode::NO_CONTENT, "{body}");
+    let (status, _) = admin(
+        &app,
+        "GET",
+        "/admin/service-identity/setup/rotation-key",
+        json!({}),
+    )
+    .await;
+    assert_eq!(status, StatusCode::FORBIDDEN, "setup is still complete");
+    let (status, _) = admin(
+        &app,
+        "POST",
+        "/admin/service-identity/setup/plc/register",
+        json!({}),
+    )
+    .await;
+    assert_eq!(status, StatusCode::FORBIDDEN);
+
+    // did:web follows DID_WEB_HOST on the older route as well.
+    app.state.config.did_web_host = Some("project.happyproto.at".into());
+    app.rebuild_router();
+    let (status, _) = admin(
+        &app,
+        "PUT",
+        "/admin/service-identity",
+        json!({ "mode": "did_web" }),
+    )
+    .await;
+    assert_eq!(status, StatusCode::BAD_REQUEST);
+}
+
+#[tokio::test]
+#[serial]
+async fn an_attach_may_return_to_a_configured_dashboard() {
+    common::require_db!();
+    let mut app = TestApp::new_with_encryption().await;
+    app.state.config.management_return_origins = vec!["https://dash.example".into()];
+    app.rebuild_router();
+    set_identity(
+        &app,
+        IdentityMode::AttachAccount,
+        None,
+        Some("did:plc:attached"),
+    )
+    .await;
+    // The sign-in itself can't start here (no PDS to ask), but the return
+    // address is accepted, so the refusal is about the account, not it.
+    let (_, body) = admin(
+        &app,
+        "POST",
+        "/admin/service-identity/setup/attach/start",
+        json!({ "identifier": "nobody.invalid", "return_to": "https://dash.example/identity" }),
+    )
+    .await;
+    assert!(
+        !body.to_string().contains("return_to"),
+        "the configured origin is allowed: {body}"
+    );
 }

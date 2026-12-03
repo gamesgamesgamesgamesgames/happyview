@@ -55,21 +55,27 @@ pub(super) async fn update(
 
     let mode = IdentityMode::parse(&body.mode)
         .ok_or_else(|| AppError::BadRequest(format!("invalid identity mode: {}", body.mode)))?;
+    super::identity_setup::require_mode_allowed(&state, &mode).await?;
 
     // Keys aren't returned by GET, so a caller changing something else can't
     // send them back. An update within a mode keeps the ones it omits; a
     // change of mode leaves the old mode's keys behind.
-    let (signing_key_enc, rotation_key_enc) =
-        match get_identity(&state.db, state.db_backend).await? {
-            Some(current) if current.mode.as_str() == mode.as_str() => (
-                body.signing_key_enc.or(current.signing_key_enc),
-                match body.rotation_key_enc {
-                    Some(key) => Some(key),
-                    None => stored_rotation_key(&state).await?,
-                },
-            ),
-            _ => (body.signing_key_enc, body.rotation_key_enc),
-        };
+    let current = get_identity(&state.db, state.db_backend).await?;
+    // An update within a mode doesn't start setup over: a finished setup
+    // stays finished, so nothing is offered again that only setup offers.
+    let stays_complete = current
+        .as_ref()
+        .is_some_and(|c| c.setup_complete && c.mode.as_str() == mode.as_str());
+    let (signing_key_enc, rotation_key_enc) = match current {
+        Some(current) if current.mode.as_str() == mode.as_str() => (
+            body.signing_key_enc.or(current.signing_key_enc),
+            match body.rotation_key_enc {
+                Some(key) => Some(key),
+                None => stored_rotation_key(&state).await?,
+            },
+        ),
+        _ => (body.signing_key_enc, body.rotation_key_enc),
+    };
 
     upsert_identity(
         &state.db,
@@ -81,6 +87,9 @@ pub(super) async fn update(
         body.attached_account_did.as_deref(),
     )
     .await?;
+    if stays_complete {
+        crate::service_identity::mark_setup_complete(&state.db, state.db_backend).await?;
+    }
 
     log_event(
         &state.db,

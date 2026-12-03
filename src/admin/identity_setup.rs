@@ -87,6 +87,25 @@ pub(crate) async fn allowed_modes(state: &AppState) -> Vec<(&'static str, ModeAl
     ]
 }
 
+/// Refuse `mode` when this instance may not take it, with the reason.
+pub(crate) async fn require_mode_allowed(
+    state: &AppState,
+    mode: &IdentityMode,
+) -> Result<(), AppError> {
+    match allowed_modes(state)
+        .await
+        .into_iter()
+        .find(|(name, _)| *name == mode.as_str())
+    {
+        Some((_, allowed)) if !allowed.ok => Err(AppError::BadRequest(
+            allowed
+                .reason
+                .unwrap_or_else(|| "that mode isn't available".into()),
+        )),
+        _ => Ok(()),
+    }
+}
+
 /// GET /admin/service-identity/setup
 pub(super) async fn status(
     auth: UserAuth,
@@ -123,16 +142,32 @@ pub(super) async fn status(
     })))
 }
 
+/// Whether a session is stored for the attached account `did` that can do
+/// what the PLC steps ask: one granting `identity:*`. A dashboard sign-in's
+/// narrower session doesn't count.
 async fn attached_session_stored(state: &AppState, did: &str) -> Result<bool, AppError> {
-    let row: Option<(i32,)> = crate::db::query_as(&adapt_sql(
-        "SELECT 1 FROM happyview_oauth_sessions WHERE did = ?",
+    use atrium_common::store::Store;
+    let Ok(did) = atrium_api::types::string::Did::new(did.to_string()) else {
+        return Ok(false);
+    };
+    let store = crate::auth::oauth_store::DbSessionStore::new(
+        state.db.clone(),
         state.db_backend,
-    ))
-    .bind(did)
-    .fetch_optional(&state.db)
-    .await
-    .map_err(|e| AppError::Internal(format!("session lookup failed: {e}")))?;
-    Ok(row.is_some())
+        state.config.keyring(),
+    );
+    let session = store
+        .get(&did)
+        .await
+        .map_err(|e| AppError::Internal(format!("session lookup failed: {e}")))?;
+    Ok(session.is_some_and(|session| {
+        session
+            .token_set
+            .scope
+            .as_deref()
+            .unwrap_or_default()
+            .split_whitespace()
+            .any(|scope| scope == "identity:*")
+    }))
 }
 
 async fn plc_code_requested(state: &AppState) -> Result<bool, AppError> {
@@ -177,24 +212,13 @@ pub(super) async fn change_mode(
     auth.require(Permission::SettingsManage).await?;
     let mode = IdentityMode::parse(&body.mode)
         .ok_or_else(|| AppError::BadRequest(format!("invalid identity mode: {}", body.mode)))?;
-    if let Some((_, allowed)) = allowed_modes(&state)
-        .await
-        .into_iter()
-        .find(|(name, _)| *name == mode.as_str())
-        && !allowed.ok
-    {
-        return Err(AppError::BadRequest(
-            allowed
-                .reason
-                .unwrap_or_else(|| "that mode isn't available".into()),
-        ));
-    }
+    require_mode_allowed(&state, &mode).await?;
     let attached = match mode {
         IdentityMode::AttachAccount => Some(
             body.attached_account_did
                 .as_deref()
                 .map(str::trim)
-                .filter(|did| did.starts_with("did:"))
+                .filter(|did| atrium_api::types::string::Did::new(did.to_string()).is_ok())
                 .ok_or_else(|| {
                     AppError::BadRequest("attach_account needs attached_account_did, a DID".into())
                 })?
@@ -212,6 +236,15 @@ pub(super) async fn change_mode(
             "error": "identity changed",
             "mode": current_mode,
         })));
+    }
+    // Asking for the mode it already has changes nothing, except a did:plc,
+    // where starting over is the point (and is confirmed below).
+    if let Some(current) = &current
+        && current.mode == mode
+        && mode != IdentityMode::DidPlc
+        && current.attached_account_did.as_deref() == attached.as_deref()
+    {
+        return Ok(StatusCode::NO_CONTENT.into_response());
     }
     if let Some(warning) = leaving_a_did(current.as_ref(), &mode, attached.as_deref())
         && body.confirm_did.as_deref().map(str::trim)
@@ -240,8 +273,10 @@ pub(super) async fn change_mode(
          rotation_key_enc = ?, attached_account_did = ?, setup_complete = ?, \
          plc_code_requested_at = NULL, updated_at = ? WHERE id = 1",
     );
-    if body.expected_mode.is_some() {
-        sql.push_str(" AND mode = ?");
+    // Only while the row is still the one read, so a change made meanwhile,
+    // such as a DID registered since, is never wiped unconfirmed.
+    if current.is_some() {
+        sql.push_str(" AND updated_at = ?");
     }
     let mut query = crate::db::query(&adapt_sql(&sql, state.db_backend))
         .bind(mode.as_str())
@@ -250,8 +285,8 @@ pub(super) async fn change_mode(
         .bind(attached.as_deref())
         .bind(false)
         .bind(&now);
-    if let Some(expected) = body.expected_mode.as_deref() {
-        query = query.bind(expected);
+    if let Some(current) = &current {
+        query = query.bind(current.updated_at.as_str());
     }
     let updated = query
         .execute(&state.db)
@@ -259,9 +294,12 @@ pub(super) async fn change_mode(
         .map_err(|e| AppError::Internal(format!("failed to change the identity: {e}")))?;
     if updated.rows_affected() == 0 {
         if current.is_some() {
+            let now_mode = service_identity::get_identity(&state.db, state.db_backend)
+                .await?
+                .map(|i| i.mode.as_str().to_string());
             return Ok(conflict(json!({
                 "error": "identity changed",
-                "mode": current_mode,
+                "mode": now_mode,
             })));
         }
         service_identity::upsert_identity(
@@ -365,8 +403,20 @@ pub(super) async fn did_document(
         state.domain_cache.primary().await.ok_or_else(|| {
             AppError::BadRequest("this instance has no primary domain yet".into())
         })?;
+    // As a request to the primary domain would name it: its host, and its
+    // port when it has one.
+    let host = url::Url::parse(&primary.url)
+        .ok()
+        .and_then(|url| {
+            let host = url.host_str()?.to_string();
+            Some(match url.port() {
+                Some(port) => format!("{host}:{port}"),
+                None => host,
+            })
+        })
+        .unwrap_or_else(|| primary.host().to_string());
     Ok(Json(
-        crate::server::did_web_document(&state, &identity, primary.host()).await?,
+        crate::server::did_web_document(&state, &identity, &host).await?,
     ))
 }
 
