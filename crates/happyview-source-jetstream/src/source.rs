@@ -7,7 +7,7 @@ use std::sync::{Arc, Mutex, RwLock};
 
 use async_trait::async_trait;
 use happyview_provider::{
-    BackfillError, BackfillKind, BackfillRequest, Host, ProviderError, RecordSource,
+    BackfillError, BackfillKind, BackfillRequest, Host, ProviderError, RecordSource, SourceJob,
     db::{DatabaseBackend, adapt_sql},
     telemetry,
 };
@@ -374,6 +374,16 @@ impl RecordSource for JetstreamSource {
         self.running.covers(collection)
     }
 
+    async fn backfill_jobs(&self) -> Result<Vec<SourceJob>, ProviderError> {
+        let Some(jobs) = self.jobs() else {
+            return Ok(Vec::new());
+        };
+        let backfills = crate::admin::list_backfills(&jobs)
+            .await
+            .map_err(|e| ProviderError::Other(e.to_string()))?;
+        Ok(backfills.into_iter().map(backfill_as_job).collect())
+    }
+
     async fn status(&self) -> serde_json::Value {
         serde_json::to_value(consumer::status::snapshot()).unwrap_or_default()
     }
@@ -414,6 +424,39 @@ impl RecordSource for JetstreamSource {
         out.push(("feature.backfill.active".to_string(), i64::from(active)));
         out
     }
+}
+
+/// A backfill as a row of the host's job list: what it was asked for in
+/// `input`, how far it has got in `progress`, and the whole of it in `detail`.
+fn backfill_as_job(job: crate::backfill::types::BackfillJob) -> SourceJob {
+    let mut progress = serde_json::json!({ "unit": "repos", "stage": job.stage });
+    if let Some(processed) = job.processed_repos {
+        progress["processed"] = processed.into();
+    }
+    if let Some(total) = job.total_repos {
+        progress["total"] = total.into();
+    }
+    if let Some(records) = job.total_records {
+        progress["records"] = records.into();
+    }
+    let mut row = SourceJob::new(
+        job.id.clone(),
+        "happyview.backfill",
+        job.status.clone(),
+        job.created_at.clone(),
+    );
+    row.input = serde_json::json!({
+        "collection": job.collection,
+        "did": job.did,
+        "scope": job.scope,
+        "source": job.source,
+    });
+    row.progress = progress;
+    row.error = job.error.clone();
+    row.started_at = job.started_at.clone();
+    row.completed_at = job.completed_at.clone();
+    row.detail = serde_json::to_value(&job).unwrap_or_default();
+    row
 }
 
 #[cfg(test)]

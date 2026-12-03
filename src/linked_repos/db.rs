@@ -66,7 +66,7 @@ pub async fn create(
 
 pub async fn list(state: &AppState) -> Result<Vec<LinkedRepo>, AppError> {
     let sql = adapt_sql(
-        &format!("SELECT {COLUMNS} FROM happyview_linked_repos ORDER BY created_at DESC"),
+        &format!("SELECT {COLUMNS} FROM happyview_linked_repos ORDER BY created_at DESC, id DESC"),
         state.db_backend,
     );
     let rows = crate::db::query(&sql)

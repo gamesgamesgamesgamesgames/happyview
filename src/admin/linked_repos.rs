@@ -1,5 +1,5 @@
 use axum::Json;
-use axum::extract::{Path, State};
+use axum::extract::{Path, Query, State};
 use serde::Deserialize;
 
 use crate::AppState;
@@ -7,7 +7,9 @@ use crate::error::AppError;
 use crate::linked_repos::{db, scope};
 
 use super::auth::UserAuth;
+use super::list_params::{self, Dir};
 use super::permissions::Permission;
+use crate::linked_repos::types::{STATUS_ACTIVE, STATUS_NEEDS_REAUTH, STATUS_PENDING};
 
 #[derive(Deserialize)]
 pub struct CreateLinkedRepoBody {
@@ -30,13 +32,98 @@ fn validate_scopes(input: &str) -> Result<String, AppError> {
     Ok(parsed.join(" "))
 }
 
+/// `GET /admin/linked-repos`'s filters, search, sort and page. See
+/// [`super::list_params`] for the parameters every list shares.
+#[derive(Deserialize)]
+pub struct ListLinkedReposQuery {
+    /// Matched against the handle, DID and reason.
+    q: Option<String>,
+    /// `pending`, `active` or `needs_reauth`.
+    status: Option<String>,
+    /// `handle`, `status`, `created_at`, `authorized_at` or
+    /// `last_refreshed_at`. Left out, the order they have always come in, or
+    /// by handle when `dir` is given.
+    sort: Option<String>,
+    dir: Option<Dir>,
+    limit: Option<i64>,
+    cursor: Option<String>,
+}
+
+const LINKED_REPO_SORTS: &[&str] = &[
+    "handle",
+    "status",
+    "created_at",
+    "authorized_at",
+    "last_refreshed_at",
+];
+const MAX_LINKED_REPO_PAGE: i64 = 500;
+
+/// GET /admin/linked-repos — `{"linked_repos": [...]}`, plus `"cursor"` when
+/// a page was asked for.
 pub async fn list_linked_repos(
     State(state): State<AppState>,
     auth: UserAuth,
+    Query(query): Query<ListLinkedReposQuery>,
 ) -> Result<Json<serde_json::Value>, AppError> {
     auth.require(Permission::LinkedReposRead).await?;
-    let grants = db::list(&state).await?;
-    Ok(Json(serde_json::json!({ "linked_repos": grants })))
+    let sort = list_params::sort_key(query.sort.as_deref(), LINKED_REPO_SORTS)?
+        .or(query.dir.map(|_| "handle"));
+    list_params::one_of(
+        "status",
+        query.status.as_deref(),
+        &[STATUS_PENDING, STATUS_ACTIVE, STATUS_NEEDS_REAUTH],
+    )?;
+    let mut grants = db::list(&state).await?;
+    let q = list_params::normalized_q(query.q.as_deref());
+    grants.retain(|g| {
+        list_params::matches_q(
+            &q,
+            [g.handle.as_deref(), g.did.as_deref(), g.reason.as_deref()],
+        ) && query.status.as_deref().is_none_or(|s| g.status == s)
+    });
+    if let Some(sort) = sort {
+        let dir = query.dir.unwrap_or(Dir::Asc);
+        let at = |t: Option<&str>| list_params::time(t);
+        grants.sort_by(|a, b| {
+            let by = match sort {
+                "status" => dir.apply(a.status.cmp(&b.status)),
+                "created_at" => list_params::compare_present(
+                    &at(Some(&a.created_at)),
+                    &at(Some(&b.created_at)),
+                    dir,
+                ),
+                "authorized_at" => list_params::compare_present(
+                    &at(a.authorized_at.as_deref()),
+                    &at(b.authorized_at.as_deref()),
+                    dir,
+                ),
+                "last_refreshed_at" => list_params::compare_present(
+                    &at(a.last_refreshed_at.as_deref()),
+                    &at(b.last_refreshed_at.as_deref()),
+                    dir,
+                ),
+                _ => list_params::compare_present(
+                    &a.handle.as_deref().map(str::to_lowercase),
+                    &b.handle.as_deref().map(str::to_lowercase),
+                    dir,
+                ),
+            };
+            by.then_with(|| a.id.cmp(&b.id))
+        });
+    }
+
+    let paged = query.limit.is_some() || query.cursor.is_some();
+    let (grants, cursor) = list_params::page(
+        grants,
+        query.limit,
+        query.cursor.as_deref(),
+        MAX_LINKED_REPO_PAGE,
+    )?;
+    Ok(Json(if paged {
+        serde_json::json!({ "linked_repos": grants, "cursor": cursor })
+    } else {
+        serde_json::json!({ "linked_repos": grants })
+    }))
 }
 
 pub async fn create_linked_repo(

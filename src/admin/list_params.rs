@@ -61,6 +61,23 @@ pub(super) fn matches_q<'a>(q: &str, fields: impl IntoIterator<Item = Option<&'a
             .any(|field| field.to_lowercase().contains(q))
 }
 
+/// A stored timestamp as the time it names, whatever form it was written in,
+/// for sorting; `None` when absent or unreadable.
+pub(super) fn time(at: Option<&str>) -> Option<chrono::DateTime<chrono::Utc>> {
+    at.and_then(crate::db::read_timestamp)
+}
+
+/// `value` read against the values a filter accepts.
+pub(super) fn one_of(name: &str, value: Option<&str>, accepted: &[&str]) -> Result<(), AppError> {
+    match value {
+        Some(value) if !accepted.contains(&value) => Err(AppError::BadRequest(format!(
+            "{name} must be one of: {}",
+            accepted.join(", ")
+        ))),
+        _ => Ok(()),
+    }
+}
+
 /// `q` trimmed and lowercased, ready for [`matches_q`].
 pub(super) fn normalized_q(q: Option<&str>) -> String {
     q.map(|q| q.trim().to_lowercase()).unwrap_or_default()

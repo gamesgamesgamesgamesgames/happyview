@@ -72,6 +72,16 @@ fn record_bind_on(
     move |path, op, value| record_field_bind(path, op, value, backend)
 }
 
+/// `path = value`, compared by the value's own JSON type the way script
+/// filters compare it, as SQL and the value to bind.
+pub fn record_equals(
+    path: &str,
+    value: Value,
+    backend: DatabaseBackend,
+) -> Result<(String, Value), RecordsError> {
+    record_field_bind(path, "=", value, backend)
+}
+
 fn record_field_bind(
     path: &str,
     op: &str,

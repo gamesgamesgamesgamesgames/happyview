@@ -377,6 +377,12 @@ pub async fn backfill_status(
     AdminUser(auth): AdminUser,
 ) -> Result<Json<Vec<BackfillJob>>, AdminError> {
     auth.require("backfill:read")?;
+    Ok(Json(list_backfills(&state).await?))
+}
+
+/// Every backfill job, newest first, as `GET /admin/backfill/status` lists
+/// them.
+pub(crate) async fn list_backfills(state: &JobState) -> Result<Vec<BackfillJob>, AdminError> {
     let backend = state.db_backend;
 
     let sql = adapt_sql(
@@ -558,7 +564,7 @@ pub async fn backfill_status(
         )
         .collect();
 
-    Ok(Json(jobs))
+    Ok(jobs)
 }
 
 /// GET /admin/backfill/collections/{nsid} — who backfills a collection, and
