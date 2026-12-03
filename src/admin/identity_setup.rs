@@ -132,10 +132,12 @@ pub(crate) async fn check_did_web_host(state: &AppState, host: &str) -> Result<S
             format!("{wanted} isn't one of this instance's domains.")
         });
     };
-    // The primary domain follows PUBLIC_URL, the address the instance is
-    // configured to have, and a DID_WEB_HOST is the address the platform
-    // gave it: both are taken as reaching it. Any other domain is probed.
-    if !found.primary && state.config.did_web_host.is_none() {
+    // PUBLIC_URL is the address the instance is configured to have, and a
+    // DID_WEB_HOST the address the platform gave it: both are taken as
+    // reaching it. Any other domain is probed, a primary one included when
+    // it isn't PUBLIC_URL's.
+    let configured = request_host(&state.config.public_url).as_deref() == Some(found.host.as_str());
+    if !configured && state.config.did_web_host.is_none() {
         crate::did_web_probe::reaches_this_instance(
             &state.config.url_with_base_path(&found.url),
             &found.host,
@@ -644,13 +646,13 @@ pub(super) async fn plc_register(
     Ok(Json(json!({ "did": registered.did, "created": true })))
 }
 
-/// GET /admin/service-identity/setup/did-document: what
-/// `/.well-known/did.json` serves on the primary domain.
 #[derive(Debug, Deserialize)]
 pub(super) struct DidDocumentQuery {
     host: Option<String>,
 }
 
+/// GET /admin/service-identity/setup/did-document: what
+/// `/.well-known/did.json` serves on a domain.
 pub(super) async fn did_document(
     auth: UserAuth,
     State(state): State<AppState>,
@@ -668,7 +670,12 @@ pub(super) async fn did_document(
         identity.did.as_deref().and_then(host_of_did_web),
     ) {
         (Some(wanted), _) => {
-            let wanted = wanted.trim().to_ascii_lowercase();
+            let wanted = wanted.trim().trim_end_matches('/').to_ascii_lowercase();
+            let wanted = wanted
+                .strip_prefix("https://")
+                .or_else(|| wanted.strip_prefix("http://"))
+                .unwrap_or(&wanted)
+                .to_string();
             did_web_hosts(&state)
                 .await
                 .into_iter()
