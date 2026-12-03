@@ -262,3 +262,63 @@ async fn linked_repos_search_filter_sort_and_page() {
         .await;
     assert_eq!(status, 400, "{body}");
 }
+
+#[tokio::test]
+#[serial]
+async fn searches_reach_key_prefixes_owners_and_never_another_users_keys() {
+    common::require_db!();
+    let app = TestApp::new().await;
+    with_clients(&app).await;
+    set(
+        &app,
+        "UPDATE happyview_api_clients SET owner_did = ? WHERE name = ?",
+        &["did:plc:zebraowner", "Zebra Reader"],
+    )
+    .await;
+    let by_owner = app.get_json("/admin/api-clients?q=ZEBRAOWNER").await;
+    assert_eq!(names(&by_owner, "name"), ["Zebra Reader"]);
+    // `dir` alone orders by name.
+    let by_name = app.get_json("/admin/api-clients?dir=desc").await;
+    assert_eq!(
+        names(&by_name, "name"),
+        ["Zebra Reader", "Mango Reader", "alpha writer"]
+    );
+
+    let mine = app
+        .post_json(
+            "/admin/api-keys",
+            json!({ "name": "mine", "permissions": ["stats:read"] }),
+        )
+        .await;
+    let prefix = mine["key_prefix"].as_str().expect("a prefix").to_string();
+    let by_prefix = app.get_json(&format!("/admin/api-keys?q={prefix}")).await;
+    assert_eq!(names(&by_prefix, "name"), ["mine"]);
+
+    // Another user's key, with a name and permission that would match.
+    set(
+        &app,
+        "INSERT INTO happyview_users (id, did, is_super, created_at) VALUES ('other-user', 'did:plc:other', 0, '2026-01-01T00:00:00Z')",
+        &[],
+    )
+    .await;
+    set(
+        &app,
+        "INSERT INTO happyview_api_keys (id, user_id, name, key_hash, key_prefix, permissions, created_at) \
+         VALUES ('other-key', 'other-user', 'mine too', 'x', 'hv_other', '[\"stats:read\"]', '2026-01-01T00:00:00Z')",
+        &[],
+    )
+    .await;
+    for query in [
+        "q=mine",
+        "permission=stats:read",
+        "q=hv_other",
+        "sort=name&limit=10",
+    ] {
+        let list = app.get_json(&format!("/admin/api-keys?{query}")).await;
+        let items = list.get("api_keys").unwrap_or(&list);
+        assert!(
+            !names(items, "name").contains(&"mine too"),
+            "{query}: {list}"
+        );
+    }
+}
