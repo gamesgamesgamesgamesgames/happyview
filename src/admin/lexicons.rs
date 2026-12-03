@@ -289,16 +289,6 @@ const LEXICON_TYPES: &[&str] = &[
 const LEXICON_LAYERS: &[&str] = &["project", "manual", "network"];
 const MAX_LEXICON_PAGE: i64 = 500;
 
-fn one_of(name: &str, value: Option<&str>, accepted: &[&str]) -> Result<(), AppError> {
-    match value {
-        Some(value) if !accepted.contains(&value) => Err(AppError::BadRequest(format!(
-            "{name} must be one of: {}",
-            accepted.join(", ")
-        ))),
-        _ => Ok(()),
-    }
-}
-
 /// GET /admin/lexicons — list the lexicons.
 pub(super) async fn list_lexicons(
     State(state): State<AppState>,
@@ -309,8 +299,8 @@ pub(super) async fn list_lexicons(
     // `dir` alone orders by id.
     let sort =
         list_params::sort_key(query.sort.as_deref(), LEXICON_SORTS)?.or(query.dir.map(|_| "id"));
-    one_of("type", query.lexicon_type.as_deref(), LEXICON_TYPES)?;
-    one_of("layer", query.layer.as_deref(), LEXICON_LAYERS)?;
+    list_params::one_of("type", query.lexicon_type.as_deref(), LEXICON_TYPES)?;
+    list_params::one_of("layer", query.layer.as_deref(), LEXICON_LAYERS)?;
     let by_count = sort == Some("record_count");
     if query.counts || by_count {
         // The order alone would tell the counts.
@@ -355,7 +345,7 @@ pub(super) async fn list_lexicons(
 
     if let Some(sort) = sort {
         let dir = query.dir.unwrap_or(Dir::Asc);
-        let at = |t: &Option<String>| t.as_deref().and_then(crate::db::read_timestamp);
+        let at = |t: &Option<String>| list_params::time(t.as_deref());
         lexicons.sort_by(|a, b| {
             let by = match sort {
                 "type" => dir.apply(a.lexicon_type.cmp(&b.lexicon_type)),
