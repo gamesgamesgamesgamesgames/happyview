@@ -283,34 +283,96 @@ fn parse_jobs_cursor(cursor: &str) -> (&str, Option<&str>) {
     }
 }
 
-/// Jobs newest first, a page at a time. The cursor names the last job a page
-/// returned by `(created_at, id)`, so jobs created in the same instant are
-/// neither skipped nor repeated across a page boundary.
-pub async fn list_jobs(
+/// Jobs newest first, optionally of one status: [`list_jobs_filtered`]
+/// with nothing else asked.
+#[cfg(test)]
+async fn list_jobs(
     state: &AppState,
     status_filter: Option<&str>,
     limit: i64,
     cursor: Option<&str>,
 ) -> Result<(Vec<Job>, Option<String>), AppError> {
+    let filter = JobListFilter {
+        status: status_filter,
+        ..Default::default()
+    };
+    list_jobs_filtered(state, &filter, limit, cursor).await
+}
+
+/// What an admin listing of jobs narrows to.
+#[derive(Clone, Copy, Debug, Default)]
+pub struct JobListFilter<'a> {
+    pub status: Option<&'a str>,
+    pub job_type: Option<&'a str>,
+    /// Matched, ignoring case, against the id, the job type and the error.
+    pub q: Option<&'a str>,
+    /// Oldest first, instead of newest.
+    pub oldest_first: bool,
+}
+
+/// `q` as a `LIKE` pattern with its own `%`, `_` and `\` taken literally.
+fn like_pattern(q: &str) -> String {
+    let escaped = q
+        .to_lowercase()
+        .replace('\\', "\\\\")
+        .replace('%', "\\%")
+        .replace('_', "\\_");
+    format!("%{escaped}%")
+}
+
+/// Jobs newest first (or oldest, by `filter`), a page at a time, narrowed by
+/// `filter`. The cursor names the last job a page returned by
+/// `(created_at, id)`, so jobs created in the same instant are neither
+/// skipped nor repeated across a page boundary.
+pub async fn list_jobs_filtered(
+    state: &AppState,
+    filter: &JobListFilter<'_>,
+    limit: i64,
+    cursor: Option<&str>,
+) -> Result<(Vec<Job>, Option<String>), AppError> {
     let cursor = cursor.map(parse_jobs_cursor);
+    let (beyond, dir) = if filter.oldest_first {
+        (">", "ASC")
+    } else {
+        ("<", "DESC")
+    };
 
     let mut sql = format!("SELECT {JOB_COLUMNS} FROM happyview_jobs WHERE 1 = 1");
-    if status_filter.is_some() {
+    if filter.status.is_some() {
         sql.push_str(" AND status = ?");
     }
+    if filter.job_type.is_some() {
+        sql.push_str(" AND job_type = ?");
+    }
+    if filter.q.is_some() {
+        sql.push_str(
+            " AND (LOWER(id) LIKE ? ESCAPE '\\' OR LOWER(job_type) LIKE ? ESCAPE '\\' \
+             OR LOWER(COALESCE(error, '')) LIKE ? ESCAPE '\\')",
+        );
+    }
     match cursor {
-        Some((_, Some(_))) => {
-            sql.push_str(" AND (created_at < ? OR (created_at = ? AND id < ?))");
-        }
-        Some((_, None)) => sql.push_str(" AND created_at < ?"),
+        Some((_, Some(_))) => sql.push_str(&format!(
+            " AND (created_at {beyond} ? OR (created_at = ? AND id {beyond} ?))"
+        )),
+        Some((_, None)) => sql.push_str(&format!(" AND created_at {beyond} ?")),
         None => {}
     }
-    sql.push_str(" ORDER BY created_at DESC, id DESC LIMIT ?");
+    sql.push_str(&format!(" ORDER BY created_at {dir}, id {dir} LIMIT ?"));
     let sql = adapt_sql(&sql, state.db_backend);
 
     let mut query = crate::db::query_as::<JobRow>(&sql);
-    if let Some(status) = status_filter {
+    if let Some(status) = filter.status {
         query = query.bind(status);
+    }
+    if let Some(job_type) = filter.job_type {
+        query = query.bind(job_type);
+    }
+    if let Some(q) = filter.q {
+        let pattern = like_pattern(q);
+        query = query
+            .bind(pattern.clone())
+            .bind(pattern.clone())
+            .bind(pattern);
     }
     match cursor {
         Some((created_at, Some(id))) => {
@@ -334,13 +396,22 @@ pub async fn list_jobs(
         .collect();
 
     let next_cursor = if has_more {
-        jobs.last()
-            .map(|j| format!("{}{CURSOR_SEPARATOR}{}", j.created_at, j.id))
+        jobs.last().map(|j| jobs_cursor(&j.created_at, &j.id))
     } else {
         None
     };
 
     Ok((jobs, next_cursor))
+}
+
+/// The cursor naming a job at `created_at` with `id`.
+pub fn jobs_cursor(created_at: &str, id: &str) -> String {
+    format!("{created_at}{CURSOR_SEPARATOR}{id}")
+}
+
+/// A cursor's `(created_at, id)`; the id is `None` for the older form.
+pub fn read_jobs_cursor(cursor: &str) -> (&str, Option<&str>) {
+    parse_jobs_cursor(cursor)
 }
 
 /// Store a running job's progress, while its run still holds the job's

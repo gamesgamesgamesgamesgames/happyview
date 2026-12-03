@@ -225,6 +225,24 @@ impl ResolveError {
     }
 }
 
+/// One of a source's own jobs, such as a backfill, in the shape the host's
+/// job list shows: what it was asked to do, how far it has got, and when.
+#[derive(Clone, Debug, PartialEq, Serialize)]
+pub struct SourceJob {
+    pub id: String,
+    /// The job list's `job_type` for it, such as `happyview.backfill`.
+    pub job_type: String,
+    pub status: String,
+    pub input: serde_json::Value,
+    pub progress: serde_json::Value,
+    pub error: Option<String>,
+    pub created_at: String,
+    pub started_at: Option<String>,
+    pub completed_at: Option<String>,
+    /// The source's own full record of the job, as its own routes give it.
+    pub detail: serde_json::Value,
+}
+
 #[derive(Debug, thiserror::Error)]
 pub enum ProviderError {
     #[error("contract version {found} is not {expected}")]
