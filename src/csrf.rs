@@ -115,14 +115,23 @@ fn is_safe(method: &Method) -> bool {
     matches!(*method, Method::GET | Method::HEAD | Method::OPTIONS)
 }
 
+/// Whether the request carries a cookie that authorizes anything: the
+/// session cookie, an admin reauth token, or a space creator's own-key
+/// intent or token.
 fn carries_session_cookie(req: &Request) -> bool {
-    let prefix = format!("{}=", crate::auth::COOKIE_NAME);
+    let names = [
+        crate::auth::COOKIE_NAME,
+        crate::auth::reauth::COOKIE,
+        crate::spaces::owner_key::INTENT_COOKIE,
+        crate::spaces::owner_key::REAUTH_COOKIE,
+    ];
     req.headers()
         .get_all(header::COOKIE)
         .iter()
         .filter_map(|v| v.to_str().ok())
         .flat_map(|v| v.split(';'))
-        .any(|pair| pair.trim_start().starts_with(&prefix))
+        .filter_map(|pair| pair.trim_start().split_once('='))
+        .any(|(name, _)| names.contains(&name))
 }
 
 async fn origin_allowed(state: &AppState, origin: &str) -> bool {
