@@ -459,13 +459,6 @@ impl FromRequestParts<AppState> for UserAuth {
     }
 }
 
-/// In front of a record source's admin routes: authenticate the request as
-/// `AllowPlatform` does, refuse it as a handler would when that fails, and
-/// hand the source an [`AdminCaller`](happyview_provider::AdminCaller). The
-/// source checks the caller's permissions itself (and refuses the platform
-/// principal through `AdminUser`); a refusal it marks with
-/// [`PermissionDenied`](happyview_provider::PermissionDenied) is logged here
-/// as `UserAuth::require` logs one.
 /// Whether the user `did` holds `permission`, a super user holding every
 /// one. `false` for a DID that is no user.
 pub(crate) async fn user_holds(
@@ -495,6 +488,13 @@ pub(crate) async fn user_holds(
     )
 }
 
+/// In front of a record source's admin routes: authenticate the request as
+/// `AllowPlatform` does, refuse it as a handler would when that fails, and
+/// hand the source an [`AdminCaller`](happyview_provider::AdminCaller). The
+/// source checks the caller's permissions itself (and refuses the platform
+/// principal through `AdminUser`); a refusal it marks with
+/// [`PermissionDenied`](happyview_provider::PermissionDenied) is logged here
+/// as `UserAuth::require` logs one.
 pub(crate) async fn require_admin_caller(
     axum::extract::State(state): axum::extract::State<AppState>,
     request: axum::extract::Request,

@@ -959,6 +959,8 @@ async fn logout(
         String::new(),
         &state.config.public_url,
     ));
+    // A note left by an attached account's sign-in goes with the session.
+    let jar = crate::setup::clear_attach_signer(jar);
     Ok(jar)
 }
 

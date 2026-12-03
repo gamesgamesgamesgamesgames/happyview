@@ -568,7 +568,11 @@ async fn attach_auth_confirm_restores_cookie() {
             (happyview::auth::COOKIE_NAME, attached_did),
             (
                 happyview::setup::ATTACH_SIGNER_COOKIE,
-                &format!("{} {}", app.admin_did, chrono::Utc::now().timestamp() + 600),
+                &happyview::setup::attach_signer_note(
+                    &app.admin_did,
+                    attached_did,
+                    chrono::Utc::now().timestamp() + 600,
+                ),
             ),
         ],
         &app.state.cookie_key,
