@@ -72,7 +72,7 @@ pub async fn list_jobs(
     let cursor = if with_backfills && filter.job_type.is_none_or(|t| t == BACKFILL_TYPE) {
         // A page of jobs and the backfills that fall in the same stretch,
         // merged by `(created_at, id)`; the cursor works across both.
-        let after = query.cursor.as_deref().map(jobs::db::read_jobs_cursor);
+        let after = query.cursor.as_deref().map(jobs::db::parse_jobs_cursor);
         let backfills = state
             .source
             .backfill_jobs()
@@ -103,13 +103,9 @@ pub async fn list_jobs(
                 by.reverse()
             }
         });
-        // Past the jobs' own page, a job not fetched could belong between
-        // the backfills, so the page stops at the last job fetched.
-        if jobs_had_more
-            && let Some(last_job) = rows.iter().rposition(|r| r.2.get("backfill").is_none())
-        {
-            rows.truncate(last_job + 1);
-        }
+        // When the jobs' own page is full it holds exactly `limit` jobs, so
+        // the first `limit` merged rows end at or before the last of them,
+        // and no job not yet fetched falls inside this page.
         let more = rows.len() > limit as usize || jobs_had_more;
         rows.truncate(limit as usize);
         if more {
@@ -154,9 +150,13 @@ fn backfill_row(
             return None;
         }
     }
-    let created_at = crate::db::read_timestamp(&backfill.created_at)
-        .map(|t| t.to_rfc3339())
-        .unwrap_or(backfill.created_at.clone());
+    let created_at = match crate::db::read_timestamp(&backfill.created_at) {
+        Some(at) => at.to_rfc3339(),
+        None => {
+            tracing::warn!(backfill = %backfill.id, created_at = %backfill.created_at, "a backfill's created_at isn't a time; listing it as written");
+            backfill.created_at.clone()
+        }
+    };
     let job = jobs::Job {
         id: backfill.id.clone(),
         job_type: backfill.job_type,

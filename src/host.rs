@@ -283,6 +283,15 @@ impl RecordSource for WeakSource {
         }
     }
 
+    async fn backfill_jobs(
+        &self,
+    ) -> Result<Vec<happyview_provider::SourceJob>, happyview_provider::ProviderError> {
+        match self.source.upgrade() {
+            Some(source) => source.backfill_jobs().await,
+            None => Ok(Vec::new()),
+        }
+    }
+
     async fn metrics(&self) -> Vec<(String, i64)> {
         match self.source.upgrade() {
             Some(source) => source.metrics().await,

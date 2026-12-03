@@ -276,7 +276,7 @@ const CURSOR_SEPARATOR: char = '~';
 
 /// A `list_jobs` cursor: the last job's `created_at` and id. A cursor with no
 /// id is the timestamp-only form older versions issued, still accepted.
-fn parse_jobs_cursor(cursor: &str) -> (&str, Option<&str>) {
+pub fn parse_jobs_cursor(cursor: &str) -> (&str, Option<&str>) {
     match cursor.split_once(CURSOR_SEPARATOR) {
         Some((created_at, id)) => (created_at, Some(id)),
         None => (cursor, None),
@@ -407,11 +407,6 @@ pub async fn list_jobs_filtered(
 /// The cursor naming a job at `created_at` with `id`.
 pub fn jobs_cursor(created_at: &str, id: &str) -> String {
     format!("{created_at}{CURSOR_SEPARATOR}{id}")
-}
-
-/// A cursor's `(created_at, id)`; the id is `None` for the older form.
-pub fn read_jobs_cursor(cursor: &str) -> (&str, Option<&str>) {
-    parse_jobs_cursor(cursor)
 }
 
 /// Store a running job's progress, while its run still holds the job's

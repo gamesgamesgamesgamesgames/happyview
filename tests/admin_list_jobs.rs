@@ -195,3 +195,83 @@ async fn backfills_in_the_job_list_need_the_backfill_permission() {
         assert_eq!(resp.status().as_u16(), status, "{path}");
     }
 }
+
+/// Every page of `query`, followed through its cursors, as one list of ids.
+async fn walk(app: &TestApp, query: &str) -> Vec<String> {
+    let mut seen = Vec::new();
+    let mut cursor: Option<String> = None;
+    loop {
+        let path = match &cursor {
+            Some(c) => format!("/admin/jobs?{query}&cursor={}", urlencoding::encode(c)),
+            None => format!("/admin/jobs?{query}"),
+        };
+        let page = app.get_json(&path).await;
+        seen.extend(ids(&page).into_iter().map(str::to_string));
+        assert!(seen.len() <= 20, "pages repeat: {seen:?}");
+        match page["cursor"].as_str() {
+            Some(next) => cursor = Some(next.to_string()),
+            None => return seen,
+        }
+    }
+}
+
+#[tokio::test]
+#[serial]
+async fn paging_holds_with_runs_of_backfills_ties_and_other_time_forms() {
+    common::require_db!();
+    let app = with_jobs().await;
+    // Three backfills newer than every job, one stored in SQLite's own form,
+    // and one at the same instant as a job.
+    seed_backfill(&app, "bf-6", "completed", "2026-12-01 06:00:00").await;
+    seed_backfill(&app, "bf-7", "completed", "2026-12-01T07:00:00+00:00").await;
+    seed_backfill(&app, "bf-8", "completed", "2026-12-01T08:00:00+00:00").await;
+    seed_backfill(&app, "bf-3", "completed", "2026-12-01T03:00:00+00:00").await;
+
+    let newest_first = [
+        "bf-8", "bf-7", "bf-6", "job-5", "bf-4", "job-3", "bf-3", "bf-2", "job-1",
+    ];
+    for limit in [1, 2, 3] {
+        let walked = walk(&app, &format!("include=backfills&limit={limit}")).await;
+        assert_eq!(walked, newest_first, "newest first, limit={limit}");
+        let mut oldest_first: Vec<&str> = newest_first.to_vec();
+        oldest_first.reverse();
+        let walked = walk(&app, &format!("include=backfills&dir=asc&limit={limit}")).await;
+        assert_eq!(walked, oldest_first, "oldest first, limit={limit}");
+    }
+}
+
+#[tokio::test]
+#[serial]
+async fn an_older_timestamp_only_cursor_still_pages_with_backfills() {
+    common::require_db!();
+    let app = with_jobs().await;
+    let page = app
+        .get_json(&format!(
+            "/admin/jobs?include=backfills&cursor={}",
+            urlencoding::encode("2026-12-01T04:00:00+00:00")
+        ))
+        .await;
+    assert_eq!(ids(&page), ["job-3", "bf-2", "job-1"]);
+}
+
+#[tokio::test]
+#[serial]
+async fn text_and_type_filters_apply_to_backfills() {
+    common::require_db!();
+    let app = with_jobs().await;
+    let by_id = app.get_json("/admin/jobs?include=backfills&q=BF-4").await;
+    assert_eq!(ids(&by_id), ["bf-4"]);
+
+    let other_type = app
+        .get_json("/admin/jobs?include=backfills&type=com.example.sync")
+        .await;
+    assert_eq!(ids(&other_type), ["job-5", "job-3"]);
+
+    // `_` and `\` are taken literally, not as LIKE wildcards.
+    for literal in ["_", "%5C"] {
+        let page = app
+            .get_json(&format!("/admin/jobs?include=backfills&q={literal}"))
+            .await;
+        assert!(ids(&page).is_empty(), "q={literal}: {page}");
+    }
+}
