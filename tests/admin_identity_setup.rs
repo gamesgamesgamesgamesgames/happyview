@@ -585,3 +585,34 @@ async fn an_attach_may_return_to_a_configured_dashboard() {
         "the configured origin is allowed: {body}"
     );
 }
+
+#[tokio::test]
+#[serial]
+async fn the_older_routes_take_only_a_real_did_as_the_attached_account() {
+    common::require_db!();
+    let app = TestApp::new_with_encryption().await;
+    let (status, body) = admin(
+        &app,
+        "PUT",
+        "/admin/service-identity",
+        json!({ "mode": "attach_account", "attached_account_did": "did:" }),
+    )
+    .await;
+    assert_eq!(status, StatusCode::BAD_REQUEST, "{body}");
+    let (status, body) = admin(
+        &app,
+        "POST",
+        "/api/setup/identity",
+        json!({ "mode": "attach_account", "attached_account_did": "not a did" }),
+    )
+    .await;
+    assert_eq!(status, StatusCode::BAD_REQUEST, "{body}");
+    let (status, body) = admin(
+        &app,
+        "POST",
+        "/api/setup/identity",
+        json!({ "mode": "attach_account", "attached_account_did": "did:plc:fine" }),
+    )
+    .await;
+    assert_eq!(status, StatusCode::NO_CONTENT, "{body}");
+}
