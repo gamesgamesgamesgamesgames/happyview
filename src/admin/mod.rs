@@ -294,6 +294,7 @@ pub fn admin_routes(state: AppState) -> Router<AppState> {
             patch(labelers::update).delete(labelers::delete),
         )
         .route("/feature-flags", get(feature_flags::list))
+        .route("/feature-flags/{name}", put(feature_flags::set))
         .route("/settings", get(settings::list))
         .route("/settings/db-info", get(settings::db_info))
         .route(
