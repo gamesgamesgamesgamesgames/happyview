@@ -27,7 +27,7 @@ AUTH="Authorization: Bearer $TOKEN"
 GET /admin/feature-flags
 ```
 
-Returns all feature flags and their current status: `feature.spaces_enabled`, `feature.spaces_pds_migration` and `feature.space_inspector_enabled`. Flags are stored in the `happyview_instance_settings` table. A flag is on when its stored setting, or its environment variable if none is stored, is `"true"`, ignoring case.
+Returns all feature flags and their current status. Flags are backed by the `happyview_instance_settings` table — a flag is enabled when its key is set to `"true"`.
 
 ```ts tab="TypeScript" tab-group="language"
 interface FeatureFlag {
@@ -35,7 +35,6 @@ interface FeatureFlag {
   name: string;
   description: string;
   enabled: boolean;
-  locked: boolean;
 }
 
 const response = await fetch("http://127.0.0.1:3000/admin/feature-flags", {
@@ -73,10 +72,9 @@ curl http://127.0.0.1:3000/admin/feature-flags -H "$AUTH"
 [
   {
     "key": "feature.spaces_enabled",
-    "name": "atproto spaces",
-    "description": "Permissioned data in spaces, with membership and invites.",
-    "enabled": false,
-    "locked": false
+    "name": "Permissioned Spaces",
+    "description": "Collaborative data spaces with granular permissions, membership, and invites.",
+    "enabled": false
   }
 ]
 ```
@@ -87,22 +85,5 @@ curl http://127.0.0.1:3000/admin/feature-flags -H "$AUTH"
 | `name`        | string  | Human-readable name                          |
 | `description` | string  | What the flag controls                       |
 | `enabled`     | boolean | Whether the flag is currently enabled        |
-| `locked`      | boolean | Whether the hosting platform fixes the flag, so it can't be changed here |
 
-## Turn a flag on or off
-
-```
-PUT /admin/feature-flags/{key}
-```
-
-The body is `{ "enabled": true }` or `{ "enabled": false }`. Requires `settings:manage`.
-
-```sh tab="cURL" tab-group="language"
-curl -X PUT http://127.0.0.1:3000/admin/feature-flags/feature.spaces_enabled \
-  -H "$AUTH" -H "Content-Type: application/json" \
-  -d '{"enabled": true}'
-```
-
-**Response**: `200 OK`, with the flag in the same shape as the list. `404 Not Found` when the key isn't a flag, `409 Conflict` when the hosting platform fixes it.
-
-A change is recorded in the event log: `feature_flag.enabled` or `feature_flag.disabled` for the spaces flags, and the inspector's own `space_inspector.enabled` or `space_inspector.disabled`. Setting a flag to the value it already has logs nothing.
+To toggle a flag, use `PUT /admin/settings/{key}` with the value `"true"` or `"false"`. See [Instance Settings](settings.md) for details.
