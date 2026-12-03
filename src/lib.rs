@@ -13,6 +13,7 @@ pub mod db;
 pub mod delegation;
 pub mod dev;
 pub mod dev_happyview;
+pub mod did_web_probe;
 pub mod dns;
 pub mod domain;
 pub mod domain_middleware;

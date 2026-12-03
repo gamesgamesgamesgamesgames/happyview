@@ -61,6 +61,25 @@ pub(super) async fn update(
     // send them back. An update within a mode keeps the ones it omits; a
     // change of mode leaves the old mode's keys behind.
     let current = get_identity(&state.db, state.db_backend).await?;
+    // A did:web's DID names one of its domains, checked as choosing it
+    // would be; the one it already has stands.
+    if mode == IdentityMode::DidWeb
+        && let Some(did) = body.did.as_deref()
+        && current.as_ref().and_then(|c| c.did.as_deref()) != Some(did)
+    {
+        let host = super::identity_setup::host_of_did_web(did).ok_or_else(|| {
+            AppError::BadRequest("a did:web identity's did must be a did:web".into())
+        })?;
+        let host = super::identity_setup::check_did_web_host(&state, &host)
+            .await
+            .map_err(AppError::BadRequest)?;
+        if super::identity_setup::did_web_for_host(&host) != did {
+            return Err(AppError::BadRequest(format!(
+                "{did} doesn't name {host} as a did:web does"
+            )));
+        }
+    }
+
     // An update within a mode doesn't start setup over: a finished setup
     // stays finished, so nothing is offered again that only setup offers.
     let stays_complete = current

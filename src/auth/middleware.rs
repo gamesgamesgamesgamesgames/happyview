@@ -660,9 +660,13 @@ async fn verify_service_auth(
             Err(AppError::Auth("service auth disabled".into()))
         }
         Some(identity) => match &identity.mode {
-            crate::service_identity::IdentityMode::DidWeb => host
-                .map(|h| format!("did:web:{}", h.replace(':', "%3A")))
-                .ok_or_else(|| AppError::Auth("missing Host header for did:web".into())),
+            // On a chosen domain, its DID; otherwise the request's domain's.
+            crate::service_identity::IdentityMode::DidWeb => match identity.did.clone() {
+                Some(did) => Ok(did),
+                None => host
+                    .map(|h| format!("did:web:{}", h.replace(':', "%3A")))
+                    .ok_or_else(|| AppError::Auth("missing Host header for did:web".into())),
+            },
             _ => identity
                 .did
                 .clone()
