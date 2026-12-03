@@ -326,9 +326,11 @@ pub struct JobHookStats {
     pub skipped: u64,
     /// Records whose write changed what was stored: new, or different from
     /// the stored copy. A record already held as it arrived is `done` but
-    /// not `written`.
+    /// not `written`. `None` when it can't be told: some records went to an
+    /// external store, which writes them itself, or the stats predate the
+    /// count.
     #[serde(default)]
-    pub written: u64,
+    pub written: Option<u64>,
     /// `done` by what was decided: `proceed`, `replace`, `skip`,
     /// `cid_mismatch`.
     pub outcomes: std::collections::BTreeMap<String, u64>,

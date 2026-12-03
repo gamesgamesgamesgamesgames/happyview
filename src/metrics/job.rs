@@ -91,6 +91,10 @@ pub struct JobStats {
     timeouts: u64,
     dead_lettered: u64,
     written: u64,
+    written_unknown: bool,
+    /// Fed only by progress, as a native or script job is: not a backfill,
+    /// so left out of the live backfill view.
+    pub(crate) progress_only: bool,
     record_us: u64,
     record: Sketch,
     script_us: u64,
@@ -114,6 +118,8 @@ impl JobStats {
             timeouts: 0,
             dead_lettered: 0,
             written: 0,
+            written_unknown: false,
+            progress_only: false,
             record_us: 0,
             record: Sketch::default(),
             script_us: 0,
@@ -139,7 +145,10 @@ impl JobStats {
         self.failed += u64::from(sample.failed);
         self.timeouts += u64::from(sample.timed_out);
         self.dead_lettered += u64::from(sample.dead_lettered);
-        self.written += u64::from(sample.changed);
+        match sample.changed {
+            Some(changed) => self.written += u64::from(changed),
+            None => self.written_unknown = true,
+        }
         let record = micros(sample.record);
         self.record_us = self.record_us.saturating_add(record);
         self.record.insert(record);
@@ -220,7 +229,7 @@ impl JobStats {
             rate_per_s: self.rate.read(now_ms).unwrap_or(avg),
             avg_rate_per_s: avg,
             eta_s: self.eta_s(now_ms),
-            written: self.written,
+            written: (!self.written_unknown).then_some(self.written),
             progress_rate_per_s: self.progress.as_ref().and_then(|p| p.rate.read(now_ms)),
             record_ms_p50: q50(&self.record),
             script_ms_p50: q50(&self.script),
@@ -268,7 +277,7 @@ mod tests {
             failed: false,
             timed_out: false,
             dead_lettered: false,
-            changed: false,
+            changed: Some(false),
         }
     }
 

@@ -1214,7 +1214,7 @@ mod tests {
             failed: false,
             timed_out: false,
             dead_lettered: false,
-            changed: false,
+            changed: Some(false),
         }
     }
 

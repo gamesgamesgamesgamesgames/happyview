@@ -441,7 +441,7 @@ pub async fn update_progress(state: &AppState, id: &str, progress: &Value) -> Re
         held.mark_lost();
     } else if let Some((processed, total)) = super::progress::counts(progress) {
         // What the job list's rate and ETA are reckoned from.
-        state.metrics.job_progress(id, processed, total);
+        state.metrics.native_job_progress(id, processed, total);
     }
     Ok(())
 }

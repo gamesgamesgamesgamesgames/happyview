@@ -1242,6 +1242,10 @@ async fn apply_claimed(
         }
     }
     let applied = ext.apply_delta(&ev.key, delta, for_rev.as_deref()).await;
+    // The claiming store writes the record itself; whether that changed
+    // anything isn't known here.
+    let mut timer = timer;
+    timer.change_unknown();
     let timer = if applied.is_ok() {
         timer
     } else {

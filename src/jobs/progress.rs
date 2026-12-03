@@ -48,7 +48,7 @@ impl ProgressSummary {
             self.eta_s = self.eta_s.or(stats.eta_s);
             if stats.done > 0 {
                 self.records_seen = self.records_seen.or(Some(stats.done));
-                self.records_written = self.records_written.or(Some(stats.written));
+                self.records_written = self.records_written.or(stats.written);
             }
         }
         self
@@ -66,7 +66,9 @@ fn text(raw: &Value, key: &str) -> Option<String> {
 /// The counts a job's progress reports, whatever its form: `(processed,
 /// total)`. What feeds the job's rate and ETA.
 pub fn counts(raw: &Value) -> Option<(i64, Option<i64>)> {
-    let processed = ["processed", "deleted", "records_written", "dids_done"]
+    // A reconcile's progress has `deleted` beside `dids_done`; it counts
+    // accounts, so `dids_done` comes before `deleted`.
+    let processed = ["processed", "dids_done", "records_written", "deleted"]
         .iter()
         .find_map(|key| int(raw, key))?;
     let total = ["total", "records_total", "dids_total"]
@@ -113,7 +115,13 @@ pub fn summarize(job_type: &str, raw: &Value) -> Option<ProgressSummary> {
             processed: int(raw, "dids_done"),
             total: int(raw, "dids_total"),
             unit: Some("accounts".to_string()),
-            stage: Some(stopped.unwrap_or_else(|| "checking_accounts".to_string())),
+            stage: Some(
+                raw["report"]["stopped"]
+                    .as_str()
+                    .map(str::to_string)
+                    .or(stopped)
+                    .unwrap_or_else(|| "checking_accounts".to_string()),
+            ),
             ..Default::default()
         },
         // Its `records` is the job's stored total, written only as a run
@@ -209,6 +217,13 @@ mod tests {
             (Some(5), Some(5), Some("waiting_for_rate_limit"))
         );
 
+        let stopped_reconcile = summarize(
+            "happyview.reconcile-collection",
+            &json!({ "dids_done": 3, "dids_total": 8, "report": { "stopped": "paused" } }),
+        )
+        .unwrap();
+        assert_eq!(stopped_reconcile.stage.as_deref(), Some("paused"));
+
         let checking = summarize(
             "happyview.reconcile-collection",
             &json!({ "dids_done": 3, "dids_total": 8, "missing": 1, "deleted": 0 }),
@@ -242,7 +257,7 @@ mod tests {
     fn live_stats_fill_the_rate_eta_and_record_counts() {
         let stats = JobHookStats {
             done: 120,
-            written: 0,
+            written: Some(0),
             eta_s: Some(30.0),
             progress_rate_per_s: Some(4.5),
             ..Default::default()
@@ -266,7 +281,7 @@ mod tests {
         let raw = json!({ "processed": 4_100_000, "total": 6_400_000, "unit": "repos", "stage": "pending", "records": 0 });
         let stats = JobHookStats {
             done: 900_000,
-            written: 0,
+            written: Some(0),
             ..Default::default()
         };
         let summary = backfill_summary("running", &raw, Some(&stats)).unwrap();
@@ -274,6 +289,24 @@ mod tests {
         assert_eq!(
             (summary.records_seen, summary.records_written),
             (Some(900_000), Some(0))
+        );
+
+        // Stats from before the written count can't say; the stored total
+        // stands in, as it does with no stats at all.
+        let old = JobHookStats {
+            done: 50,
+            written: None,
+            ..Default::default()
+        };
+        let from_old = backfill_summary(
+            "completed",
+            &json!({ "stage": "completed", "records": 7 }),
+            Some(&old),
+        )
+        .unwrap();
+        assert_eq!(
+            (from_old.records_seen, from_old.records_written),
+            (Some(50), Some(7))
         );
 
         // Without live stats, the stored total stands in.
@@ -294,6 +327,11 @@ mod tests {
             Some((3, Some(9)))
         );
         assert_eq!(counts(&json!({ "dids_done": 1 })), Some((1, None)));
+        // A reconcile counts accounts, not the records it deleted.
+        assert_eq!(
+            counts(&json!({ "dids_done": 3, "dids_total": 8, "missing": 1, "deleted": 40 })),
+            Some((3, Some(8)))
+        );
         assert_eq!(counts(&json!({ "stores": [] })), None);
     }
 }

@@ -126,7 +126,8 @@ pub struct RecordSample {
     pub timed_out: bool,
     pub dead_lettered: bool,
     /// Its write changed what was stored: a new record, or a different one.
-    pub changed: bool,
+    /// `None` when that can't be told (an external store wrote it).
+    pub changed: Option<bool>,
 }
 
 #[derive(Debug, Default)]
@@ -211,7 +212,7 @@ struct Timing {
     decision: RecordDecision,
     /// How long the record took up to its decision.
     hooked: Option<Duration>,
-    changed: bool,
+    changed: Option<bool>,
 }
 
 impl RecordTimer {
@@ -234,7 +235,7 @@ impl RecordTimer {
                 stages: Vec::new(),
                 decision: RecordDecision::Proceed,
                 hooked: None,
-                changed: false,
+                changed: Some(false),
             })),
             Some(origin),
         )
@@ -292,7 +293,15 @@ impl RecordTimer {
     /// Whether the record's write changed what was stored.
     pub fn changed(&mut self, changed: bool) {
         if let Some(timing) = &mut self.0 {
-            timing.changed = changed;
+            timing.changed = Some(changed);
+        }
+    }
+
+    /// The record was written somewhere that doesn't say whether the write
+    /// changed anything.
+    pub fn change_unknown(&mut self) {
+        if let Some(timing) = &mut self.0 {
+            timing.changed = None;
         }
     }
 
@@ -639,7 +648,7 @@ mod tests {
             failed,
             timed_out,
             dead_lettered,
-            changed: false,
+            changed: Some(false),
         };
         bucket.add_sample(&sample(true, true, true));
         bucket.add_sample(&sample(false, false, false));

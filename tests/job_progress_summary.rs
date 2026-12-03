@@ -81,12 +81,12 @@ async fn a_backfill_counts_records_seen_apart_from_records_written() {
         .metrics
         .job_stats("progress-job")
         .expect("the job's stats");
-    assert_eq!((stats.done, stats.written), (4, 2));
+    assert_eq!((stats.done, stats.written), (4, Some(2)));
 
     // A changed body is written.
     happyview::ingest::apply_batch(&app.state, batch("second")).await;
     let stats = app.state.metrics.job_stats("progress-job").unwrap();
-    assert_eq!((stats.done, stats.written), (6, 4));
+    assert_eq!((stats.done, stats.written), (6, Some(4)));
 }
 
 #[tokio::test]

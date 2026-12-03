@@ -166,7 +166,7 @@ fn record_from(metrics: &ScriptMetrics, at: u64, origin: RecordOrigin) {
             failed: false,
             timed_out: false,
             dead_lettered: false,
-            changed: false,
+            changed: Some(false),
         },
     );
 }
