@@ -548,7 +548,19 @@ async fn write_run(
     .await;
     // One transaction for the run, so each record's share is an even one.
     let share = started.elapsed() / u32::try_from(timers.len()).unwrap_or(u32::MAX);
-    for timer in timers {
+    // Which of the run's records changed what was stored: a URI written
+    // twice counts once, on its last copy, as below.
+    let mut changed_slots = vec![false; timers.len()];
+    if let Ok(changed) = &written {
+        let mut left: HashSet<&str> = changed.iter().map(|c| c.uri.as_str()).collect();
+        for (i, (_, ev, _, _)) in run.iter().enumerate().rev() {
+            if left.remove(ev.key.uri().as_str()) {
+                changed_slots[i] = true;
+            }
+        }
+    }
+    for (mut timer, changed) in timers.into_iter().zip(changed_slots) {
+        timer.changed(changed);
         let timer = if written.is_ok() {
             timer
         } else {
@@ -924,6 +936,8 @@ async fn apply_local(state: &AppState, ev: &RecordEvent, hook: Hook) -> IngestOu
             )
             .await
             .map(|changed| !changed.is_empty());
+            let mut timer = timer;
+            timer.changed(written.as_ref().is_ok_and(|changed| *changed));
             let timer = if written.is_ok() {
                 timer
             } else {
@@ -1228,6 +1242,10 @@ async fn apply_claimed(
         }
     }
     let applied = ext.apply_delta(&ev.key, delta, for_rev.as_deref()).await;
+    // The claiming store writes the record itself; whether that changed
+    // anything isn't known here.
+    let mut timer = timer;
+    timer.change_unknown();
     let timer = if applied.is_ok() {
         timer
     } else {

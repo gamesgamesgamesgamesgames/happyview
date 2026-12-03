@@ -5,6 +5,7 @@ pub(crate) mod db;
 pub mod held;
 pub(crate) mod logs;
 pub mod native;
+pub mod progress;
 pub mod worker;
 
 use regex::Regex;

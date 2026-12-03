@@ -225,6 +225,54 @@ impl ResolveError {
     }
 }
 
+/// One of a source's own jobs, such as a backfill, in the shape the host's
+/// job list shows: what it was asked to do, how far it has got, and when.
+///
+/// Times are as the source stored them, in any form the host's
+/// `read_timestamp` reads (RFC 3339, or `YYYY-MM-DD HH:MM:SS` in UTC); the
+/// host rewrites them as RFC 3339 before sorting and paging. Build one with
+/// [`SourceJob::new`], so a field added later doesn't break a source.
+#[derive(Clone, Debug, PartialEq, Serialize)]
+#[non_exhaustive]
+pub struct SourceJob {
+    pub id: String,
+    /// The job list's `job_type` for it, such as `happyview.backfill`.
+    pub job_type: String,
+    pub status: String,
+    pub input: serde_json::Value,
+    pub progress: serde_json::Value,
+    pub error: Option<String>,
+    pub created_at: String,
+    pub started_at: Option<String>,
+    pub completed_at: Option<String>,
+    /// The source's own full record of the job, as its own routes give it.
+    pub detail: serde_json::Value,
+}
+
+impl SourceJob {
+    /// A job with no times beyond its creation, no error, and an empty
+    /// detail; set the rest on the value it returns.
+    pub fn new(
+        id: impl Into<String>,
+        job_type: impl Into<String>,
+        status: impl Into<String>,
+        created_at: impl Into<String>,
+    ) -> Self {
+        Self {
+            id: id.into(),
+            job_type: job_type.into(),
+            status: status.into(),
+            input: serde_json::Value::Null,
+            progress: serde_json::Value::Null,
+            error: None,
+            created_at: created_at.into(),
+            started_at: None,
+            completed_at: None,
+            detail: serde_json::Value::Null,
+        }
+    }
+}
+
 #[derive(Debug, thiserror::Error)]
 pub enum ProviderError {
     #[error("contract version {found} is not {expected}")]
@@ -276,6 +324,13 @@ pub struct JobHookStats {
     pub dead_lettered: u64,
     /// Records not stored: the hook skipped them or their CID did not match.
     pub skipped: u64,
+    /// Records whose write changed what was stored: new, or different from
+    /// the stored copy. A record already held as it arrived is `done` but
+    /// not `written`. `None` when it can't be told: some records went to an
+    /// external store, which writes them itself, or the stats predate the
+    /// count.
+    #[serde(default)]
+    pub written: Option<u64>,
     /// `done` by what was decided: `proceed`, `replace`, `skip`,
     /// `cid_mismatch`.
     pub outcomes: std::collections::BTreeMap<String, u64>,
@@ -287,6 +342,10 @@ pub struct JobHookStats {
     /// Seconds left, from the job's reported progress against its total.
     /// `None` without a total, or before progress has moved.
     pub eta_s: Option<f64>,
+    /// The job's reported progress per second, in its own unit (repos for a
+    /// backfill). `None` before progress has moved.
+    #[serde(default)]
+    pub progress_rate_per_s: Option<f64>,
     pub record_ms_p50: Option<f64>,
     /// The hook's own time: its guest code plus the host calls it made.
     pub script_ms_p50: Option<f64>,

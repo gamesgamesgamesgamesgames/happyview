@@ -80,7 +80,7 @@ pub(super) async fn counts(
 /// A failed count: 503 when it was a claimed collection's count and the
 /// storage that claims it is unreachable, as a read of it answers; a
 /// failure of this instance's own tables stays a 500.
-fn count_error(state: &AppState, what: &str, e: CountError) -> AppError {
+pub(super) fn count_error(state: &AppState, what: &str, e: CountError) -> AppError {
     let storage_down = e
         .claimed
         .as_deref()

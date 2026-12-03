@@ -90,6 +90,11 @@ pub struct JobStats {
     failed: u64,
     timeouts: u64,
     dead_lettered: u64,
+    written: u64,
+    written_unknown: bool,
+    /// Fed only by progress, as a native or script job is: not a backfill,
+    /// so left out of the live backfill view.
+    pub(crate) progress_only: bool,
     record_us: u64,
     record: Sketch,
     script_us: u64,
@@ -112,6 +117,9 @@ impl JobStats {
             failed: 0,
             timeouts: 0,
             dead_lettered: 0,
+            written: 0,
+            written_unknown: false,
+            progress_only: false,
             record_us: 0,
             record: Sketch::default(),
             script_us: 0,
@@ -137,6 +145,10 @@ impl JobStats {
         self.failed += u64::from(sample.failed);
         self.timeouts += u64::from(sample.timed_out);
         self.dead_lettered += u64::from(sample.dead_lettered);
+        match sample.changed {
+            Some(changed) => self.written += u64::from(changed),
+            None => self.written_unknown = true,
+        }
         let record = micros(sample.record);
         self.record_us = self.record_us.saturating_add(record);
         self.record.insert(record);
@@ -217,6 +229,8 @@ impl JobStats {
             rate_per_s: self.rate.read(now_ms).unwrap_or(avg),
             avg_rate_per_s: avg,
             eta_s: self.eta_s(now_ms),
+            written: (!self.written_unknown).then_some(self.written),
+            progress_rate_per_s: self.progress.as_ref().and_then(|p| p.rate.read(now_ms)),
             record_ms_p50: q50(&self.record),
             script_ms_p50: q50(&self.script),
             script_share: share(self.script_us, self.record_us),
@@ -263,6 +277,7 @@ mod tests {
             failed: false,
             timed_out: false,
             dead_lettered: false,
+            changed: Some(false),
         }
     }
 
@@ -379,5 +394,18 @@ mod tests {
         job.add(T0 + 1_000, &record(RecordDecision::Proceed, 1, None));
         assert!(job.is_live(T0 + 1_000 + KEPT_MS - 1));
         assert!(!job.is_live(T0 + 1_000 + KEPT_MS));
+    }
+
+    #[test]
+    fn records_written_by_a_store_that_doesnt_say_leave_written_unknown() {
+        let mut job = JobStats::new(T0);
+        let mut known = record(RecordDecision::Proceed, 1, None);
+        known.changed = Some(true);
+        job.add(T0, &known);
+        assert_eq!(job.stats(T0).written, Some(1));
+        let mut unknown = record(RecordDecision::Proceed, 1, None);
+        unknown.changed = None;
+        job.add(T0, &unknown);
+        assert_eq!(job.stats(T0).written, None);
     }
 }
