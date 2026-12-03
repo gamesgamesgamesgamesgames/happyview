@@ -109,10 +109,11 @@ pub(crate) fn clear_attach_signer(jar: SignedCookieJar<Key>) -> SignedCookieJar<
     jar.remove(spent)
 }
 
-/// At every sign-in, of `did`: when it is the configured attached account
-/// and the request still carries the session of another user who holds
-/// `settings:manage`, note that user in [`ATTACH_SIGNER_COOKIE`]. Any other
-/// sign-in clears an earlier note, so none outlives the flow it was for.
+/// At a sign-in that reaches the session step, of `did`: when it is the
+/// configured attached account and the request still carries the session of
+/// another user who holds `settings:manage`, note that user in
+/// [`ATTACH_SIGNER_COOKIE`]. Any other such sign-in clears an earlier note,
+/// so none outlives the flow it was for.
 pub(crate) async fn note_attach_signer(
     state: &AppState,
     jar: SignedCookieJar<Key>,
@@ -652,7 +653,8 @@ struct AttachAuthConfirmBody {
 /// This endpoint:
 /// 1. Reads the current session (attached account DID) and verifies it matches
 ///    the `attached_account_did` stored in service_identity.
-/// 2. Restores the admin's cookie to `original_did`.
+/// 2. Restores the session of the user noted at the attached account's
+///    sign-in, who began verifying it. A body `original_did` must name them.
 ///
 /// The attached account's OAuth session remains stored in the database for
 /// use by the subsequent PLC request/submit flow.
