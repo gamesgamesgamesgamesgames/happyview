@@ -11,6 +11,7 @@ mod encryption;
 mod events;
 mod feature_flags;
 mod identity;
+pub(crate) mod identity_setup;
 mod jobs;
 mod labelers;
 mod lexicon_publishing;
@@ -398,6 +399,44 @@ pub fn admin_routes(state: AppState) -> Router<AppState> {
         .route(
             "/service-identity",
             get(service_identity::get).put(service_identity::update),
+        )
+        .route("/service-identity/setup", get(identity_setup::status))
+        .route("/service-identity/mode", put(identity_setup::change_mode))
+        .route(
+            "/service-identity/setup/plc/register",
+            post(identity_setup::plc_register),
+        )
+        .route(
+            "/service-identity/setup/plc/request",
+            post(crate::setup::plc_request),
+        )
+        .route(
+            "/service-identity/setup/plc/submit",
+            post(crate::setup::plc_submit),
+        )
+        .route(
+            "/service-identity/setup/plc/check",
+            post(crate::setup::plc_check),
+        )
+        .route(
+            "/service-identity/setup/complete",
+            post(crate::setup::complete),
+        )
+        .route(
+            "/service-identity/setup/rotation-key",
+            get(crate::setup::export_rotation_key),
+        )
+        .route(
+            "/service-identity/setup/did-document",
+            get(identity_setup::did_document),
+        )
+        .route(
+            "/service-identity/setup/attach/start",
+            post(identity_setup::attach_start),
+        )
+        .route(
+            "/service-identity/setup/attach/confirm",
+            post(identity_setup::attach_confirm),
         )
         .route(
             "/service-entries",

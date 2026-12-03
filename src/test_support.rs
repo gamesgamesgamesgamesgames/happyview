@@ -265,6 +265,8 @@ pub fn test_config(backend: crate::db::DatabaseBackend) -> Config {
         platform_api_key_hash: None,
         caller_assertions: None,
         management_tickets: None,
+        did_web_host: None,
+        management_return_origins: Vec::new(),
         job_worker_concurrency: 1,
         superadmin_did: None,
         project_root: None,
