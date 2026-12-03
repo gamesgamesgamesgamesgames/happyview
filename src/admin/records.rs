@@ -29,11 +29,24 @@ pub(super) struct ListRecordsParams {
     /// A field path in the record, such as `title` or `subject.uri`, that
     /// must equal `value`. Both or neither.
     pub field: Option<String>,
+    /// Compared by its JSON type: a number numerically, `true` or `false` as
+    /// a boolean, and anything else as a string. Quote it (`"1000"`) to
+    /// compare a number-looking value as a string.
     pub value: Option<String>,
     /// `indexed_at`, the only order a collection is listed in.
     pub sort: Option<String>,
     /// `desc` (newest first, the default) or `asc`.
     pub dir: Option<Dir>,
+}
+
+/// A `value` as the JSON it compares as: a number or `true`/`false` as
+/// itself, a quoted string as that string, and anything else as the text
+/// given.
+fn field_value(raw: &str) -> Value {
+    match serde_json::from_str::<Value>(raw) {
+        Ok(v @ (Value::Number(_) | Value::Bool(_) | Value::String(_))) => v,
+        _ => Value::String(raw.to_string()),
+    }
 }
 
 impl ListRecordsParams {
@@ -55,7 +68,7 @@ impl ListRecordsParams {
             (Some(path), Some(value)) => {
                 crate::record_store::query::record_text_field_sql(path)
                     .map_err(|_| AppError::BadRequest(format!("'{path}' is not a field path")))?;
-                Some((path.clone(), value.clone()))
+                Some((path.clone(), field_value(value)))
             }
             _ => {
                 return Err(AppError::BadRequest("field and value go together".into()));
@@ -124,11 +137,13 @@ pub(super) async fn list_records(
     let backend = state.db_backend;
     let filter = params.filter()?;
     let limit = params.limit.unwrap_or(20).clamp(1, 100);
-    let offset: i64 = params
-        .cursor
-        .as_deref()
-        .and_then(|c| c.parse().ok())
-        .unwrap_or(0);
+    let offset: i64 = match params.cursor.as_deref() {
+        None => 0,
+        Some(cursor) => cursor
+            .parse::<u32>()
+            .map(i64::from)
+            .map_err(|_| AppError::BadRequest("cursor is not one this route issued".into()))?,
+    };
 
     let rows: Vec<RecordRow> = state
         .records

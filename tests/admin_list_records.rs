@@ -21,7 +21,11 @@ async fn seed(app: &TestApp, did: &str, rkey: &str, title: &str, indexed_at: &st
         .bind(did)
         .bind(POST)
         .bind(rkey)
-        .bind(json!({ "$type": POST, "title": title, "pinned": title == "first", "meta": { "lang": "en" } }).to_string())
+        .bind(format!(
+            r#"{{"$type":"{POST}","title":"{title}","pinned":{pinned},"meta":{{"lang":"en"}},"score":{score},"big":9007199254740993,"code":"1000"}}"#,
+            pinned = title == "first",
+            score = if title == "first" { "1e3" } else { "7" },
+        ))
         .bind("bafytest")
         .bind(indexed_at)
         .bind(indexed_at)
@@ -198,10 +202,46 @@ async fn malformed_filters_are_refused() {
         "field=title;drop&value=x",
         "sort=rkey",
         "dir=sideways",
+        "cursor=-5",
+        "cursor=abc",
     ] {
         let (status, body) = app
             .get_json_status(&format!("/admin/records?collection={POST}&{query}"))
             .await;
         assert_eq!(status, 400, "{query}: {body}");
     }
+}
+
+#[tokio::test]
+#[serial]
+async fn numbers_compare_as_numbers_on_either_backend() {
+    common::require_db!();
+    let app = with_records().await;
+    // 1e3 in the body is 1000.
+    let thousand = app
+        .get_json(&format!(
+            "/admin/records?collection={POST}&field=score&value=1000"
+        ))
+        .await;
+    assert_eq!(rkeys(&thousand), ["b2", "a1"]);
+    // An integer past 2^53 compares exactly.
+    let big = app
+        .get_json(&format!(
+            "/admin/records?collection={POST}&field=big&value=9007199254740993&did=did:plc:alice"
+        ))
+        .await;
+    assert_eq!(rkeys(&big), ["a2", "a1"]);
+    // A quoted value compares as a string.
+    let code = app
+        .get_json(&format!(
+            "/admin/records?collection={POST}&field=code&value=%221000%22&did=did:plc:bob"
+        ))
+        .await;
+    assert_eq!(rkeys(&code), ["b2", "b1"]);
+    let unquoted = app
+        .get_json(&format!(
+            "/admin/records?collection={POST}&field=code&value=1000"
+        ))
+        .await;
+    assert!(rkeys(&unquoted).is_empty(), "{unquoted}");
 }

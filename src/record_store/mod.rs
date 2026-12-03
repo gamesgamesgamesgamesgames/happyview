@@ -106,31 +106,21 @@ pub struct RecordListFilter {
     pub after_us: Option<i64>,
     /// Indexed before this many microseconds since the epoch.
     pub before_us: Option<i64>,
-    /// A record field path, already checked with
-    /// [`query::record_text_field_sql`], and the text it must equal.
-    pub field: Option<(String, String)>,
+    /// A record field path and the JSON value it must equal, compared by the
+    /// value's own type (see [`query::record_equals`]).
+    pub field: Option<(String, serde_json::Value)>,
     /// Oldest arrival first, instead of newest.
     pub oldest_first: bool,
-}
-
-/// A record field as the text an admin compares it with. Postgres's `->>`
-/// already gives `true` and `false` for a boolean; SQLite's `json_extract`
-/// gives `1` and `0`, so those are spelled out there to match. `path` must
-/// have passed [`query::record_text_field_sql`]'s check.
-fn field_text_sql(backend: DatabaseBackend, path: &str) -> String {
-    match backend {
-        DatabaseBackend::Sqlite => format!(
-            "CASE json_type(record, '$.{path}') WHEN 'true' THEN 'true' WHEN 'false' THEN 'false' \
-             ELSE CAST(json_extract(record, '$.{path}') AS TEXT) END"
-        ),
-        DatabaseBackend::Postgres => format!("CAST(json_extract(record, '$.{path}') AS TEXT)"),
-    }
 }
 
 /// [`list_recent_sql`] with a [`RecordListFilter`]'s conditions. The binds
 /// follow in order: collection, did, after, before, field value, limit,
 /// offset, each only when the filter has it.
-pub(crate) fn list_filtered_sql(backend: DatabaseBackend, filter: &RecordListFilter) -> String {
+pub(crate) fn list_filtered_sql(
+    backend: DatabaseBackend,
+    filter: &RecordListFilter,
+    field_sql: Option<&str>,
+) -> String {
     let mut conditions = format!("rec.collection_id = {COLLECTION_ID}");
     if filter.did.is_some() {
         conditions.push_str(&format!(" AND rec.did_id = {DID_ID}"));
@@ -141,8 +131,8 @@ pub(crate) fn list_filtered_sql(backend: DatabaseBackend, filter: &RecordListFil
     if filter.before_us.is_some() {
         conditions.push_str(" AND rec.indexed_at_us < ?");
     }
-    if let Some((path, _)) = &filter.field {
-        conditions.push_str(&format!(" AND {} = ?", field_text_sql(backend, path)));
+    if let Some(field_sql) = field_sql {
+        conditions.push_str(&format!(" AND {field_sql}"));
     }
     let dir = if filter.oldest_first { "ASC" } else { "DESC" };
     format!(
@@ -1501,7 +1491,21 @@ impl RecordStore {
         offset: i64,
     ) -> Result<Vec<StoredRecord>, sqlx::Error> {
         let route = self.read_route(Some(collection));
-        let sql = adapt_sql(&list_filtered_sql(route.backend, filter), route.backend);
+        let field = match &filter.field {
+            Some((path, value)) => Some(
+                query::record_equals(path, value.clone(), route.backend)
+                    .map_err(|e| sqlx::Error::Protocol(e.to_string()))?,
+            ),
+            None => None,
+        };
+        let sql = adapt_sql(
+            &list_filtered_sql(
+                route.backend,
+                filter,
+                field.as_ref().map(|(sql, _)| sql.as_str()),
+            ),
+            route.backend,
+        );
         let mut query = crate::db::query_as::<StoredRow>(&sql).bind(collection);
         if let Some(did) = &filter.did {
             query = query.bind(did.as_str());
@@ -1512,8 +1516,8 @@ impl RecordStore {
         if let Some(before) = filter.before_us {
             query = query.bind(before);
         }
-        if let Some((_, value)) = &filter.field {
-            query = query.bind(value.as_str());
+        if let Some((_, value)) = &field {
+            query = crate::plugin::host::records::bind_value_as(query, value);
         }
         Ok(query
             .bind(limit)
@@ -2653,12 +2657,25 @@ mod tests {
                     did: Some("did:plc:a".into()),
                     after_us: Some(1),
                     before_us: Some(2),
-                    field: Some(("title".into(), "x".into())),
+                    field: Some(("title".into(), serde_json::json!("x"))),
                     oldest_first,
                 };
+                let (field_sql, _) =
+                    query::record_equals("title", serde_json::json!("x"), backend).unwrap();
                 let sql = crate::test_support::inline_binds(
-                    &list_filtered_sql(backend, &filter),
-                    &["'app.test.post'", "'did:plc:a'", "1", "2", "'x'", "50", "0"],
+                    &list_filtered_sql(backend, &filter, Some(&field_sql)),
+                    &[
+                        "'app.test.post'",
+                        "'did:plc:a'",
+                        "1",
+                        "2",
+                        match backend {
+                            DatabaseBackend::Postgres => "'\"x\"'",
+                            DatabaseBackend::Sqlite => "'x'",
+                        },
+                        "50",
+                        "0",
+                    ],
                 );
                 let plan = crate::test_support::query_plan(&pool, backend, &sql).await;
                 crate::test_support::assert_index_without_sort(
