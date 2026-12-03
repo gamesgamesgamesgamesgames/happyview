@@ -426,20 +426,6 @@ impl RecordSource for JetstreamSource {
     }
 }
 
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    /// With no host it cannot tell whether a collection was backfilled, so
-    /// it says yes, as it does when its query fails.
-    #[tokio::test]
-    async fn an_unbound_source_reports_a_backfill() {
-        let source = JetstreamSource::detached();
-        assert!(source.jobs().is_none(), "a detached source has no host yet");
-        assert!(source.has_backfill("com.example.anything").await);
-    }
-}
-
 /// A backfill as a row of the host's job list: what it was asked for in
 /// `input`, how far it has got in `progress`, and the whole of it in `detail`.
 fn backfill_as_job(job: crate::backfill::types::BackfillJob) -> SourceJob {
@@ -471,4 +457,18 @@ fn backfill_as_job(job: crate::backfill::types::BackfillJob) -> SourceJob {
     row.completed_at = job.completed_at.clone();
     row.detail = serde_json::to_value(&job).unwrap_or_default();
     row
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// With no host it cannot tell whether a collection was backfilled, so
+    /// it says yes, as it does when its query fails.
+    #[tokio::test]
+    async fn an_unbound_source_reports_a_backfill() {
+        let source = JetstreamSource::detached();
+        assert!(source.jobs().is_none(), "a detached source has no host yet");
+        assert!(source.has_backfill("com.example.anything").await);
+    }
 }
