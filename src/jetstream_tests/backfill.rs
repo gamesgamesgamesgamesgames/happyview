@@ -5257,8 +5257,7 @@ async fn a_spent_budget_holds_the_next_request_until_the_reset() {
     set_setting(&state, "backfill_concurrent_dids_per_pds", "1").await;
     // Both accounts answer with the budget spent, so whichever the job asks
     // first holds the other until the reset, in whatever order it takes them.
-    // The reset is in whole seconds and three away, so the hold is over a
-    // second however late in the current second this runs.
+    // The pacer adds a second to the reset, so the hold is at least a second.
     let reset = chrono::Utc::now().timestamp() + 3;
     for did in ["did:plc:first", "did:plc:second"] {
         let value = serde_json::json!({"$type": POST, "text": did});
