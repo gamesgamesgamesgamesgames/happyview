@@ -453,21 +453,22 @@ fn backfill_as_job(job: crate::backfill::types::BackfillJob) -> SourceJob {
     if let Some(records) = job.total_records {
         progress["records"] = records.into();
     }
-    SourceJob {
-        id: job.id.clone(),
-        job_type: "happyview.backfill".to_string(),
-        status: job.status.clone(),
-        input: serde_json::json!({
-            "collection": job.collection,
-            "did": job.did,
-            "scope": job.scope,
-            "source": job.source,
-        }),
-        progress,
-        error: job.error.clone(),
-        created_at: job.created_at.clone(),
-        started_at: job.started_at.clone(),
-        completed_at: job.completed_at.clone(),
-        detail: serde_json::to_value(&job).unwrap_or_default(),
-    }
+    let mut row = SourceJob::new(
+        job.id.clone(),
+        "happyview.backfill",
+        job.status.clone(),
+        job.created_at.clone(),
+    );
+    row.input = serde_json::json!({
+        "collection": job.collection,
+        "did": job.did,
+        "scope": job.scope,
+        "source": job.source,
+    });
+    row.progress = progress;
+    row.error = job.error.clone();
+    row.started_at = job.started_at.clone();
+    row.completed_at = job.completed_at.clone();
+    row.detail = serde_json::to_value(&job).unwrap_or_default();
+    row
 }

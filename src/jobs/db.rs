@@ -313,7 +313,6 @@ pub struct JobListFilter<'a> {
 /// `q` as a `LIKE` pattern with its own `%`, `_` and `\` taken literally.
 fn like_pattern(q: &str) -> String {
     let escaped = q
-        .to_lowercase()
         .replace('\\', "\\\\")
         .replace('%', "\\%")
         .replace('_', "\\_");
@@ -346,8 +345,8 @@ pub async fn list_jobs_filtered(
     }
     if filter.q.is_some() {
         sql.push_str(
-            " AND (LOWER(id) LIKE ? ESCAPE '\\' OR LOWER(job_type) LIKE ? ESCAPE '\\' \
-             OR LOWER(COALESCE(error, '')) LIKE ? ESCAPE '\\')",
+            " AND (LOWER(id) LIKE LOWER(?) ESCAPE '\\' OR LOWER(job_type) LIKE LOWER(?) ESCAPE '\\' \
+             OR LOWER(COALESCE(error, '')) LIKE LOWER(?) ESCAPE '\\')",
         );
     }
     match cursor {
@@ -1591,5 +1590,15 @@ mod list_tests {
         for db in dbs {
             db.finish().await;
         }
+    }
+}
+
+/// Lowercase `text` the way this backend's `LOWER` does: every letter on
+/// Postgres, ASCII letters only on SQLite. Matches made in memory use it so
+/// they agree with the ones made in SQL.
+pub fn fold_like_the_database(text: &str, backend: crate::db::DatabaseBackend) -> String {
+    match backend {
+        crate::db::DatabaseBackend::Sqlite => text.to_ascii_lowercase(),
+        crate::db::DatabaseBackend::Postgres => text.to_lowercase(),
     }
 }

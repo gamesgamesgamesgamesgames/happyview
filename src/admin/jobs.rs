@@ -80,7 +80,7 @@ pub async fn list_jobs(
             .map_err(|e| AppError::Internal(format!("failed to list backfills: {e}")))?;
         let jobs_had_more = cursor.is_some();
         for backfill in backfills {
-            let Some(row) = backfill_row(backfill, &filter) else {
+            let Some(row) = backfill_row(backfill, &filter, state.db_backend) else {
                 continue;
             };
             if let Some((at, id)) = after {
@@ -130,6 +130,7 @@ pub async fn list_jobs(
 fn backfill_row(
     backfill: happyview_provider::SourceJob,
     filter: &jobs::db::JobListFilter<'_>,
+    backend: crate::db::DatabaseBackend,
 ) -> Option<(String, String, serde_json::Value)> {
     if filter.status.is_some_and(|s| s != backfill.status)
         || filter.job_type.is_some_and(|t| t != backfill.job_type)
@@ -137,7 +138,8 @@ fn backfill_row(
         return None;
     }
     if let Some(q) = filter.q {
-        let q = q.to_lowercase();
+        let fold = |text: &str| jobs::db::fold_like_the_database(text, backend);
+        let q = fold(q);
         let hit = [
             Some(&backfill.id),
             Some(&backfill.job_type),
@@ -145,7 +147,7 @@ fn backfill_row(
         ]
         .into_iter()
         .flatten()
-        .any(|field| field.to_lowercase().contains(&q));
+        .any(|field| fold(field).contains(&q));
         if !hit {
             return None;
         }

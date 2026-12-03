@@ -275,3 +275,42 @@ async fn text_and_type_filters_apply_to_backfills() {
         assert!(ids(&page).is_empty(), "q={literal}: {page}");
     }
 }
+
+#[tokio::test]
+#[serial]
+async fn a_search_folds_case_the_same_for_jobs_and_backfills() {
+    common::require_db!();
+    let app = with_jobs().await;
+    for (table, id) in [
+        ("happyview_jobs", "job-3"),
+        ("happyview_backfill_jobs", "bf-2"),
+    ] {
+        let sql = adapt_sql(
+            &format!("UPDATE {table} SET error = ? WHERE id = ?"),
+            app.state.db_backend,
+        );
+        happyview::db::query(&sql)
+            .bind("Échec réseau")
+            .bind(id)
+            .execute(&app.state.db)
+            .await
+            .unwrap();
+    }
+    // Whether `é` finds `É` depends on the database, but a job and a backfill
+    // with the same error are found, or missed, together.
+    let page = app
+        .get_json(&format!(
+            "/admin/jobs?include=backfills&q={}",
+            urlencoding::encode("échec")
+        ))
+        .await;
+    let found = ids(&page);
+    assert!(found == ["job-3", "bf-2"] || found.is_empty(), "{found:?}");
+    let exact = app
+        .get_json(&format!(
+            "/admin/jobs?include=backfills&q={}",
+            urlencoding::encode("Échec")
+        ))
+        .await;
+    assert_eq!(ids(&exact), ["job-3", "bf-2"]);
+}
