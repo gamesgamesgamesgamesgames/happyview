@@ -5741,6 +5741,11 @@ impl SharedLimiter {
     }
 }
 
+/// The concurrency [`crawl_hosts_sharing_one_budget`] runs at. A domain's
+/// gate lets their product through at once.
+const SHARED_PDS: u64 = 6;
+const SHARED_DIDS_PER_PDS: u64 = 3;
+
 /// Every host of a rate-limit domain shares one budget, behind one limiter.
 /// Returns the job's 429s, the fetches the limiter served, and how many of
 /// the limiter's windows had a 429 in them.
@@ -5753,9 +5758,13 @@ async fn crawl_hosts_sharing_one_budget(domains: &str) -> (u64, u64, usize) {
     }
     let state = pipeline_state(&servers[0], &[POST]).await;
     set_setting(&state, "backfill_rate_limit_domains", domains).await;
-    // The in-flight cap the test below reckons with is these two multiplied.
-    set_setting(&state, "backfill_concurrent_pds", "6").await;
-    set_setting(&state, "backfill_concurrent_dids_per_pds", "3").await;
+    set_setting(&state, "backfill_concurrent_pds", &SHARED_PDS.to_string()).await;
+    set_setting(
+        &state,
+        "backfill_concurrent_dids_per_pds",
+        &SHARED_DIDS_PER_PDS.to_string(),
+    )
+    .await;
     let uris: Vec<String> = servers.iter().map(MockServer::uri).collect();
     Mock::given(method("GET"))
         .and(path_regex(r"^/did:plc:[a-z0-9]+$"))
@@ -5804,7 +5813,7 @@ async fn crawl_hosts_sharing_one_budget(domains: &str) -> (u64, u64, usize) {
 }
 
 /// Hosts sharing one budget are paced to it together: one gate for the
-/// domain, so the crawl converges with a handful of 429s at the start.
+/// domain, so the budget runs out once, at the start.
 /// Paced one host at a time, each spends the budget as its own.
 ///
 /// What tells the two apart is how often the budget runs out, not how many
@@ -5816,7 +5825,7 @@ async fn crawl_hosts_sharing_one_budget(domains: &str) -> (u64, u64, usize) {
 /// budget out window after window.
 #[tokio::test]
 async fn hosts_sharing_one_budget_are_paced_together_without_a_429_storm() {
-    const IN_FLIGHT: u64 = 6 * 3;
+    const IN_FLIGHT: u64 = SHARED_PDS * SHARED_DIDS_PER_PDS;
     // Every mock host is 127.0.0.1, so this puts them all in one domain.
     let (shared, served, shared_windows) = crawl_hosts_sharing_one_budget("127.0.0.1").await;
     assert_eq!(served, 36);
