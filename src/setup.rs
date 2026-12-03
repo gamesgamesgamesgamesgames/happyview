@@ -74,8 +74,10 @@ async fn require_setup_incomplete(state: &AppState) -> Result<(), AppError> {
 /// user `attach-auth/confirm` returns the session to.
 pub const ATTACH_SIGNER_COOKIE: &str = "hv_attach_signer";
 
-/// How long the confirm step has, after the attached account signs in.
-const ATTACH_SIGNER_TTL: time::Duration = time::Duration::minutes(15);
+/// How long the confirm step has, in seconds, after the attached account
+/// signs in. The cookie's value carries when it runs out, `<did> <unix>`, so
+/// the server holds to it whatever the browser keeps.
+const ATTACH_SIGNER_TTL_SECS: i64 = 15 * 60;
 
 /// At the sign-in of `did`: when it is the configured attached account and
 /// the request still carries the session of another user who holds
@@ -109,12 +111,16 @@ pub(crate) async fn note_attach_signer(
         Ok(true) => {}
         _ => return jar,
     }
-    let mut cookie = axum_extra::extract::cookie::Cookie::new(ATTACH_SIGNER_COOKIE, signer);
+    let expires = chrono::Utc::now().timestamp() + ATTACH_SIGNER_TTL_SECS;
+    let mut cookie = axum_extra::extract::cookie::Cookie::new(
+        ATTACH_SIGNER_COOKIE,
+        format!("{signer} {expires}"),
+    );
     cookie.set_path("/");
     cookie.set_http_only(true);
     cookie.set_same_site(axum_extra::extract::cookie::SameSite::Lax);
     cookie.set_secure(state.config.public_url.starts_with("https://"));
-    cookie.set_max_age(ATTACH_SIGNER_TTL);
+    cookie.set_max_age(time::Duration::seconds(ATTACH_SIGNER_TTL_SECS));
     jar.add(cookie)
 }
 
@@ -655,10 +661,14 @@ async fn attach_auth_confirm(
 
     // Restore the session of the user who began verifying the account, as
     // noted at its sign-in. A request without that note is refused.
+    let now = chrono::Utc::now().timestamp();
     let signer = jar
         .get(ATTACH_SIGNER_COOKIE)
-        .map(|c| c.value().to_string())
-        .filter(|signer| !signer.is_empty())
+        .and_then(|c| {
+            let (signer, expires) = c.value().rsplit_once(' ')?;
+            let expires: i64 = expires.parse().ok()?;
+            (expires > now && !signer.is_empty()).then(|| signer.to_string())
+        })
         .ok_or_else(|| {
             AppError::Forbidden(
                 "start verifying the attached account from the dashboard, signed in as a user who can manage settings".into(),
@@ -886,7 +896,8 @@ mod tests {
         user(&state, &owner, true, &[]).await;
 
         let noted = |jar: &SignedCookieJar<Key>| {
-            jar.get(ATTACH_SIGNER_COOKIE).map(|c| c.value().to_string())
+            jar.get(ATTACH_SIGNER_COOKIE)
+                .and_then(|c| c.value().rsplit_once(' ').map(|(did, _)| did.to_string()))
         };
         for (signer, expected) in [
             (&manager, Some(manager.clone())),

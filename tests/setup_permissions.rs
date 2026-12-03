@@ -101,6 +101,11 @@ async fn changing_the_service_identity_needs_settings_manage() {
     assert_eq!(status.status(), StatusCode::OK);
 }
 
+/// The note's value, as the sign-in writes it: the DID and when it runs out.
+fn noted(did: &str) -> String {
+    format!("{did} {}", chrono::Utc::now().timestamp() + 600)
+}
+
 async fn with_attached_account(app: &TestApp, attached: &str) {
     happyview::service_identity::upsert_identity(
         &app.state.db,
@@ -133,7 +138,10 @@ async fn confirming_the_attached_account_returns_to_the_user_who_began() {
     let cookies = signed_cookies_header(
         &[
             (happyview::auth::COOKIE_NAME, attached),
-            (happyview::setup::ATTACH_SIGNER_COOKIE, &app.admin_did),
+            (
+                happyview::setup::ATTACH_SIGNER_COOKIE,
+                &noted(&app.admin_did),
+            ),
         ],
         &app.state.cookie_key,
     );
@@ -186,7 +194,10 @@ async fn confirming_without_a_noted_user_or_for_someone_else_is_refused() {
     let noted = signed_cookies_header(
         &[
             (happyview::auth::COOKIE_NAME, attached),
-            (happyview::setup::ATTACH_SIGNER_COOKIE, "did:plc:nosettings"),
+            (
+                happyview::setup::ATTACH_SIGNER_COOKIE,
+                &noted("did:plc:nosettings"),
+            ),
         ],
         &app.state.cookie_key,
     );
@@ -206,6 +217,32 @@ async fn confirming_without_a_noted_user_or_for_someone_else_is_refused() {
         "POST",
         "/api/setup/attach-auth/confirm",
         noted,
+        json!({}),
+    )
+    .await;
+    assert_eq!(resp.status(), StatusCode::FORBIDDEN);
+}
+
+#[tokio::test]
+#[serial]
+async fn a_note_past_its_time_is_refused() {
+    common::require_db!();
+    let app = TestApp::new().await;
+    let attached = "did:plc:attachedexpired";
+    with_attached_account(&app, attached).await;
+    let stale = format!("{} {}", app.admin_did, chrono::Utc::now().timestamp() - 1);
+    let cookies = signed_cookies_header(
+        &[
+            (happyview::auth::COOKIE_NAME, attached),
+            (happyview::setup::ATTACH_SIGNER_COOKIE, &stale),
+        ],
+        &app.state.cookie_key,
+    );
+    let resp = send(
+        &app,
+        "POST",
+        "/api/setup/attach-auth/confirm",
+        cookies,
         json!({}),
     )
     .await;
