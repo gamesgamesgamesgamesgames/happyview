@@ -1519,6 +1519,9 @@ async fn run_executor_job(state: &JobState, job_id: &str, collection: Option<&st
         return;
     };
 
+    // The job was created `pending`; from here the executor walks the repos.
+    // An executor that knows better says so through `JobHandle::stage`.
+    set_stage(state, job_id, "scanning_repos").await;
     let handle = JobHandle::new(state.clone(), job_id, collection).await;
     let run = AssertUnwindSafe(executor.run(handle.clone(), collection))
         .catch_unwind()

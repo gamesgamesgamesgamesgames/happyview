@@ -459,6 +459,35 @@ impl FromRequestParts<AppState> for UserAuth {
     }
 }
 
+/// Whether the user `did` holds `permission`, a super user holding every
+/// one. `false` for a DID that is no user.
+pub(crate) async fn user_holds(
+    state: &AppState,
+    did: &str,
+    permission: Permission,
+) -> Result<bool, AppError> {
+    let sql = adapt_sql(
+        "SELECT id, is_super FROM happyview_users WHERE did = ?",
+        state.db_backend,
+    );
+    let found: Option<(String, i32)> = crate::db::query_as(&sql)
+        .bind(did)
+        .fetch_optional(&state.db)
+        .await
+        .map_err(|e| AppError::Internal(format!("user lookup failed: {e}")))?;
+    let Some((user_id, is_super)) = found else {
+        return Ok(false);
+    };
+    if is_super != 0 {
+        return Ok(true);
+    }
+    Ok(
+        UserAuth::load_permissions(&state.db, &user_id, state.db_backend)
+            .await?
+            .contains(&permission),
+    )
+}
+
 /// In front of a record source's admin routes: authenticate the request as
 /// `AllowPlatform` does, refuse it as a handler would when that fails, and
 /// hand the source an [`AdminCaller`](happyview_provider::AdminCaller). The

@@ -40,6 +40,7 @@ pub const SETTINGS: &[&str] = &[
     PLC_OPERATIONS_SETTING,
     KEY_EXPORT_SETTING,
     MIGRATE_SETTING,
+    crate::spaces::owner_key::SETTING,
 ];
 
 /// The protected audit event a change to one of [`SETTINGS`] writes.
@@ -310,12 +311,33 @@ pub(super) async fn put_setting(
     }
     super::settings::refuse_if_locked(&key)?;
     let value = body.value.trim();
-    if !matches!(value, "off" | "admin") {
-        return Err(AppError::BadRequest(
-            "the value must be 'off' or 'admin'".into(),
-        ));
+    // Creators' own-key setting is `off` or `on`; it never takes `admin`,
+    // and the admin settings never take `on`.
+    let owner = key == crate::spaces::owner_key::SETTING;
+    let allowed: &[&str] = if owner {
+        &["off", "on"]
+    } else {
+        &["off", "admin"]
+    };
+    if !allowed.contains(&value) {
+        return Err(AppError::BadRequest(format!(
+            "the value must be '{}' or '{}'",
+            allowed[0], allowed[1]
+        )));
     }
-    let previous = mode(&state, &key).await;
+    let previous = if owner {
+        match super::settings::get_setting(&state.db, &key, state.db_backend)
+            .await
+            .as_deref()
+            .map(str::trim)
+        {
+            Some("on") => "on",
+            _ => "off",
+        }
+        .to_string()
+    } else {
+        format!("{:?}", mode(&state, &key).await).to_lowercase()
+    };
     crate::auth::reauth::consume(
         &state,
         &cookie_key,
@@ -339,7 +361,7 @@ pub(super) async fn put_setting(
             actor_did: Some(auth.did.clone()),
             subject: Some(key.clone()),
             detail: serde_json::json!({
-                "from": format!("{previous:?}").to_lowercase(),
+                "from": previous,
                 "to": value,
             }),
         },

@@ -46,11 +46,21 @@ pub(super) struct LexiconSummary {
     /// Defined by a file on this instance's disk (`HAPPYVIEW_PROJECT`), so the
     /// dashboard can't change it. A deployed project's lexicons are editable.
     pub(super) locked: bool,
+    /// `defs.main.description`, when the lexicon has one.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub(super) description: Option<String>,
+    /// Records indexed under a record lexicon's collection, when the list was
+    /// asked for counts (`?counts=true`).
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub(super) record_count: Option<i64>,
 }
 
 impl From<crate::catalog::LexiconListing> for LexiconSummary {
     fn from(l: crate::catalog::LexiconListing) -> Self {
         use crate::lexicon::{LexiconType, ParsedLexicon};
+        let description = l.lexicon_json["defs"]["main"]["description"]
+            .as_str()
+            .map(str::to_string);
         let parsed = ParsedLexicon::parse(l.lexicon_json, l.revision, None);
         let lexicon_type = parsed
             .as_ref()
@@ -80,6 +90,8 @@ impl From<crate::catalog::LexiconListing> for LexiconSummary {
             rate_limited: l.rate_limited,
             edited_since_deploy: None,
             locked: false,
+            description,
+            record_count: None,
         }
     }
 }

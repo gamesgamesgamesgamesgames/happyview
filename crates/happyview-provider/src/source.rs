@@ -24,5 +24,10 @@ pub trait RecordSource: Send + Sync + 'static {
     async fn has_backfill(&self, collection: &str) -> bool;
     async fn backfill_running(&self, collection: &str) -> bool;
     async fn status(&self) -> serde_json::Value;
+    /// The source's backfills as [`SourceJob`]s, newest first, for the
+    /// host's job list. A source that runs none lists none.
+    async fn backfill_jobs(&self) -> Result<Vec<SourceJob>, ProviderError> {
+        Ok(Vec::new())
+    }
     async fn metrics(&self) -> Vec<(String, i64)>;
 }
