@@ -16,6 +16,17 @@ const SHA2_256_CODE: u64 = 0x12;
 // DAG-CBOR codec
 const DAG_CBOR_CODEC: u64 = 0x71;
 
+/// The signature type HappyView signs with when none is configured.
+pub const DEFAULT_SIG_TYPE: &str = "dev.happyview.attestationSignature";
+
+/// The type earlier versions signed with when none was configured. A stored
+/// setting holding it moves to [`DEFAULT_SIG_TYPE`], and signatures made
+/// under it still verify.
+pub const LEGACY_SIG_TYPE: &str = "games.gamesgamesgamesgames.attestation";
+
+/// The lexicon for [`DEFAULT_SIG_TYPE`], as HappyView publishes it.
+pub const SIGNATURE_LEXICON: &str = include_str!("attestation_signature_lexicon.json");
+
 /// Attestation signer for HappyView
 pub struct AttestationSigner {
     /// The signing key (K-256/secp256k1)
@@ -258,11 +269,20 @@ impl AttestationSigner {
         let signature = Signature::from_slice(&sig_bytes[..])
             .map_err(|e| AttestationError::Signing(format!("invalid signature bytes: {e}")))?;
 
+        // The type the signature was made under is part of what it signed, in
+        // `$sig`. One this signer configures, or a name HappyView has signed
+        // with by default, is accepted; any other isn't this signer's.
+        let sig_type = match signature_obj.get("$type") {
+            None => self.sig_type.as_str(),
+            Some(Value::String(t)) if self.accepts_type(t) => t.as_str(),
+            Some(_) => return Ok(SignatureVerification::Invalid),
+        };
+
         // Recompute the signed body (same as signing)
         let obj = record
             .as_object()
             .ok_or_else(|| AttestationError::Encoding("record must be an object".into()))?;
-        let body = Self::signable_body(obj, &self.sig_type, repository_did);
+        let body = Self::signable_body(obj, sig_type, repository_did);
 
         let verifying_key = VerifyingKey::from(&self.signing_key);
         let matches = |cid: &Cid| verifying_key.verify(&cid.to_bytes(), &signature).is_ok();
@@ -287,6 +307,12 @@ impl AttestationSigner {
         }
 
         Ok(SignatureVerification::Invalid)
+    }
+
+    /// Whether a signature of type `sig_type` can be this signer's: the type
+    /// it signs with, or either name HappyView has signed with by default.
+    fn accepts_type(&self, sig_type: &str) -> bool {
+        sig_type == self.sig_type || sig_type == DEFAULT_SIG_TYPE || sig_type == LEGACY_SIG_TYPE
     }
 
     /// Verify that a signature in a record was produced by this signer.
@@ -386,7 +412,7 @@ pub fn load_from_env() -> Result<Option<AttestationSigner>, AttestationError> {
         .unwrap_or_else(|| "did:web:localhost#attestation".to_string());
 
     let sig_type = crate::config::vars::var("ATTESTATION_SIG_TYPE")
-        .unwrap_or_else(|| "games.gamesgamesgamesgames.attestation".to_string());
+        .unwrap_or_else(|| DEFAULT_SIG_TYPE.to_string());
 
     Ok(Some(AttestationSigner::from_hex(
         &private_key,
@@ -560,7 +586,7 @@ pub async fn load_or_generate(
         .unwrap_or("localhost")
         .to_string();
     let default_key_id = format!("did:web:{host}#attestation");
-    let default_sig_type = "games.gamesgamesgamesgames.attestation".to_string();
+    let default_sig_type = DEFAULT_SIG_TYPE.to_string();
 
     let sql = adapt_sql(
         "SELECT value FROM happyview_instance_settings WHERE key = ?",
@@ -789,6 +815,62 @@ mod tests {
         );
     }
 
+    /// A new key signs under the new default and stores it.
+    #[tokio::test]
+    async fn a_new_key_signs_under_happyviews_own_type() {
+        // A fresh database: a shared one may hold another test's key.
+        let pool = crate::test_support::migrated_memory_pool().await;
+        let backend = crate::db::DatabaseBackend::Sqlite;
+        let signer = load_or_generate(&pool, backend, "https://hv.example", None)
+            .await
+            .unwrap();
+        assert_eq!(signer.sig_type, DEFAULT_SIG_TYPE);
+        let stored = crate::admin::settings::stored_setting(&pool, "attestation_sig_type", backend)
+            .await
+            .unwrap();
+        assert_eq!(stored.as_deref(), Some(DEFAULT_SIG_TYPE));
+    }
+
+    /// The migration moves a stored old default to the new one, leaves a
+    /// type an operator chose, and changes nothing run again.
+    #[tokio::test]
+    async fn the_migration_moves_only_the_old_default() {
+        for (pool, backend) in crate::test_support::test_pools().await {
+            let sql = match backend {
+                crate::db::DatabaseBackend::Postgres => include_str!(
+                    "../../migrations/postgres/20261202000500_attestation_sig_type.sql"
+                ),
+                crate::db::DatabaseBackend::Sqlite => {
+                    include_str!("../../migrations/sqlite/20261202000500_attestation_sig_type.sql")
+                }
+            };
+            for (value, expected) in [
+                (LEGACY_SIG_TYPE, DEFAULT_SIG_TYPE),
+                ("com.example.attestation", "com.example.attestation"),
+            ] {
+                crate::admin::settings::put_setting(&pool, "attestation_sig_type", value, backend)
+                    .await
+                    .unwrap();
+                for _ in 0..2 {
+                    crate::db::query(sql).execute(&pool).await.unwrap();
+                }
+                let stored =
+                    crate::admin::settings::stored_setting(&pool, "attestation_sig_type", backend)
+                        .await
+                        .unwrap();
+                assert_eq!(stored.as_deref(), Some(expected), "{value} on {backend:?}");
+            }
+            crate::db::query(&crate::db::adapt_sql(
+                "DELETE FROM happyview_instance_settings WHERE key = ?",
+                backend,
+            ))
+            .bind("attestation_sig_type")
+            .execute(&pool)
+            .await
+            .unwrap();
+        }
+    }
+
     #[tokio::test]
     async fn test_load_or_generate_creates_key() {
         let pool = crate::test_support::migrated_memory_pool().await;
@@ -849,6 +931,86 @@ mod tests {
             "did:web:test.example#signing".to_string(),
             "test.signature".to_string(),
         )
+    }
+
+    fn signer_of(sig_type: &str) -> AttestationSigner {
+        AttestationSigner::for_testing("did:web:test.example#signing".into(), sig_type.into())
+    }
+
+    #[test]
+    fn the_default_type_is_happyviews_own() {
+        assert_eq!(DEFAULT_SIG_TYPE, "dev.happyview.attestationSignature");
+        let lexicon: Value = serde_json::from_str(SIGNATURE_LEXICON).unwrap();
+        assert_eq!(lexicon["id"], DEFAULT_SIG_TYPE);
+        let issues = crate::lexicon::validate::validate(&lexicon);
+        assert!(issues.is_empty(), "{issues:?}");
+    }
+
+    /// A signature made under the old default still verifies once the signer
+    /// signs under the new one, and the reverse.
+    #[test]
+    fn a_signature_under_either_default_name_verifies() {
+        for (made_with, checked_with) in [
+            (LEGACY_SIG_TYPE, DEFAULT_SIG_TYPE),
+            (DEFAULT_SIG_TYPE, LEGACY_SIG_TYPE),
+            (DEFAULT_SIG_TYPE, DEFAULT_SIG_TYPE),
+        ] {
+            let mut record = ordering_sensitive_record();
+            signer_of(made_with)
+                .sign_record(&mut record, "did:plc:test")
+                .unwrap();
+            let sig = record["signatures"][0].clone();
+            assert_eq!(sig["$type"], made_with);
+            assert!(
+                signer_of(checked_with)
+                    .verify_record_signature(&record, &sig, "did:plc:test")
+                    .unwrap(),
+                "{made_with} checked by a {checked_with} signer"
+            );
+        }
+    }
+
+    /// The type is part of what was signed: relabelling a signature with
+    /// the other default name breaks it, and a type that is neither the
+    /// signer's nor a default is refused.
+    #[test]
+    fn a_signature_relabelled_or_of_another_type_does_not_verify() {
+        let mut record = ordering_sensitive_record();
+        signer_of(LEGACY_SIG_TYPE)
+            .sign_record(&mut record, "did:plc:test")
+            .unwrap();
+        let mut relabelled = record["signatures"][0].clone();
+        relabelled["$type"] = DEFAULT_SIG_TYPE.into();
+        assert!(
+            !signer_of(DEFAULT_SIG_TYPE)
+                .verify_record_signature(&record, &relabelled, "did:plc:test")
+                .unwrap()
+        );
+
+        let mut record = ordering_sensitive_record();
+        signer_of("com.example.other")
+            .sign_record(&mut record, "did:plc:test")
+            .unwrap();
+        let sig = record["signatures"][0].clone();
+        assert!(
+            !signer_of(DEFAULT_SIG_TYPE)
+                .verify_record_signature(&record, &sig, "did:plc:test")
+                .unwrap()
+        );
+    }
+
+    /// A signer configured with its own type still verifies what it signed.
+    #[test]
+    fn a_configured_type_still_verifies() {
+        let signer = signer_of("com.example.attestation");
+        let mut record = ordering_sensitive_record();
+        signer.sign_record(&mut record, "did:plc:test").unwrap();
+        let sig = record["signatures"][0].clone();
+        assert!(
+            signer
+                .verify_record_signature(&record, &sig, "did:plc:test")
+                .unwrap()
+        );
     }
 
     fn ordering_sensitive_record() -> Value {

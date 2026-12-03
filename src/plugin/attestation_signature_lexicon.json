@@ -1,0 +1,21 @@
+{
+  "lexicon": 1,
+  "id": "dev.happyview.attestationSignature",
+  "description": "An inline signature HappyView adds to a record's signatures array when it attests the record.",
+  "defs": {
+    "main": {
+      "type": "object",
+      "required": ["key", "signature"],
+      "properties": {
+        "key": {
+          "type": "string",
+          "description": "The signing key, as a DID URL such as did:web:example.com#attestation."
+        },
+        "signature": {
+          "type": "bytes",
+          "description": "A K-256 ECDSA signature, low-S, over the CID of the record with its signatures removed and a $sig object added, holding this type and the repository's DID."
+        }
+      }
+    }
+  }
+}
