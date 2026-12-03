@@ -5,6 +5,7 @@ use serde::Deserialize;
 use crate::AppState;
 use crate::error::AppError;
 use crate::jobs;
+use happyview_provider::JobHookStats;
 
 use super::auth::UserAuth;
 use super::list_params::{self, Dir};
@@ -30,6 +31,9 @@ pub struct ListJobsQuery {
     /// `backfills` lists the record source's backfills among the jobs.
     /// Needs `backfill:read`.
     pub include: Option<String>,
+    /// `progress` answers each job with only its id, type, status and
+    /// progress summary: what a page polling running jobs needs.
+    pub fields: Option<String>,
 }
 
 /// The `job_type` a backfill is listed under.
@@ -50,6 +54,11 @@ pub async fn list_jobs(
     if with_backfills {
         auth.require(Permission::BackfillRead).await?;
     }
+    let progress_only = match query.fields.as_deref() {
+        None => false,
+        Some("progress") => true,
+        Some(_) => return Err(AppError::BadRequest("fields must be progress".into())),
+    };
     let q = query.q.as_deref().map(str::trim).filter(|q| !q.is_empty());
     let filter = jobs::db::JobListFilter {
         status: query.status.as_deref(),
@@ -65,7 +74,7 @@ pub async fn list_jobs(
         .into_iter()
         .map(|job| {
             let key = (job.created_at.clone(), job.id.clone());
-            (key.0, key.1, serde_json::to_value(job).unwrap_or_default())
+            (key.0, key.1, job_row(&state, job))
         })
         .collect();
 
@@ -117,11 +126,36 @@ pub async fn list_jobs(
         cursor
     };
 
-    let jobs: Vec<serde_json::Value> = rows.into_iter().map(|(_, _, row)| row).collect();
+    let jobs: Vec<serde_json::Value> = rows
+        .into_iter()
+        .map(|(_, _, row)| {
+            if progress_only {
+                serde_json::json!({
+                    "id": row["id"],
+                    "job_type": row["job_type"],
+                    "status": row["status"],
+                    "progress_summary": row["progress_summary"],
+                })
+            } else {
+                row
+            }
+        })
+        .collect();
     Ok(Json(serde_json::json!({
         "jobs": jobs,
         "cursor": cursor,
     })))
+}
+
+/// A job as the list and detail answer it: the job as stored, with its
+/// progress also as a [`jobs::progress::ProgressSummary`] (or `null`),
+/// its rate and ETA from the job's live stats.
+fn job_row(state: &AppState, job: jobs::Job) -> serde_json::Value {
+    let summary = jobs::progress::summarize(&job.job_type, &job.progress)
+        .map(|s| s.with_stats(state.metrics.job_stats(&job.id).as_ref()));
+    let mut row = serde_json::to_value(job).unwrap_or_default();
+    row["progress_summary"] = serde_json::to_value(summary).unwrap_or_default();
+    row
 }
 
 /// A backfill as a job-list row keyed for merging, or `None` when `filter`
@@ -176,7 +210,12 @@ fn backfill_row(
         dpop_key_id: None,
         attempt: 1,
     };
+    let stats = ["hooks", "hook_stats"]
+        .iter()
+        .find_map(|key| serde_json::from_value::<JobHookStats>(backfill.detail[key].clone()).ok());
+    let summary = jobs::progress::backfill_summary(&job.status, &job.progress, stats.as_ref());
     let mut row = serde_json::to_value(job).ok()?;
+    row["progress_summary"] = serde_json::to_value(summary).unwrap_or_default();
     row["backfill"] = backfill.detail;
     Some((created_at, backfill.id, row))
 }
@@ -192,7 +231,7 @@ pub async fn get_job(
         .await?
         .ok_or_else(|| AppError::NotFound("job not found".into()))?;
 
-    Ok(Json(serde_json::to_value(job).unwrap()))
+    Ok(Json(job_row(&state, job)))
 }
 
 pub async fn cancel_job(

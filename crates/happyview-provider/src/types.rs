@@ -324,6 +324,13 @@ pub struct JobHookStats {
     pub dead_lettered: u64,
     /// Records not stored: the hook skipped them or their CID did not match.
     pub skipped: u64,
+    /// Records whose write changed what was stored: new, or different from
+    /// the stored copy. A record already held as it arrived is `done` but
+    /// not `written`. `None` when it can't be told: some records went to an
+    /// external store, which writes them itself, or the stats predate the
+    /// count.
+    #[serde(default)]
+    pub written: Option<u64>,
     /// `done` by what was decided: `proceed`, `replace`, `skip`,
     /// `cid_mismatch`.
     pub outcomes: std::collections::BTreeMap<String, u64>,
@@ -335,6 +342,10 @@ pub struct JobHookStats {
     /// Seconds left, from the job's reported progress against its total.
     /// `None` without a total, or before progress has moved.
     pub eta_s: Option<f64>,
+    /// The job's reported progress per second, in its own unit (repos for a
+    /// backfill). `None` before progress has moved.
+    #[serde(default)]
+    pub progress_rate_per_s: Option<f64>,
     pub record_ms_p50: Option<f64>,
     /// The hook's own time: its guest code plus the host calls it made.
     pub script_ms_p50: Option<f64>,

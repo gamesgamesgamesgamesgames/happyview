@@ -426,19 +426,27 @@ pub async fn update_progress(state: &AppState, id: &str, progress: &Value) -> Re
     let sql = adapt_sql(
         "UPDATE happyview_jobs SET progress = ? \
           WHERE id = ? AND claimed_by = ? AND attempt = ? \
-            AND status IN ('running', 'cancelling', 'pausing')",
+            AND status IN ('running', 'cancelling', 'pausing') \
+          RETURNING job_type",
         state.db_backend,
     );
-    let written = crate::db::query(&sql)
+    let written: Option<(String,)> = crate::db::query_as(&sql)
         .bind(&progress_str)
         .bind(id)
         .bind(&held.lease.owner)
         .bind(held.lease.attempt)
-        .execute(&state.db)
+        .fetch_optional(&state.db)
         .await
         .map_err(|e| AppError::Internal(format!("failed to update job progress: {e}")))?;
-    if written.rows_affected() == 0 {
-        held.mark_lost();
+    match written {
+        None => held.mark_lost(),
+        // What the job list's rate and ETA are reckoned from, read the way
+        // the job's summary reads its progress.
+        Some((job_type,)) => {
+            if let Some((processed, total)) = super::progress::counts(&job_type, progress) {
+                state.metrics.native_job_progress(id, processed, total);
+            }
+        }
     }
     Ok(())
 }
@@ -1049,6 +1057,50 @@ mod lease_tests {
     }
 
     use super::super::held::{Held, run_under};
+
+    /// Progress a run writes feeds the job's rate and ETA, counted the way
+    /// its summary counts it, and the job stays out of the backfill view.
+    #[tokio::test]
+    async fn a_reconciles_progress_feeds_its_eta_by_accounts() {
+        let dbs = Databases::open().await;
+        for (a, _) in dbs.instances() {
+            a.metrics.set_enabled(true);
+            let id = create_job(
+                &a,
+                "happyview.reconcile-collection",
+                &serde_json::json!({}),
+                "did:plc:lease",
+                false,
+                None,
+                None,
+            )
+            .await
+            .unwrap();
+            let first = hold_job(&a, &id, "a").await.unwrap().unwrap();
+            let held = Held::new(&id, lease("a", &first));
+            run_under(held, async {
+                // As a reconcile writes it: `deleted` counts records, and the
+                // job counts accounts.
+                for done in [2, 5] {
+                    update_progress(
+                        &a,
+                        &id,
+                        &serde_json::json!({ "dids_done": done, "dids_total": 8, "missing": 0, "deleted": 400 }),
+                    )
+                    .await
+                    .unwrap();
+                    tokio::time::sleep(std::time::Duration::from_millis(1_100)).await;
+                }
+            })
+            .await;
+            let stats = a.metrics.job_stats(&id).expect("the job's stats");
+            let eta = stats.eta_s.expect("an ETA");
+            // Three accounts left at a few a second; counted by `deleted`
+            // there would be none left.
+            assert!(eta > 0.0 && eta < 60.0, "eta {eta}");
+            assert!(a.metrics.live_jobs().iter().all(|j| j.job_id != id));
+        }
+    }
 
     /// A stale run's progress lands nowhere, and the loss stops it.
     #[tokio::test]

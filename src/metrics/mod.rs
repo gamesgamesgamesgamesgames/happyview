@@ -781,6 +781,18 @@ impl ScriptMetrics {
         }
     }
 
+    /// A native or script job's progress, for its rate and ETA. Its stats
+    /// stay out of the live backfill view, and go when the job is finished.
+    pub fn native_job_progress(&self, job: &str, processed: i64, total: Option<i64>) {
+        if self.enabled() {
+            let now_ms = unix_now_ms();
+            self.with_job(now_ms, job, |stats| {
+                stats.progress_only = true;
+                stats.progress(now_ms, processed, total)
+            });
+        }
+    }
+
     /// `job`'s stats now, while they are held.
     pub fn job_stats(&self, job: &str) -> Option<JobHookStats> {
         let now_ms = unix_now_ms();
@@ -814,7 +826,7 @@ impl ScriptMetrics {
         jobs.retain(|_, stats| stats.is_live(now_ms));
         let mut out: Vec<LiveJob> = jobs
             .iter()
-            .filter(|(_, stats)| !stats.finished)
+            .filter(|(_, stats)| !stats.finished && !stats.progress_only)
             .map(|(id, stats)| LiveJob {
                 job_id: id.clone(),
                 idle_s: now_ms.saturating_sub(stats.last_ms) / 1_000,
@@ -1183,6 +1195,16 @@ mod tests {
             })),
             Outcome::NoInterpreter
         );
+    }
+
+    #[test]
+    fn a_native_jobs_progress_gives_it_a_rate_but_keeps_it_out_of_the_backfill_view() {
+        let m = ScriptMetrics::new();
+        m.native_job_progress("native", 10, Some(100));
+        m.job_progress("backfill", 10, Some(100));
+        assert!(m.job_stats("native").is_some());
+        let live: Vec<String> = m.live_jobs().into_iter().map(|j| j.job_id).collect();
+        assert_eq!(live, ["backfill"]);
     }
 
     #[test]
