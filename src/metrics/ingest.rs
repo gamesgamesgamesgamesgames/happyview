@@ -125,6 +125,8 @@ pub struct RecordSample {
     pub failed: bool,
     pub timed_out: bool,
     pub dead_lettered: bool,
+    /// Its write changed what was stored: a new record, or a different one.
+    pub changed: bool,
 }
 
 #[derive(Debug, Default)]
@@ -209,6 +211,7 @@ struct Timing {
     decision: RecordDecision,
     /// How long the record took up to its decision.
     hooked: Option<Duration>,
+    changed: bool,
 }
 
 impl RecordTimer {
@@ -231,6 +234,7 @@ impl RecordTimer {
                 stages: Vec::new(),
                 decision: RecordDecision::Proceed,
                 hooked: None,
+                changed: false,
             })),
             Some(origin),
         )
@@ -285,6 +289,13 @@ impl RecordTimer {
         }
     }
 
+    /// Whether the record's write changed what was stored.
+    pub fn changed(&mut self, changed: bool) {
+        if let Some(timing) = &mut self.0 {
+            timing.changed = changed;
+        }
+    }
+
     /// The hook phase ends with `decision`.
     pub fn decided(&mut self, decision: RecordDecision) {
         if let Some(timing) = &mut self.0 {
@@ -312,6 +323,7 @@ impl RecordTimer {
             mut stages,
             decision,
             hooked,
+            changed,
         } = *timing;
         let hooked = hooked.unwrap_or_else(|| started.elapsed());
         let mut record = hooked;
@@ -328,6 +340,7 @@ impl RecordTimer {
             failed: times.failed,
             timed_out: times.timed_out,
             dead_lettered: times.dead_lettered,
+            changed,
         };
         drop(times);
         metrics.record_ingest(&collection, action, origin, job.as_deref(), &sample);
@@ -626,6 +639,7 @@ mod tests {
             failed,
             timed_out,
             dead_lettered,
+            changed: false,
         };
         bucket.add_sample(&sample(true, true, true));
         bucket.add_sample(&sample(false, false, false));

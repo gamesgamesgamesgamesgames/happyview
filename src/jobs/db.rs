@@ -439,6 +439,9 @@ pub async fn update_progress(state: &AppState, id: &str, progress: &Value) -> Re
         .map_err(|e| AppError::Internal(format!("failed to update job progress: {e}")))?;
     if written.rows_affected() == 0 {
         held.mark_lost();
+    } else if let Some((processed, total)) = super::progress::counts(progress) {
+        // What the job list's rate and ETA are reckoned from.
+        state.metrics.job_progress(id, processed, total);
     }
     Ok(())
 }
