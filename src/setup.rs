@@ -217,14 +217,11 @@ async fn set_identity(
 
     let (did, signing_key_enc, rotation_key_enc, attached_account_did) = match &mode {
         IdentityMode::DidWeb => {
-            let did = match body.did_web_host.as_deref() {
-                Some(host) => Some(crate::admin::identity_setup::did_web_for_host(
-                    &crate::admin::identity_setup::check_did_web_host(&state, host)
-                        .await
-                        .map_err(AppError::BadRequest)?,
-                )),
-                None => None,
-            };
+            let did = crate::admin::identity_setup::requested_did_web(
+                &state,
+                body.did_web_host.as_deref(),
+            )
+            .await?;
             let signing_key_enc = generate_encrypted_signing_key(&state)?;
 
             (did, Some(signing_key_enc), None, None)

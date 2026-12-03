@@ -62,23 +62,36 @@ pub(super) async fn update(
     // change of mode leaves the old mode's keys behind.
     let current = get_identity(&state.db, state.db_backend).await?;
     // A did:web's DID names one of its domains, checked as choosing it
-    // would be; the one it already has stands.
-    if mode == IdentityMode::DidWeb
-        && let Some(did) = body.did.as_deref()
-        && current.as_ref().and_then(|c| c.did.as_deref()) != Some(did)
-    {
-        let host = super::identity_setup::host_of_did_web(did).ok_or_else(|| {
-            AppError::BadRequest("a did:web identity's did must be a did:web".into())
-        })?;
-        let host = super::identity_setup::check_did_web_host(&state, &host)
-            .await
-            .map_err(AppError::BadRequest)?;
-        if super::identity_setup::did_web_for_host(&host) != did {
-            return Err(AppError::BadRequest(format!(
-                "{did} doesn't name {host} as a did:web does"
-            )));
+    // would be. The one a did:web already has stands, and is kept when the
+    // request leaves it out.
+    let current_web_did = current
+        .as_ref()
+        .filter(|c| c.mode == IdentityMode::DidWeb)
+        .and_then(|c| c.did.clone());
+    let did = match (&mode, body.did.as_deref()) {
+        (IdentityMode::DidWeb, Some(did)) if current_web_did.as_deref() == Some(did) => {
+            Some(did.to_string())
         }
-    }
+        (IdentityMode::DidWeb, Some(did)) => {
+            let host = super::identity_setup::host_of_did_web(did).ok_or_else(|| {
+                AppError::BadRequest("a did:web identity's did must be a did:web".into())
+            })?;
+            let checked = super::identity_setup::requested_did_web(&state, Some(&host))
+                .await?
+                .unwrap_or_default();
+            if checked != did {
+                return Err(AppError::BadRequest(format!(
+                    "{did} doesn't name {host} as a did:web does"
+                )));
+            }
+            Some(checked)
+        }
+        (IdentityMode::DidWeb, None) => match current_web_did {
+            Some(did) => Some(did),
+            None => super::identity_setup::requested_did_web(&state, None).await?,
+        },
+        (_, did) => did.map(str::to_string),
+    };
 
     // An update within a mode doesn't start setup over: a finished setup
     // stays finished, so nothing is offered again that only setup offers.
@@ -112,7 +125,7 @@ pub(super) async fn update(
              rotation_key_enc = ?, attached_account_did = ?, updated_at = ? WHERE id = 1",
             state.db_backend,
         ))
-        .bind(body.did.as_deref())
+        .bind(did.as_deref())
         .bind(signing_key_enc.as_deref())
         .bind(rotation_key_enc.as_deref())
         .bind(body.attached_account_did.as_deref())
@@ -125,7 +138,7 @@ pub(super) async fn update(
             &state.db,
             state.db_backend,
             &mode,
-            body.did.as_deref(),
+            did.as_deref(),
             signing_key_enc.as_deref(),
             rotation_key_enc.as_deref(),
             body.attached_account_did.as_deref(),
@@ -140,7 +153,7 @@ pub(super) async fn update(
             severity: Severity::Info,
             actor_did: Some(auth.did.clone()),
             subject: None,
-            detail: serde_json::json!({ "mode": body.mode }),
+            detail: serde_json::json!({ "mode": body.mode, "did": did }),
         },
         state.db_backend,
     )

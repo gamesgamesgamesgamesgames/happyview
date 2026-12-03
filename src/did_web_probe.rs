@@ -60,20 +60,25 @@ pub async fn answer(Path(nonce): Path<String>) -> Response {
 
 /// Whether `base_url` (a domain's URL, with any base path) reaches this
 /// instance; the reason when it doesn't, in a sentence for the operator.
-pub async fn reaches_this_instance(base_url: &str, host: &str) -> Result<(), String> {
+pub async fn reaches_this_instance(
+    base_url: &str,
+    host: &str,
+    user_agent: &str,
+) -> Result<(), String> {
     let (nonce, expected) = issue();
     let url = format!(
         "{}/.well-known/happyview-probe/{nonce}",
         base_url.trim_end_matches('/')
     );
-    let result = probe(&url, &expected).await;
+    let result = probe(&url, &expected, user_agent).await;
     forget(&nonce);
     result.map_err(|why| format!("{host} doesn't reach this instance yet ({why})."))
 }
 
-async fn probe(url: &str, expected: &str) -> Result<(), String> {
+async fn probe(url: &str, expected: &str, user_agent: &str) -> Result<(), String> {
     let client = reqwest::Client::builder()
         .redirect(reqwest::redirect::Policy::none())
+        .user_agent(user_agent)
         .timeout(PROBE_TIMEOUT)
         .build()
         .map_err(|e| format!("could not build a client: {e}"))?;
@@ -89,11 +94,11 @@ async fn probe(url: &str, expected: &str) -> Result<(), String> {
     if !response.status().is_success() {
         return Err(format!("it answered {}", response.status().as_u16()));
     }
-    let body = response
-        .text()
+    // An answer is 32 hex characters; anything much longer isn't one.
+    let body = crate::http_retry::read_limited(response, 256)
         .await
-        .map_err(|_| "its answer could not be read".to_string())?;
-    if body.trim() != expected {
+        .map_err(|_| "it is served by something else".to_string())?;
+    if String::from_utf8_lossy(&body).trim() != expected {
         return Err("it is served by something else".to_string());
     }
     Ok(())

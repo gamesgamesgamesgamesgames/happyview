@@ -368,9 +368,27 @@ async fn a_did_web_names_a_chosen_domain_that_reaches_this_instance() {
             .1
         }
     };
+    let passed = check(served.clone()).await;
     assert_eq!(
-        check(served.clone()).await,
-        json!({ "ok": true, "host": served })
+        (&passed["ok"], &passed["host"]),
+        (&json!(true), &json!(served)),
+        "{passed}"
+    );
+    let checks: Vec<(&str, bool)> = passed["checks"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|c| (c["key"].as_str().unwrap(), c["ok"].as_bool().unwrap()))
+        .collect();
+    // No service entries yet, which the check says.
+    assert_eq!(
+        checks,
+        [
+            ("reachable", true),
+            ("id", true),
+            ("key", true),
+            ("service", false)
+        ]
     );
     let refused = check(unserved.clone()).await;
     assert_eq!(refused["ok"], false, "{refused}");
@@ -495,7 +513,18 @@ async fn a_did_web_names_a_chosen_domain_that_reaches_this_instance() {
     .await;
     assert_eq!(status, StatusCode::NO_CONTENT);
 
-    // Leaving did:web gives up its DID too.
+    // Naming no domain keeps the chosen one.
+    let (status, _) = admin(
+        &app,
+        "PUT",
+        "/admin/service-identity/mode",
+        json!({ "mode": "did_web" }),
+    )
+    .await;
+    assert_eq!(status, StatusCode::NO_CONTENT);
+    assert_eq!(stored_mode(&app).await.1, after.did);
+
+    // Leaving did:web gives up its DID too, once confirmed.
     let (status, _) = admin(
         &app,
         "PUT",
@@ -504,6 +533,103 @@ async fn a_did_web_names_a_chosen_domain_that_reaches_this_instance() {
     )
     .await;
     assert_eq!(status, StatusCode::CONFLICT);
+    let (status, body) = admin(
+        &app,
+        "PUT",
+        "/admin/service-identity/mode",
+        json!({ "mode": "not_exposed", "confirm_did": after.did }),
+    )
+    .await;
+    assert_eq!(status, StatusCode::NO_CONTENT, "{body}");
+    assert_eq!(stored_mode(&app).await, ("not_exposed".into(), None));
+}
+
+#[tokio::test]
+#[serial]
+async fn the_setup_wizard_route_takes_a_chosen_domain() {
+    common::require_db!();
+    let app = TestApp::new_with_encryption().await;
+    let port = serve(&app).await;
+    let served = served_domain(&app, "localhost", port).await;
+    let (status, body) = admin(
+        &app,
+        "POST",
+        "/api/setup/identity",
+        json!({ "mode": "did_web", "did_web_host": served }),
+    )
+    .await;
+    assert!(status.is_success(), "{body}");
+    assert_eq!(
+        stored_mode(&app).await,
+        (
+            "did_web".into(),
+            Some(format!("did:web:{}", served.replace(':', "%3A")))
+        )
+    );
+}
+
+/// On a managed instance, a did:web names the address the platform gave it
+/// unless another domain is chosen, even when that isn't the primary.
+#[tokio::test]
+#[serial]
+async fn did_web_host_is_the_domain_a_did_web_names_by_default() {
+    common::require_db!();
+    let mut app = TestApp::new_with_encryption().await;
+    let (status, body) = admin(
+        &app,
+        "POST",
+        "/admin/domains",
+        json!({ "url": "http://pinned.example" }),
+    )
+    .await;
+    assert!(status.is_success(), "{body}");
+    app.state.config.did_web_host = Some("pinned.example".into());
+    app.rebuild_router();
+
+    let (status, body) = admin(
+        &app,
+        "PUT",
+        "/admin/service-identity/mode",
+        json!({ "mode": "did_web" }),
+    )
+    .await;
+    assert_eq!(status, StatusCode::NO_CONTENT, "{body}");
+    assert_eq!(
+        stored_mode(&app).await,
+        ("did_web".into(), Some("did:web:pinned.example".into()))
+    );
+
+    // The older route keeps it when the request leaves it out.
+    let (status, body) = admin(
+        &app,
+        "PUT",
+        "/admin/service-identity",
+        json!({ "mode": "did_web" }),
+    )
+    .await;
+    assert_eq!(status, StatusCode::NO_CONTENT, "{body}");
+    assert_eq!(
+        stored_mode(&app).await.1,
+        Some("did:web:pinned.example".into())
+    );
+}
+
+/// A DID the identity has in another mode isn't a did:web's to keep.
+#[tokio::test]
+#[serial]
+async fn the_older_route_wont_carry_a_did_into_did_web() {
+    common::require_db!();
+    let app = TestApp::new_with_encryption().await;
+    set_identity(&app, IdentityMode::DidPlc, Some("did:plc:abc"), None).await;
+    let (status, body) = admin(
+        &app,
+        "PUT",
+        "/admin/service-identity",
+        json!({ "mode": "did_web", "did": "did:plc:abc" }),
+    )
+    .await;
+    assert_eq!(status, StatusCode::BAD_REQUEST, "{body}");
+    assert_eq!(stored_mode(&app).await.0, "did_plc");
 }
 
 #[tokio::test]

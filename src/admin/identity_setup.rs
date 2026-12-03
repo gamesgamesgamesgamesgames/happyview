@@ -132,12 +132,86 @@ pub(crate) async fn check_did_web_host(state: &AppState, host: &str) -> Result<S
             format!("{wanted} isn't one of this instance's domains.")
         });
     };
-    crate::did_web_probe::reaches_this_instance(
-        &state.config.url_with_base_path(&found.url),
-        &found.host,
-    )
-    .await?;
+    // The primary domain follows PUBLIC_URL, the address the instance is
+    // configured to have, and a DID_WEB_HOST is the address the platform
+    // gave it: both are taken as reaching it. Any other domain is probed.
+    if !found.primary && state.config.did_web_host.is_none() {
+        crate::did_web_probe::reaches_this_instance(
+            &state.config.url_with_base_path(&found.url),
+            &found.host,
+            &state.config.user_agent,
+        )
+        .await?;
+    }
     Ok(found.host)
+}
+
+/// The did:web a request asks for: `requested`, checked, or with none named
+/// on an instance with `DID_WEB_HOST`, that host's. `None` only where a
+/// did:web may still follow the request's domain.
+pub(crate) async fn requested_did_web(
+    state: &AppState,
+    requested: Option<&str>,
+) -> Result<Option<String>, AppError> {
+    let host = match (requested, state.config.did_web_host.as_deref()) {
+        (Some(host), _) => host.to_string(),
+        (None, Some(pin)) => did_web_hosts(state)
+            .await
+            .into_iter()
+            .next()
+            .map(|h| h.host)
+            .ok_or_else(|| AppError::BadRequest(format!("{DID_WEB_REFUSED} ({pin})")))?,
+        (None, None) => return Ok(None),
+    };
+    let host = check_did_web_host(state, &host)
+        .await
+        .map_err(AppError::BadRequest)?;
+    Ok(Some(did_web_for_host(&host)))
+}
+
+/// The checks a did:web on `host` would pass, as the dashboard lists them.
+async fn host_checks(state: &AppState, host: &str) -> Result<Value, AppError> {
+    let did = did_web_for_host(host);
+    let (reachable, reason) = match check_did_web_host(state, host).await {
+        Ok(_) => (true, None),
+        Err(reason) => (false, Some(reason)),
+    };
+    let entries = crate::service_entries::list_entries(&state.db, state.db_backend).await?;
+    let identity = service_identity::get_identity(&state.db, state.db_backend).await?;
+    let has_key = identity
+        .as_ref()
+        .is_some_and(|i| i.mode == IdentityMode::DidWeb && i.signing_key_enc.is_some());
+    let mut body = json!({
+        "ok": reachable,
+        "host": host,
+        "did": did,
+        "checks": [
+            { "key": "reachable", "ok": reachable, "detail": reason },
+            { "key": "id", "ok": true, "detail": did },
+            {
+                "key": "key",
+                "ok": true,
+                "detail": if has_key {
+                    "#atproto is the identity's signing key"
+                } else {
+                    "#atproto is made when did:web is chosen"
+                },
+            },
+            {
+                "key": "service",
+                "ok": !entries.is_empty(),
+                "detail": if entries.is_empty() {
+                    "No service entries yet, so PDSes can't proxy to this DID.".to_string()
+                } else {
+                    format!("{} service entries", entries.len())
+                },
+            },
+        ],
+    });
+    if let Some(reason) = reason {
+        body["reason"] = reason.into();
+    }
+    Ok(body)
 }
 
 /// Which modes this instance may take. did:web needs a domain it may name
@@ -283,9 +357,10 @@ pub(super) struct ChangeModeBody {
     /// Leaving did:plc or an attached account that has a DID: that DID,
     /// typed back, to confirm it is being given up.
     confirm_did: Option<String>,
-    /// For did:web, the domain it names: one of `did_web.hosts`. Left out,
-    /// the did:web follows whichever domain a request names, as before
-    /// domains could be chosen.
+    /// For did:web, the domain it names: one of `did_web.hosts`. Left out, a
+    /// did:web that names a domain keeps it, the one `DID_WEB_HOST` names is
+    /// taken when that is set, and otherwise the did:web follows whichever
+    /// domain a request names, as before domains could be chosen.
     did_web_host: Option<String>,
 }
 
@@ -323,12 +398,8 @@ pub(super) async fn change_mode(
         ),
         _ => None,
     };
-    let did_web = match (&mode, body.did_web_host.as_deref()) {
-        (IdentityMode::DidWeb, Some(host)) => Some(did_web_for_host(
-            &check_did_web_host(&state, host)
-                .await
-                .map_err(AppError::BadRequest)?,
-        )),
+    let did_web = match mode {
+        IdentityMode::DidWeb => requested_did_web(&state, body.did_web_host.as_deref()).await?,
         _ => None,
     };
 
@@ -389,13 +460,11 @@ pub(super) async fn change_mode(
         log_event(
             &state.db,
             EventLog {
-                event_type: "service_identity.mode_changed".to_string(),
+                event_type: "service_identity.did_web_host_changed".to_string(),
                 severity: Severity::Info,
                 actor_did: Some(auth.did.clone()),
                 subject: None,
                 detail: json!({
-                    "from": current.mode.as_str(),
-                    "to": mode.as_str(),
                     "left_did": current.did,
                     "did": did_web,
                 }),
@@ -548,10 +617,13 @@ pub(super) async fn check_host(
     Json(body): Json<CheckHostBody>,
 ) -> Result<Json<Value>, AppError> {
     auth.require(Permission::SettingsManage).await?;
-    Ok(Json(match check_did_web_host(&state, &body.host).await {
-        Ok(host) => json!({ "ok": true, "host": host }),
-        Err(reason) => json!({ "ok": false, "reason": reason }),
-    }))
+    let host = body.host.trim().trim_end_matches('/').to_ascii_lowercase();
+    let host = host
+        .strip_prefix("https://")
+        .or_else(|| host.strip_prefix("http://"))
+        .unwrap_or(&host)
+        .to_string();
+    Ok(Json(host_checks(&state, &host).await?))
 }
 
 /// POST /admin/service-identity/setup/plc/register: the setup step, made
@@ -574,36 +646,46 @@ pub(super) async fn plc_register(
 
 /// GET /admin/service-identity/setup/did-document: what
 /// `/.well-known/did.json` serves on the primary domain.
+#[derive(Debug, Deserialize)]
+pub(super) struct DidDocumentQuery {
+    host: Option<String>,
+}
+
 pub(super) async fn did_document(
     auth: UserAuth,
     State(state): State<AppState>,
+    axum::extract::Query(query): axum::extract::Query<DidDocumentQuery>,
 ) -> Result<Json<Value>, AppError> {
     auth.require(Permission::SettingsManage).await?;
     let identity = service_identity::get_identity(&state.db, state.db_backend)
         .await?
         .filter(|i| i.mode == IdentityMode::DidWeb)
         .ok_or_else(|| AppError::BadRequest("the identity isn't did:web".into()))?;
-    if let Some(host) = identity.did.as_deref().and_then(host_of_did_web) {
-        return Ok(Json(
-            crate::server::did_web_document(&state, &identity, &host).await?,
-        ));
-    }
-    let primary =
-        state.domain_cache.primary().await.ok_or_else(|| {
-            AppError::BadRequest("this instance has no primary domain yet".into())
-        })?;
-    // As a request to the primary domain would name it: its host, and its
-    // port when it has one.
-    let host = url::Url::parse(&primary.url)
-        .ok()
-        .and_then(|url| {
-            let host = url.host_str()?.to_string();
-            Some(match url.port() {
-                Some(port) => format!("{host}:{port}"),
-                None => host,
-            })
-        })
-        .unwrap_or_else(|| primary.host().to_string());
+    // A named domain's, as choosing it would make it; else the chosen
+    // domain's; else the primary domain's, as a request to it names it.
+    let host = match (
+        query.host.as_deref(),
+        identity.did.as_deref().and_then(host_of_did_web),
+    ) {
+        (Some(wanted), _) => {
+            let wanted = wanted.trim().to_ascii_lowercase();
+            did_web_hosts(&state)
+                .await
+                .into_iter()
+                .find(|h| h.host == wanted)
+                .map(|h| h.host)
+                .ok_or_else(|| {
+                    AppError::BadRequest(format!("{wanted} isn't one of this instance's domains."))
+                })?
+        }
+        (None, Some(chosen)) => chosen,
+        (None, None) => {
+            let primary = state.domain_cache.primary().await.ok_or_else(|| {
+                AppError::BadRequest("this instance has no primary domain yet".into())
+            })?;
+            request_host(&primary.url).unwrap_or_else(|| primary.host().to_string())
+        }
+    };
     Ok(Json(
         crate::server::did_web_document(&state, &identity, &host).await?,
     ))

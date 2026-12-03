@@ -596,7 +596,11 @@ async fn well_known_did_json(
         .did
         .as_deref()
         .and_then(crate::admin::identity_setup::host_of_did_web)
-        && !chosen.eq_ignore_ascii_case(host)
+        && !chosen.eq_ignore_ascii_case(
+            host.strip_suffix(":443")
+                .or_else(|| host.strip_suffix(":80"))
+                .unwrap_or(host),
+        )
     {
         return Err(AppError::NotFound(
             "DID document not served on this domain".into(),
