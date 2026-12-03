@@ -77,18 +77,41 @@ pub(super) async fn update(
         _ => (body.signing_key_enc, body.rotation_key_enc),
     };
 
-    upsert_identity(
-        &state.db,
-        state.db_backend,
-        &mode,
-        body.did.as_deref(),
-        signing_key_enc.as_deref(),
-        rotation_key_enc.as_deref(),
-        body.attached_account_did.as_deref(),
-    )
-    .await?;
+    if let Some(did) = body.attached_account_did.as_deref()
+        && atrium_api::types::string::Did::new(did.to_string()).is_err()
+    {
+        return Err(AppError::BadRequest(
+            "attached_account_did must be a DID".into(),
+        ));
+    }
     if stays_complete {
-        crate::service_identity::mark_setup_complete(&state.db, state.db_backend).await?;
+        // Within a finished setup's mode: one statement that leaves the
+        // mode and the finished setup as they are, so setup never reads as
+        // unfinished in between.
+        crate::db::query(&crate::db::adapt_sql(
+            "UPDATE happyview_service_identity SET did = ?, signing_key_enc = ?, \
+             rotation_key_enc = ?, attached_account_did = ?, updated_at = ? WHERE id = 1",
+            state.db_backend,
+        ))
+        .bind(body.did.as_deref())
+        .bind(signing_key_enc.as_deref())
+        .bind(rotation_key_enc.as_deref())
+        .bind(body.attached_account_did.as_deref())
+        .bind(crate::db::now_rfc3339())
+        .execute(&state.db)
+        .await
+        .map_err(|e| AppError::Internal(format!("failed to update the identity: {e}")))?;
+    } else {
+        upsert_identity(
+            &state.db,
+            state.db_backend,
+            &mode,
+            body.did.as_deref(),
+            signing_key_enc.as_deref(),
+            rotation_key_enc.as_deref(),
+            body.attached_account_did.as_deref(),
+        )
+        .await?;
     }
 
     log_event(

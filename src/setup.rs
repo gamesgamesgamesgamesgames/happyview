@@ -228,6 +228,13 @@ async fn set_identity(
 
         IdentityMode::AttachAccount => {
             let attached = body.attached_account_did.clone();
+            if let Some(did) = attached.as_deref()
+                && atrium_api::types::string::Did::new(did.to_string()).is_err()
+            {
+                return Err(AppError::BadRequest(
+                    "attached_account_did must be a DID".into(),
+                ));
+            }
             (None, None, None, attached)
         }
 
@@ -373,12 +380,14 @@ pub(crate) async fn plc_register(
     // while the directory answered must not be overwritten.
     let kept = crate::db::query(&crate::db::adapt_sql(
         "UPDATE happyview_service_identity SET did = ?, updated_at = ? \
-         WHERE id = 1 AND mode = 'did_plc' AND did IS NULL AND signing_key_enc = ?",
+         WHERE id = 1 AND mode = 'did_plc' AND did IS NULL AND signing_key_enc = ? \
+           AND rotation_key_enc = ?",
         state.db_backend,
     ))
     .bind(&did)
     .bind(crate::db::now_rfc3339())
     .bind(signing_key_enc.as_str())
+    .bind(rotation_key_enc.as_str())
     .execute(&state.db)
     .await
     .map_err(|e| AppError::Internal(format!("failed to store the registered DID: {e}")))?;
