@@ -437,6 +437,11 @@ async fn callback(
         }
     }
 
+    // Signing in as the attached account to verify it: note who is doing so,
+    // from the session this request still carries, so the confirm step
+    // returns to that user. Only a user who may manage settings is noted.
+    let jar = crate::setup::note_attach_signer(&state, jar, did.as_ref()).await;
+
     // Look up the client_key for the API client so we can store it in the session cookie
     // for per-client rate limiting.
     let client_key = if let Some(ref cid) = client_id {
