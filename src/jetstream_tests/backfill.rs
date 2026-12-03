@@ -5684,6 +5684,8 @@ struct SharedLimiter {
     state: Arc<std::sync::Mutex<(u64, u64)>>,
     rate_limited: Arc<std::sync::atomic::AtomicU64>,
     served: Arc<std::sync::atomic::AtomicU64>,
+    /// The windows any 429 fell in.
+    limited_windows: Arc<std::sync::Mutex<std::collections::BTreeSet<u64>>>,
 }
 
 impl SharedLimiter {
@@ -5694,6 +5696,7 @@ impl SharedLimiter {
             state: Arc::new(std::sync::Mutex::new((0, 0))),
             rate_limited: Arc::default(),
             served: Arc::default(),
+            limited_windows: Arc::default(),
         }
     }
 
@@ -5717,6 +5720,7 @@ impl SharedLimiter {
         };
         if used > self.budget {
             self.rate_limited.fetch_add(1, Ordering::Relaxed);
+            self.limited_windows.lock().unwrap().insert(window);
             return headers(ResponseTemplate::new(429))
                 .insert_header("retry-after", (reset - now).to_string());
         }
@@ -5737,9 +5741,15 @@ impl SharedLimiter {
     }
 }
 
+/// The concurrency [`crawl_hosts_sharing_one_budget`] runs at. A domain's
+/// gate lets their product through at once.
+const SHARED_PDS: u64 = 6;
+const SHARED_DIDS_PER_PDS: u64 = 3;
+
 /// Every host of a rate-limit domain shares one budget, behind one limiter.
-/// Returns the job's 429s and the fetches the limiter served.
-async fn crawl_hosts_sharing_one_budget(domains: &str) -> (u64, u64) {
+/// Returns the job's 429s, the fetches the limiter served, and how many of
+/// the limiter's windows had a 429 in them.
+async fn crawl_hosts_sharing_one_budget(domains: &str) -> (u64, u64, usize) {
     const HOSTS: usize = 6;
     const UNITS_PER_HOST: usize = 6;
     let mut servers = Vec::new();
@@ -5748,8 +5758,13 @@ async fn crawl_hosts_sharing_one_budget(domains: &str) -> (u64, u64) {
     }
     let state = pipeline_state(&servers[0], &[POST]).await;
     set_setting(&state, "backfill_rate_limit_domains", domains).await;
-    set_setting(&state, "backfill_concurrent_pds", "6").await;
-    set_setting(&state, "backfill_concurrent_dids_per_pds", "3").await;
+    set_setting(&state, "backfill_concurrent_pds", &SHARED_PDS.to_string()).await;
+    set_setting(
+        &state,
+        "backfill_concurrent_dids_per_pds",
+        &SHARED_DIDS_PER_PDS.to_string(),
+    )
+    .await;
     let uris: Vec<String> = servers.iter().map(MockServer::uri).collect();
     Mock::given(method("GET"))
         .and(path_regex(r"^/did:plc:[a-z0-9]+$"))
@@ -5789,21 +5804,36 @@ async fn crawl_hosts_sharing_one_budget(domains: &str) -> (u64, u64) {
     assert!(failure_set(&state, &job_id).await.is_empty());
     let rate_limited = limiter.rate_limited.load(Ordering::Relaxed);
     assert_eq!(job_rate_limited(&state, &job_id).await, rate_limited as i64);
-    (rate_limited, limiter.served.load(Ordering::Relaxed))
+    let limited_windows = limiter.limited_windows.lock().unwrap().len();
+    (
+        rate_limited,
+        limiter.served.load(Ordering::Relaxed),
+        limited_windows,
+    )
 }
 
 /// Hosts sharing one budget are paced to it together: one gate for the
-/// domain, so the crawl converges with a handful of 429s at the start.
+/// domain, so the budget runs out once, at the start.
 /// Paced one host at a time, each spends the budget as its own.
+///
+/// What tells the two apart is how often the budget runs out, not how many
+/// requests meet it when it does. The gate learns the budget is spent from a
+/// response, so every request already through it can still meet a 429: up
+/// to its whole in-flight cap, `backfill_concurrent_pds` times
+/// `backfill_concurrent_dids_per_pds`, on a runner slow enough. One gate
+/// then holds every host until the reset; a gate per host runs the shared
+/// budget out window after window.
 #[tokio::test]
 async fn hosts_sharing_one_budget_are_paced_together_without_a_429_storm() {
+    const IN_FLIGHT: u64 = SHARED_PDS * SHARED_DIDS_PER_PDS;
     // Every mock host is 127.0.0.1, so this puts them all in one domain.
-    let (shared, served) = crawl_hosts_sharing_one_budget("127.0.0.1").await;
+    let (shared, served, shared_windows) = crawl_hosts_sharing_one_budget("127.0.0.1").await;
     assert_eq!(served, 36);
-    let (separate, _) = crawl_hosts_sharing_one_budget("none").await;
+    let (separate, _, separate_windows) = crawl_hosts_sharing_one_budget("none").await;
     assert!(
-        shared <= 3 && separate > shared * 2,
-        "one gate for the domain: {shared} 429s; a gate per host: {separate}"
+        shared_windows < separate_windows && shared <= IN_FLIGHT * shared_windows as u64,
+        "one gate for the domain: {shared} 429s in {shared_windows} windows; \
+         a gate per host: {separate} in {separate_windows}"
     );
 }
 
