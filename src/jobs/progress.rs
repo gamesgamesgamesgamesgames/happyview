@@ -4,8 +4,8 @@
 //! A job's own progress is free-form JSON, written by whatever runs it, and
 //! stays as it is under `progress`. Each native job's form is read here into
 //! a [`ProgressSummary`]; a script job's is read by the shared field names
-//! (`processed`, `total`, `unit`, `stage`, `records_seen`,
-//! `records_written`) when it uses them.
+//! (`processed`, `total`, `total_is_estimate`, `unit`, `stage`,
+//! `records_seen`, `records_written`) when it uses them.
 
 use serde::Serialize;
 use serde_json::Value;
@@ -20,6 +20,9 @@ pub struct ProgressSummary {
     pub processed: Option<i64>,
     /// How many `unit`s there are, when the job knows.
     pub total: Option<i64>,
+    /// Whether `total` is an estimate, so `processed` can end above or
+    /// below it. False unless the job says so.
+    pub total_is_estimate: bool,
     /// What `processed` and `total` count, such as `repos` or `records`.
     pub unit: Option<String>,
     /// What the job is doing now.
@@ -65,6 +68,10 @@ fn int(raw: &Value, key: &str) -> Option<i64> {
             .filter(|f| f.is_finite())
             .map(|f| f.trunc() as i64)
     })
+}
+
+fn flag(raw: &Value, key: &str) -> bool {
+    raw.get(key).and_then(Value::as_bool).unwrap_or(false)
 }
 
 fn text(raw: &Value, key: &str) -> Option<String> {
@@ -131,6 +138,7 @@ pub fn summarize(job_type: &str, raw: &Value) -> Option<ProgressSummary> {
         "happyview.backfill" => ProgressSummary {
             processed: int(raw, "processed"),
             total: int(raw, "total"),
+            total_is_estimate: flag(raw, "total_is_estimate"),
             unit: text(raw, "unit"),
             stage: text(raw, "stage"),
             ..Default::default()
@@ -138,6 +146,7 @@ pub fn summarize(job_type: &str, raw: &Value) -> Option<ProgressSummary> {
         _ => ProgressSummary {
             processed: int(raw, "processed"),
             total: int(raw, "total"),
+            total_is_estimate: flag(raw, "total_is_estimate"),
             unit: text(raw, "unit"),
             stage: text(raw, "stage"),
             records_seen: int(raw, "records_seen").map(|n| n.max(0) as u64),
@@ -153,7 +162,8 @@ pub fn summarize(job_type: &str, raw: &Value) -> Option<ProgressSummary> {
 /// A backfill's summary: its progress, its live stats, and its stored
 /// record total only when there are no stats. A backfill created before
 /// stages were set from the start reads `pending` while it works; once it has
-/// processed repos it is scanning them.
+/// processed repos it is scanning them. An executor that counts something
+/// else names its own stages.
 pub fn backfill_summary(
     status: &str,
     raw: &Value,
@@ -165,6 +175,7 @@ pub fn backfill_summary(
     }
     if status == "running"
         && summary.stage.as_deref() == Some("pending")
+        && summary.unit.as_deref() == Some("repos")
         && summary.processed.is_some_and(|n| n > 0)
     {
         summary.stage = Some("scanning_repos".to_string());
@@ -319,6 +330,43 @@ mod tests {
         .unwrap();
         assert_eq!(finished.records_written, Some(12));
         assert_eq!(finished.stage.as_deref(), Some("completed"));
+    }
+
+    #[test]
+    fn a_total_is_exact_unless_the_job_says_it_is_an_estimate() {
+        let exact = summarize(
+            "happyview.backfill",
+            &json!({ "processed": 3, "total": 5, "unit": "repos" }),
+        )
+        .unwrap();
+        assert!(!exact.total_is_estimate);
+        let estimated = backfill_summary(
+            "completed",
+            &json!({ "processed": 10_250, "total": 10_000, "unit": "records", "total_is_estimate": true, "stage": "completed" }),
+            None,
+        )
+        .unwrap();
+        assert!(estimated.total_is_estimate);
+        assert_eq!(estimated.unit.as_deref(), Some("records"));
+        let script = summarize(
+            "com.example.sync",
+            &json!({ "processed": 2, "total": 4, "total_is_estimate": true }),
+        )
+        .unwrap();
+        assert!(script.total_is_estimate);
+        // A summary carries the flag even when false, so readers needn't
+        // guess at a missing key.
+        assert_eq!(
+            serde_json::to_value(&exact).unwrap()["total_is_estimate"],
+            json!(false)
+        );
+    }
+
+    #[test]
+    fn a_pending_executor_counting_records_keeps_its_own_stage() {
+        let raw = json!({ "processed": 50, "total": 90, "unit": "records", "stage": "pending" });
+        let summary = backfill_summary("running", &raw, None).unwrap();
+        assert_eq!(summary.stage.as_deref(), Some("pending"));
     }
 
     #[test]

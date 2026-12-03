@@ -130,6 +130,14 @@ impl JobHandle {
         );
     }
 
+    /// What [`JobHandle::progress`]'s `processed` and `total` count, such as
+    /// `records`, and whether that total is an estimate rather than an
+    /// exact count. Without a call they count repos, and the total is
+    /// exact. Say it once, before the first progress.
+    pub async fn progress_unit(&self, unit: &str, total_is_estimate: bool) {
+        backfill::set_progress_unit(&self.jobs, &self.id, unit, total_is_estimate).await;
+    }
+
     /// Add `n` records' worth of `elapsed` to this job's stage `stage`, which
     /// its hook stats report beside the stages HappyView measures: the time
     /// an executor spends where HappyView cannot see it, such as reading a
