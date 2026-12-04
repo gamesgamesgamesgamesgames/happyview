@@ -418,6 +418,8 @@ impl BackfillExecutor for Describing {
 
     async fn run(&self, job: JobHandle, _collection: &str) -> Result<JobTotals, String> {
         self.go.notified().await;
+        job.progress_unit("records", true).await;
+        job.progress(12, Some(10)).await;
         job.note("Nothing to run for this collection.").await;
         Ok(JobTotals { records: 0 })
     }
@@ -483,6 +485,15 @@ async fn an_executor_notes_its_job_and_describes_its_collections() {
         .expect("the job is listed");
     assert_eq!(listed["note"], "Nothing to run for this collection.");
     assert_eq!(listed["total_records"], 0);
+    assert_eq!(
+        (
+            &listed["processed_repos"],
+            &listed["total_repos"],
+            &listed["progress_unit"],
+            &listed["total_is_estimate"],
+        ),
+        (&json!(12), &json!(10), &json!("records"), &json!(true))
+    );
 
     let (status, body) = send(
         &app,
@@ -752,7 +763,8 @@ async fn an_executor_job_lists_in_the_admin_json() {
             r#""started_at":"2026-10-16T00:00:00Z","completed_at":null,"#,
             r#""created_at":"2026-10-16T00:00:00Z","discovery_complete":true,"#,
             r#""recent_completions_limit":1000,"source":"store-pass","note":null,"replay":null,"#,
-            r#""hooks":null,"hook_stats":null,"rate_limited":0}"#,
+            r#""hooks":null,"hook_stats":null,"rate_limited":0,"progress_unit":null,"#,
+            r#""total_is_estimate":false}"#,
             "]",
         )
     );

@@ -429,7 +429,11 @@ impl RecordSource for JetstreamSource {
 /// A backfill as a row of the host's job list: what it was asked for in
 /// `input`, how far it has got in `progress`, and the whole of it in `detail`.
 fn backfill_as_job(job: crate::backfill::types::BackfillJob) -> SourceJob {
-    let mut progress = serde_json::json!({ "unit": "repos", "stage": job.stage });
+    let unit = job.progress_unit.as_deref().unwrap_or("repos");
+    let mut progress = serde_json::json!({ "unit": unit, "stage": job.stage });
+    if job.total_is_estimate {
+        progress["total_is_estimate"] = true.into();
+    }
     if let Some(processed) = job.processed_repos {
         progress["processed"] = processed.into();
     }

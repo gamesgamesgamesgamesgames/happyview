@@ -1236,6 +1236,8 @@ export type FeatureFlag = {
   name: string;
   description: string;
   enabled: boolean;
+  /** The hosting platform fixes this flag, so it can't be changed here. */
+  locked: boolean;
 };
 
 export function getFeatureFlags() {
@@ -1243,10 +1245,13 @@ export function getFeatureFlags() {
 }
 
 export function setFeatureFlag(key: string, enabled: boolean) {
-  if (enabled) {
-    return upsertSetting(key, "true");
-  }
-  return deleteSetting(key);
+  return apiFetch<FeatureFlag>(
+    `/admin/feature-flags/${encodeURIComponent(key)}`,
+    {
+      method: "PUT",
+      body: JSON.stringify({ enabled }),
+    },
+  );
 }
 
 // Proxy config

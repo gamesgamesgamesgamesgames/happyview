@@ -226,6 +226,28 @@ pub(crate) async fn set_note(state: &JobState, job_id: &str, note: &str) {
     );
 }
 
+/// What the job's `processed_repos` and `total_repos` count, and whether
+/// the total is an estimate ([`crate::JobHandle::progress_unit`]).
+pub(crate) async fn set_progress_unit(
+    state: &JobState,
+    job_id: &str,
+    unit: &str,
+    total_is_estimate: bool,
+) {
+    let sql = adapt_sql(
+        "UPDATE happyview_backfill_jobs SET progress_unit = ?, total_is_estimate = ? WHERE id = ?",
+        state.db_backend,
+    );
+    job_write(state, job_id, "progress_unit", || {
+        happyview_provider::db::query(&sql)
+            .bind(unit)
+            .bind(i32::from(total_is_estimate))
+            .bind(job_id)
+            .execute(&state.backfill_db)
+    })
+    .await;
+}
+
 pub(crate) async fn update_job_counter(state: &JobState, job_id: &str, column: &str, value: i32) {
     let query = match column {
         "total_repos" => "UPDATE happyview_backfill_jobs SET total_repos = ? WHERE id = ?",

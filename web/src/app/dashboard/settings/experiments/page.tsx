@@ -5,6 +5,8 @@ import { IconAlertTriangle } from "@tabler/icons-react";
 
 import { useCurrentUser } from "@/hooks/use-current-user";
 import { getFeatureFlags, setFeatureFlag, type FeatureFlag } from "@/lib/api";
+
+const SPACE_INSPECTOR_FLAG = "feature.space_inspector_enabled";
 import { SiteHeader } from "@/components/site-header";
 import { Switch } from "@/components/ui/switch";
 import { Label } from "@/components/ui/label";
@@ -20,7 +22,8 @@ export default function ExperimentsPage() {
   const load = useCallback(async () => {
     try {
       const data = await getFeatureFlags();
-      setFlags(data);
+      // The space inspector has its own control under General settings.
+      setFlags(data.filter((flag) => flag.key !== SPACE_INSPECTOR_FLAG));
     } catch (e: unknown) {
       setError(e instanceof Error ? e.message : String(e));
     }
@@ -80,7 +83,7 @@ export default function ExperimentsPage() {
               id={flag.key}
               checked={flag.enabled}
               onCheckedChange={() => handleToggle(flag)}
-              disabled={!canManage || toggling === flag.key}
+              disabled={!canManage || flag.locked || toggling === flag.key}
             />
           </div>
         ))}

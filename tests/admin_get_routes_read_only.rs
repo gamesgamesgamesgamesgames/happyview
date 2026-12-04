@@ -418,6 +418,18 @@ const QUERY: &[(&str, &str)] = &[
 /// listed route that now answers, so the list cannot rot in either direction.
 const EXEMPT_FROM_SEEDING: &[(&str, &str)] = &[
     (
+        "/service-identity/setup/rotation-key",
+        "it answers only while the identity is did:plc with keys and setup isn't \
+         complete, and the sweep's seeded instance is in no mode. The handler reads \
+         the stored identity and decrypts a key; it writes nothing either way",
+    ),
+    (
+        "/service-identity/setup/did-document",
+        "it answers only while the identity is did:web, and the sweep's seeded \
+         instance is in no mode. It builds the document from what is stored and \
+         writes nothing",
+    ),
+    (
         "/identity/resolve",
         "it resolves an identifier against a PLC directory and verifies the handle \
          round-trips, which this harness does not stub, so it answers 400. Its whole \

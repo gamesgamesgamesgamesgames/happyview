@@ -425,9 +425,11 @@ pub(crate) async fn list_backfills(state: &JobState) -> Result<Vec<BackfillJob>,
         Option<String>,
         Option<String>,
         i64,
+        Option<String>,
+        i32,
     )> =
         happyview_provider::db::query_as(&adapt_sql(
-            "SELECT id, source, replay_after_seq, replay_through_seq, replay_tip_seq, replay_bytes, replay_blocks_failed, note, hook_stats, rate_limited FROM happyview_backfill_jobs",
+            "SELECT id, source, replay_after_seq, replay_through_seq, replay_tip_seq, replay_bytes, replay_blocks_failed, note, hook_stats, rate_limited, progress_unit, total_is_estimate FROM happyview_backfill_jobs",
             backend,
         ))
         .fetch_all(&state.backfill_db)
@@ -446,11 +448,26 @@ pub(crate) async fn list_backfills(state: &JobState) -> Result<Vec<BackfillJob>,
             Option<String>,
             Option<String>,
             i64,
+            Option<String>,
+            i32,
         ),
     > = replay_rows
         .into_iter()
         .map(
-            |(id, source, after, through, tip, bytes, failed, note, hook_stats, rate_limited)| {
+            |(
+                id,
+                source,
+                after,
+                through,
+                tip,
+                bytes,
+                failed,
+                note,
+                hook_stats,
+                rate_limited,
+                unit,
+                estimate,
+            )| {
                 (
                     id,
                     (
@@ -463,6 +480,8 @@ pub(crate) async fn list_backfills(state: &JobState) -> Result<Vec<BackfillJob>,
                         note,
                         hook_stats,
                         rate_limited,
+                        unit,
+                        estimate,
                     ),
                 )
             },
@@ -508,10 +527,33 @@ pub(crate) async fn list_backfills(state: &JobState) -> Result<Vec<BackfillJob>,
                 queue_version,
                 discovery_complete,
             )| {
-                let (source, after, through, tip, bytes, failed, note, hook_stats, rate_limited) =
-                    replay.remove(&id).unwrap_or_else(|| {
-                        ("crawl".to_string(), None, None, None, 0, 0, None, None, 0)
-                    });
+                let (
+                    source,
+                    after,
+                    through,
+                    tip,
+                    bytes,
+                    failed,
+                    note,
+                    hook_stats,
+                    rate_limited,
+                    progress_unit,
+                    total_is_estimate,
+                ) = replay.remove(&id).unwrap_or_else(|| {
+                    (
+                        "crawl".to_string(),
+                        None,
+                        None,
+                        None,
+                        0,
+                        0,
+                        None,
+                        None,
+                        0,
+                        None,
+                        0,
+                    )
+                });
                 let hooks = state.host.job_hook_stats(&id);
                 // An executor checkpoints in the same cursor table, always
                 // with `done = 0`; only a crawl's cursors are discovery.
@@ -559,6 +601,8 @@ pub(crate) async fn list_backfills(state: &JobState) -> Result<Vec<BackfillJob>,
                     hooks,
                     hook_stats,
                     rate_limited,
+                    progress_unit,
+                    total_is_estimate: total_is_estimate != 0,
                 }
             },
         )

@@ -732,3 +732,101 @@ async fn a_refusal_is_logged_once_per_ticket_and_step() {
     assert_eq!(send(&app, req).await, StatusCode::UNAUTHORIZED);
     assert_eq!(events(&app, "ticket.refused").await.len(), before + 3);
 }
+
+#[tokio::test]
+#[serial]
+async fn a_ticket_sets_up_the_service_identity_with_settings_manage_only() {
+    let issuer = Issuer::new();
+    let app = app_trusting(&issuer).await;
+    let app = {
+        let mut app = app;
+        app.state.config.token_encryption_key = Some(common::db::TEST_ENCRYPTION_KEY);
+        app.rebuild_router();
+        app
+    };
+
+    let req = issuer
+        .request(
+            &app.admin_did,
+            "GET",
+            "/admin/service-identity/setup",
+            b"",
+            b"",
+            ORIGIN,
+        )
+        .body(Body::empty())
+        .unwrap();
+    assert_eq!(send(&app, req).await, StatusCode::OK);
+
+    let body = serde_json::to_vec(&json!({ "mode": "did_web" })).unwrap();
+    let req = issuer
+        .request(
+            &app.admin_did,
+            "PUT",
+            "/admin/service-identity/mode",
+            &body,
+            &body,
+            ORIGIN,
+        )
+        .body(Body::from(body.clone()))
+        .unwrap();
+    assert_eq!(send(&app, req).await, StatusCode::NO_CONTENT);
+
+    // A ticket user without settings:manage can't.
+    let viewer = "did:plc:ticketviewer";
+    happyview::db::query(&happyview::db::adapt_sql(
+        "INSERT INTO happyview_users (id, did, is_super, created_at) VALUES (?, ?, 0, ?)",
+        app.state.db_backend,
+    ))
+    .bind(uuid::Uuid::new_v4().to_string())
+    .bind(viewer)
+    .bind(happyview::db::now_rfc3339())
+    .execute(&app.state.db)
+    .await
+    .unwrap();
+    let req = issuer
+        .request(
+            viewer,
+            "PUT",
+            "/admin/service-identity/mode",
+            &body,
+            &body,
+            ORIGIN,
+        )
+        .body(Body::from(body))
+        .unwrap();
+    assert_eq!(send(&app, req).await, StatusCode::FORBIDDEN);
+
+    // Confirming an attach takes the admin from the ticket alone: a state
+    // another admin started isn't this caller's, whatever the body says.
+    let now = chrono::Utc::now();
+    happyview::db::query(&happyview::db::adapt_sql(
+        "INSERT INTO happyview_identity_attach_states (state, caller_did, return_to, signed_in_did, created_at, expires_at) VALUES (?, ?, ?, ?, ?, ?)",
+        app.state.db_backend,
+    ))
+    .bind("ticket-state")
+    .bind("did:plc:someoneelse")
+    .bind("https://dash.example/")
+    .bind("did:plc:attached")
+    .bind(now.to_rfc3339())
+    .bind((now + chrono::Duration::minutes(5)).to_rfc3339())
+    .execute(&app.state.db)
+    .await
+    .unwrap();
+    let confirm = serde_json::to_vec(
+        &json!({ "state": "ticket-state", "caller_did": "did:plc:someoneelse" }),
+    )
+    .unwrap();
+    let req = issuer
+        .request(
+            &app.admin_did,
+            "POST",
+            "/admin/service-identity/setup/attach/confirm",
+            &confirm,
+            &confirm,
+            ORIGIN,
+        )
+        .body(Body::from(confirm))
+        .unwrap();
+    assert_eq!(send(&app, req).await, StatusCode::FORBIDDEN);
+}

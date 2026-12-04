@@ -298,6 +298,14 @@ pub struct Config {
     /// The issuer whose management tickets this instance accepts, from
     /// `MANAGEMENT_TICKET_*`. `None` turns tickets off. See `auth::ticket`.
     pub management_tickets: Option<crate::auth::ticket::TicketTrust>,
+    /// `DID_WEB_HOST`: on a managed instance, the one host did:web may be
+    /// set up on, the address the platform gave it. Unset, did:web is
+    /// allowed on the primary domain.
+    pub did_web_host: Option<String>,
+    /// `MANAGEMENT_RETURN_ORIGINS`: origins, beside the instance's own, an
+    /// attached account's sign-in started through the admin API may return
+    /// to. Comma-separated.
+    pub management_return_origins: Vec<String>,
     /// Number of background job workers. 1 unless `JOB_WORKER_CONCURRENCY` says
     /// otherwise.
     pub job_worker_concurrency: usize,
@@ -575,6 +583,17 @@ impl Config {
                     None
                 }
             },
+            did_web_host: var("DID_WEB_HOST")
+                .map(|h| h.trim().to_ascii_lowercase())
+                .filter(|h| !h.is_empty()),
+            management_return_origins: var("MANAGEMENT_RETURN_ORIGINS")
+                .map(|list| {
+                    list.split(',')
+                        .map(|o| o.trim().trim_end_matches('/').to_string())
+                        .filter(|o| !o.is_empty())
+                        .collect()
+                })
+                .unwrap_or_default(),
             management_tickets: match crate::auth::ticket::TicketTrust::parse(
                 var("MANAGEMENT_TICKET_ISSUER").as_deref(),
                 var("MANAGEMENT_TICKET_AUDIENCE").as_deref(),
@@ -885,6 +904,8 @@ mod tests {
             platform_api_key_hash: None,
             caller_assertions: None,
             management_tickets: None,
+            did_web_host: None,
+            management_return_origins: Vec::new(),
             job_worker_concurrency: 1,
             superadmin_did: None,
             project_root: None,
@@ -1345,6 +1366,8 @@ mod tests {
             platform_api_key_hash: None,
             caller_assertions: None,
             management_tickets: None,
+            did_web_host: None,
+            management_return_origins: Vec::new(),
             job_worker_concurrency: 1,
             superadmin_did: None,
             project_root: None,
@@ -1388,6 +1411,8 @@ mod tests {
             platform_api_key_hash: None,
             caller_assertions: None,
             management_tickets: None,
+            did_web_host: None,
+            management_return_origins: Vec::new(),
             job_worker_concurrency: 1,
             superadmin_did: None,
             project_root: None,
@@ -1431,6 +1456,8 @@ mod tests {
             platform_api_key_hash: None,
             caller_assertions: None,
             management_tickets: None,
+            did_web_host: None,
+            management_return_origins: Vec::new(),
             job_worker_concurrency: 1,
             superadmin_did: None,
             project_root: None,
@@ -1474,6 +1501,8 @@ mod tests {
             platform_api_key_hash: None,
             caller_assertions: None,
             management_tickets: None,
+            did_web_host: None,
+            management_return_origins: Vec::new(),
             job_worker_concurrency: 1,
             superadmin_did: None,
             project_root: None,
@@ -1547,6 +1576,8 @@ mod tests {
             platform_api_key_hash: None,
             caller_assertions: None,
             management_tickets: None,
+            did_web_host: None,
+            management_return_origins: Vec::new(),
             job_worker_concurrency: 1,
             superadmin_did: None,
             project_root: None,

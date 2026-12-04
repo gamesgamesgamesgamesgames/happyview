@@ -189,6 +189,50 @@ async fn a_backfill_row_says_what_it_is_doing() {
         (&json!(4100), &json!(6400), &json!("repos"))
     );
     assert_eq!(summary["records_written"], 0);
+    assert_eq!(summary["total_is_estimate"], false);
+}
+
+/// An executor that counts records against an estimated total says so, and
+/// its pending stage stays its own rather than reading as a repo scan.
+#[tokio::test]
+#[serial]
+async fn a_backfill_counting_records_against_an_estimate_says_so() {
+    common::require_db!();
+    let app = TestApp::new().await;
+    let sql = adapt_sql(
+        "INSERT INTO happyview_backfill_jobs (id, collection, status, stage, processed_repos, total_repos, total_records, source, progress_unit, total_is_estimate, created_at) \
+         VALUES ('bf-pass', 'com.example.post', 'running', 'pending', 9100, 9000, 0, 'store-pass', 'records', 1, '2026-12-01T01:00:00+00:00')",
+        app.state.db_backend,
+    );
+    happyview::db::query(&sql)
+        .execute(&app.state.backfill_db)
+        .await
+        .unwrap();
+    let list = app.get_json("/admin/jobs?include=backfills").await;
+    let row = list["jobs"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|j| j["id"] == "bf-pass")
+        .expect("the backfill");
+    let summary = &row["progress_summary"];
+    assert_eq!(
+        (
+            &summary["processed"],
+            &summary["total"],
+            &summary["unit"],
+            &summary["total_is_estimate"],
+            &summary["stage"],
+        ),
+        (
+            &json!(9100),
+            &json!(9000),
+            &json!("records"),
+            &json!(true),
+            &json!("pending")
+        )
+    );
+    assert_eq!(row["progress"]["total_is_estimate"], true);
 }
 
 fn post(rkey: &str, text: &str, job: &str) -> SourceEvent {

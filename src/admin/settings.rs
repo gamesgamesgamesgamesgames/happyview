@@ -267,6 +267,18 @@ fn audited_setting_events(
                 _ => Vec::new(),
             }
         }
+        // The inspector has its own events, above.
+        FeatureFlag::SPACES_ENABLED | FeatureFlag::SPACES_PDS_MIGRATION => {
+            let on = |v: &Option<String>| {
+                v.as_deref()
+                    .is_some_and(|v| v.trim().eq_ignore_ascii_case("true"))
+            };
+            match (on(before), on(after)) {
+                (false, true) => vec![event(key, "feature_flag.enabled", serde_json::json!({}))],
+                (true, false) => vec![event(key, "feature_flag.disabled", serde_json::json!({}))],
+                _ => Vec::new(),
+            }
+        }
         GENERAL_RETENTION_SETTING | SPACE_ACCESS_RETENTION_SETTING => {
             // Effective values, as the retention sweep reads them: the protected
             // retention depends on the general one, so a change to either can
@@ -331,14 +343,14 @@ async fn read_setting_in(
 }
 
 /// What [`write_audited`] does to a setting's row.
-enum SettingWrite<'a> {
+pub(super) enum SettingWrite<'a> {
     Put(&'a str),
     Delete,
 }
 
 /// Write a setting change and its audit events together, so an audited setting
 /// never changes without its protected record. Returns the rows affected.
-async fn write_audited(
+pub(super) async fn write_audited(
     db: &AnyPool,
     backend: DatabaseBackend,
     actor_did: &str,

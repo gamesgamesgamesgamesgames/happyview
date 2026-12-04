@@ -66,6 +66,12 @@ pub struct BackfillJob {
     /// 429 responses the job's fetches got from PDSes, each waited out and
     /// the request sent again. Counted a minute at a time per PDS.
     pub rate_limited: i64,
+    /// What `processed_repos` and `total_repos` count, when an executor said
+    /// ([`crate::JobHandle::progress_unit`]): `None` means repos.
+    pub progress_unit: Option<String>,
+    /// Whether `total_repos` is an estimate: true only when an executor said
+    /// so.
+    pub total_is_estimate: bool,
 }
 
 /// One collection whose relay listing a crawl has not finished.
