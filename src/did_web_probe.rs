@@ -18,6 +18,9 @@ use rand::Rng;
 /// How long an issued nonce is answered.
 const NONCE_TTL: Duration = Duration::from_secs(60);
 
+/// Why a host that answered isn't this instance.
+const SERVED_ELSEWHERE: &str = "it is served by something else: its DNS may point at another server or through a proxy such as Cloudflare's";
+
 /// How long the probe waits for the host.
 const PROBE_TIMEOUT: Duration = Duration::from_secs(5);
 
@@ -86,20 +89,23 @@ async fn probe(url: &str, expected: &str, user_agent: &str) -> Result<(), String
         if e.is_timeout() {
             "no answer within 5 seconds".to_string()
         } else if e.is_connect() {
-            "could not connect; check its DNS and certificate".to_string()
+            "could not connect: check that its DNS points straight at this instance's server, not through a proxy such as Cloudflare's, and that its certificate is issued".to_string()
         } else {
             "the request failed".to_string()
         }
     })?;
     if !response.status().is_success() {
-        return Err(format!("it answered {}", response.status().as_u16()));
+        return Err(format!(
+            "it answered {}; a proxy in front of it, such as Cloudflare's, can do that",
+            response.status().as_u16()
+        ));
     }
     // An answer is 32 hex characters; anything much longer isn't one.
     let body = crate::http_retry::read_limited(response, 256)
         .await
-        .map_err(|_| "it is served by something else".to_string())?;
+        .map_err(|_| SERVED_ELSEWHERE.to_string())?;
     if String::from_utf8_lossy(&body).trim() != expected {
-        return Err("it is served by something else".to_string());
+        return Err(SERVED_ELSEWHERE.to_string());
     }
     Ok(())
 }
