@@ -67,6 +67,10 @@ pub fn router(state: AppState) -> Router {
         // https://atproto.com/specs/oauth#types-of-clients
         .route("/oauth-client-metadata.json", get(client_metadata))
         .route("/.well-known/did.json", get(well_known_did_json))
+        .route(
+            "/.well-known/happyview-probe/{nonce}",
+            get(crate::did_web_probe::answer),
+        )
         .nest("/api/setup", crate::setup::routes())
         .route("/xrpc/app.bsky.actor.getProfile", get(get_profile))
         .route(
@@ -500,7 +504,7 @@ fn apply_jwks_uri(metadata: &mut serde_json::Value, domain_url: &str) {
     );
 }
 
-fn extract_public_key_multibase(
+pub(crate) fn extract_public_key_multibase(
     identity: &crate::service_identity::ServiceIdentity,
     state: &AppState,
 ) -> Result<String, AppError> {
@@ -585,6 +589,23 @@ async fn well_known_did_json(
         .get(axum::http::header::HOST)
         .and_then(|v| v.to_str().ok())
         .ok_or_else(|| AppError::BadRequest("missing Host header".into()))?;
+
+    // A did:web on a chosen domain is served there only; one that follows
+    // the request's domain is served on each.
+    if let Some(chosen) = identity
+        .did
+        .as_deref()
+        .and_then(crate::admin::identity_setup::host_of_did_web)
+        && !chosen.eq_ignore_ascii_case(
+            host.strip_suffix(":443")
+                .or_else(|| host.strip_suffix(":80"))
+                .unwrap_or(host),
+        )
+    {
+        return Err(AppError::NotFound(
+            "DID document not served on this domain".into(),
+        ));
+    }
 
     let doc = did_web_document(&state, &identity, host).await?;
     Ok(Json(doc))

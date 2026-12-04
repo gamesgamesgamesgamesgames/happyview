@@ -404,6 +404,10 @@ pub fn admin_routes(state: AppState) -> Router<AppState> {
         .route("/service-identity/setup", get(identity_setup::status))
         .route("/service-identity/mode", put(identity_setup::change_mode))
         .route(
+            "/service-identity/setup/did-web/check",
+            post(identity_setup::check_host),
+        )
+        .route(
             "/service-identity/setup/plc/register",
             post(identity_setup::plc_register),
         )

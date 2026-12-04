@@ -194,6 +194,9 @@ pub(crate) async fn status(
 struct SetIdentityRequest {
     mode: String,
     attached_account_did: Option<String>,
+    /// For did:web, the domain it names; left out, it follows whichever
+    /// domain a request names.
+    did_web_host: Option<String>,
 }
 
 #[derive(Debug, Deserialize)]
@@ -214,9 +217,14 @@ async fn set_identity(
 
     let (did, signing_key_enc, rotation_key_enc, attached_account_did) = match &mode {
         IdentityMode::DidWeb => {
+            let did = crate::admin::identity_setup::requested_did_web(
+                &state,
+                body.did_web_host.as_deref(),
+            )
+            .await?;
             let signing_key_enc = generate_encrypted_signing_key(&state)?;
 
-            (None::<String>, Some(signing_key_enc), None, None)
+            (did, Some(signing_key_enc), None, None)
         }
 
         IdentityMode::DidPlc => {

@@ -53,27 +53,192 @@ pub(crate) struct ModeAllowed {
     reason: Option<String>,
 }
 
-/// Which modes this instance may take. did:web always names the primary
-/// domain; with `DID_WEB_HOST` set, only while that is the primary domain.
-pub(crate) async fn allowed_modes(state: &AppState) -> Vec<(&'static str, ModeAllowed)> {
-    let primary = state
+/// One of the instance's domains that a did:web may name.
+#[derive(Debug, Clone, Serialize, PartialEq)]
+pub(crate) struct DidWebHost {
+    /// The host as a request to the domain names it: its port included when
+    /// it has one.
+    pub host: String,
+    pub primary: bool,
+    #[serde(skip)]
+    pub url: String,
+}
+
+/// The host a request to `url` names: lowercased, with its port when it has
+/// one.
+pub(crate) fn request_host(url: &str) -> Option<String> {
+    let url = url::Url::parse(url).ok()?;
+    let host = url.host_str()?.to_ascii_lowercase();
+    Some(match url.port() {
+        Some(port) => format!("{host}:{port}"),
+        None => host,
+    })
+}
+
+/// The did:web that names `host`.
+pub(crate) fn did_web_for_host(host: &str) -> String {
+    format!("did:web:{}", host.replace(':', "%3A"))
+}
+
+/// The host a did:web names, port included.
+pub(crate) fn host_of_did_web(did: &str) -> Option<String> {
+    let host = did.strip_prefix("did:web:")?;
+    Some(host.replace("%3A", ":").replace("%3a", ":"))
+}
+
+/// The domains a did:web may name: every domain the instance serves, or with
+/// `DID_WEB_HOST` set, only that one. The primary comes first.
+pub(crate) async fn did_web_hosts(state: &AppState) -> Vec<DidWebHost> {
+    let pin = state
+        .config
+        .did_web_host
+        .as_deref()
+        .map(str::to_ascii_lowercase);
+    let mut hosts: Vec<DidWebHost> = state
         .domain_cache
-        .primary()
+        .all()
         .await
-        .map(|d| d.host().to_ascii_lowercase());
-    let did_web = match (&state.config.did_web_host, &primary) {
-        (_, None) => ModeAllowed {
-            ok: false,
-            reason: Some("this instance has no primary domain yet".into()),
+        .into_iter()
+        .filter(|d| {
+            pin.as_deref()
+                .is_none_or(|pin| d.host().eq_ignore_ascii_case(pin))
+        })
+        .filter_map(|d| {
+            Some(DidWebHost {
+                host: request_host(&d.url)?,
+                primary: d.is_primary,
+                url: d.url.clone(),
+            })
+        })
+        .collect();
+    hosts.sort_by(|a, b| b.primary.cmp(&a.primary).then(a.host.cmp(&b.host)));
+    hosts
+}
+
+/// `host`, checked as a did:web host: one of [`did_web_hosts`], reached at
+/// its URL by this instance. The host as stored, or why it can't be.
+pub(crate) async fn check_did_web_host(state: &AppState, host: &str) -> Result<String, String> {
+    let wanted = host.trim().trim_end_matches('/').to_ascii_lowercase();
+    let wanted = wanted
+        .strip_prefix("https://")
+        .or_else(|| wanted.strip_prefix("http://"))
+        .unwrap_or(&wanted)
+        .to_string();
+    let hosts = did_web_hosts(state).await;
+    let Some(found) = hosts.into_iter().find(|h| h.host == wanted) else {
+        return Err(if state.config.did_web_host.is_some() {
+            DID_WEB_REFUSED.to_string()
+        } else {
+            format!("{wanted} isn't one of this instance's domains.")
+        });
+    };
+    // PUBLIC_URL is the address the instance is configured to have, and a
+    // DID_WEB_HOST the address the platform gave it: both are taken as
+    // reaching it. Any other domain is probed, a primary one included when
+    // it isn't PUBLIC_URL's.
+    let configured = request_host(&state.config.public_url).as_deref() == Some(found.host.as_str());
+    if !configured && state.config.did_web_host.is_none() {
+        crate::did_web_probe::reaches_this_instance(
+            &state.config.url_with_base_path(&found.url),
+            &found.host,
+            &state.config.user_agent,
+        )
+        .await?;
+    }
+    Ok(found.host)
+}
+
+/// The did:web a request asks for: `requested`, checked, or with none named
+/// on an instance with `DID_WEB_HOST`, that host's. `None` only where a
+/// did:web may still follow the request's domain.
+pub(crate) async fn requested_did_web(
+    state: &AppState,
+    requested: Option<&str>,
+) -> Result<Option<String>, AppError> {
+    let host = match (requested, state.config.did_web_host.as_deref()) {
+        (Some(host), _) => host.to_string(),
+        (None, Some(pin)) => did_web_hosts(state)
+            .await
+            .into_iter()
+            .next()
+            .map(|h| h.host)
+            .ok_or_else(|| AppError::BadRequest(format!("{DID_WEB_REFUSED} ({pin})")))?,
+        (None, None) => return Ok(None),
+    };
+    let host = check_did_web_host(state, &host)
+        .await
+        .map_err(AppError::BadRequest)?;
+    Ok(Some(did_web_for_host(&host)))
+}
+
+/// The checks a did:web on `host` would pass, as the dashboard lists them.
+async fn host_checks(state: &AppState, host: &str) -> Result<Value, AppError> {
+    let did = did_web_for_host(host);
+    let (reachable, reason) = match check_did_web_host(state, host).await {
+        Ok(_) => (true, None),
+        Err(reason) => (false, Some(reason)),
+    };
+    let entries = crate::service_entries::list_entries(&state.db, state.db_backend).await?;
+    let identity = service_identity::get_identity(&state.db, state.db_backend).await?;
+    // A did:web's #atproto key, read as its document would publish it; any
+    // other identity gets one made when did:web is chosen.
+    let (key_ok, key_detail) = match identity.as_ref().filter(|i| i.mode == IdentityMode::DidWeb) {
+        Some(identity) => match crate::server::extract_public_key_multibase(identity, state) {
+            Ok(multibase) => (true, format!("#atproto: {multibase}")),
+            Err(_) => (
+                false,
+                "#atproto can't be read; choose did:web again to make a new key".to_string(),
+            ),
         },
-        (Some(allowed), Some(primary)) if allowed != primary => ModeAllowed {
-            ok: false,
-            reason: Some(DID_WEB_REFUSED.into()),
-        },
-        _ => ModeAllowed {
+        None => (true, "#atproto is made when did:web is chosen".to_string()),
+    };
+    let mut body = json!({
+        "ok": reachable,
+        "host": host,
+        "did": did,
+        "checks": [
+            { "key": "reachable", "ok": reachable, "detail": reason },
+            { "key": "id", "ok": true, "detail": did },
+            {
+                "key": "key",
+                "ok": key_ok,
+                "detail": key_detail,
+            },
+            {
+                "key": "service",
+                "ok": !entries.is_empty(),
+                "detail": if entries.is_empty() {
+                    "No service entries yet, so PDSes can't proxy to this DID.".to_string()
+                } else {
+                    format!("{} service entries", entries.len())
+                },
+            },
+        ],
+    });
+    if let Some(reason) = reason {
+        body["reason"] = reason.into();
+    }
+    Ok(body)
+}
+
+/// Which modes this instance may take. did:web needs a domain it may name
+/// ([`did_web_hosts`]).
+pub(crate) async fn allowed_modes(state: &AppState) -> Vec<(&'static str, ModeAllowed)> {
+    let did_web = if !did_web_hosts(state).await.is_empty() {
+        ModeAllowed {
             ok: true,
             reason: None,
-        },
+        }
+    } else if state.domain_cache.primary().await.is_none() {
+        ModeAllowed {
+            ok: false,
+            reason: Some("this instance has no primary domain yet".into()),
+        }
+    } else {
+        ModeAllowed {
+            ok: false,
+            reason: Some(DID_WEB_REFUSED.into()),
+        }
     };
     let ok = || ModeAllowed {
         ok: true,
@@ -127,6 +292,11 @@ pub(super) async fn status(
         .into_iter()
         .map(|(mode, allowed)| (mode.to_string(), json!(allowed)))
         .collect();
+    let chosen = identity
+        .as_ref()
+        .filter(|i| i.mode == IdentityMode::DidWeb)
+        .and_then(|i| i.did.as_deref())
+        .and_then(host_of_did_web);
     Ok(Json(json!({
         "identity_mode": setup.identity_mode,
         "did": identity.as_ref().and_then(|i| i.did.clone()),
@@ -138,6 +308,10 @@ pub(super) async fn status(
             "attached_account_did": attached,
             "signed_in": signed_in,
             "code_requested": code_requested,
+        },
+        "did_web": {
+            "hosts": did_web_hosts(&state).await,
+            "chosen": chosen,
         },
     })))
 }
@@ -190,6 +364,11 @@ pub(super) struct ChangeModeBody {
     /// Leaving did:plc or an attached account that has a DID: that DID,
     /// typed back, to confirm it is being given up.
     confirm_did: Option<String>,
+    /// For did:web, the domain it names: one of `did_web.hosts`. Left out, a
+    /// did:web that names a domain keeps it, the one `DID_WEB_HOST` names is
+    /// taken when that is set, and otherwise the did:web follows whichever
+    /// domain a request names, as before domains could be chosen.
+    did_web_host: Option<String>,
 }
 
 fn conflict(body: Value) -> Response {
@@ -226,6 +405,10 @@ pub(super) async fn change_mode(
         ),
         _ => None,
     };
+    let did_web = match mode {
+        IdentityMode::DidWeb => requested_did_web(&state, body.did_web_host.as_deref()).await?,
+        _ => None,
+    };
 
     let current = service_identity::get_identity(&state.db, state.db_backend).await?;
     let current_mode = current.as_ref().map(|c| c.mode.as_str());
@@ -243,14 +426,60 @@ pub(super) async fn change_mode(
         && current.mode == mode
         && mode != IdentityMode::DidPlc
         && current.attached_account_did.as_deref() == attached.as_deref()
+        && (mode != IdentityMode::DidWeb || current.did == did_web || did_web.is_none())
     {
         return Ok(StatusCode::NO_CONTENT.into_response());
     }
-    if let Some(warning) = leaving_a_did(current.as_ref(), &mode, attached.as_deref())
-        && body.confirm_did.as_deref().map(str::trim)
-            != current.as_ref().and_then(|c| c.did.as_deref())
+    if let Some(warning) = leaving_a_did(
+        current.as_ref(),
+        &mode,
+        attached.as_deref(),
+        did_web.as_deref(),
+    ) && body.confirm_did.as_deref().map(str::trim)
+        != current.as_ref().and_then(|c| c.did.as_deref())
     {
         return Ok(conflict(warning));
+    }
+
+    // A did:web moving to another of its domains keeps its key and its
+    // finished setup: only the DID it is known by changes.
+    if let Some(current) = &current
+        && current.mode == IdentityMode::DidWeb
+        && mode == IdentityMode::DidWeb
+    {
+        let updated = crate::db::query(&adapt_sql(
+            "UPDATE happyview_service_identity SET did = ?, updated_at = ? \
+             WHERE id = 1 AND updated_at = ?",
+            state.db_backend,
+        ))
+        .bind(did_web.as_deref())
+        .bind(now_rfc3339())
+        .bind(current.updated_at.as_str())
+        .execute(&state.db)
+        .await
+        .map_err(|e| AppError::Internal(format!("failed to change the identity: {e}")))?;
+        if updated.rows_affected() == 0 {
+            return Ok(conflict(json!({
+                "error": "identity changed",
+                "mode": current.mode.as_str(),
+            })));
+        }
+        log_event(
+            &state.db,
+            EventLog {
+                event_type: "service_identity.did_web_host_changed".to_string(),
+                severity: Severity::Info,
+                actor_did: Some(auth.did.clone()),
+                subject: None,
+                detail: json!({
+                    "left_did": current.did,
+                    "did": did_web,
+                }),
+            },
+            state.db_backend,
+        )
+        .await;
+        return Ok(StatusCode::NO_CONTENT.into_response());
     }
 
     let (signing_key_enc, rotation_key_enc) = match mode {
@@ -269,7 +498,7 @@ pub(super) async fn change_mode(
     // One statement: the row is replaced whole, or not at all. With
     // `expected_mode`, only while the mode is still the one read.
     let mut sql = String::from(
-        "UPDATE happyview_service_identity SET mode = ?, did = NULL, signing_key_enc = ?, \
+        "UPDATE happyview_service_identity SET mode = ?, did = ?, signing_key_enc = ?, \
          rotation_key_enc = ?, attached_account_did = ?, setup_complete = ?, \
          plc_code_requested_at = NULL, updated_at = ? WHERE id = 1",
     );
@@ -280,6 +509,7 @@ pub(super) async fn change_mode(
     }
     let mut query = crate::db::query(&adapt_sql(&sql, state.db_backend))
         .bind(mode.as_str())
+        .bind(did_web.as_deref())
         .bind(signing_key_enc.as_deref())
         .bind(rotation_key_enc.as_deref())
         .bind(attached.as_deref())
@@ -306,7 +536,7 @@ pub(super) async fn change_mode(
             &state.db,
             state.db_backend,
             &mode,
-            None,
+            did_web.as_deref(),
             signing_key_enc.as_deref(),
             rotation_key_enc.as_deref(),
             attached.as_deref(),
@@ -325,6 +555,7 @@ pub(super) async fn change_mode(
                 "from": current_mode,
                 "to": mode.as_str(),
                 "left_did": current.as_ref().and_then(|c| c.did.clone()),
+                "did": did_web,
             }),
         },
         state.db_backend,
@@ -340,11 +571,18 @@ fn leaving_a_did(
     current: Option<&ServiceIdentity>,
     mode: &IdentityMode,
     attached: Option<&str>,
+    did_web: Option<&str>,
 ) -> Option<Value> {
     let current = current?;
     let did = current.did.as_deref()?;
     let staying = match current.mode {
         IdentityMode::DidPlc => *mode == IdentityMode::DidPlc,
+        IdentityMode::DidWeb => {
+            if *mode == IdentityMode::DidWeb && did_web == Some(did) {
+                return None;
+            }
+            false
+        }
         IdentityMode::AttachAccount => {
             *mode == IdentityMode::AttachAccount
                 && attached == current.attached_account_did.as_deref()
@@ -358,6 +596,9 @@ fn leaving_a_did(
         IdentityMode::DidPlc => format!(
             "This discards {did} and its rotation key. The DID stays registered at the PLC directory, and HappyView can't change it again without that key."
         ),
+        IdentityMode::DidWeb => format!(
+            "This stops using {did}. Anything that reaches this instance by that DID stops working until it is told the new one."
+        ),
         _ => format!(
             "This stops using {did}. Its DID document keeps listing this instance until it is changed at the account's PDS."
         ),
@@ -368,6 +609,28 @@ fn leaving_a_did(
         "mode": current.mode.as_str(),
         "warning": warning,
     }))
+}
+
+#[derive(Debug, Deserialize)]
+pub(super) struct CheckHostBody {
+    host: String,
+}
+
+/// POST /admin/service-identity/setup/did-web/check: whether a did:web may
+/// name `host`, checked as choosing it would be, without choosing it.
+pub(super) async fn check_host(
+    auth: UserAuth,
+    State(state): State<AppState>,
+    Json(body): Json<CheckHostBody>,
+) -> Result<Json<Value>, AppError> {
+    auth.require(Permission::SettingsManage).await?;
+    let host = body.host.trim().trim_end_matches('/').to_ascii_lowercase();
+    let host = host
+        .strip_prefix("https://")
+        .or_else(|| host.strip_prefix("http://"))
+        .unwrap_or(&host)
+        .to_string();
+    Ok(Json(host_checks(&state, &host).await?))
 }
 
 /// POST /admin/service-identity/setup/plc/register: the setup step, made
@@ -388,33 +651,53 @@ pub(super) async fn plc_register(
     Ok(Json(json!({ "did": registered.did, "created": true })))
 }
 
+#[derive(Debug, Deserialize)]
+pub(super) struct DidDocumentQuery {
+    host: Option<String>,
+}
+
 /// GET /admin/service-identity/setup/did-document: what
-/// `/.well-known/did.json` serves on the primary domain.
+/// `/.well-known/did.json` serves on a domain.
 pub(super) async fn did_document(
     auth: UserAuth,
     State(state): State<AppState>,
+    axum::extract::Query(query): axum::extract::Query<DidDocumentQuery>,
 ) -> Result<Json<Value>, AppError> {
     auth.require(Permission::SettingsManage).await?;
     let identity = service_identity::get_identity(&state.db, state.db_backend)
         .await?
         .filter(|i| i.mode == IdentityMode::DidWeb)
         .ok_or_else(|| AppError::BadRequest("the identity isn't did:web".into()))?;
-    let primary =
-        state.domain_cache.primary().await.ok_or_else(|| {
-            AppError::BadRequest("this instance has no primary domain yet".into())
-        })?;
-    // As a request to the primary domain would name it: its host, and its
-    // port when it has one.
-    let host = url::Url::parse(&primary.url)
-        .ok()
-        .and_then(|url| {
-            let host = url.host_str()?.to_string();
-            Some(match url.port() {
-                Some(port) => format!("{host}:{port}"),
-                None => host,
-            })
-        })
-        .unwrap_or_else(|| primary.host().to_string());
+    // A named domain's, as choosing it would make it; else the chosen
+    // domain's; else the primary domain's, as a request to it names it.
+    let host = match (
+        query.host.as_deref(),
+        identity.did.as_deref().and_then(host_of_did_web),
+    ) {
+        (Some(wanted), _) => {
+            let wanted = wanted.trim().trim_end_matches('/').to_ascii_lowercase();
+            let wanted = wanted
+                .strip_prefix("https://")
+                .or_else(|| wanted.strip_prefix("http://"))
+                .unwrap_or(&wanted)
+                .to_string();
+            did_web_hosts(&state)
+                .await
+                .into_iter()
+                .find(|h| h.host == wanted)
+                .map(|h| h.host)
+                .ok_or_else(|| {
+                    AppError::BadRequest(format!("{wanted} isn't one of this instance's domains."))
+                })?
+        }
+        (None, Some(chosen)) => chosen,
+        (None, None) => {
+            let primary = state.domain_cache.primary().await.ok_or_else(|| {
+                AppError::BadRequest("this instance has no primary domain yet".into())
+            })?;
+            request_host(&primary.url).unwrap_or_else(|| primary.host().to_string())
+        }
+    };
     Ok(Json(
         crate::server::did_web_document(&state, &identity, &host).await?,
     ))
@@ -651,22 +934,23 @@ mod tests {
     #[test]
     fn leaving_a_did_needs_confirming_and_staying_put_doesnt() {
         let plc = identity(IdentityMode::DidPlc, Some("did:plc:a"), None);
-        let warning = leaving_a_did(Some(&plc), &IdentityMode::DidWeb, None).unwrap();
+        let warning = leaving_a_did(Some(&plc), &IdentityMode::DidWeb, None, None).unwrap();
         assert_eq!(warning["current_did"], "did:plc:a");
         // Starting did:plc over discards the old one too.
-        assert!(leaving_a_did(Some(&plc), &IdentityMode::DidPlc, None).is_some());
+        assert!(leaving_a_did(Some(&plc), &IdentityMode::DidPlc, None, None).is_some());
 
         let attached = identity(
             IdentityMode::AttachAccount,
             Some("did:plc:b"),
             Some("did:plc:b"),
         );
-        assert!(leaving_a_did(Some(&attached), &IdentityMode::NotExposed, None).is_some());
+        assert!(leaving_a_did(Some(&attached), &IdentityMode::NotExposed, None, None).is_some());
         assert!(
             leaving_a_did(
                 Some(&attached),
                 &IdentityMode::AttachAccount,
-                Some("did:plc:c")
+                Some("did:plc:c"),
+                None
             )
             .is_some()
         );
@@ -674,17 +958,28 @@ mod tests {
             leaving_a_did(
                 Some(&attached),
                 &IdentityMode::AttachAccount,
-                Some("did:plc:b")
+                Some("did:plc:b"),
+                None
             )
             .is_none()
         );
 
-        // Nothing to leave behind.
+        // A did:web on a chosen domain is a DID too, unless it stays on it.
         let web = identity(IdentityMode::DidWeb, Some("did:web:x"), None);
-        assert!(leaving_a_did(Some(&web), &IdentityMode::DidPlc, None).is_none());
+        assert!(leaving_a_did(Some(&web), &IdentityMode::DidPlc, None, None).is_some());
+        assert!(
+            leaving_a_did(Some(&web), &IdentityMode::DidWeb, None, Some("did:web:y")).is_some()
+        );
+        assert!(
+            leaving_a_did(Some(&web), &IdentityMode::DidWeb, None, Some("did:web:x")).is_none()
+        );
+
+        // Nothing to leave behind.
+        let following = identity(IdentityMode::DidWeb, None, None);
+        assert!(leaving_a_did(Some(&following), &IdentityMode::DidPlc, None, None).is_none());
         let unregistered = identity(IdentityMode::DidPlc, None, None);
-        assert!(leaving_a_did(Some(&unregistered), &IdentityMode::DidWeb, None).is_none());
-        assert!(leaving_a_did(None, &IdentityMode::DidPlc, None).is_none());
+        assert!(leaving_a_did(Some(&unregistered), &IdentityMode::DidWeb, None, None).is_none());
+        assert!(leaving_a_did(None, &IdentityMode::DidPlc, None, None).is_none());
     }
 
     /// The callback's hand-off: the account that signed in is noted when it
