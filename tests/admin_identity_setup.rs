@@ -444,6 +444,27 @@ async fn a_did_web_names_a_chosen_domain_that_reaches_this_instance() {
         did
     );
 
+    // Once chosen, the key check reads the identity's own key.
+    let rechecked = admin(
+        &app,
+        "POST",
+        "/admin/service-identity/setup/did-web/check",
+        json!({ "host": format!("http://{also_served}") }),
+    )
+    .await
+    .1;
+    let key = rechecked["checks"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|c| c["key"] == "key")
+        .unwrap();
+    assert_eq!(key["ok"], true, "{rechecked}");
+    assert!(
+        key["detail"].as_str().unwrap().starts_with("#atproto: z"),
+        "{key}"
+    );
+
     // Its document is served on its domain only.
     let (status, doc) = did_json(&app, &served).await;
     assert_eq!(status, StatusCode::OK, "{doc}");

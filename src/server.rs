@@ -504,7 +504,7 @@ fn apply_jwks_uri(metadata: &mut serde_json::Value, domain_url: &str) {
     );
 }
 
-fn extract_public_key_multibase(
+pub(crate) fn extract_public_key_multibase(
     identity: &crate::service_identity::ServiceIdentity,
     state: &AppState,
 ) -> Result<String, AppError> {

@@ -180,9 +180,18 @@ async fn host_checks(state: &AppState, host: &str) -> Result<Value, AppError> {
     };
     let entries = crate::service_entries::list_entries(&state.db, state.db_backend).await?;
     let identity = service_identity::get_identity(&state.db, state.db_backend).await?;
-    let has_key = identity
-        .as_ref()
-        .is_some_and(|i| i.mode == IdentityMode::DidWeb && i.signing_key_enc.is_some());
+    // A did:web's #atproto key, read as its document would publish it; any
+    // other identity gets one made when did:web is chosen.
+    let (key_ok, key_detail) = match identity.as_ref().filter(|i| i.mode == IdentityMode::DidWeb) {
+        Some(identity) => match crate::server::extract_public_key_multibase(identity, state) {
+            Ok(multibase) => (true, format!("#atproto: {multibase}")),
+            Err(_) => (
+                false,
+                "#atproto can't be read; choose did:web again to make a new key".to_string(),
+            ),
+        },
+        None => (true, "#atproto is made when did:web is chosen".to_string()),
+    };
     let mut body = json!({
         "ok": reachable,
         "host": host,
@@ -192,12 +201,8 @@ async fn host_checks(state: &AppState, host: &str) -> Result<Value, AppError> {
             { "key": "id", "ok": true, "detail": did },
             {
                 "key": "key",
-                "ok": true,
-                "detail": if has_key {
-                    "#atproto is the identity's signing key"
-                } else {
-                    "#atproto is made when did:web is chosen"
-                },
+                "ok": key_ok,
+                "detail": key_detail,
             },
             {
                 "key": "service",
