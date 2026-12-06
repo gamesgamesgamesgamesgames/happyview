@@ -365,7 +365,7 @@ pub fn postgres_json_chain(col: &str, path: &str, leaf: &str) -> String {
         }
     }
 
-    let mut chain = format!("{col}::jsonb");
+    let mut chain = postgres_jsonb_of(col);
     let last = parts.len().saturating_sub(1);
     for (i, (text, is_index)) in parts.iter().enumerate() {
         let arrow = if i == last { leaf } else { "->" };
@@ -376,6 +376,36 @@ pub fn postgres_json_chain(col: &str, path: &str, leaf: &str) -> String {
         }
     }
     chain
+}
+
+/// `col`, a column of JSON text, as `jsonb`, with every `\u0000` escape
+/// replaced by `\ufffd` first.
+///
+/// `\u0000` is valid JSON and valid atproto data, but Postgres `jsonb` cannot
+/// hold U+0000 and refuses the cast (`22P05`). A JSON chain over a column is
+/// evaluated for every candidate row, so one stored record carrying the
+/// escape would fail every filter and sort over its collection.
+///
+/// The escape becomes U+FFFD, the replacement character, rather than being
+/// deleted: the value stays a one-character string where the NUL was, so a
+/// field holding only a NUL is still not empty, and the stored text itself is
+/// never changed — this is only the form a query compares and orders.
+///
+/// A plain `replace()` is wrong here. `\\u0000` is an escaped backslash
+/// followed by the text `u0000`, not a NUL, so the pattern matches only a
+/// backslash preceded by an even number of backslashes (none counts), kept by
+/// the capture and written back. Outside a string JSON has no backslashes,
+/// so every run of them is inside one and pairs up from its start.
+///
+/// The `strpos` check is the fast path: a row without the six characters
+/// `\u0000` anywhere skips the regex and costs one substring scan more than a
+/// bare cast. The `E''` literals keep the backslashes independent of
+/// `standard_conforming_strings`, and `::text` lets `col` be a `json` or
+/// `jsonb` column as well as text.
+pub fn postgres_jsonb_of(col: &str) -> String {
+    format!(
+        r"(CASE WHEN strpos({col}::text, E'\\u0000') = 0 THEN {col}::text ELSE regexp_replace({col}::text, E'(?<!\\\\)((?:\\\\\\\\)*)\\\\u0000', E'\\1\\\\ufffd', 'g') END)::jsonb"
+    )
 }
 
 /// Convert `json_extract(col, '$.seg1.seg2.leaf')` to Postgres `col::jsonb->'seg1'->'seg2'->>'leaf'`.
@@ -469,6 +499,16 @@ mod tests {
         assert!(is_valid_json_field_path(&"a".repeat(MAX_FIELD_PATH_LEN)));
     }
 
+    /// An expected statement written with bare `col::jsonb` casts, as every
+    /// chain emits them once [`postgres_jsonb_of`] has wrapped the column.
+    fn nul_safe(expected: &str) -> String {
+        let mut out = expected.to_string();
+        for col in ["lexicon_json", "record", "r"] {
+            out = out.replace(&format!("{col}::jsonb"), &postgres_jsonb_of(col));
+        }
+        out
+    }
+
     /// The one walk, at both leaves. A path's segments and indices render the
     /// same either way; only the final arrow differs, which is the whole
     /// reason two callers need it.
@@ -476,17 +516,30 @@ mod tests {
     fn a_json_path_renders_one_chain_with_either_leaf() {
         assert_eq!(
             postgres_json_chain("record", "author.handle", "->>"),
-            "record::jsonb->'author'->>'handle'"
+            nul_safe("record::jsonb->'author'->>'handle'")
         );
         assert_eq!(
             postgres_json_chain("record", "author.handle", "->"),
-            "record::jsonb->'author'->'handle'"
+            nul_safe("record::jsonb->'author'->'handle'")
         );
         assert_eq!(
             postgres_json_chain("record", "tags[0]", "->>"),
-            "record::jsonb->'tags'->>0"
+            nul_safe("record::jsonb->'tags'->>0")
         );
-        assert_eq!(postgres_json_chain("r", "n", "->"), "r::jsonb->'n'");
+        assert_eq!(
+            postgres_json_chain("r", "n", "->"),
+            nul_safe("r::jsonb->'n'")
+        );
+    }
+
+    /// The exact statement the NUL-safe cast emits. The pattern is checked
+    /// against Postgres by the record query tests; this pins its text.
+    #[test]
+    fn the_jsonb_cast_replaces_only_a_real_nul_escape() {
+        assert_eq!(
+            postgres_jsonb_of("record"),
+            r"(CASE WHEN strpos(record::text, E'\\u0000') = 0 THEN record::text ELSE regexp_replace(record::text, E'(?<!\\\\)((?:\\\\\\\\)*)\\\\u0000', E'\\1\\\\ufffd', 'g') END)::jsonb"
+        );
     }
 
     /// The walk terminates on input no validator passed, because `adapt_sql`
@@ -495,7 +548,7 @@ mod tests {
     fn the_chain_walk_terminates_on_an_unterminated_bracket() {
         assert_eq!(
             postgres_json_chain("record", "tags[0", "->>"),
-            "record::jsonb->>'tags'"
+            nul_safe("record::jsonb->>'tags'")
         );
     }
 
@@ -723,7 +776,7 @@ mod tests {
         let sql = "SELECT json_extract(record, '$.title') FROM records WHERE collection = ?";
         assert_eq!(
             adapt_sql(sql, DatabaseBackend::Postgres),
-            "SELECT record::jsonb->>'title' FROM records WHERE collection = $1"
+            nul_safe("SELECT record::jsonb->>'title' FROM records WHERE collection = $1")
         );
     }
 
@@ -732,7 +785,7 @@ mod tests {
         let sql = "WHERE json_extract(lexicon_json, '$.defs.main.type') = 'record'";
         assert_eq!(
             adapt_sql(sql, DatabaseBackend::Postgres),
-            "WHERE lexicon_json::jsonb->'defs'->'main'->>'type' = 'record'"
+            nul_safe("WHERE lexicon_json::jsonb->'defs'->'main'->>'type' = 'record'")
         );
     }
 
@@ -741,7 +794,7 @@ mod tests {
         let sql = "WHERE json_extract(record, '$.value.websites[0].url') = ?";
         assert_eq!(
             adapt_sql(sql, DatabaseBackend::Postgres),
-            "WHERE record::jsonb->'value'->'websites'->0->>'url' = $1"
+            nul_safe("WHERE record::jsonb->'value'->'websites'->0->>'url' = $1")
         );
     }
 
@@ -760,7 +813,7 @@ mod tests {
             "SELECT json_extract(record, '$.title'), json_extract(record, '$.year') FROM records";
         assert_eq!(
             adapt_sql(sql, DatabaseBackend::Postgres),
-            "SELECT record::jsonb->>'title', record::jsonb->>'year' FROM records"
+            nul_safe("SELECT record::jsonb->>'title', record::jsonb->>'year' FROM records")
         );
         assert_eq!(
             adapt_sql(sql, DatabaseBackend::Sqlite),
@@ -845,7 +898,9 @@ mod tests {
         let sql = "SELECT json_extract(record, '$.subject') FROM records WHERE collection = ? AND indexed_at > datetime('now', '-7 days') LIMIT ?";
         assert_eq!(
             adapt_sql(sql, DatabaseBackend::Postgres),
-            "SELECT record::jsonb->>'subject' FROM records WHERE collection = $1 AND indexed_at > NOW() - INTERVAL '7 days' LIMIT $2"
+            nul_safe(
+                "SELECT record::jsonb->>'subject' FROM records WHERE collection = $1 AND indexed_at > NOW() - INTERVAL '7 days' LIMIT $2"
+            )
         );
     }
 
@@ -875,7 +930,7 @@ mod tests {
         let sql = "SELECT * FROM records WHERE json_extract(record, '$.title') LIKE ? LIMIT ?";
         assert_eq!(
             adapt_sql(sql, DatabaseBackend::Postgres),
-            "SELECT * FROM records WHERE record::jsonb->>'title' LIKE $1 LIMIT $2"
+            nul_safe("SELECT * FROM records WHERE record::jsonb->>'title' LIKE $1 LIMIT $2")
         );
         assert_eq!(
             adapt_sql(sql, DatabaseBackend::Sqlite),
