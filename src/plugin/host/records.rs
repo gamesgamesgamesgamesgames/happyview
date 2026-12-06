@@ -2100,6 +2100,9 @@ mod tests {
     /// `jsonb` refuses it. One record carrying it must not fail a sort or a
     /// filter on another field over its whole collection, and an escaped
     /// backslash followed by `u0000` is text, not a NUL, so it is left alone.
+    ///
+    /// The records go in a database of this test's own: anywhere shared, a
+    /// concurrent test's raw `record::jsonb` would read them and fail.
     #[tokio::test]
     #[serial]
     async fn a_nul_escape_in_one_record_does_not_fail_its_collection() {
@@ -2126,7 +2129,8 @@ mod tests {
         let rkeys = |rows: Vec<(String, Value)>| -> Vec<String> {
             rows.into_iter().map(|(rkey, _)| rkey).collect()
         };
-        for (db, backend) in backends().await {
+        for isolated in crate::test_support::isolated_pools().await {
+            let (db, backend) = (isolated.pool.clone(), isolated.backend);
             seed_sort_rows(&db, backend, collection, &rows).await;
 
             let all = queried(&db, backend, collection, None).await;
@@ -2199,6 +2203,7 @@ mod tests {
                     );
                 }
             }
+            isolated.finish().await;
         }
     }
 

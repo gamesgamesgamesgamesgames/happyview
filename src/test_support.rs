@@ -82,19 +82,8 @@ pub async fn pre_upgrade_pools() -> Vec<PreUpgradePool> {
     if let Ok(url) = std::env::var("TEST_DATABASE_URL")
         && DatabaseBackend::from_url(&url) == DatabaseBackend::Postgres
     {
-        crate::db::install_drivers();
-        let admin = sqlx::AnyPool::connect(&url)
-            .await
-            .expect("connect to the test server");
-        let name = format!("hv_pre_{}", uuid::Uuid::new_v4().simple());
-        crate::db::query(&format!("CREATE DATABASE {name}"))
-            .execute(&admin)
-            .await
-            .expect("create a scratch database");
-        let (server, _) = url
-            .rsplit_once('/')
-            .expect("TEST_DATABASE_URL names a database");
-        let pool = sqlx::AnyPool::connect(&format!("{server}/{name}"))
+        let (admin, name, scratch_url) = create_scratch_database(&url, "hv_pre").await;
+        let pool = sqlx::AnyPool::connect(&scratch_url)
             .await
             .expect("connect to the scratch database");
         let dir = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("migrations/postgres");
@@ -109,6 +98,56 @@ pub async fn pre_upgrade_pools() -> Vec<PreUpgradePool> {
             backend: DatabaseBackend::Postgres,
             scratch: Some((admin, name)),
         });
+    }
+    out
+}
+
+/// An empty database named `{prefix}_<uuid>` on the `url` server, with the
+/// admin pool that created it (and drops it) and its own URL.
+async fn create_scratch_database(url: &str, prefix: &str) -> (sqlx::AnyPool, String, String) {
+    crate::db::install_drivers();
+    let admin = sqlx::AnyPool::connect(url)
+        .await
+        .expect("connect to the test server");
+    let name = format!("{prefix}_{}", uuid::Uuid::new_v4().simple());
+    crate::db::query(&format!("CREATE DATABASE {name}"))
+        .execute(&admin)
+        .await
+        .expect("create a scratch database");
+    let (server, _) = url
+        .rsplit_once('/')
+        .expect("TEST_DATABASE_URL names a database");
+    let scratch_url = format!("{server}/{name}");
+    (admin, name, scratch_url)
+}
+
+/// A migrated SQLite database, plus a migrated scratch Postgres database of
+/// the test's own when `TEST_DATABASE_URL` names a Postgres server.
+///
+/// For a test whose rows must not be seen by any other test: every test
+/// shares the `TEST_DATABASE_URL` schema, and a row one test writes there is
+/// read by every concurrent statement that scans the table, whatever its
+/// `WHERE` clause narrows to afterwards. Call [`PreUpgradePool::finish`] on
+/// each to drop the scratch database.
+pub async fn isolated_pools() -> Vec<PreUpgradePool> {
+    use crate::db::DatabaseBackend;
+    let mut out = vec![PreUpgradePool {
+        pool: migrated_memory_pool().await,
+        backend: DatabaseBackend::Sqlite,
+        scratch: None,
+    }];
+    if let Ok(url) = std::env::var("TEST_DATABASE_URL")
+        && DatabaseBackend::from_url(&url) == DatabaseBackend::Postgres
+    {
+        let (admin, name, scratch_url) = create_scratch_database(&url, "hv_iso").await;
+        let pool = crate::db::connect(&scratch_url, DatabaseBackend::Postgres).await;
+        out.push(PreUpgradePool {
+            pool,
+            backend: DatabaseBackend::Postgres,
+            scratch: Some((admin, name)),
+        });
+    } else {
+        unavailable(NO_DATABASE);
     }
     out
 }
