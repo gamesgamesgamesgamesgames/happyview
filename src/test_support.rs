@@ -308,12 +308,18 @@ pub async fn test_pools() -> Vec<(sqlx::AnyPool, crate::db::DatabaseBackend)> {
 }
 
 /// `sql` with each `?` replaced, in order, by the matching literal, for
-/// handing a test's query to `EXPLAIN` as plain SQL on either backend.
+/// handing a test's query to `EXPLAIN` as plain SQL on either backend. A `?`
+/// inside a string literal is text, as `adapt_sql` reads it: the record
+/// field chain carries a regex with `(?<!` in one.
 pub fn inline_binds(sql: &str, literals: &[&str]) -> String {
     let mut out = String::with_capacity(sql.len());
     let mut values = literals.iter();
+    let mut in_string = false;
     for ch in sql.chars() {
-        if ch == '?' {
+        if ch == '\'' {
+            in_string = !in_string;
+            out.push(ch);
+        } else if ch == '?' && !in_string {
             out.push_str(values.next().expect("a literal for every placeholder"));
         } else {
             out.push(ch);
