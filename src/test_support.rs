@@ -136,18 +136,19 @@ pub async fn isolated_pools() -> Vec<PreUpgradePool> {
         backend: DatabaseBackend::Sqlite,
         scratch: None,
     }];
-    if let Ok(url) = std::env::var("TEST_DATABASE_URL")
-        && DatabaseBackend::from_url(&url) == DatabaseBackend::Postgres
-    {
-        let (admin, name, scratch_url) = create_scratch_database(&url, "hv_iso").await;
-        let pool = crate::db::connect(&scratch_url, DatabaseBackend::Postgres).await;
-        out.push(PreUpgradePool {
-            pool,
-            backend: DatabaseBackend::Postgres,
-            scratch: Some((admin, name)),
-        });
-    } else {
-        unavailable(NO_DATABASE);
+    match std::env::var("TEST_DATABASE_URL") {
+        Ok(url) if DatabaseBackend::from_url(&url) == DatabaseBackend::Postgres => {
+            let (admin, name, scratch_url) = create_scratch_database(&url, "hv_iso").await;
+            let pool = crate::db::connect(&scratch_url, DatabaseBackend::Postgres).await;
+            out.push(PreUpgradePool {
+                pool,
+                backend: DatabaseBackend::Postgres,
+                scratch: Some((admin, name)),
+            });
+        }
+        // A SQLite URL adds nothing the in-memory database does not cover.
+        Ok(_) => {}
+        Err(_) => unavailable(NO_DATABASE),
     }
     out
 }
