@@ -647,7 +647,7 @@ A plugin declaring `linked_repos:use`, `jobs:create`, `jobs:read` or `jobs:read_
 | `host_linked_repo_delete_record`  | `linked_repos:use`  | `{did, collection, rkey}` → nothing |
 | `host_linked_repo_upload_blob`    | `linked_repos:use`  | `{did, bytes, mime_type}` → the PDS's blob reference |
 | `host_linked_repo_call`           | `linked_repos:use`  | `{did, method, params?, input?}` → the response |
-| `host_jobs_create`                | `jobs:create`       | `{job_type, input, auth}` → the job id |
+| `host_jobs_create`                | `jobs:create`       | `{job_type, input, auth, delay_ms?, max_retries?, backoff_ms?}` → the job id |
 | `host_jobs_get`                   | `jobs:read`         | `{id}` → the job or `null`; only returns the caller's own jobs |
 | `host_jobs_get_any`               | `jobs:read_any`     | `{id}` → the job or `null` |
 | `host_jobs_list_any`              | `jobs:read_any`     | `{status?: [string], job_type?, limit?}` → jobs, newest first; `limit` defaults to 50, maximum 200, minimum 1 (0 is `BAD_INPUT`) |
@@ -656,7 +656,9 @@ The plugin capability `jobs:read` is distinct from the admin user permission of 
 
 Every import needs no caller session, except `host_jobs_create` with `auth` set, which requires the runner to hold a DPoP session.
 
-Errors reaching the guest: linked repos imports use `NOT_LINKED` (no grant for that DID), `SCOPE` (the grant's scopes don't cover the write), `NEEDS_REAUTH` (the grant needs re-authorization), `PDS_ERROR`, `FORBIDDEN`, `BAD_INPUT`, and `HOST_ERROR`. `host_jobs_create` uses `BAD_INPUT` (an invalid or reserved job type, or a call with no caller DID), `NO_SESSION` (`auth` set on a runner with no DPoP session), `FORBIDDEN`, and `HOST_ERROR`.
+`host_jobs_create` can delay and retry the job. `delay_ms` holds the first run back by up to 30 days (2,592,000,000 ms). `max_retries`, from 0 to 25, retries a failed run that many times, and `backoff_ms`, from 1,000 to 21,600,000 (6 hours), sets the first retry's delay. Each later retry doubles the delay, up to 6 hours. Without `backoff_ms`, the first retry waits 30 seconds. Leave the fields out to run the job once, as soon as a worker is free.
+
+Errors reaching the guest: linked repos imports use `NOT_LINKED` (no grant for that DID), `SCOPE` (the grant's scopes don't cover the write), `NEEDS_REAUTH` (the grant needs re-authorization), `PDS_ERROR`, `FORBIDDEN`, `BAD_INPUT`, and `HOST_ERROR`. `host_jobs_create` uses `BAD_INPUT` (an invalid or reserved job type, a delay or retry setting out of range, or a call with no caller DID), `NO_SESSION` (`auth` set on a runner with no DPoP session), `FORBIDDEN`, and `HOST_ERROR`.
 
 `host_linked_repo_call` has no scope pre-check; the PDS enforces the token's actual scope.
 
