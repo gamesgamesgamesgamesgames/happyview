@@ -154,33 +154,14 @@ fn returned_value(
     }
 }
 
-/// Execute a procedure endpoint's script.
-#[allow(clippy::too_many_arguments)]
-pub async fn execute_procedure_script(
+/// The PDS credentials a script runs with for `claims`: the caller's own, when
+/// this instance holds any, and the delegated account's, when `delegate_did`
+/// names one with a session under the same API client.
+async fn caller_credentials(
     state: &AppState,
-    method: &str,
     claims: &Claims,
-    input: &Value,
-    params: &HashMap<String, Value>,
-    lexicon: &ParsedLexicon,
-    script: &ResolvedScript,
-    space_ctx: Option<&context::SpaceContext>,
     delegate_did: Option<&str>,
-) -> Result<Response, AppError> {
-    let start = Instant::now();
-    let backend = state.db_backend;
-    let span = tracing::info_span!(
-        "script.execute",
-        method = method,
-        script_type = "procedure",
-        caller_did = %claims.did(),
-    );
-    span.in_scope(|| tracing::info!("script execution started"));
-
-    // Capture script source and input for error logging before anything is consumed.
-    let script_source = script.body.clone();
-    let input_json = input.clone();
-
+) -> Result<(Option<repo::PdsAuth>, Option<Arc<repo::PdsAuth>>), AppError> {
     let mut delegate_pds_auth: Option<Arc<repo::PdsAuth>> = None;
     let pds_auth: Option<repo::PdsAuth> = if let Some(auth) = repo::test_pds_auth(state) {
         Some(auth)
@@ -189,32 +170,7 @@ pub async fn execute_procedure_script(
             .config
             .keyring()
             .ok_or_else(|| AppError::Internal("TOKEN_ENCRYPTION_KEY not configured".into()))?;
-        let api_client_id = match repo::get_dpop_client_id(state, client_key).await {
-            Ok(id) => id,
-            Err(e) => {
-                let error_message = format!("{e}");
-                log_event(
-                    &state.db,
-                    EventLog {
-                        event_type: "script.error".to_string(),
-                        severity: Severity::Error,
-                        actor_did: Some(claims.did().to_string()),
-                        subject: Some(method.to_string()),
-                        detail: serde_json::json!({
-                            "error": error_message,
-                            "script_source": script_source,
-                            "input": input_json,
-                            "caller_did": claims.did(),
-                            "method": method,
-                            "duration_ms": start.elapsed().as_millis() as u64,
-                        }),
-                    },
-                    backend,
-                )
-                .await;
-                return Err(e);
-            }
-        };
+        let api_client_id = repo::get_dpop_client_id(state, client_key).await?;
         let dpop_key_id = claims
             .dpop_key_id()
             .ok_or_else(|| AppError::Internal("DPoP key ID not available in claims".into()))?
@@ -226,7 +182,7 @@ pub async fn execute_procedure_script(
         if let Some(did) = delegate_did {
             match crate::oauth::sessions::get_dpop_session_for_user(
                 &state.db,
-                backend,
+                state.db_backend,
                 encryption_key,
                 &api_client_id,
                 did,
@@ -255,6 +211,63 @@ pub async fn execute_procedure_script(
             .ok()
             .map(|s| repo::PdsAuth::OAuth(Arc::new(s)))
     };
+    Ok((pds_auth, delegate_pds_auth))
+}
+
+/// Execute a procedure endpoint's script.
+#[allow(clippy::too_many_arguments)]
+pub async fn execute_procedure_script(
+    state: &AppState,
+    method: &str,
+    claims: &Claims,
+    input: &Value,
+    params: &HashMap<String, Value>,
+    lexicon: &ParsedLexicon,
+    script: &ResolvedScript,
+    space_ctx: Option<&context::SpaceContext>,
+    delegate_did: Option<&str>,
+) -> Result<Response, AppError> {
+    let start = Instant::now();
+    let backend = state.db_backend;
+    let span = tracing::info_span!(
+        "script.execute",
+        method = method,
+        script_type = "procedure",
+        caller_did = %claims.did(),
+    );
+    span.in_scope(|| tracing::info!("script execution started"));
+
+    // Capture script source and input for error logging before anything is consumed.
+    let script_source = script.body.clone();
+    let input_json = input.clone();
+
+    let (pds_auth, delegate_pds_auth) = match caller_credentials(state, claims, delegate_did).await
+    {
+        Ok(credentials) => credentials,
+        Err(e) => {
+            let error_message = format!("{e}");
+            log_event(
+                &state.db,
+                EventLog {
+                    event_type: "script.error".to_string(),
+                    severity: Severity::Error,
+                    actor_did: Some(claims.did().to_string()),
+                    subject: Some(method.to_string()),
+                    detail: serde_json::json!({
+                        "error": error_message,
+                        "script_source": script_source,
+                        "input": input_json,
+                        "caller_did": claims.did(),
+                        "method": method,
+                        "duration_ms": start.elapsed().as_millis() as u64,
+                    }),
+                },
+                backend,
+            )
+            .await;
+            return Err(e);
+        }
+    };
 
     let claims_arc = Arc::new(claims.clone());
     let caller_session = pds_auth.map(|pds_auth| {
@@ -264,6 +277,7 @@ pub async fn execute_procedure_script(
             claims: claims_arc.clone(),
             pds_auth: Arc::new(pds_auth),
             delegate_pds_auth: delegate_pds_auth.clone(),
+            read_only: false,
             app_state: state.clone(),
         })
     });
@@ -362,6 +376,43 @@ pub async fn execute_procedure_script(
     Ok(answer.into_response())
 }
 
+/// A signed-in caller's session for a query script, read-only. A library can
+/// then read as the caller, for example listing their spaces on their own PDS.
+///
+/// Only a caller who made this request gets one: an app's DPoP session, or a
+/// first-party sign-in to this instance. Claims an internal call built from a
+/// bare DID, or a service-auth token, never lend a stored session to a query.
+///
+/// A query that once ran with no session at all must not start failing over
+/// one, so a credentials lookup that fails leaves the query without a session
+/// and logs why.
+async fn query_session(
+    state: &AppState,
+    method: &str,
+    claims: &Claims,
+) -> Option<Arc<crate::plugin::caller::CallerSession>> {
+    let app_session = claims.client_key().is_some() && claims.dpop_key_id().is_some();
+    if !app_session && !claims.is_first_party() {
+        return None;
+    }
+    let pds_auth = match caller_credentials(state, claims, None).await {
+        Ok((pds_auth, _)) => pds_auth?,
+        Err(e) => {
+            tracing::warn!(method, error = %e, "query runs without the caller's session");
+            return None;
+        }
+    };
+    Some(Arc::new(crate::plugin::caller::CallerSession {
+        did: claims.did().to_string(),
+        delegate_did: None,
+        claims: Arc::new(claims.clone()),
+        pds_auth: Arc::new(pds_auth),
+        delegate_pds_auth: None,
+        read_only: true,
+        app_state: state.clone(),
+    }))
+}
+
 /// Execute a query endpoint's script.
 #[allow(clippy::too_many_arguments)]
 pub async fn execute_query_script(
@@ -386,6 +437,10 @@ pub async fn execute_query_script(
     // author guessing which one a runner fills.
     let input_json = Value::Object(params.iter().map(|(k, v)| (k.clone(), v.clone())).collect());
     let space = space_ctx.map(ScriptSpace::from);
+    let caller_session = match claims {
+        Some(claims) => query_session(state, method, claims).await,
+        None => None,
+    };
 
     let outcome = dispatch(
         state,
@@ -396,6 +451,8 @@ pub async fn execute_query_script(
             source: &script.body,
             input: &input_json,
             caller_did: claims.map(|c| c.did()),
+            // A query's session reads only, and `has_pds_auth` promises a
+            // write would work.
             has_pds_auth: false,
             method: Some(method),
             collection: None,
@@ -404,7 +461,7 @@ pub async fn execute_query_script(
             space: space.as_ref(),
             origin: ScriptOrigin::of(script),
         },
-        None,
+        caller_session,
     )
     .await;
 
@@ -974,5 +1031,52 @@ mod tests {
             "script runtime error in com.example.probe at line 7: boom"
         );
         assert!(matches!(error, AppError::ScriptError { file: None, .. }));
+    }
+
+    /// A signed-in caller's query runs with their session, marked read-only.
+    #[tokio::test]
+    async fn a_signed_in_query_gets_a_read_only_session() {
+        let mut state = test_state_with_pool(migrated_memory_pool().await);
+        state.test = Some(Arc::new(crate::testing::TestHarness::new("a.test.lua")));
+        let claims = Claims::for_test("did:plc:querycaller", Some("hvc_test"), Some("dpop_test"));
+
+        let session = query_session(&state, "com.example.probe", &claims)
+            .await
+            .expect("the caller's session");
+        assert!(session.read_only);
+        assert_eq!(session.did, "did:plc:querycaller");
+        assert!(session.check_may_write().is_err());
+    }
+
+    /// Claims an internal call built from a bare DID, as a library's nested
+    /// query does, and a service-auth token both get no session, even where
+    /// this instance holds one for that DID.
+    #[tokio::test]
+    async fn a_query_on_borrowed_claims_gets_no_session() {
+        let mut state = test_state_with_pool(migrated_memory_pool().await);
+        state.test = Some(Arc::new(crate::testing::TestHarness::new("a.test.lua")));
+        for claims in [
+            Claims::internal("did:plc:querycaller".into()),
+            Claims::service_auth_for_test("did:plc:querycaller".into(), None),
+        ] {
+            assert!(
+                query_session(&state, "com.example.probe", &claims)
+                    .await
+                    .is_none()
+            );
+        }
+    }
+
+    /// A caller this instance holds no session for still runs the query,
+    /// without one, as every query did before.
+    #[tokio::test]
+    async fn a_caller_with_no_session_queries_without_one() {
+        let state = test_state_with_pool(migrated_memory_pool().await);
+        let claims = Claims::for_test("did:plc:nosession", Some("hvc_unknown"), Some("dpop_test"));
+        assert!(
+            query_session(&state, "com.example.probe", &claims)
+                .await
+                .is_none()
+        );
     }
 }

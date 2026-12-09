@@ -170,6 +170,10 @@ pub enum AssertionError {
     Audience(String),
     #[error("a caller assertion needs a caller who authenticated with DPoP")]
     NotDpop,
+    #[error(
+        "a query's session is read-only and makes no caller assertion; ask for one from a procedure"
+    )]
+    ReadOnly,
     #[error("a caller assertion can only be made by an XRPC script")]
     NotXrpc,
     #[error("the key proof was refused: {0}")]
@@ -190,6 +194,7 @@ impl AssertionError {
             Self::Disabled => "UNSUPPORTED",
             Self::Audience(_) => "FORBIDDEN",
             Self::NotDpop => "NO_SESSION",
+            Self::ReadOnly => "NO_SESSION",
             Self::NotXrpc => "UNSUPPORTED",
             Self::KeyProof(_) => "BAD_INPUT",
             Self::NotPinned => "NO_SESSION",
