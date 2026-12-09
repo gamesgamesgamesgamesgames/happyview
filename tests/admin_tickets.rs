@@ -1451,6 +1451,37 @@ async fn a_role_ticket_never_creates_a_lasting_credential() {
 async fn a_role_ticket_never_touches_inspector_grants() {
     let issuer = Issuer::new();
     let app = app_trusting(&issuer).await;
+
+    // The inspector is on, and the super user can make a grant, so a refusal
+    // below comes from the role, not from the switch.
+    let cookie = app.admin_cookie();
+    let resp = app
+        .router
+        .clone()
+        .oneshot(
+            Request::builder()
+                .method("PUT")
+                .uri("/admin/settings/feature.space_inspector_enabled")
+                .header(cookie.0, cookie.1)
+                .header("content-type", "application/json")
+                .body(Body::from(r#"{"value":"true"}"#))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(resp.status(), StatusCode::NO_CONTENT);
+    let (status, grant) = app
+        .post_json_status(
+            "/admin/spaces/access-grants",
+            json!({ "scope": "account", "target": "did:plc:someone", "reason": "a report" }),
+        )
+        .await;
+    assert_eq!(status, 201, "{grant}");
+    let grant_path = format!(
+        "/admin/spaces/access-grants/{}",
+        grant["id"].as_str().unwrap()
+    );
+
     for role in ["admin", "deployer", "member"] {
         for (method, path, body) in [
             (
@@ -1459,11 +1490,7 @@ async fn a_role_ticket_never_touches_inspector_grants() {
                 json!({ "scope": "account", "target": "did:plc:someone", "reason": "a report" }),
             ),
             ("GET", "/admin/spaces/access-grants", Value::Null),
-            (
-                "DELETE",
-                "/admin/spaces/access-grants/some-grant",
-                Value::Null,
-            ),
+            ("DELETE", grant_path.as_str(), Value::Null),
         ] {
             assert_eq!(
                 as_role(&app, &issuer, MEMBER, role, method, path, body).await,
@@ -1472,4 +1499,24 @@ async fn a_role_ticket_never_touches_inspector_grants() {
             );
         }
     }
+
+    // The one grant is still the only one, and still live.
+    let sql = happyview::db::adapt_sql(
+        "SELECT COUNT(*) FROM happyview_space_access_grants WHERE revoked_at IS NULL",
+        app.state.db_backend,
+    );
+    let (live,): (i64,) = happyview::db::query_as(&sql)
+        .fetch_one(&app.state.db)
+        .await
+        .unwrap();
+    assert_eq!(live, 1);
+    let sql = happyview::db::adapt_sql(
+        "SELECT COUNT(*) FROM happyview_space_access_grants",
+        app.state.db_backend,
+    );
+    let (all,): (i64,) = happyview::db::query_as(&sql)
+        .fetch_one(&app.state.db)
+        .await
+        .unwrap();
+    assert_eq!(all, 1);
 }
