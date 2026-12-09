@@ -137,7 +137,12 @@ pub async fn caller_assertion(
     {
         return Err(AssertionError::TooMany(MAX_ASSERTIONS_PER_RUN).into());
     }
+    // A query's read-only session asserts nothing: an assertion lets another
+    // service act on the caller's word, which is a procedure's business.
     let session = session.ok_or(AssertionError::NotDpop)?;
+    if session.read_only {
+        return Err(AssertionError::ReadOnly.into());
+    }
     let assertion = assert_caller(
         state,
         &session.claims,

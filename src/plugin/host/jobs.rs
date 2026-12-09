@@ -45,7 +45,9 @@ pub async fn create(
     let caller_did = caller_did.ok_or(JobsError::NoCaller)?;
 
     let (api_client_id, dpop_key_id) = if spec.auth {
+        // A query's session is read-only, and a job holding it could write.
         session
+            .filter(|s| !s.read_only)
             .and_then(|s| match s.pds_auth.as_ref() {
                 PdsAuth::Dpop {
                     api_client_id,
@@ -155,6 +157,7 @@ mod tests {
             }),
             app_state: state.clone(),
             delegate_pds_auth: None,
+            read_only: false,
         }
     }
 
@@ -197,6 +200,35 @@ mod tests {
         assert_eq!(inherit_auth, 0);
         assert!(api_client_id.is_none());
         assert!(dpop_key_id.is_none());
+    }
+
+    /// A query's session is read-only, so a job it queues can't inherit it
+    /// and write later. Without `auth` the job is queued as before.
+    #[tokio::test]
+    async fn a_read_only_session_queues_no_auth_job() {
+        let state = seeded_state().await;
+        let session = CallerSession {
+            read_only: true,
+            ..dpop_session(&state, "did:plc:caller")
+        };
+
+        let err = create(
+            &state,
+            Some("did:plc:caller"),
+            Some(&session),
+            spec("test.query-auth", true),
+        )
+        .await
+        .unwrap_err();
+        assert_eq!(err.code(), "NO_SESSION");
+        create(
+            &state,
+            Some("did:plc:caller"),
+            Some(&session),
+            spec("test.query-no-auth", false),
+        )
+        .await
+        .expect("a job without auth needs no session");
     }
 
     #[tokio::test]
@@ -369,6 +401,7 @@ mod tests {
             pds_auth: Arc::new(PdsAuth::OAuth(Arc::new(session))),
             app_state: state.clone(),
             delegate_pds_auth: None,
+            read_only: false,
         };
 
         let err = create(

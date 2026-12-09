@@ -1282,6 +1282,7 @@ mod tests {
             claims: std::sync::Arc::new(crate::auth::Claims::for_test("did:plc:p", None, None)),
             pds_auth: std::sync::Arc::new(pds_auth),
             delegate_pds_auth: None,
+            read_only: false,
             app_state: state.clone(),
         };
         let app = session(crate::repo::pds::PdsAuth::Dpop {
