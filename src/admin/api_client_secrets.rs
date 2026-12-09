@@ -81,6 +81,8 @@ pub(super) async fn create(
     Json(body): Json<CreateSecretBody>,
 ) -> Result<(StatusCode, Json<CreatedSecret>), AppError> {
     auth.require(Permission::ApiClientsEdit).await?;
+    // Role tickets don't create lasting credentials.
+    auth.require_user_row()?;
     crate::auth::cli_client::refuse_change(&id)?;
     let label = client_secrets::checked_label(&body.label)?;
     let client = client(&state, &id).await?;
@@ -145,6 +147,8 @@ pub(super) async fn revoke(
     Path((id, secret_id)): Path<(String, String)>,
 ) -> Result<Json<RevokedSecret>, AppError> {
     auth.require(Permission::ApiClientsEdit).await?;
+    // Role tickets don't create lasting credentials.
+    auth.require_user_row()?;
     crate::auth::cli_client::refuse_change(&id)?;
     let client = client(&state, &id).await?;
 

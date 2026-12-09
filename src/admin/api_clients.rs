@@ -50,6 +50,8 @@ pub(super) async fn create_api_client(
     Json(body): Json<CreateApiClientBody>,
 ) -> Result<(StatusCode, Json<CreateApiClientResponse>), AppError> {
     auth.require(Permission::ApiClientsCreate).await?;
+    // Role tickets don't create lasting credentials.
+    auth.require_user_row()?;
 
     if body.client_type != "confidential" && body.client_type != "public" {
         return Err(AppError::BadRequest(
@@ -628,6 +630,8 @@ pub(super) async fn provision_auth_key(
     Path(id): Path<String>,
 ) -> Result<Json<serde_json::Value>, AppError> {
     auth.require(Permission::ApiClientsEdit).await?;
+    // Role tickets don't create lasting credentials.
+    auth.require_user_row()?;
     crate::auth::cli_client::refuse_change(&id)?;
 
     let existing = crate::oauth::client_keys::load_keys(
@@ -864,6 +868,8 @@ pub(super) async fn rotate_auth_key(
     body: Option<Json<RotateKeyBody>>,
 ) -> Result<Json<serde_json::Value>, AppError> {
     auth.require(Permission::ApiClientsEdit).await?;
+    // Role tickets don't create lasting credentials.
+    auth.require_user_row()?;
     crate::auth::cli_client::refuse_change(&id)?;
     let body = body.map(|Json(b)| b).unwrap_or_default();
 

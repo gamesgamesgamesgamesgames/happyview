@@ -1,6 +1,8 @@
 //! Management tickets on the admin API: a trusted issuer's ticket naming a
 //! user, presented with a proof for the request, authenticates that user with
-//! their own permissions, and nothing else.
+//! their own permissions, and nothing else. A v2 ticket carries a role
+//! instead, and its holder gets that role's fixed permissions without being a
+//! user here.
 
 mod common;
 
@@ -93,17 +95,33 @@ impl Issuer {
 
     /// A ticket for `did`, and its `jti`.
     fn ticket_and_jti(&self, did: &str) -> (String, String) {
+        self.ticket_with_claims(did, json!({}))
+    }
+
+    /// A v2 ticket for `did` carrying `role`.
+    fn role_ticket(&self, did: &str, role: &str) -> String {
+        self.ticket_with_claims(did, json!({ "v": 2, "role": role }))
+            .0
+    }
+
+    /// A v1 ticket for `did` with `extra` claims set over its own, and its
+    /// `jti`.
+    fn ticket_with_claims(&self, did: &str, extra: Value) -> (String, String) {
         let iat = now();
         let jti = uuid::Uuid::new_v4().to_string();
+        let mut claims = json!({
+            "iss": ISS, "sub": did, "aud": AUD,
+            "cnf": { "jkt": thumbprint(&self.caller) },
+            "iat": iat, "exp": iat + 60,
+            "jti": jti, "v": 1,
+        });
+        for (k, v) in extra.as_object().unwrap() {
+            claims[k] = v.clone();
+        }
         let ticket = sign(
             &self.key,
             &json!({ "alg": "ES256", "typ": "hv-ticket+jwt", "kid": "k1" }),
-            &json!({
-                "iss": ISS, "sub": did, "aud": AUD,
-                "cnf": { "jkt": thumbprint(&self.caller) },
-                "iat": iat, "exp": iat + 60,
-                "jti": jti, "v": 1,
-            }),
+            &claims,
         );
         (ticket, jti)
     }
@@ -829,4 +847,676 @@ async fn a_ticket_sets_up_the_service_identity_with_settings_manage_only() {
         .body(Body::from(confirm))
         .unwrap();
     assert_eq!(send(&app, req).await, StatusCode::FORBIDDEN);
+}
+
+// ---------------------------------------------------------------------------
+// v2: tickets that carry a group role
+// ---------------------------------------------------------------------------
+
+/// Someone who holds a role in the group that owns the instance, and isn't a
+/// user of it.
+const MEMBER: &str = "did:plc:groupmember";
+
+const LEXICON: &str = "com.example.ticketed";
+
+/// Send `method path` with a v2 `role` ticket for `did` and a JSON `body`
+/// (none when `Value::Null`), returning the status.
+async fn as_role(
+    app: &TestApp,
+    issuer: &Issuer,
+    did: &str,
+    role: &str,
+    method: &str,
+    path: &str,
+    body: Value,
+) -> StatusCode {
+    let ticket = issuer.role_ticket(did, role);
+    let bytes = if body.is_null() {
+        Vec::new()
+    } else {
+        serde_json::to_vec(&body).unwrap()
+    };
+    let req = issuer
+        .request_with(&ticket, method, path, &bytes, &bytes, ORIGIN)
+        .body(Body::from(bytes.clone()))
+        .unwrap();
+    send(app, req).await
+}
+
+async fn super_user_id(app: &TestApp) -> String {
+    let sql = happyview::db::adapt_sql(
+        "SELECT id FROM happyview_users WHERE did = ?",
+        app.state.db_backend,
+    );
+    let (id,): (String,) = happyview::db::query_as(&sql)
+        .bind(&app.admin_did)
+        .fetch_one(&app.state.db)
+        .await
+        .unwrap();
+    id
+}
+
+async fn seed_script(app: &TestApp, id: &str) {
+    let now = happyview::db::now_rfc3339();
+    let sql = happyview::db::adapt_sql(
+        "INSERT INTO happyview_scripts (id, script_type, body, created_at, updated_at) \
+         VALUES (?, 'lua', 'function handle() end', ?, ?)",
+        app.state.db_backend,
+    );
+    happyview::db::query(&sql)
+        .bind(id)
+        .bind(&now)
+        .bind(&now)
+        .execute(&app.state.db)
+        .await
+        .unwrap();
+}
+
+fn lexicon_body() -> Value {
+    json!({ "lexicon_json": {
+        "lexicon": 1, "id": LEXICON,
+        "defs": { "main": { "type": "record", "key": "tid",
+            "record": { "type": "object", "properties": { "title": { "type": "string" } } } } }
+    }, "backfill": false })
+}
+
+/// Writes across the admin API, each with a body its handler accepts, so a
+/// refusal can only be for want of permission.
+async fn writes(app: &TestApp) -> Vec<(&'static str, String, Value)> {
+    let super_id = super_user_id(app).await;
+    vec![
+        (
+            "PUT",
+            "/admin/settings/app_name".into(),
+            json!({ "value": "x" }),
+        ),
+        ("POST", "/admin/lexicons".into(), lexicon_body()),
+        (
+            "DELETE",
+            format!("/admin/scripts/{}", "record.index:com.example.seeded"),
+            Value::Null,
+        ),
+        (
+            "POST",
+            "/admin/script-variables".into(),
+            json!({ "key": "K", "value": "v" }),
+        ),
+        (
+            "POST",
+            "/admin/api-keys".into(),
+            json!({ "name": "k", "permissions": [] }),
+        ),
+        (
+            "POST",
+            "/admin/users".into(),
+            json!({ "did": "did:plc:someoneelse", "template": "viewer" }),
+        ),
+        (
+            "PATCH",
+            format!("/admin/users/{super_id}/permissions"),
+            json!({ "grant": [], "revoke": [] }),
+        ),
+        ("DELETE", format!("/admin/users/{super_id}"), Value::Null),
+        (
+            "POST",
+            "/admin/users/transfer-super".into(),
+            json!({ "target_user_id": super_id }),
+        ),
+        ("POST", "/admin/events/purge".into(), json!({})),
+    ]
+}
+
+#[tokio::test]
+#[serial]
+async fn a_member_ticket_reads_and_is_refused_every_write() {
+    let issuer = Issuer::new();
+    let app = app_trusting(&issuer).await;
+    seed_script(&app, "record.index:com.example.seeded").await;
+    let users_before = user_count(&app).await;
+
+    for path in [
+        "/admin/stats",
+        "/admin/lexicons",
+        "/admin/scripts",
+        "/admin/users",
+        "/admin/events",
+    ] {
+        assert_eq!(
+            as_role(&app, &issuer, MEMBER, "member", "GET", path, Value::Null).await,
+            StatusCode::OK,
+            "GET {path}"
+        );
+    }
+    for (method, path, body) in writes(&app).await {
+        assert_eq!(
+            as_role(&app, &issuer, MEMBER, "member", method, &path, body).await,
+            StatusCode::FORBIDDEN,
+            "{method} {path}"
+        );
+    }
+    // Nothing was stored for the member, and nothing they asked for happened.
+    assert_eq!(user_count(&app).await, users_before);
+    let scripts: (i64,) = sqlx::query_as("SELECT COUNT(*) FROM happyview_scripts")
+        .fetch_one(&app.state.db)
+        .await
+        .unwrap();
+    assert_eq!(scripts.0, 1);
+}
+
+#[tokio::test]
+#[serial]
+async fn a_deployer_ticket_edits_scripts_and_lexicons_and_not_users() {
+    let issuer = Issuer::new();
+    let app = app_trusting(&issuer).await;
+    seed_script(&app, "record.index:com.example.seeded").await;
+    let users_before = user_count(&app).await;
+
+    assert_eq!(
+        as_role(
+            &app,
+            &issuer,
+            MEMBER,
+            "deployer",
+            "POST",
+            "/admin/lexicons",
+            lexicon_body()
+        )
+        .await,
+        StatusCode::CREATED
+    );
+    assert!(
+        as_role(
+            &app,
+            &issuer,
+            MEMBER,
+            "deployer",
+            "DELETE",
+            "/admin/scripts/record.index:com.example.seeded",
+            Value::Null,
+        )
+        .await
+        .is_success()
+    );
+    // Instance settings stay with `admin`.
+    assert_eq!(
+        as_role(
+            &app,
+            &issuer,
+            MEMBER,
+            "deployer",
+            "PUT",
+            "/admin/settings/app_name",
+            json!({ "value": "Deployed" }),
+        )
+        .await,
+        StatusCode::FORBIDDEN
+    );
+
+    let super_id = super_user_id(&app).await;
+    for (method, path, body) in [
+        (
+            "POST",
+            "/admin/users".to_string(),
+            json!({ "did": "did:plc:someoneelse", "template": "viewer" }),
+        ),
+        (
+            "PATCH",
+            format!("/admin/users/{super_id}/permissions"),
+            json!({ "grant": [], "revoke": [] }),
+        ),
+        ("DELETE", format!("/admin/users/{super_id}"), Value::Null),
+        (
+            "POST",
+            "/admin/users/transfer-super".to_string(),
+            json!({ "target_user_id": super_id }),
+        ),
+    ] {
+        assert_eq!(
+            as_role(&app, &issuer, MEMBER, "deployer", method, &path, body).await,
+            StatusCode::FORBIDDEN,
+            "{method} {path}"
+        );
+    }
+    assert_eq!(user_count(&app).await, users_before);
+}
+
+#[tokio::test]
+#[serial]
+async fn an_admin_ticket_manages_everything_but_users() {
+    let issuer = Issuer::new();
+    let app = app_trusting(&issuer).await;
+    let users_before = user_count(&app).await;
+
+    assert!(
+        as_role(
+            &app,
+            &issuer,
+            MEMBER,
+            "admin",
+            "PUT",
+            "/admin/settings/app_name",
+            json!({ "value": "Admin" }),
+        )
+        .await
+        .is_success()
+    );
+    assert_eq!(
+        as_role(
+            &app,
+            &issuer,
+            MEMBER,
+            "admin",
+            "GET",
+            "/admin/users",
+            Value::Null
+        )
+        .await,
+        StatusCode::OK
+    );
+
+    let super_id = super_user_id(&app).await;
+    for (method, path, body) in [
+        (
+            "PATCH",
+            format!("/admin/users/{super_id}/permissions"),
+            json!({ "grant": [], "revoke": ["lexicons:read"] }),
+        ),
+        ("DELETE", format!("/admin/users/{super_id}"), Value::Null),
+        (
+            "POST",
+            "/admin/users/transfer-super".to_string(),
+            json!({ "target_user_id": super_id }),
+        ),
+        // A key needs a user to own it, and a role ticket's holder isn't one.
+        (
+            "POST",
+            "/admin/api-keys".to_string(),
+            json!({ "name": "k", "permissions": [] }),
+        ),
+    ] {
+        assert_eq!(
+            as_role(&app, &issuer, MEMBER, "admin", method, &path, body).await,
+            StatusCode::FORBIDDEN,
+            "{method} {path}"
+        );
+    }
+    let sql = happyview::db::adapt_sql(
+        "SELECT is_super FROM happyview_users WHERE did = ?",
+        app.state.db_backend,
+    );
+    let (still_super,): (i32,) = happyview::db::query_as(&sql)
+        .bind(&app.admin_did)
+        .fetch_one(&app.state.db)
+        .await
+        .unwrap();
+    assert_eq!(still_super, 1);
+    assert_eq!(user_count(&app).await, users_before);
+}
+
+/// The role decides, even for a DID that is also a user here: a super user's
+/// `member` ticket only reads.
+#[tokio::test]
+#[serial]
+async fn a_role_ticket_uses_its_role_not_the_user_row() {
+    let issuer = Issuer::new();
+    let app = app_trusting(&issuer).await;
+    assert_eq!(
+        as_role(
+            &app,
+            &issuer,
+            &app.admin_did,
+            "member",
+            "PUT",
+            "/admin/settings/app_name",
+            json!({ "value": "x" }),
+        )
+        .await,
+        StatusCode::FORBIDDEN
+    );
+}
+
+#[tokio::test]
+#[serial]
+async fn a_v2_ticket_without_a_known_role_or_past_its_time_is_refused() {
+    let issuer = Issuer::new();
+    let app = app_trusting(&issuer).await;
+    for extra in [
+        json!({ "v": 2 }),
+        json!({ "v": 2, "role": "billing" }),
+        json!({ "v": 2, "role": "owner" }),
+    ] {
+        let (ticket, _) = issuer.ticket_with_claims(MEMBER, extra.clone());
+        let req = issuer
+            .request_with(&ticket, "GET", "/admin/stats", b"", b"", ORIGIN)
+            .body(Body::empty())
+            .unwrap();
+        assert_eq!(send(&app, req).await, StatusCode::UNAUTHORIZED, "{extra}");
+    }
+
+    let iat = now() - 200;
+    let (ticket, _) = issuer.ticket_with_claims(
+        MEMBER,
+        json!({ "v": 2, "role": "admin", "iat": iat, "exp": iat + 60 }),
+    );
+    let req = issuer
+        .request_with(&ticket, "GET", "/admin/stats", b"", b"", ORIGIN)
+        .body(Body::empty())
+        .unwrap();
+    let resp = app.unmarked_router().oneshot(req).await.unwrap();
+    assert_eq!(resp.status(), StatusCode::UNAUTHORIZED);
+}
+
+/// v1 is unchanged: a user's ticket gets that user's permissions, a ticket
+/// for anyone else is refused, and a `role` claim on it means nothing.
+#[tokio::test]
+#[serial]
+async fn a_v1_ticket_behaves_as_before() {
+    let issuer = Issuer::new();
+    let app = app_trusting(&issuer).await;
+
+    let (ticket, _) = issuer.ticket_with_claims(MEMBER, json!({ "role": "admin" }));
+    let req = issuer
+        .request_with(&ticket, "GET", "/admin/stats", b"", b"", ORIGIN)
+        .body(Body::empty())
+        .unwrap();
+    assert_eq!(send(&app, req).await, StatusCode::FORBIDDEN);
+
+    add_user(&app, MEMBER, &["stats:read"]).await;
+    let (ticket, _) = issuer.ticket_with_claims(MEMBER, json!({ "role": "admin" }));
+    let req = issuer
+        .request_with(&ticket, "GET", "/admin/stats", b"", b"", ORIGIN)
+        .body(Body::empty())
+        .unwrap();
+    assert_eq!(send(&app, req).await, StatusCode::OK);
+    let body = serde_json::to_vec(&json!({ "value": "x" })).unwrap();
+    let (ticket, _) = issuer.ticket_with_claims(MEMBER, json!({ "role": "admin" }));
+    let req = issuer
+        .request_with(
+            &ticket,
+            "PUT",
+            "/admin/settings/app_name",
+            &body,
+            &body,
+            ORIGIN,
+        )
+        .body(Body::from(body.clone()))
+        .unwrap();
+    assert_eq!(send(&app, req).await, StatusCode::FORBIDDEN);
+
+    let iat = now() - 200;
+    let (ticket, _) =
+        issuer.ticket_with_claims(&app.admin_did, json!({ "iat": iat, "exp": iat + 60 }));
+    let req = issuer
+        .request_with(&ticket, "GET", "/admin/stats", b"", b"", ORIGIN)
+        .body(Body::empty())
+        .unwrap();
+    assert_eq!(send(&app, req).await, StatusCode::UNAUTHORIZED);
+}
+
+#[tokio::test]
+#[serial]
+async fn the_event_log_records_a_ticket_role() {
+    let issuer = Issuer::new();
+    let app = app_trusting(&issuer).await;
+    assert!(
+        as_role(
+            &app,
+            &issuer,
+            MEMBER,
+            "admin",
+            "PUT",
+            "/admin/settings/app_name",
+            json!({ "value": "Logged" }),
+        )
+        .await
+        .is_success()
+    );
+    let updated = events(&app, "setting.updated").await;
+    let (detail, actor) = updated.last().expect("a setting.updated event");
+    assert_eq!(actor.as_deref(), Some(MEMBER));
+    assert_eq!(detail["ticket"]["role"], "admin");
+}
+
+/// Role tickets don't manage instance users: membership is managed in the
+/// group, so access from a role ends with the role. An `admin` ticket can't
+/// add a user, change one's permissions or remove one, its own DID's or
+/// anyone else's.
+#[tokio::test]
+#[serial]
+async fn a_role_ticket_never_manages_users() {
+    let issuer = Issuer::new();
+    let app = app_trusting(&issuer).await;
+    add_user(&app, "did:plc:colleague", &["stats:read"]).await;
+    let sql = happyview::db::adapt_sql(
+        "SELECT id FROM happyview_users WHERE did = ?",
+        app.state.db_backend,
+    );
+    let (colleague,): (String,) = happyview::db::query_as(&sql)
+        .bind("did:plc:colleague")
+        .fetch_one(&app.state.db)
+        .await
+        .unwrap();
+    let users_before = user_count(&app).await;
+
+    for role in ["admin", "deployer", "member"] {
+        for (method, path, body) in [
+            (
+                "POST",
+                "/admin/users".to_string(),
+                json!({ "did": MEMBER, "template": "viewer" }),
+            ),
+            (
+                "POST",
+                "/admin/users".to_string(),
+                json!({ "did": "did:plc:someoneelse", "template": "viewer" }),
+            ),
+            (
+                "PATCH",
+                format!("/admin/users/{colleague}/permissions"),
+                json!({ "grant": ["lexicons:read"], "revoke": [] }),
+            ),
+            ("DELETE", format!("/admin/users/{colleague}"), Value::Null),
+        ] {
+            assert_eq!(
+                as_role(&app, &issuer, MEMBER, role, method, &path, body).await,
+                StatusCode::FORBIDDEN,
+                "{role}: {method} {path}"
+            );
+        }
+    }
+    assert_eq!(user_count(&app).await, users_before);
+    let sql = happyview::db::adapt_sql(
+        "SELECT COUNT(*) FROM happyview_user_permissions WHERE user_id = ?",
+        app.state.db_backend,
+    );
+    let (perms,): (i64,) = happyview::db::query_as(&sql)
+        .bind(&colleague)
+        .fetch_one(&app.state.db)
+        .await
+        .unwrap();
+    assert_eq!(perms, 1);
+
+    // Reading users is still a read.
+    assert_eq!(
+        as_role(
+            &app,
+            &issuer,
+            MEMBER,
+            "member",
+            "GET",
+            "/admin/users",
+            Value::Null
+        )
+        .await,
+        StatusCode::OK
+    );
+}
+
+/// Role tickets don't create lasting credentials: no role can make or change
+/// an API client, or add, revoke or rotate its secrets and keys. Listing them
+/// is a read, and never shows a secret.
+#[tokio::test]
+#[serial]
+async fn a_role_ticket_never_creates_a_lasting_credential() {
+    let issuer = Issuer::new();
+    let app = app_trusting(&issuer).await;
+    let (status, client) = app
+        .post_json_status(
+            "/admin/api-clients",
+            json!({
+                "name": "existing",
+                "client_id_url": "https://existing.example.com/oauth-client-metadata.json",
+                "client_uri": "https://existing.example.com",
+                "redirect_uris": ["https://existing.example.com/callback"],
+                "scopes": "atproto",
+                "client_type": "confidential",
+            }),
+        )
+        .await;
+    assert_eq!(status, 201, "{client}");
+    let id = client["id"].as_str().unwrap().to_string();
+
+    for role in ["admin", "deployer", "member"] {
+        for (method, path, body) in [
+            (
+                "POST",
+                "/admin/api-clients".to_string(),
+                json!({
+                    "name": "new",
+                    "client_id_url": "https://new.example.com/oauth-client-metadata.json",
+                    "client_uri": "https://new.example.com",
+                    "redirect_uris": ["https://new.example.com/callback"],
+                    "scopes": "atproto",
+                    "client_type": "confidential",
+                }),
+            ),
+            (
+                "POST",
+                format!("/admin/api-clients/{id}/secrets"),
+                json!({ "label": "another" }),
+            ),
+            (
+                "DELETE",
+                format!("/admin/api-clients/{id}/secrets/some-secret"),
+                Value::Null,
+            ),
+            (
+                "POST",
+                format!("/admin/api-clients/{id}/auth-key"),
+                json!({}),
+            ),
+            (
+                "POST",
+                format!("/admin/api-clients/{id}/auth-key/rotate"),
+                json!({}),
+            ),
+            (
+                "POST",
+                "/admin/api-keys".to_string(),
+                json!({ "name": "k", "permissions": [] }),
+            ),
+        ] {
+            assert_eq!(
+                as_role(&app, &issuer, MEMBER, role, method, &path, body).await,
+                StatusCode::FORBIDDEN,
+                "{role}: {method} {path}"
+            );
+        }
+        assert_eq!(
+            as_role(
+                &app,
+                &issuer,
+                MEMBER,
+                role,
+                "GET",
+                &format!("/admin/api-clients/{id}/secrets"),
+                Value::Null,
+            )
+            .await,
+            StatusCode::OK,
+            "{role}: list secrets"
+        );
+    }
+    let (n,): (i64,) = sqlx::query_as("SELECT COUNT(*) FROM happyview_api_clients")
+        .fetch_one(&app.state.db)
+        .await
+        .unwrap();
+    assert_eq!(n, 1);
+}
+
+/// An inspector grant is made by, and recorded against, one user, so no role
+/// ticket can make, list or end one.
+#[tokio::test]
+#[serial]
+async fn a_role_ticket_never_touches_inspector_grants() {
+    let issuer = Issuer::new();
+    let app = app_trusting(&issuer).await;
+
+    // The inspector is on, and the super user can make a grant, so a refusal
+    // below comes from the role, not from the switch.
+    let cookie = app.admin_cookie();
+    let resp = app
+        .router
+        .clone()
+        .oneshot(
+            Request::builder()
+                .method("PUT")
+                .uri("/admin/settings/feature.space_inspector_enabled")
+                .header(cookie.0, cookie.1)
+                .header("content-type", "application/json")
+                .body(Body::from(r#"{"value":"true"}"#))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(resp.status(), StatusCode::NO_CONTENT);
+    let (status, grant) = app
+        .post_json_status(
+            "/admin/spaces/access-grants",
+            json!({ "scope": "account", "target": "did:plc:someone", "reason": "a report" }),
+        )
+        .await;
+    assert_eq!(status, 201, "{grant}");
+    let grant_path = format!(
+        "/admin/spaces/access-grants/{}",
+        grant["id"].as_str().unwrap()
+    );
+
+    for role in ["admin", "deployer", "member"] {
+        for (method, path, body) in [
+            (
+                "POST",
+                "/admin/spaces/access-grants",
+                json!({ "scope": "account", "target": "did:plc:someone", "reason": "a report" }),
+            ),
+            ("GET", "/admin/spaces/access-grants", Value::Null),
+            ("DELETE", grant_path.as_str(), Value::Null),
+        ] {
+            assert_eq!(
+                as_role(&app, &issuer, MEMBER, role, method, path, body).await,
+                StatusCode::FORBIDDEN,
+                "{role}: {method} {path}"
+            );
+        }
+    }
+
+    // The one grant is still the only one, and still live.
+    let sql = happyview::db::adapt_sql(
+        "SELECT COUNT(*) FROM happyview_space_access_grants WHERE revoked_at IS NULL",
+        app.state.db_backend,
+    );
+    let (live,): (i64,) = happyview::db::query_as(&sql)
+        .fetch_one(&app.state.db)
+        .await
+        .unwrap();
+    assert_eq!(live, 1);
+    let sql = happyview::db::adapt_sql(
+        "SELECT COUNT(*) FROM happyview_space_access_grants",
+        app.state.db_backend,
+    );
+    let (all,): (i64,) = happyview::db::query_as(&sql)
+        .fetch_one(&app.state.db)
+        .await
+        .unwrap();
+    assert_eq!(all, 1);
 }
