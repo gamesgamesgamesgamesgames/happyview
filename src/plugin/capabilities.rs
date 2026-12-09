@@ -484,6 +484,18 @@ const IMPORT_REQUIREMENTS: &[Requirement] = &[
         any_of: &[PluginCapability::JobsReadAny],
     },
     Requirement {
+        import: "host_caller_spaces_list",
+        any_of: &[PluginCapability::SpacesRead],
+    },
+    Requirement {
+        import: "host_caller_space_get_record",
+        any_of: &[PluginCapability::SpacesRead],
+    },
+    Requirement {
+        import: "host_caller_space_list_records",
+        any_of: &[PluginCapability::SpacesRead],
+    },
+    Requirement {
         import: "host_spaces_info",
         any_of: &[PluginCapability::SpacesRead],
     },
@@ -876,6 +888,9 @@ mod tests {
             "host_jobs_get",
             "host_jobs_get_any",
             "host_jobs_list_any",
+            "host_caller_spaces_list",
+            "host_caller_space_get_record",
+            "host_caller_space_list_records",
             "host_spaces_info",
             "host_spaces_query",
             "host_spaces_members",
@@ -1245,6 +1260,9 @@ mod tests {
             "host_spaces_query",
             "host_spaces_members",
             "host_spaces_access",
+            "host_caller_spaces_list",
+            "host_caller_space_get_record",
+            "host_caller_space_list_records",
         ] {
             let req = requirement_for_import(import).expect(import);
             assert_eq!(req.any_of, &[PluginCapability::SpacesRead], "{import}");
