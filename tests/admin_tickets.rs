@@ -1081,7 +1081,7 @@ async fn a_deployer_ticket_edits_scripts_and_lexicons_and_not_users() {
 
 #[tokio::test]
 #[serial]
-async fn an_admin_ticket_manages_everything_but_the_super_user() {
+async fn an_admin_ticket_manages_everything_but_users() {
     let issuer = Issuer::new();
     let app = app_trusting(&issuer).await;
     let users_before = user_count(&app).await;
@@ -1112,34 +1112,6 @@ async fn an_admin_ticket_manages_everything_but_the_super_user() {
         .await,
         StatusCode::OK
     );
-
-    // It can add a user; nobody is recorded as granting their permissions,
-    // since the role ticket's holder has no user row to name.
-    assert_eq!(
-        as_role(
-            &app,
-            &issuer,
-            MEMBER,
-            "admin",
-            "POST",
-            "/admin/users",
-            json!({ "did": "did:plc:newcolleague", "template": "viewer" }),
-        )
-        .await,
-        StatusCode::CREATED
-    );
-    let sql = happyview::db::adapt_sql(
-        "SELECT COUNT(*) FROM happyview_user_permissions p \
-         JOIN happyview_users u ON u.id = p.user_id \
-         WHERE u.did = ? AND p.granted_by IS NULL",
-        app.state.db_backend,
-    );
-    let (granted,): (i64,) = happyview::db::query_as(&sql)
-        .bind("did:plc:newcolleague")
-        .fetch_one(&app.state.db)
-        .await
-        .unwrap();
-    assert!(granted > 0);
 
     let super_id = super_user_id(&app).await;
     for (method, path, body) in [
@@ -1177,7 +1149,7 @@ async fn an_admin_ticket_manages_everything_but_the_super_user() {
         .await
         .unwrap();
     assert_eq!(still_super, 1);
-    assert_eq!(user_count(&app).await, users_before + 1);
+    assert_eq!(user_count(&app).await, users_before);
 }
 
 /// The role decides, even for a DID that is also a user here: a super user's
@@ -1302,4 +1274,79 @@ async fn the_event_log_records_a_ticket_role() {
     let (detail, actor) = updated.last().expect("a setting.updated event");
     assert_eq!(actor.as_deref(), Some(MEMBER));
     assert_eq!(detail["ticket"]["role"], "deployer");
+}
+
+/// Role tickets don't manage instance users: membership is managed in the
+/// group, so access from a role ends with the role. An `admin` ticket can't
+/// add a user, change one's permissions or remove one, its own DID's or
+/// anyone else's.
+#[tokio::test]
+#[serial]
+async fn a_role_ticket_never_manages_users() {
+    let issuer = Issuer::new();
+    let app = app_trusting(&issuer).await;
+    add_user(&app, "did:plc:colleague", &["stats:read"]).await;
+    let sql = happyview::db::adapt_sql(
+        "SELECT id FROM happyview_users WHERE did = ?",
+        app.state.db_backend,
+    );
+    let (colleague,): (String,) = happyview::db::query_as(&sql)
+        .bind("did:plc:colleague")
+        .fetch_one(&app.state.db)
+        .await
+        .unwrap();
+    let users_before = user_count(&app).await;
+
+    for role in ["admin", "deployer", "member"] {
+        for (method, path, body) in [
+            (
+                "POST",
+                "/admin/users".to_string(),
+                json!({ "did": MEMBER, "template": "viewer" }),
+            ),
+            (
+                "POST",
+                "/admin/users".to_string(),
+                json!({ "did": "did:plc:someoneelse", "template": "viewer" }),
+            ),
+            (
+                "PATCH",
+                format!("/admin/users/{colleague}/permissions"),
+                json!({ "grant": ["lexicons:read"], "revoke": [] }),
+            ),
+            ("DELETE", format!("/admin/users/{colleague}"), Value::Null),
+        ] {
+            assert_eq!(
+                as_role(&app, &issuer, MEMBER, role, method, &path, body).await,
+                StatusCode::FORBIDDEN,
+                "{role}: {method} {path}"
+            );
+        }
+    }
+    assert_eq!(user_count(&app).await, users_before);
+    let sql = happyview::db::adapt_sql(
+        "SELECT COUNT(*) FROM happyview_user_permissions WHERE user_id = ?",
+        app.state.db_backend,
+    );
+    let (perms,): (i64,) = happyview::db::query_as(&sql)
+        .bind(&colleague)
+        .fetch_one(&app.state.db)
+        .await
+        .unwrap();
+    assert_eq!(perms, 1);
+
+    // Reading users is still a read.
+    assert_eq!(
+        as_role(
+            &app,
+            &issuer,
+            MEMBER,
+            "member",
+            "GET",
+            "/admin/users",
+            Value::Null
+        )
+        .await,
+        StatusCode::OK
+    );
 }

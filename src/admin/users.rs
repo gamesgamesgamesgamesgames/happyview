@@ -20,6 +20,9 @@ pub(super) async fn create_user(
     Json(body): Json<CreateUserBody>,
 ) -> Result<(StatusCode, Json<Value>), AppError> {
     auth.require(Permission::UsersCreate).await?;
+    // Role tickets don't manage instance users: membership is managed in
+    // the group, so access from a role ends with the role.
+    auth.require_user_row()?;
 
     // Determine permissions to grant
     let perms_to_grant: Vec<String> = if let Some(explicit) = &body.permissions {
@@ -107,7 +110,7 @@ pub(super) async fn create_user(
         crate::db::query(&perm_sql)
             .bind(&user_id)
             .bind(perm_str)
-            .bind(auth.granted_by())
+            .bind(&auth.user_id)
             .bind(&now)
             .execute(&state.db)
             .await
@@ -244,6 +247,9 @@ pub(super) async fn update_permissions(
     Json(body): Json<UpdatePermissionsBody>,
 ) -> Result<StatusCode, AppError> {
     auth.require(Permission::UsersUpdate).await?;
+    // Role tickets don't manage instance users: membership is managed in
+    // the group, so access from a role ends with the role.
+    auth.require_user_row()?;
 
     let backend = state.db_backend;
 
@@ -310,7 +316,7 @@ pub(super) async fn update_permissions(
         crate::db::query(&grant_sql)
             .bind(&id)
             .bind(perm_str)
-            .bind(auth.granted_by())
+            .bind(&auth.user_id)
             .bind(&now)
             .execute(&state.db)
             .await
@@ -357,6 +363,9 @@ pub(super) async fn delete_user(
     Path(id): Path<String>,
 ) -> Result<StatusCode, AppError> {
     auth.require(Permission::UsersDelete).await?;
+    // Role tickets don't manage instance users: membership is managed in
+    // the group, so access from a role ends with the role.
+    auth.require_user_row()?;
 
     let backend = state.db_backend;
 
@@ -493,7 +502,7 @@ pub(super) async fn transfer_super(
         crate::db::query(&perm_sql)
             .bind(&body.target_user_id)
             .bind(perm.as_str())
-            .bind(auth.granted_by())
+            .bind(&auth.user_id)
             .bind(&now)
             .execute(&mut *tx)
             .await

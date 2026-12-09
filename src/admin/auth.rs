@@ -51,21 +51,16 @@ impl UserAuth {
     }
 
     /// The caller's user row, for what has to be recorded against a user of
-    /// this instance: an API key's owner, an inspector grant. Refused for a
-    /// caller with none, a v2 management ticket's role holder.
+    /// this instance (an API key's owner, an inspector grant) and for
+    /// managing users. Refused for a caller with none, a v2 management
+    /// ticket's role holder.
     pub fn require_user_row(&self) -> Result<&str, AppError> {
         if self.user_id.is_empty() {
             return Err(AppError::Forbidden(
-                "this needs a user of this instance; a role ticket has none".into(),
+                "this needs a user of this instance, and a role ticket's holder isn't one".into(),
             ));
         }
         Ok(&self.user_id)
-    }
-
-    /// The `granted_by` recorded for a permission this caller grants: their
-    /// user row, or none for a caller without one.
-    pub fn granted_by(&self) -> Option<&str> {
-        Some(self.user_id.as_str()).filter(|id| !id.is_empty())
     }
 
     /// Reading domains: the platform principal, or anyone holding

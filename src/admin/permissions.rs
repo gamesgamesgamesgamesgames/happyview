@@ -790,10 +790,21 @@ impl Template {
 /// (`auth::ticket`). Fixed here, not stored: the instance keeps no user for a
 /// role ticket.
 ///
-/// Neither set ever includes the two permissions that only make sense for a
-/// user of this instance: `api-keys:create`, since a key needs a user to own
-/// it, and `spaces:inspect`, since an inspector grant is made by, and
-/// recorded against, one user.
+/// No role includes [`ROLE_EXCLUDED`]. Role tickets don't manage instance
+/// users: membership is managed in the group, so access from a role ends
+/// with the role. `api-keys:create` needs a user to own the key, and
+/// `spaces:inspect` makes a grant recorded against one user.
+/// The permissions no role ticket gets. See [`TicketRole::permissions`].
+///
+/// [`TicketRole::permissions`]: crate::auth::ticket::TicketRole::permissions
+pub const ROLE_EXCLUDED: [Permission; 5] = [
+    Permission::UsersCreate,
+    Permission::UsersUpdate,
+    Permission::UsersDelete,
+    Permission::ApiKeysCreate,
+    Permission::SpacesInspect,
+];
+
 impl crate::auth::ticket::TicketRole {
     pub fn permissions(&self) -> HashSet<Permission> {
         use crate::auth::ticket::TicketRole;
@@ -832,8 +843,9 @@ impl crate::auth::ticket::TicketRole {
                 .filter(|p| p.as_str().ends_with(":read") || *p == Permission::ApiClientsView)
                 .collect(),
         };
-        perms.remove(&Permission::ApiKeysCreate);
-        perms.remove(&Permission::SpacesInspect);
+        for p in ROLE_EXCLUDED {
+            perms.remove(&p);
+        }
         perms
     }
 }
@@ -843,8 +855,6 @@ mod tests {
     use super::*;
 
     use crate::auth::ticket::TicketRole;
-
-    const USER_BOUND: [Permission; 2] = [Permission::ApiKeysCreate, Permission::SpacesInspect];
 
     #[test]
     fn a_member_role_only_reads() {
@@ -908,16 +918,16 @@ mod tests {
         let admin = TicketRole::Admin.permissions();
         let expected: HashSet<Permission> = Permission::all()
             .into_iter()
-            .filter(|p| !USER_BOUND.contains(p))
+            .filter(|p| !ROLE_EXCLUDED.contains(p))
             .collect();
         assert_eq!(admin, expected);
         assert!(TicketRole::Deployer.permissions().is_subset(&admin));
     }
 
     #[test]
-    fn no_role_holds_a_permission_that_needs_a_user_row() {
+    fn no_role_manages_users_or_holds_a_user_bound_permission() {
         for role in [TicketRole::Admin, TicketRole::Deployer, TicketRole::Member] {
-            for p in USER_BOUND {
+            for p in ROLE_EXCLUDED {
                 assert!(
                     !role.permissions().contains(&p),
                     "{role:?} holds {}",
