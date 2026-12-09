@@ -79,15 +79,16 @@ pub fn rewrite(source: &str, kind: ScriptKind) -> Result<Rewrite, CodemodError> 
     rewrite_for(source, kind, None)
 }
 
-/// [`rewrite`] for a query or procedure whose lexicon named the collection it
-/// served. v3 supplies none, so `collection` and `ctx.collection` become that
-/// NSID written out; without one they are marked.
-pub fn rewrite_for(
-    source: &str,
-    kind: ScriptKind,
-    collection: Option<&str>,
-) -> Result<Rewrite, CodemodError> {
-    let ast = full_moon::parse(source).map_err(|errors| {
+/// The name a [`blocked_message`] is about.
+fn blocked_name(message: &str) -> Option<&str> {
+    let rest = message.strip_prefix('\'')?;
+    let (name, tail) = rest.split_once('\'')?;
+    tail.starts_with(" is bound by this script,")
+        .then_some(name)
+}
+
+fn parse(source: &str) -> Result<full_moon::ast::Ast, CodemodError> {
+    full_moon::parse(source).map_err(|errors| {
         CodemodError::Parse(
             errors
                 .iter()
@@ -95,11 +96,49 @@ pub fn rewrite_for(
                 .collect::<Vec<_>>()
                 .join("; "),
         )
-    })?;
+    })
+}
 
-    let mut planner = Planner::new(source, &ast, kind, collection);
-    planner.visit_ast(&ast);
-    let declare_hoist = planner.plan_handle(&ast);
+/// [`rewrite`] for a query or procedure whose lexicon named the collection it
+/// served. v3 supplies none, so `collection` and `ctx.collection` become that
+/// NSID written out; without one they are marked.
+///
+/// Where the script's own locals hold a name the rewrite needs, they are
+/// renamed and the rewrite runs again (see [`super::rename`]). Renaming only
+/// swaps identifiers, so every note's line still points at the source that
+/// was handed in.
+pub fn rewrite_for(
+    source: &str,
+    kind: ScriptKind,
+    collection: Option<&str>,
+) -> Result<Rewrite, CodemodError> {
+    let ast = parse(source)?;
+    let first = rewrite_parsed(source, &ast, kind, collection);
+    let blocked: HashSet<String> = first
+        .notes
+        .iter()
+        .filter_map(|note| blocked_name(&note.message))
+        .map(str::to_string)
+        .collect();
+    if blocked.is_empty() {
+        return Ok(first);
+    }
+    let Some((renamed, _)) = super::rename::rename_locals(source, &ast, &blocked) else {
+        return Ok(first);
+    };
+    let ast = parse(&renamed)?;
+    Ok(rewrite_parsed(&renamed, &ast, kind, collection))
+}
+
+fn rewrite_parsed(
+    source: &str,
+    ast: &full_moon::ast::Ast,
+    kind: ScriptKind,
+    collection: Option<&str>,
+) -> Rewrite {
+    let mut planner = Planner::new(source, ast, kind, collection);
+    planner.visit_ast(ast);
+    let declare_hoist = planner.plan_handle(ast);
     // The requires block goes in before the markers so that where both land on
     // the first line, the block sits above the comment it does not belong to.
     let mut blocks: Vec<String> = polyfills::ALL
@@ -113,7 +152,7 @@ pub fn rewrite_for(
             CONTRACT_PARAMS[0], CONTRACT_PARAMS[1]
         ));
     }
-    if let Some(edit) = requires::block_edit(source, &ast, &planner.needed, &blocks) {
+    if let Some(edit) = requires::block_edit(source, ast, &planner.needed, &blocks) {
         planner.edits.push(edit);
     }
     planner.place_markers();
@@ -121,10 +160,10 @@ pub fn rewrite_for(
     let mut notes = std::mem::take(&mut planner.notes);
     notes.sort_by_key(|note| note.line);
 
-    Ok(Rewrite {
+    Rewrite {
         source: apply(source, &planner.edits),
         notes,
-    })
+    }
 }
 
 /// The kinds whose lexicon named a collection in v2.
@@ -1734,9 +1773,36 @@ mod tests {
     }
 
     #[test]
-    fn a_taken_module_name_stops_the_rewrite_that_needs_it() {
+    fn a_local_holding_a_module_name_is_renamed_so_the_module_can_be_bound() {
         let result = rewrite(
             "function handle()\n  local time = 5\n  return { a = now(), b = now(), t = time }\nend\n",
+            ScriptKind::Query,
+        )
+        .unwrap();
+        assert!(result.notes.is_empty(), "{:?}", result.notes);
+        assert!(
+            result
+                .source
+                .contains("local time = require(\"internal.time\")"),
+            "{}",
+            result.source
+        );
+        assert!(
+            result.source.contains("local time_value = 5"),
+            "{}",
+            result.source
+        );
+        assert!(
+            result.source.contains("t = time_value }"),
+            "{}",
+            result.source
+        );
+    }
+
+    #[test]
+    fn a_global_holding_a_module_name_stops_the_rewrite_that_needs_it() {
+        let result = rewrite(
+            "function handle()\n  time = 5\n  return { a = now(), b = now(), t = time }\nend\n",
             ScriptKind::Query,
         )
         .unwrap();
@@ -2437,7 +2503,7 @@ mod tests {
     #[test]
     fn a_shim_refused_for_a_taken_name_is_not_written() {
         let result = rewrite(
-            "function handle()\n  local record = {}\n  return Record.load(\"at://x/c/1\")\nend\n",
+            "function handle()\n  record = {}\n  return Record.load(\"at://x/c/1\")\nend\n",
             ScriptKind::Procedure,
         )
         .unwrap();
@@ -2450,6 +2516,22 @@ mod tests {
             result.notes
         );
         assert!(!result.source.contains("local Record = (function()"));
+    }
+
+    #[test]
+    fn a_local_in_the_way_of_a_shim_is_renamed_and_the_shim_written() {
+        let result = rewrite(
+            "function handle()\n  local record = {}\n  return Record.load(\"at://x/c/1\")\nend\n",
+            ScriptKind::Procedure,
+        )
+        .unwrap();
+        assert!(result.notes.is_empty(), "{:?}", result.notes);
+        assert!(result.source.contains("local Record = (function()"));
+        assert!(
+            result.source.contains("local record_value = {}"),
+            "{}",
+            result.source
+        );
     }
 
     #[test]
@@ -2502,37 +2584,37 @@ mod tests {
     }
 
     #[test]
-    fn a_script_that_binds_input_gets_no_contract_rewrite() {
+    fn a_local_named_input_is_renamed_so_the_contract_can_have_it() {
         let result = rewrite(
             "function handle()\n  local input = {}\n  return params.q\nend\n",
             ScriptKind::Query,
         )
         .unwrap();
-        assert_eq!(result.notes.len(), 2, "{:?}", result.notes);
-        assert!(
-            result
-                .notes
-                .iter()
-                .all(|note| note.message.contains("'input' is bound by this script")),
-            "{:?}",
-            result.notes
-        );
-        assert!(
-            result.source.contains("function handle()"),
-            "{}",
-            result.source
-        );
-        assert!(
-            result.source.contains("return params.q"),
-            "{}",
-            result.source
+        assert!(result.notes.is_empty(), "{:?}", result.notes);
+        assert_eq!(
+            result.source,
+            "function handle(input, ctx)\n  local input_value = {}\n  return input.q\nend\n"
         );
     }
 
     #[test]
-    fn a_script_that_binds_ctx_gets_no_contract_rewrite() {
+    fn a_local_named_ctx_is_renamed_so_the_contract_can_have_it() {
         let result = rewrite(
             "function handle()\n  local ctx = {}\n  return caller_did\nend\n",
+            ScriptKind::Query,
+        )
+        .unwrap();
+        assert!(result.notes.is_empty(), "{:?}", result.notes);
+        assert_eq!(
+            result.source,
+            "function handle(input, ctx)\n  local ctx_value = {}\n  return ctx.caller_did\nend\n"
+        );
+    }
+
+    #[test]
+    fn a_script_that_assigns_ctx_globally_gets_no_contract_rewrite() {
+        let result = rewrite(
+            "function handle()\n  ctx = {}\n  return caller_did\nend\n",
             ScriptKind::Query,
         )
         .unwrap();
@@ -2551,20 +2633,22 @@ mod tests {
     }
 
     #[test]
-    fn a_global_the_script_also_binds_is_marked_rather_than_rewritten() {
+    fn a_global_the_script_also_binds_as_a_local_is_rewritten_once_the_local_is_renamed() {
         let result = rewrite(
             "function handle()\n  local rows = db.get(\"at://x\")\n  for _, db in ipairs(rows) do end\n  return rows\nend\n",
             ScriptKind::Query,
         )
         .unwrap();
-        assert_eq!(result.notes.len(), 1);
+        assert!(result.notes.is_empty(), "{:?}", result.notes);
         assert!(
-            result.notes[0]
-                .message
-                .contains("'db' is bound by this script")
+            result.source.contains("require(\"happyview.db\")"),
+            "{}",
+            result.source
         );
         assert!(
-            !result.source.contains("require(\"happyview.db\")"),
+            result
+                .source
+                .contains("for _, db_value in ipairs(rows) do end"),
             "{}",
             result.source
         );
@@ -2585,11 +2669,10 @@ mod tests {
             ScriptKind::RecordEvent,
         )
         .unwrap();
-        assert_eq!(result.notes.len(), 1);
-        assert!(
-            result.notes[0]
-                .message
-                .contains("'uri' is bound by this script")
+        assert!(result.notes.is_empty(), "{:?}", result.notes);
+        assert_eq!(
+            result.source,
+            "function handle(input, ctx)\n  for _, uri_value in ipairs({}) do end\n  return input.uri\nend\n"
         );
     }
 

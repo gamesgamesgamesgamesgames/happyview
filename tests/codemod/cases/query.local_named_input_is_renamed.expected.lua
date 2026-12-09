@@ -33,9 +33,7 @@ local __codemod_flat, __codemod_flat_page, __codemod_flat_rows = (function()
   return __codemod_flat, __codemod_flat_page, __codemod_flat_rows
 end)()
 
--- codemod: 'input' is bound by this script, so this use cannot be rewritten -- rename the binding, then rewrite this use by hand
-function handle()
-  local input = { defaults = true }
-  -- codemod: 'input' is bound by this script, so this use cannot be rewritten -- rename the binding, then rewrite this use by hand
-  return __codemod_flat(db.get(params.uri))
+function handle(input, ctx)
+  local input_value = { defaults = true }
+  return __codemod_flat(db.get(input.uri))
 end
