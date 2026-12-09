@@ -67,8 +67,16 @@ async fn a_schedule_is_saved_read_listed_and_deleted() {
     assert_eq!(replaced["interval_secs"], 3600);
     assert_eq!(replaced["missed"], "skip");
 
+    // Other tests may share this database, so only this test's schedule is
+    // counted.
     let list = app.get_json("/admin/job-schedules").await;
-    assert_eq!(list["schedules"].as_array().unwrap().len(), 1);
+    let ours = list["schedules"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter(|s| s["id"] == "caches.nightly")
+        .count();
+    assert_eq!(ours, 1, "{list}");
 
     let (status, _) = app.delete_json("/admin/job-schedules/caches.nightly").await;
     assert_eq!(status, 204);
@@ -82,6 +90,7 @@ async fn a_schedule_is_saved_read_listed_and_deleted() {
 #[serial]
 async fn bad_schedules_are_refused() {
     let app = TestApp::new().await;
+    let mut tried: Vec<&str> = Vec::new();
     for (id, body) in [
         ("ok", json!({ "job_type": "x.run" })),
         (
@@ -107,6 +116,7 @@ async fn bad_schedules_are_refused() {
             json!({ "job_type": "x.run", "interval_secs": 60 }),
         ),
     ] {
+        tried.push(id);
         let (status, body) = put_json(
             &app,
             &format!("/admin/job-schedules/{}", id.replace(' ', "%20")),
@@ -115,6 +125,14 @@ async fn bad_schedules_are_refused() {
         .await;
         assert_eq!(status, 400, "{id} {body}");
     }
+    // Other tests may share this database, so only the ids tried here are
+    // checked.
     let list = app.get_json("/admin/job-schedules").await;
-    assert!(list["schedules"].as_array().unwrap().is_empty());
+    let stored: Vec<&str> = list["schedules"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter_map(|s| s["id"].as_str())
+        .collect();
+    assert!(!stored.iter().any(|id| tried.contains(id)), "{list}");
 }
