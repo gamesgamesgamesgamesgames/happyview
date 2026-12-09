@@ -783,6 +783,19 @@ async fn seed(app: &TestApp) -> BTreeMap<&'static str, String> {
         String::from_utf8_lossy(&body)
     );
 
+    let request = Request::builder()
+        .method("PUT")
+        .uri("/admin/job-schedules/sweep.nightly")
+        .header(app.admin_cookie().0, app.admin_cookie().1)
+        .header("content-type", "application/json")
+        .body(Body::from(
+            json!({ "job_type": "sweep.run", "interval_secs": 3600 }).to_string(),
+        ))
+        .unwrap();
+    let response = app.router.clone().oneshot(request).await.unwrap();
+    assert_eq!(response.status(), 200, "seeding a job schedule");
+    ids.insert("job_schedule", "sweep.nightly".to_string());
+
     ids
 }
 
@@ -807,6 +820,7 @@ fn concrete_path(path: &str, ids: &BTreeMap<&'static str, String>) -> String {
         ("/accounts/", "account"),
         ("/users/", "user"),
         ("/jobs/", "job"),
+        ("/job-schedules/", "job_schedule"),
     ];
     let fallback = "00000000-0000-4000-8000-000000000000".to_string();
     let value = BY_PREFIX

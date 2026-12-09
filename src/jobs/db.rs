@@ -9,7 +9,7 @@ use crate::error::AppError;
 
 use super::Job;
 
-const JOB_COLUMNS: &str = "id, job_type, status, input, progress, result, error, created_by, started_at, completed_at, created_at, CAST(inherit_auth AS INTEGER), api_client_id, dpop_key_id, CAST(attempt AS BIGINT)";
+const JOB_COLUMNS: &str = "id, job_type, status, input, progress, result, error, created_by, started_at, completed_at, created_at, CAST(inherit_auth AS INTEGER) AS inherit_auth, api_client_id, dpop_key_id, CAST(attempt AS BIGINT) AS attempt, CAST(retries AS BIGINT) AS retries, CAST(max_retries AS BIGINT) AS max_retries, not_before, schedule_id";
 
 /// How long a claim holds a job without being renewed. A worker renews it
 /// every [`RENEW_EVERY`] for as long as the job runs, so only a worker that
@@ -43,60 +43,166 @@ fn lease_until() -> i64 {
     now_millis() + LEASE.as_millis() as i64
 }
 
-type JobRow = (
-    String,
-    String,
-    String,
-    String,
-    String,
-    Option<String>,
-    Option<String>,
-    String,
-    Option<String>,
-    Option<String>,
-    String,
-    i64,
-    Option<String>,
-    Option<String>,
-    i64,
-);
+/// A row of [`JOB_COLUMNS`]. A struct rather than a tuple: sqlx reads tuples
+/// of at most 16 columns.
+#[derive(sqlx::FromRow)]
+struct JobRow {
+    id: String,
+    job_type: String,
+    status: String,
+    input: String,
+    progress: String,
+    result: Option<String>,
+    error: Option<String>,
+    created_by: String,
+    started_at: Option<String>,
+    completed_at: Option<String>,
+    created_at: String,
+    inherit_auth: i64,
+    api_client_id: Option<String>,
+    dpop_key_id: Option<String>,
+    attempt: i64,
+    retries: i64,
+    max_retries: i64,
+    not_before: Option<i64>,
+    schedule_id: Option<String>,
+}
 
-fn row_to_job(
-    (
-        id,
-        job_type,
-        status,
-        input,
-        progress,
-        result,
-        error,
-        created_by,
-        started_at,
-        completed_at,
-        created_at,
-        inherit_auth,
-        api_client_id,
-        dpop_key_id,
-        attempt,
-    ): JobRow,
-) -> Job {
+fn row_to_job(row: JobRow) -> Job {
     Job {
-        id,
-        job_type,
-        status,
-        input: serde_json::from_str(&input).unwrap_or(Value::Null),
-        progress: serde_json::from_str(&progress).unwrap_or(Value::Null),
-        result: result.and_then(|r| serde_json::from_str(&r).ok()),
-        error,
-        created_by,
-        started_at,
-        completed_at,
-        created_at,
-        inherit_auth: inherit_auth != 0,
-        api_client_id,
-        dpop_key_id,
-        attempt,
+        id: row.id,
+        job_type: row.job_type,
+        status: row.status,
+        input: serde_json::from_str(&row.input).unwrap_or(Value::Null),
+        progress: serde_json::from_str(&row.progress).unwrap_or(Value::Null),
+        result: row.result.and_then(|r| serde_json::from_str(&r).ok()),
+        error: row.error,
+        created_by: row.created_by,
+        started_at: row.started_at,
+        completed_at: row.completed_at,
+        created_at: row.created_at,
+        inherit_auth: row.inherit_auth != 0,
+        api_client_id: row.api_client_id,
+        dpop_key_id: row.dpop_key_id,
+        attempt: row.attempt,
+        retries: row.retries,
+        max_retries: row.max_retries,
+        not_before: row.not_before,
+        schedule_id: row.schedule_id,
     }
+}
+
+/// How a job is retried when a run fails: up to `max_retries` more runs, the
+/// first [`backoff_ms`](Self::backoff_ms) after the failure and each later
+/// one twice as long after its failure as the last, capped at
+/// [`MAX_BACKOFF_MS`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct RetryPolicy {
+    pub max_retries: i64,
+    pub backoff_ms: i64,
+}
+
+/// The most retries a job may ask for.
+pub const MAX_RETRIES: i64 = 25;
+/// The first retry's delay when a policy names none.
+pub const DEFAULT_BACKOFF_MS: i64 = 30_000;
+/// The longest any one retry waits.
+pub const MAX_BACKOFF_MS: i64 = 6 * 60 * 60 * 1000;
+
+impl RetryPolicy {
+    /// A policy for `max_retries` retries starting at `backoff_ms`, or
+    /// `None` for no retries. Refuses negative or out-of-range values.
+    pub fn new(max_retries: i64, backoff_ms: Option<i64>) -> Result<Option<Self>, String> {
+        if !(0..=MAX_RETRIES).contains(&max_retries) {
+            return Err(format!("max_retries must be between 0 and {MAX_RETRIES}"));
+        }
+        let backoff_ms = backoff_ms.unwrap_or(DEFAULT_BACKOFF_MS);
+        if !(1_000..=MAX_BACKOFF_MS).contains(&backoff_ms) {
+            return Err(format!(
+                "backoff_ms must be between 1000 and {MAX_BACKOFF_MS}"
+            ));
+        }
+        Ok((max_retries > 0).then_some(Self {
+            max_retries,
+            backoff_ms,
+        }))
+    }
+
+    /// How long to wait before retry number `retry` (1 for the first).
+    pub fn delay_ms(backoff_ms: i64, retry: i64) -> i64 {
+        let doublings = (retry - 1).clamp(0, 30) as u32;
+        backoff_ms
+            .saturating_mul(1_i64 << doublings)
+            .min(MAX_BACKOFF_MS)
+    }
+}
+
+/// When and how a new job runs, beyond what every job has.
+#[derive(Debug, Clone, Copy, Default)]
+pub struct JobOptions<'a> {
+    /// Not claimed before this time (epoch milliseconds).
+    pub not_before_ms: Option<i64>,
+    pub retry: Option<RetryPolicy>,
+    /// The schedule that enqueued it.
+    pub schedule_id: Option<&'a str>,
+}
+
+/// [`create_job_once`] with [`JobOptions`]. The options are written in the
+/// same insert, so a run that's due at once can't be claimed without them.
+pub async fn create_job_once_with(
+    state: &AppState,
+    job_type: &str,
+    dedupe_key: &str,
+    input: &Value,
+    created_by: &str,
+    options: JobOptions<'_>,
+) -> Result<CreatedOnce, AppError> {
+    let input_str = serde_json::to_string(input)
+        .map_err(|e| AppError::Internal(format!("failed to serialize job input: {e}")))?;
+    let insert = adapt_sql(
+        "INSERT INTO happyview_jobs (id, job_type, status, input, created_by, created_at, inherit_auth, dedupe_key, not_before, max_retries, backoff_ms, schedule_id) \
+         VALUES (?, ?, 'pending', ?, ?, ?, ?, ?, ?, ?, ?, ?) ON CONFLICT DO NOTHING",
+        state.db_backend,
+    );
+    let active = adapt_sql(
+        "SELECT id FROM happyview_jobs WHERE job_type = ? AND dedupe_key = ? \
+         AND status IN ('pending', 'running', 'pausing', 'paused', 'cancelling')",
+        state.db_backend,
+    );
+    for _ in 0..3 {
+        let id = Uuid::new_v4().to_string();
+        let inserted = crate::db::query(&insert)
+            .bind(&id)
+            .bind(job_type)
+            .bind(&input_str)
+            .bind(created_by)
+            .bind(now_rfc3339())
+            .bind(false)
+            .bind(dedupe_key)
+            .bind(options.not_before_ms)
+            .bind(options.retry.map_or(0, |r| r.max_retries))
+            .bind(options.retry.map(|r| r.backoff_ms))
+            .bind(options.schedule_id)
+            .execute(&state.db)
+            .await
+            .map_err(|e| AppError::Internal(format!("failed to create job: {e}")))?
+            .rows_affected();
+        if inserted == 1 {
+            return Ok(CreatedOnce::Created(id));
+        }
+        let existing: Option<(String,)> = crate::db::query_as(&active)
+            .bind(job_type)
+            .bind(dedupe_key)
+            .fetch_optional(&state.db)
+            .await
+            .map_err(|e| AppError::Internal(format!("failed to read active job: {e}")))?;
+        if let Some((id,)) = existing {
+            return Ok(CreatedOnce::AlreadyActive(id));
+        }
+    }
+    Err(AppError::Internal(format!(
+        "could not create or find an active {job_type} job for {dedupe_key}"
+    )))
 }
 
 pub async fn create_job(
@@ -107,6 +213,31 @@ pub async fn create_job(
     inherit_auth: bool,
     api_client_id: Option<&str>,
     dpop_key_id: Option<&str>,
+) -> Result<String, AppError> {
+    create_job_with(
+        state,
+        job_type,
+        input,
+        created_by,
+        inherit_auth,
+        api_client_id,
+        dpop_key_id,
+        JobOptions::default(),
+    )
+    .await
+}
+
+/// [`create_job`], delayed or with a retry policy: see [`JobOptions`].
+#[allow(clippy::too_many_arguments)]
+pub async fn create_job_with(
+    state: &AppState,
+    job_type: &str,
+    input: &Value,
+    created_by: &str,
+    inherit_auth: bool,
+    api_client_id: Option<&str>,
+    dpop_key_id: Option<&str>,
+    options: JobOptions<'_>,
 ) -> Result<String, AppError> {
     // A job that inherits auth runs with its creator's stored session. A
     // management ticket authenticates a user without one of their own, so
@@ -127,7 +258,7 @@ pub async fn create_job(
         .map_err(|e| AppError::Internal(format!("failed to serialize job input: {e}")))?;
 
     let sql = adapt_sql(
-        "INSERT INTO happyview_jobs (id, job_type, status, input, created_by, created_at, inherit_auth, api_client_id, dpop_key_id) VALUES (?, ?, 'pending', ?, ?, ?, ?, ?, ?)",
+        "INSERT INTO happyview_jobs (id, job_type, status, input, created_by, created_at, inherit_auth, api_client_id, dpop_key_id, not_before, max_retries, backoff_ms, schedule_id) VALUES (?, ?, 'pending', ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
         state.db_backend,
     );
     crate::db::query(&sql)
@@ -139,6 +270,10 @@ pub async fn create_job(
         .bind(inherit_auth)
         .bind(api_client_id)
         .bind(dpop_key_id)
+        .bind(options.not_before_ms)
+        .bind(options.retry.map_or(0, |r| r.max_retries))
+        .bind(options.retry.map(|r| r.backoff_ms))
+        .bind(options.schedule_id)
         .execute(&state.db)
         .await
         .map_err(|e| AppError::Internal(format!("failed to create job: {e}")))?;
@@ -680,6 +815,39 @@ pub enum Finish<'a> {
         not_before_ms: i64,
         progress: &'a Value,
     },
+    /// A failed run of a job with retries left: back to pending, not to be
+    /// claimed before `not_before_ms`, with `error` kept and its `retries`
+    /// counted.
+    RetryAfterFailure {
+        not_before_ms: i64,
+        error: &'a str,
+    },
+}
+
+/// When failed job `id` should run again under its retry policy, or `None`
+/// when it has no retries left (or none at all).
+pub async fn next_retry_at(state: &AppState, id: &str, now_ms: i64) -> Option<i64> {
+    let sql = adapt_sql(
+        "SELECT CAST(retries AS BIGINT), CAST(max_retries AS BIGINT), backoff_ms FROM happyview_jobs WHERE id = ?",
+        state.db_backend,
+    );
+    let row: Option<(i64, i64, Option<i64>)> = match crate::db::query_as(&sql)
+        .bind(id)
+        .fetch_optional(&state.db)
+        .await
+    {
+        Ok(row) => row,
+        Err(e) => {
+            tracing::warn!(job_id = %id, error = %e, "failed to read a job's retry policy; failing it");
+            return None;
+        }
+    };
+    let (retries, max_retries, backoff_ms) = row?;
+    if retries >= max_retries {
+        return None;
+    }
+    let delay = RetryPolicy::delay_ms(backoff_ms.unwrap_or(DEFAULT_BACKOFF_MS), retries + 1);
+    Some(now_ms + delay)
 }
 
 /// Record how job `id` ended and release its lease, only while `lease` is
@@ -717,11 +885,21 @@ pub async fn finish(
             "status = 'pending', not_before = ?, progress = ?, claimed_by = NULL",
             vec![Bind::Int(not_before_ms), Bind::Text(to_json(progress)?)],
         ),
+        Finish::RetryAfterFailure {
+            not_before_ms,
+            error,
+        } => (
+            "status = 'pending', not_before = ?, error = ?, retries = retries + 1, claimed_by = NULL",
+            vec![Bind::Int(not_before_ms), Bind::Text(error.to_string())],
+        ),
     };
     // A deferral lands only on a job still running: a pause or cancel asked
     // since the run last looked is left for recovery to settle as asked,
     // rather than overwritten with pending.
-    let still = if matches!(finish, Finish::RetryAt { .. }) {
+    let still = if matches!(
+        finish,
+        Finish::RetryAt { .. } | Finish::RetryAfterFailure { .. }
+    ) {
         "status = 'running'"
     } else {
         "status IN ('running', 'cancelling', 'pausing')"
