@@ -1192,6 +1192,52 @@ pub struct SpaceRecordsPage {
     pub cursor: Option<String>,
 }
 
+/// The spaces the caller belongs to, as their own PDS lists them
+/// (`com.atproto.space.listSpaces`). Answers that PDS's JSON as it sent it.
+/// Needs `spaces:read` and the caller's session; the app's sign-in must grant
+/// a space scope covering the spaces asked about.
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
+pub struct CallerSpacesList {
+    /// Only spaces of this type NSID.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub space_type: Option<String>,
+    /// Only spaces under this authority DID.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub space_did: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub limit: Option<u32>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub cursor: Option<String>,
+}
+
+/// One record from `repo`'s copy of a space, read as the caller from wherever
+/// the space lives (`com.atproto.space.getRecord`). Answers the host's JSON,
+/// or null when the space holds no such record. Needs `spaces:read` and the
+/// caller's session.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct CallerSpaceGetRecord {
+    /// The space's URI, in either form.
+    pub space: String,
+    /// The DID of the member whose copy holds the record.
+    pub repo: String,
+    pub collection: String,
+    pub rkey: String,
+}
+
+/// A page of `repo`'s records in one collection of a space, read as the
+/// caller (`com.atproto.space.listRecords`). Answers the host's JSON. Needs
+/// `spaces:read` and the caller's session.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct CallerSpaceListRecords {
+    pub space: String,
+    pub repo: String,
+    pub collection: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub limit: Option<u32>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub cursor: Option<String>,
+}
+
 /// Look up a space's fields by URI. `Ok(None)` means no such space. Needs
 /// `spaces:read`.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]

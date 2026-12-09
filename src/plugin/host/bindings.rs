@@ -578,6 +578,70 @@ pub(crate) fn define_host_functions(
     // Async functions - spaces. Four reads need no caller; the eleven writes
     // act as `ctx.caller_did` and refuse before reaching the module when the
     // script context has none, via `require_spaces_caller`.
+    // Spaces anywhere, read as the caller with their session (HAP-652).
+    imports.define(
+        "host_caller_spaces_list",
+        |caller, (req_ptr, req_len): (i32, i32)| {
+            Box::pin(async move {
+                host_app_caller_impl(
+                    caller,
+                    "host_caller_spaces_list",
+                    req_ptr,
+                    req_len,
+                    crate::spaces::remote::RemoteSpaceError::code,
+                    |_state, _did, session, spec: happyview_plugin_sdk::wire::CallerSpacesList| async move {
+                        super::remote_spaces::list(session, spec).await
+                    },
+                )
+                .await
+            })
+        },
+    )?;
+
+    imports.define(
+        "host_caller_space_get_record",
+        |caller, (req_ptr, req_len): (i32, i32)| {
+            Box::pin(async move {
+                host_app_caller_impl(
+                    caller,
+                    "host_caller_space_get_record",
+                    req_ptr,
+                    req_len,
+                    crate::spaces::remote::RemoteSpaceError::code,
+                    |_state,
+                     _did,
+                     session,
+                     spec: happyview_plugin_sdk::wire::CallerSpaceGetRecord| async move {
+                        super::remote_spaces::get_record(session, spec).await
+                    },
+                )
+                .await
+            })
+        },
+    )?;
+
+    imports.define(
+        "host_caller_space_list_records",
+        |caller, (req_ptr, req_len): (i32, i32)| {
+            Box::pin(async move {
+                host_app_caller_impl(
+                    caller,
+                    "host_caller_space_list_records",
+                    req_ptr,
+                    req_len,
+                    crate::spaces::remote::RemoteSpaceError::code,
+                    |_state,
+                     _did,
+                     session,
+                     spec: happyview_plugin_sdk::wire::CallerSpaceListRecords| async move {
+                        super::remote_spaces::list_records(session, spec).await
+                    },
+                )
+                .await
+            })
+        },
+    )?;
+
     imports.define(
         "host_spaces_info",
         |caller, (req_ptr, req_len): (i32, i32)| {

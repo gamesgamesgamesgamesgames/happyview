@@ -27,9 +27,10 @@ use crate::abi::read_packed;
 use crate::wire::{
     ApiSurface, AtprotoBlobDownload, AttestSign, AttestVerify, BacklinksQuery, BlobData, BlobInfo,
     CallerAccount, CallerAssertion, CallerAssertionRequest, CallerBlobUpload, CallerEmail,
-    CallerRecordCreate, CallerRecordDelete, CallerRecordPut, CallerXrpcProcedure, CallerXrpcQuery,
-    IndexDelete, IndexPut, JobCreate, JobGet, JobListAny, JobProgressRequest, JobView, Label,
-    LabelsGet, LinkedRepoBlobUpload, LinkedRepoCall, LinkedRepoInfo, LinkedRepoRecordCreate,
+    CallerRecordCreate, CallerRecordDelete, CallerRecordPut, CallerSpaceGetRecord,
+    CallerSpaceListRecords, CallerSpacesList, CallerXrpcProcedure, CallerXrpcQuery, IndexDelete,
+    IndexPut, JobCreate, JobGet, JobListAny, JobProgressRequest, JobView, Label, LabelsGet,
+    LinkedRepoBlobUpload, LinkedRepoCall, LinkedRepoInfo, LinkedRepoRecordCreate,
     LinkedRepoRecordDelete, LinkedRepoRecordPut, PanicReport, PluginError, RecordRef, RecordsCount,
     RecordsPage, RecordsQuery, RecordsSearch, ResolvedIdentity, ScriptLogRequest, SpaceDelete,
     SpaceInfo, SpaceInviteCreate, SpaceInviteInfo, SpaceMemberAdd, SpaceMemberInfo,
@@ -131,6 +132,9 @@ extern "C" {
     fn host_jobs_get_any(req_ptr: i32, req_len: i32) -> i64;
     fn host_jobs_list_any(req_ptr: i32, req_len: i32) -> i64;
     fn host_spaces_info(req_ptr: i32, req_len: i32) -> i64;
+    fn host_caller_spaces_list(req_ptr: i32, req_len: i32) -> i64;
+    fn host_caller_space_get_record(req_ptr: i32, req_len: i32) -> i64;
+    fn host_caller_space_list_records(req_ptr: i32, req_len: i32) -> i64;
     fn host_spaces_query(req_ptr: i32, req_len: i32) -> i64;
     fn host_spaces_members(req_ptr: i32, req_len: i32) -> i64;
     fn host_spaces_access(req_ptr: i32, req_len: i32) -> i64;
@@ -921,6 +925,49 @@ pub fn jobs_list_any(spec: &JobListAny) -> Result<Vec<JobView>, PluginError> {
     #[cfg(target_arch = "wasm32")]
     {
         call_spec(host_jobs_list_any, spec)
+    }
+    #[cfg(not(target_arch = "wasm32"))]
+    {
+        let _ = spec;
+        Err(HostError::NotWasm.into())
+    }
+}
+
+/// The spaces the caller belongs to, as their own PDS lists them. Needs
+/// `spaces:read` and the caller's session.
+pub fn caller_spaces_list(spec: &CallerSpacesList) -> Result<Value, PluginError> {
+    #[cfg(target_arch = "wasm32")]
+    {
+        call_spec(host_caller_spaces_list, spec)
+    }
+    #[cfg(not(target_arch = "wasm32"))]
+    {
+        let _ = spec;
+        Err(HostError::NotWasm.into())
+    }
+}
+
+/// One record from a member's copy of a space, read as the caller wherever
+/// the space lives. `Ok(None)` means no such record. Needs `spaces:read` and
+/// the caller's session.
+pub fn caller_space_get_record(spec: &CallerSpaceGetRecord) -> Result<Option<Value>, PluginError> {
+    #[cfg(target_arch = "wasm32")]
+    {
+        call_spec(host_caller_space_get_record, spec)
+    }
+    #[cfg(not(target_arch = "wasm32"))]
+    {
+        let _ = spec;
+        Err(HostError::NotWasm.into())
+    }
+}
+
+/// A page of a member's records in one collection of a space, read as the
+/// caller. Needs `spaces:read` and the caller's session.
+pub fn caller_space_list_records(spec: &CallerSpaceListRecords) -> Result<Value, PluginError> {
+    #[cfg(target_arch = "wasm32")]
+    {
+        call_spec(host_caller_space_list_records, spec)
     }
     #[cfg(not(target_arch = "wasm32"))]
     {
