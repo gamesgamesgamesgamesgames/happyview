@@ -379,6 +379,10 @@ pub async fn execute_procedure_script(
 /// A signed-in caller's session for a query script, read-only. A library can
 /// then read as the caller, for example listing their spaces on their own PDS.
 ///
+/// Only a caller who made this request gets one: an app's DPoP session, or a
+/// first-party sign-in to this instance. Claims an internal call built from a
+/// bare DID, or a service-auth token, never lend a stored session to a query.
+///
 /// A query that once ran with no session at all must not start failing over
 /// one, so a credentials lookup that fails leaves the query without a session
 /// and logs why.
@@ -387,6 +391,10 @@ async fn query_session(
     method: &str,
     claims: &Claims,
 ) -> Option<Arc<crate::plugin::caller::CallerSession>> {
+    let app_session = claims.client_key().is_some() && claims.dpop_key_id().is_some();
+    if !app_session && !claims.is_first_party() {
+        return None;
+    }
     let pds_auth = match caller_credentials(state, claims, None).await {
         Ok((pds_auth, _)) => pds_auth?,
         Err(e) => {
@@ -1030,7 +1038,7 @@ mod tests {
     async fn a_signed_in_query_gets_a_read_only_session() {
         let mut state = test_state_with_pool(migrated_memory_pool().await);
         state.test = Some(Arc::new(crate::testing::TestHarness::new("a.test.lua")));
-        let claims = Claims::internal("did:plc:querycaller".into());
+        let claims = Claims::for_test("did:plc:querycaller", Some("hvc_test"), Some("dpop_test"));
 
         let session = query_session(&state, "com.example.probe", &claims)
             .await
@@ -1040,12 +1048,31 @@ mod tests {
         assert!(session.check_may_write().is_err());
     }
 
+    /// Claims an internal call built from a bare DID, as a library's nested
+    /// query does, and a service-auth token both get no session, even where
+    /// this instance holds one for that DID.
+    #[tokio::test]
+    async fn a_query_on_borrowed_claims_gets_no_session() {
+        let mut state = test_state_with_pool(migrated_memory_pool().await);
+        state.test = Some(Arc::new(crate::testing::TestHarness::new("a.test.lua")));
+        for claims in [
+            Claims::internal("did:plc:querycaller".into()),
+            Claims::service_auth_for_test("did:plc:querycaller".into(), None),
+        ] {
+            assert!(
+                query_session(&state, "com.example.probe", &claims)
+                    .await
+                    .is_none()
+            );
+        }
+    }
+
     /// A caller this instance holds no session for still runs the query,
     /// without one, as every query did before.
     #[tokio::test]
     async fn a_caller_with_no_session_queries_without_one() {
         let state = test_state_with_pool(migrated_memory_pool().await);
-        let claims = Claims::internal("did:plc:nosession".into());
+        let claims = Claims::for_test("did:plc:nosession", Some("hvc_unknown"), Some("dpop_test"));
         assert!(
             query_session(&state, "com.example.probe", &claims)
                 .await
