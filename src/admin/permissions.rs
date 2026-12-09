@@ -786,9 +786,146 @@ impl Template {
     }
 }
 
+/// The permissions a v2 management ticket's role gives its request
+/// (`auth::ticket`). Fixed here, not stored: the instance keeps no user for a
+/// role ticket.
+///
+/// Neither set ever includes the two permissions that only make sense for a
+/// user of this instance: `api-keys:create`, since a key needs a user to own
+/// it, and `spaces:inspect`, since an inspector grant is made by, and
+/// recorded against, one user.
+impl crate::auth::ticket::TicketRole {
+    pub fn permissions(&self) -> HashSet<Permission> {
+        use crate::auth::ticket::TicketRole;
+        let mut perms = match self {
+            // Everything, short of being the super user, which a role ticket
+            // never is.
+            TicketRole::Admin => Permission::all(),
+            TicketRole::Deployer => {
+                let mut perms = TicketRole::Member.permissions();
+                perms.extend([
+                    Permission::LexiconsCreate,
+                    Permission::LexiconsRead,
+                    Permission::LexiconsDelete,
+                    Permission::LexiconsPublish,
+                    Permission::ScriptsRead,
+                    Permission::ScriptsManage,
+                    Permission::ScriptVariablesCreate,
+                    Permission::ScriptVariablesRead,
+                    Permission::ScriptVariablesDelete,
+                    Permission::RecordsRead,
+                    Permission::BackfillCreate,
+                    Permission::BackfillRead,
+                    Permission::LabelersCreate,
+                    Permission::LabelersRead,
+                    Permission::LabelersDelete,
+                    Permission::PluginsRead,
+                    Permission::PluginsCreate,
+                    Permission::PluginsDelete,
+                    Permission::SettingsManage,
+                ]);
+                perms
+            }
+            // Every permission that only reads.
+            TicketRole::Member => Permission::all()
+                .into_iter()
+                .filter(|p| p.as_str().ends_with(":read") || *p == Permission::ApiClientsView)
+                .collect(),
+        };
+        perms.remove(&Permission::ApiKeysCreate);
+        perms.remove(&Permission::SpacesInspect);
+        perms
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    use crate::auth::ticket::TicketRole;
+
+    const USER_BOUND: [Permission; 2] = [Permission::ApiKeysCreate, Permission::SpacesInspect];
+
+    #[test]
+    fn a_member_role_only_reads() {
+        let member = TicketRole::Member.permissions();
+        assert!(member.contains(&Permission::LexiconsRead));
+        assert!(member.contains(&Permission::ScriptsRead));
+        assert!(member.contains(&Permission::StatsRead));
+        for p in &member {
+            assert!(
+                p.as_str().ends_with(":read") || *p == Permission::ApiClientsView,
+                "member holds {}",
+                p.as_str()
+            );
+        }
+        // Every read, so a member sees what the dashboard shows.
+        for p in Permission::all() {
+            if p.as_str().ends_with(":read") {
+                assert!(member.contains(&p), "member lacks {}", p.as_str());
+            }
+        }
+    }
+
+    #[test]
+    fn a_deployer_role_edits_the_project_but_not_its_people() {
+        let deployer = TicketRole::Deployer.permissions();
+        for p in [
+            Permission::LexiconsCreate,
+            Permission::LexiconsDelete,
+            Permission::LexiconsPublish,
+            Permission::ScriptsManage,
+            Permission::ScriptVariablesCreate,
+            Permission::ScriptVariablesDelete,
+            Permission::RecordsRead,
+            Permission::BackfillCreate,
+            Permission::LabelersCreate,
+            Permission::LabelersDelete,
+            Permission::PluginsCreate,
+            Permission::PluginsDelete,
+            Permission::SettingsManage,
+        ] {
+            assert!(deployer.contains(&p), "deployer lacks {}", p.as_str());
+        }
+        for p in [
+            Permission::UsersCreate,
+            Permission::UsersUpdate,
+            Permission::UsersDelete,
+            Permission::ApiKeysDelete,
+            Permission::RecordsDelete,
+            Permission::RecordsDeleteCollection,
+            Permission::EventsPurge,
+            Permission::SpacesManageIdentity,
+            Permission::ProjectDeploy,
+        ] {
+            assert!(!deployer.contains(&p), "deployer holds {}", p.as_str());
+        }
+        assert!(TicketRole::Member.permissions().is_subset(&deployer));
+    }
+
+    #[test]
+    fn an_admin_role_holds_everything_a_role_can() {
+        let admin = TicketRole::Admin.permissions();
+        let expected: HashSet<Permission> = Permission::all()
+            .into_iter()
+            .filter(|p| !USER_BOUND.contains(p))
+            .collect();
+        assert_eq!(admin, expected);
+        assert!(TicketRole::Deployer.permissions().is_subset(&admin));
+    }
+
+    #[test]
+    fn no_role_holds_a_permission_that_needs_a_user_row() {
+        for role in [TicketRole::Admin, TicketRole::Deployer, TicketRole::Member] {
+            for p in USER_BOUND {
+                assert!(
+                    !role.permissions().contains(&p),
+                    "{role:?} holds {}",
+                    p.as_str()
+                );
+            }
+        }
+    }
 
     #[test]
     fn catalog_covers_all_permissions() {

@@ -804,6 +804,7 @@ mod lease_tests {
             ticket_jti: "ticket".into(),
             issuer: "https://issuer.example".into(),
             htu_origin: "https://instance.example".into(),
+            role: None,
         };
         let input = serde_json::json!({});
         let job = |inherit| {

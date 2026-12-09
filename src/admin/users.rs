@@ -107,7 +107,7 @@ pub(super) async fn create_user(
         crate::db::query(&perm_sql)
             .bind(&user_id)
             .bind(perm_str)
-            .bind(&auth.user_id)
+            .bind(auth.granted_by())
             .bind(&now)
             .execute(&state.db)
             .await
@@ -310,7 +310,7 @@ pub(super) async fn update_permissions(
         crate::db::query(&grant_sql)
             .bind(&id)
             .bind(perm_str)
-            .bind(&auth.user_id)
+            .bind(auth.granted_by())
             .bind(&now)
             .execute(&state.db)
             .await
@@ -493,7 +493,7 @@ pub(super) async fn transfer_super(
         crate::db::query(&perm_sql)
             .bind(&body.target_user_id)
             .bind(perm.as_str())
-            .bind(&auth.user_id)
+            .bind(auth.granted_by())
             .bind(&now)
             .execute(&mut *tx)
             .await
