@@ -100,6 +100,10 @@ async fn run_job_to_completion(app: &TestApp, job_id: &str) {
         api_client_id: None,
         dpop_key_id: None,
         attempt: 1,
+        retries: 0,
+        max_retries: 0,
+        not_before: None,
+        schedule_id: None,
     };
 
     happyview::jobs::native::purge_event_logs::run(&app.state, &job).await;

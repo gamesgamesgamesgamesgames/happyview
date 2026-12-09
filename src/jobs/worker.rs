@@ -382,6 +382,15 @@ pub(crate) enum JobOutcome {
 async fn finalize(state: &AppState, job: &super::Job, lease: &db::Lease, outcome: JobOutcome) {
     let backend = state.db_backend;
     let stop = db::should_stop(state, &job.id).await;
+    // A failed run of a job with retries left goes back to pending, unless
+    // it was asked to pause or cancel.
+    let retry_at = match (stop, &outcome) {
+        (Some("pausing" | "cancelling"), _) => None,
+        (_, JobOutcome::Failed(_)) => {
+            db::next_retry_at(state, &job.id, chrono::Utc::now().timestamp_millis()).await
+        }
+        _ => None,
+    };
 
     let (recorded, event_type, severity, detail) = match (stop, &outcome) {
         (Some("pausing"), JobOutcome::Failed(error)) => {
@@ -468,6 +477,27 @@ async fn finalize(state: &AppState, job: &super::Job, lease: &db::Lease, outcome
                 "job.deferred",
                 Severity::Info,
                 serde_json::json!({ "job_id": job.id, "not_before_ms": not_before_ms, "progress": result }),
+            )
+        }
+        (_, JobOutcome::Failed(error)) if retry_at.is_some() => {
+            let not_before_ms = retry_at.unwrap_or_default();
+            tracing::warn!(job_id = %job.id, %error, not_before_ms, "job failed; retrying under its policy");
+            let recorded = db::finish(
+                state,
+                &job.id,
+                lease,
+                db::Finish::RetryAfterFailure {
+                    not_before_ms,
+                    error,
+                },
+            )
+            .await
+            .unwrap_or(false);
+            (
+                recorded,
+                "job.retrying",
+                Severity::Warn,
+                serde_json::json!({ "job_id": job.id, "error": error, "not_before_ms": not_before_ms }),
             )
         }
         (_, JobOutcome::Failed(error)) => {

@@ -12,6 +12,7 @@ mod events;
 mod feature_flags;
 mod identity;
 pub(crate) mod identity_setup;
+mod job_schedules;
 mod jobs;
 mod labelers;
 mod lexicon_publishing;
@@ -193,6 +194,13 @@ pub fn admin_routes(state: AppState) -> Router<AppState> {
         .route("/jobs/{id}/pause", post(jobs::pause_job))
         .route("/jobs/{id}/resume", post(jobs::resume_job))
         .route("/jobs/{id}/logs", get(jobs::list_job_logs))
+        .route("/job-schedules", get(job_schedules::list_schedules))
+        .route(
+            "/job-schedules/{id}",
+            get(job_schedules::get_schedule)
+                .put(job_schedules::put_schedule)
+                .delete(job_schedules::delete_schedule),
+        )
         .route(
             "/linked-repos",
             get(linked_repos::list_linked_repos).post(linked_repos::create_linked_repo),
