@@ -100,13 +100,11 @@ const CACHE_CAPACITY: usize = 1024;
 /// caller's credential can never serve another's read.
 type CacheKey = (String, String);
 
-fn cache() -> &'static Mutex<lru::LruCache<CacheKey, Arc<Credential>>> {
-    static CACHE: OnceLock<Mutex<lru::LruCache<CacheKey, Arc<Credential>>>> = OnceLock::new();
-    CACHE.get_or_init(|| {
-        Mutex::new(lru::LruCache::new(
-            std::num::NonZeroUsize::new(CACHE_CAPACITY).expect("capacity is non-zero"),
-        ))
-    })
+type Cache = std::collections::HashMap<CacheKey, Arc<Credential>>;
+
+fn cache() -> &'static Mutex<Cache> {
+    static CACHE: OnceLock<Mutex<Cache>> = OnceLock::new();
+    CACHE.get_or_init(|| Mutex::new(Cache::new()))
 }
 
 fn cached(key: &CacheKey) -> Option<Arc<Credential>> {
@@ -114,23 +112,33 @@ fn cached(key: &CacheKey) -> Option<Arc<Credential>> {
     match cache.get(key) {
         Some(credential) if credential.use_until > Instant::now() => Some(credential.clone()),
         Some(_) => {
-            cache.pop(key);
+            cache.remove(key);
             None
         }
         None => None,
     }
 }
 
+/// Keep `credential`. A full cache first drops what has expired, and starts
+/// over if that frees nothing: a dropped credential only costs an exchange.
 fn remember(key: CacheKey, credential: Arc<Credential>) {
-    cache()
-        .lock()
-        .unwrap_or_else(|e| e.into_inner())
-        .put(key, credential);
+    let mut cache = cache().lock().unwrap_or_else(|e| e.into_inner());
+    if cache.len() >= CACHE_CAPACITY {
+        let now = Instant::now();
+        cache.retain(|_, kept| kept.use_until > now);
+        if cache.len() >= CACHE_CAPACITY {
+            cache.clear();
+        }
+    }
+    cache.insert(key, credential);
 }
 
 /// Drop the caller's credential for a space, after a host refused it.
 fn forget(key: &CacheKey) {
-    cache().lock().unwrap_or_else(|e| e.into_inner()).pop(key);
+    cache()
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .remove(key);
 }
 
 /// The query string for `params`, values percent-encoded.
