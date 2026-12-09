@@ -669,6 +669,7 @@ mod tests {
             claims: Arc::new(crate::auth::Claims::internal(did.to_string())),
             pds_auth: Arc::new(crate::repo::PdsAuth::OAuth(Arc::new(session))),
             delegate_pds_auth: None,
+            read_only: false,
             app_state: state,
         };
         (caller, pds)
