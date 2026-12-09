@@ -27,12 +27,17 @@ const EXPECTED_LIBRARY_EXPORTS: &[&str] = &[
     "plugin_info",
 ];
 
-/// The `http` fixture uses two host functions (`host_http_request` and the
-/// free `host_allowed_hosts`, exercised through its own `allowed_hosts`
-/// export). The SDK declares eleven, so this also shows the unused nine are
-/// dropped at link time; a plugin that imported them all would need
-/// capabilities it never declared, and the loader would refuse it.
-const EXPECTED_LIBRARY_IMPORTS: &[&str] = &["env::host_allowed_hosts", "env::host_http_request"];
+/// The `http` fixture uses three host functions (`host_http_request` and the
+/// free `host_allowed_hosts` and `host_settings_get`, exercised through its
+/// own `allowed_hosts` and `settings` exports). The SDK declares many more,
+/// so this also shows the unused ones are dropped at link time; a plugin that
+/// imported them all would need capabilities it never declared, and the
+/// loader would refuse it.
+const EXPECTED_LIBRARY_IMPORTS: &[&str] = &[
+    "env::host_allowed_hosts",
+    "env::host_http_request",
+    "env::host_settings_get",
+];
 
 /// The host resolves an auth plugin by these four names plus `plugin_info`;
 /// `auth_plugin!` emits every one of them.

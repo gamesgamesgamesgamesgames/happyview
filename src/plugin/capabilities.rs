@@ -661,6 +661,7 @@ const FREE_IMPORTS: &[&str] = &[
     "host_log",
     "host_lexicon_get",
     "host_allowed_hosts",
+    "host_settings_get",
     "host_script_panic",
 ];
 
@@ -907,6 +908,7 @@ mod tests {
             "host_spaces_delete",
             "host_spaces_create_invite",
             "host_allowed_hosts",
+            "host_settings_get",
             "host_script_log",
             "host_job_progress",
             "host_job_should_stop",
@@ -1017,6 +1019,14 @@ mod tests {
     fn allowed_hosts_is_free() {
         assert!(is_free_import("host_allowed_hosts"));
         let reqs = analyze_imports(&module_importing(&["host_allowed_hosts"])).unwrap();
+        assert!(reqs.is_empty());
+    }
+
+    /// A plugin reads its own settings with no capability declared.
+    #[test]
+    fn settings_are_free() {
+        assert!(is_free_import("host_settings_get"));
+        let reqs = analyze_imports(&module_importing(&["host_settings_get"])).unwrap();
         assert!(reqs.is_empty());
     }
 
