@@ -330,24 +330,39 @@ async fn exchange(
     // `authorizeSpaceSync` since the Dec 1 GA text; `getSpaceCredential`
     // before it, which takes the same body.
     let mut answered = None;
-    for method in [
+    'methods: for method in [
         "com.atproto.space.authorizeSpaceSync",
         "com.atproto.space.getSpaceCredential",
     ] {
-        let response = state
-            .http
-            .post(format!("{host}/xrpc/{method}"))
-            .json(&body)
-            .send()
-            .await
-            .map_err(|e| RemoteSpaceError::Upstream(format!("{method}: {e}")))?;
-        let status = response.status();
-        let text = response.text().await.unwrap_or_default();
-        if status.is_success() {
-            answered = Some(text);
-            break;
-        }
-        if !unimplemented(status, &text) {
+        let mut body = body.clone();
+        loop {
+            let response = state
+                .http
+                .post(format!("{host}/xrpc/{method}"))
+                .json(&body)
+                .send()
+                .await
+                .map_err(|e| RemoteSpaceError::Upstream(format!("{method}: {e}")))?;
+            let status = response.status();
+            let text = response.text().await.unwrap_or_default();
+            if status.is_success() {
+                answered = Some(text);
+                break 'methods;
+            }
+            // A host that can't check this instance's attestation, such as
+            // one that can't reach its client metadata, may still take the
+            // caller's delegation token alone.
+            if text.contains("InvalidClientAttestation")
+                && body
+                    .as_object_mut()
+                    .and_then(|b| b.remove("clientAttestation"))
+                    .is_some()
+            {
+                continue;
+            }
+            if unimplemented(status, &text) {
+                continue 'methods;
+            }
             return Err(refusal(method, status, &text));
         }
     }
