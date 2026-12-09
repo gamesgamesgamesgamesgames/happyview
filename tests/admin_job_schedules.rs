@@ -136,3 +136,66 @@ async fn bad_schedules_are_refused() {
         .collect();
     assert!(!stored.iter().any(|id| tried.contains(id)), "{list}");
 }
+
+/// Pause and resume work on any schedule; a schedule happyview.toml declares
+/// can't be replaced or deleted through the API, only paused.
+#[tokio::test]
+#[serial]
+async fn schedules_pause_and_resume_and_project_ones_refuse_edits() {
+    let app = TestApp::new().await;
+    let (status, _) = put_json(
+        &app,
+        "/admin/job-schedules/pause.check",
+        json!({ "job_type": "caches.refresh", "interval_secs": 3600 }),
+    )
+    .await;
+    assert_eq!(status, 200);
+
+    let paused = app
+        .post_json("/admin/job-schedules/pause.check/pause", json!({}))
+        .await;
+    assert_eq!(paused["enabled"], false);
+    assert_eq!(paused["source"], "admin");
+    let resumed = app
+        .post_json("/admin/job-schedules/pause.check/resume", json!({}))
+        .await;
+    assert_eq!(resumed["enabled"], true);
+    let (status, _) = app
+        .post_json_status("/admin/job-schedules/no.such/pause", json!({}))
+        .await;
+    assert_eq!(status, 404);
+
+    let declared = happyview::config::project::parse_project_config(
+        "[jobs.\"project.check\"]\njob_type = \"caches.refresh\"\ninterval_secs = 3600\n",
+        std::path::Path::new("happyview.toml"),
+    )
+    .unwrap();
+    happyview::jobs::schedule::sync_project(&app.state.db, app.state.db_backend, &declared.jobs)
+        .await
+        .unwrap();
+    let (status, body) = put_json(
+        &app,
+        "/admin/job-schedules/project.check",
+        json!({ "job_type": "caches.refresh", "interval_secs": 60 }),
+    )
+    .await;
+    assert_eq!(status, 409, "{body}");
+    let (status, _) = app.delete_json("/admin/job-schedules/project.check").await;
+    assert_eq!(status, 409);
+    let paused = app
+        .post_json("/admin/job-schedules/project.check/pause", json!({}))
+        .await;
+    assert_eq!(paused["enabled"], false);
+    assert_eq!(paused["source"], "project");
+
+    for id in ["pause.check", "project.check"] {
+        let _ = app.delete_json(&format!("/admin/job-schedules/{id}")).await;
+    }
+    happyview::jobs::schedule::sync_project(
+        &app.state.db,
+        app.state.db_backend,
+        &Default::default(),
+    )
+    .await
+    .unwrap();
+}

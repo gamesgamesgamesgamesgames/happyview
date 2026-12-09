@@ -16,14 +16,29 @@ import { useCurrentUser } from "@/hooks/use-current-user";
 import { toastError } from "@/lib/format";
 import {
   cancelJob,
+  deleteJobSchedule,
   getJob,
   getJobLogs,
+  getJobSchedules,
   getJobs,
   pauseJob,
+  pauseJobSchedule,
   resumeJob,
+  resumeJobSchedule,
 } from "@/lib/api";
-import type { Job, JobLog } from "@/types/jobs";
+import type { Job, JobLog, JobSchedule } from "@/types/jobs";
 import { SiteHeader } from "@/components/site-header";
+import {
+  AlertDialog,
+  AlertDialogAction,
+  AlertDialogCancel,
+  AlertDialogContent,
+  AlertDialogDescription,
+  AlertDialogFooter,
+  AlertDialogHeader,
+  AlertDialogTitle,
+  AlertDialogTrigger,
+} from "@/components/ui/alert-dialog";
 import { Badge } from "@/components/ui/badge";
 import { Button } from "@/components/ui/button";
 import {
@@ -62,7 +77,11 @@ const STATUS_OPTIONS = [
   { value: "completed", label: "Completed" },
   { value: "failed", label: "Failed" },
   { value: "cancelled", label: "Cancelled" },
+  { value: "scheduled", label: "Scheduled" },
 ] as const;
+
+// "Scheduled" lists the recurring schedules rather than jobs.
+const SCHEDULED = "scheduled";
 
 function statusBadge(status: string) {
   switch (status) {
@@ -132,6 +151,15 @@ function statusIcon(status: string) {
   }
 }
 
+function cadence(schedule: JobSchedule): string {
+  if (schedule.cron) return schedule.cron;
+  const secs = schedule.interval_secs ?? 0;
+  if (secs % 86400 === 0) return `every ${secs / 86400}d`;
+  if (secs % 3600 === 0) return `every ${secs / 3600}h`;
+  if (secs % 60 === 0) return `every ${secs / 60}m`;
+  return `every ${secs}s`;
+}
+
 function hasContent(value: unknown): boolean {
   if (value == null) return false;
   if (typeof value === "object") {
@@ -170,9 +198,29 @@ export default function JobsPage() {
   // rather than relying on it showing up in the list.
   const [linkedJob, setLinkedJob] = useState<Job | null>(null);
   const appliedDeepLink = useRef(false);
-  const loading = loadedFilter !== statusFilter;
+  const [schedules, setSchedules] = useState<JobSchedule[] | null>(null);
+  const [selectedScheduleId, setSelectedScheduleId] = useState<string | null>(
+    null,
+  );
+  const showSchedules = statusFilter === SCHEDULED;
+  const loading = showSchedules
+    ? schedules === null
+    : loadedFilter !== statusFilter;
+
+  const loadSchedules = useCallback(() => {
+    getJobSchedules()
+      .then((resp) => setSchedules(resp.schedules))
+      .catch((e) => {
+        toastError("Failed to load schedules", e);
+        setSchedules((prev) => prev ?? []);
+      });
+  }, []);
 
   const load = useCallback(() => {
+    if (statusFilter === SCHEDULED) {
+      loadSchedules();
+      return;
+    }
     const params = statusFilter !== "all" ? { status: statusFilter } : {};
     getJobs(params)
       .then((resp) => {
@@ -185,7 +233,7 @@ export default function JobsPage() {
           jobs: prev.jobs,
         }));
       });
-  }, [statusFilter]);
+  }, [statusFilter, loadSchedules]);
 
   useEffect(() => {
     load();
@@ -228,6 +276,8 @@ export default function JobsPage() {
     jobs.find((j) => j.id === selectedJobId) ??
     (linkedJob?.id === selectedJobId ? linkedJob : null);
   const canManage = hasPermission("jobs:manage");
+  const selectedSchedule =
+    schedules?.find((s) => s.id === selectedScheduleId) ?? null;
 
   return (
     <>
@@ -249,78 +299,119 @@ export default function JobsPage() {
           </Select>
         </div>
 
-        <div className="rounded-lg border">
-          <Table>
-            <TableHeader>
-              <TableRow>
-                <TableHead className="w-[40px]" />
-                <TableHead>Type</TableHead>
-                <TableHead>Status</TableHead>
-                <TableHead>Created by</TableHead>
-                <TableHead>Created</TableHead>
-              </TableRow>
-            </TableHeader>
-            <TableBody>
-              {loading && jobs.length === 0 && (
+        {showSchedules ? (
+          <SchedulesTable
+            schedules={schedules ?? []}
+            loading={loading}
+            onSelect={setSelectedScheduleId}
+          />
+        ) : (
+          <div className="rounded-lg border">
+            <Table>
+              <TableHeader>
                 <TableRow>
-                  <TableCell
-                    colSpan={5}
-                    className="text-muted-foreground text-center py-8"
-                  >
-                    <Loader2 className="size-4 animate-spin mx-auto" />
-                  </TableCell>
+                  <TableHead className="w-[40px]" />
+                  <TableHead>Type</TableHead>
+                  <TableHead>Status</TableHead>
+                  <TableHead>Created by</TableHead>
+                  <TableHead>Created</TableHead>
                 </TableRow>
-              )}
-              {!loading && jobs.length === 0 && (
-                <TableRow>
-                  <TableCell
-                    colSpan={5}
-                    className="text-muted-foreground text-center py-8"
+              </TableHeader>
+              <TableBody>
+                {loading && jobs.length === 0 && (
+                  <TableRow>
+                    <TableCell
+                      colSpan={5}
+                      className="text-muted-foreground text-center py-8"
+                    >
+                      <Loader2 className="size-4 animate-spin mx-auto" />
+                    </TableCell>
+                  </TableRow>
+                )}
+                {!loading && jobs.length === 0 && (
+                  <TableRow>
+                    <TableCell
+                      colSpan={5}
+                      className="text-muted-foreground text-center py-8"
+                    >
+                      {statusFilter !== "all"
+                        ? `No ${statusFilter} jobs.`
+                        : "No background jobs yet. Jobs are created by Lua scripts via jobs.create()."}
+                    </TableCell>
+                  </TableRow>
+                )}
+                {jobs.map((job) => (
+                  <TableRow
+                    key={job.id}
+                    className="cursor-pointer focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring"
+                    tabIndex={0}
+                    role="button"
+                    onClick={() => setSelectedJobId(job.id)}
+                    onKeyDown={(e) => {
+                      if (e.key === "Enter" || e.key === " ") {
+                        e.preventDefault();
+                        setSelectedJobId(job.id);
+                      }
+                    }}
                   >
-                    {statusFilter !== "all"
-                      ? `No ${statusFilter} jobs.`
-                      : "No background jobs yet. Jobs are created by Lua scripts via jobs.create()."}
-                  </TableCell>
-                </TableRow>
-              )}
-              {jobs.map((job) => (
-                <TableRow
-                  key={job.id}
-                  className="cursor-pointer focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring"
-                  tabIndex={0}
-                  role="button"
-                  onClick={() => setSelectedJobId(job.id)}
-                  onKeyDown={(e) => {
-                    if (e.key === "Enter" || e.key === " ") {
-                      e.preventDefault();
+                    <TableCell className="pr-0">
+                      {statusIcon(job.status)}
+                    </TableCell>
+                    <TableCell className="font-mono text-sm">
+                      {job.job_type}
+                    </TableCell>
+                    <TableCell>{statusBadge(job.status)}</TableCell>
+                    <TableCell
+                      className="font-mono text-xs max-w-[200px] truncate"
+                      title={job.created_by}
+                    >
+                      {job.created_by}
+                    </TableCell>
+                    <TableCell
+                      className="text-muted-foreground text-sm"
+                      title={new Date(job.created_at).toLocaleString()}
+                    >
+                      {relativeTime(job.created_at)}
+                    </TableCell>
+                  </TableRow>
+                ))}
+              </TableBody>
+            </Table>
+          </div>
+        )}
+
+        <Sheet
+          open={selectedSchedule != null}
+          onOpenChange={(open) => {
+            if (!open) {
+              setSelectedScheduleId(null);
+              loadSchedules();
+            }
+          }}
+        >
+          <SheetContent className="sm:max-w-xl overflow-hidden flex flex-col">
+            {selectedSchedule && (
+              <ScheduleDetail
+                schedule={selectedSchedule}
+                canManage={canManage}
+                onChanged={loadSchedules}
+                onDeleted={() => {
+                  setSelectedScheduleId(null);
+                  loadSchedules();
+                }}
+                onOpenJob={(id) => {
+                  setSelectedScheduleId(null);
+                  getJob(id)
+                    .then((job) => {
+                      setLinkedJob(job);
                       setSelectedJobId(job.id);
-                    }
-                  }}
-                >
-                  <TableCell className="pr-0">
-                    {statusIcon(job.status)}
-                  </TableCell>
-                  <TableCell className="font-mono text-sm">
-                    {job.job_type}
-                  </TableCell>
-                  <TableCell>{statusBadge(job.status)}</TableCell>
-                  <TableCell
-                    className="font-mono text-xs max-w-[200px] truncate"
-                    title={job.created_by}
-                  >
-                    {job.created_by}
-                  </TableCell>
-                  <TableCell
-                    className="text-muted-foreground text-sm"
-                    title={new Date(job.created_at).toLocaleString()}
-                  >
-                    {relativeTime(job.created_at)}
-                  </TableCell>
-                </TableRow>
-              ))}
-            </TableBody>
-          </Table>
-        </div>
+                    })
+                    .catch((e) => toastError("Failed to open job", e));
+                }}
+              />
+            )}
+          </SheetContent>
+        </Sheet>
 
         <Sheet
           open={selectedJob != null}
@@ -446,6 +537,28 @@ function JobDetail({
               <p className="text-xs">
                 {new Date(job.completed_at).toLocaleString()}
               </p>
+            </div>
+          )}
+          {job.max_retries > 0 && (
+            <div>
+              <span className="text-muted-foreground">Retries</span>
+              <p className="text-xs tabular-nums">
+                {job.retries} of {job.max_retries}
+              </p>
+            </div>
+          )}
+          {job.not_before != null && job.status === "pending" && (
+            <div>
+              <span className="text-muted-foreground">Runs after</span>
+              <p className="text-xs">
+                {new Date(job.not_before).toLocaleString()}
+              </p>
+            </div>
+          )}
+          {job.schedule_id && (
+            <div>
+              <span className="text-muted-foreground">Schedule</span>
+              <p className="font-mono text-xs break-all">{job.schedule_id}</p>
             </div>
           )}
         </div>
@@ -625,5 +738,293 @@ function JsonSection({
         </pre>
       </CollapsibleContent>
     </Collapsible>
+  );
+}
+
+function SchedulesTable({
+  schedules,
+  loading,
+  onSelect,
+}: {
+  schedules: JobSchedule[];
+  loading: boolean;
+  onSelect: (id: string) => void;
+}) {
+  return (
+    <div className="rounded-lg border">
+      <Table>
+        <TableHeader>
+          <TableRow>
+            <TableHead className="w-[40px]" />
+            <TableHead>Schedule</TableHead>
+            <TableHead>Type</TableHead>
+            <TableHead>Runs</TableHead>
+            <TableHead>Next run</TableHead>
+            <TableHead>Source</TableHead>
+          </TableRow>
+        </TableHeader>
+        <TableBody>
+          {loading && schedules.length === 0 && (
+            <TableRow>
+              <TableCell
+                colSpan={6}
+                className="text-muted-foreground text-center py-8"
+              >
+                <Loader2 className="size-4 animate-spin mx-auto" />
+              </TableCell>
+            </TableRow>
+          )}
+          {!loading && schedules.length === 0 && (
+            <TableRow>
+              <TableCell
+                colSpan={6}
+                className="text-muted-foreground text-center py-8"
+              >
+                No schedules.
+              </TableCell>
+            </TableRow>
+          )}
+          {schedules.map((schedule) => (
+            <TableRow
+              key={schedule.id}
+              className="cursor-pointer focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring"
+              tabIndex={0}
+              role="button"
+              onClick={() => onSelect(schedule.id)}
+              onKeyDown={(e) => {
+                if (e.key === "Enter" || e.key === " ") {
+                  e.preventDefault();
+                  onSelect(schedule.id);
+                }
+              }}
+            >
+              <TableCell className="pr-0">
+                {schedule.enabled ? (
+                  <Circle className="size-4 text-muted-foreground" />
+                ) : (
+                  <PauseCircle className="size-4 text-gray-500" />
+                )}
+              </TableCell>
+              <TableCell className="font-mono text-sm">{schedule.id}</TableCell>
+              <TableCell className="font-mono text-sm">
+                {schedule.job_type}
+              </TableCell>
+              <TableCell className="font-mono text-xs">
+                {cadence(schedule)}
+              </TableCell>
+              <TableCell
+                className="text-muted-foreground text-sm"
+                title={new Date(schedule.next_run_at).toLocaleString()}
+              >
+                {schedule.enabled
+                  ? new Date(schedule.next_run_at).toLocaleString()
+                  : statusBadge("paused")}
+              </TableCell>
+              <TableCell>
+                <Badge variant="secondary">
+                  {schedule.source === "project" ? "happyview.toml" : "admin"}
+                </Badge>
+              </TableCell>
+            </TableRow>
+          ))}
+        </TableBody>
+      </Table>
+    </div>
+  );
+}
+
+function ScheduleDetail({
+  schedule,
+  canManage,
+  onChanged,
+  onDeleted,
+  onOpenJob,
+}: {
+  schedule: JobSchedule;
+  canManage: boolean;
+  onChanged: () => void;
+  onDeleted: () => void;
+  onOpenJob: (id: string) => void;
+}) {
+  const [actionLoading, setActionLoading] = useState<string | null>(null);
+
+  async function run(
+    action: string,
+    call: () => Promise<unknown>,
+    done: string,
+    failed: string,
+    after: () => void,
+  ) {
+    setActionLoading(action);
+    try {
+      await call();
+      toast.success(done);
+      after();
+    } catch (e) {
+      toastError(failed, e);
+    } finally {
+      setActionLoading(null);
+    }
+  }
+
+  return (
+    <>
+      <SheetHeader>
+        <SheetTitle className="flex items-center gap-2">
+          <span className="font-mono text-sm">{schedule.id}</span>
+        </SheetTitle>
+      </SheetHeader>
+      <div className="flex-1 min-h-0 overflow-y-auto px-4 flex flex-col gap-4">
+        <div className="grid grid-cols-2 gap-4 text-sm">
+          <div>
+            <span className="text-muted-foreground">Type</span>
+            <p className="font-mono text-xs">{schedule.job_type}</p>
+          </div>
+          <div>
+            <span className="text-muted-foreground">Status</span>
+            <div className="mt-0.5">
+              {schedule.enabled ? (
+                <Badge variant="secondary">active</Badge>
+              ) : (
+                statusBadge("paused")
+              )}
+            </div>
+          </div>
+          <div>
+            <span className="text-muted-foreground">Runs</span>
+            <p className="font-mono text-xs">{cadence(schedule)} (UTC)</p>
+          </div>
+          <div>
+            <span className="text-muted-foreground">Missed runs</span>
+            <p className="text-xs">
+              {schedule.missed === "skip" ? "skipped" : "run once"}
+            </p>
+          </div>
+          {schedule.enabled && (
+            <div>
+              <span className="text-muted-foreground">Next run</span>
+              <p className="text-xs">
+                {new Date(schedule.next_run_at).toLocaleString()}
+              </p>
+            </div>
+          )}
+          {schedule.last_run_at != null && (
+            <div>
+              <span className="text-muted-foreground">Last run</span>
+              <p className="text-xs">
+                {new Date(schedule.last_run_at).toLocaleString()}
+              </p>
+            </div>
+          )}
+          {schedule.max_retries > 0 && (
+            <div>
+              <span className="text-muted-foreground">Retries</span>
+              <p className="text-xs tabular-nums">
+                up to {schedule.max_retries}
+                {schedule.backoff_ms != null &&
+                  `, from ${schedule.backoff_ms / 1000}s`}
+              </p>
+            </div>
+          )}
+          <div>
+            <span className="text-muted-foreground">Source</span>
+            <p className="text-xs">
+              {schedule.source === "project"
+                ? "happyview.toml"
+                : schedule.created_by}
+            </p>
+          </div>
+        </div>
+
+        <JsonSection title="Input" data={schedule.input} defaultOpen />
+      </div>
+
+      <SheetFooter className="border-t flex-row justify-end gap-2">
+        {schedule.last_job_id && (
+          <Button
+            variant="outline"
+            size="sm"
+            onClick={() => onOpenJob(schedule.last_job_id as string)}
+          >
+            Last Job
+          </Button>
+        )}
+        {canManage && schedule.enabled && (
+          <Button
+            variant="outline"
+            size="sm"
+            disabled={actionLoading !== null}
+            onClick={() =>
+              run(
+                "pause",
+                () => pauseJobSchedule(schedule.id),
+                "Schedule paused",
+                "Failed to pause schedule",
+                onChanged,
+              )
+            }
+          >
+            {actionLoading === "pause" ? "Pausing…" : "Pause Schedule"}
+          </Button>
+        )}
+        {canManage && !schedule.enabled && (
+          <Button
+            variant="default"
+            size="sm"
+            disabled={actionLoading !== null}
+            onClick={() =>
+              run(
+                "resume",
+                () => resumeJobSchedule(schedule.id),
+                "Schedule resumed",
+                "Failed to resume schedule",
+                onChanged,
+              )
+            }
+          >
+            {actionLoading === "resume" ? "Resuming…" : "Resume Schedule"}
+          </Button>
+        )}
+        {canManage && schedule.source === "admin" && (
+          <AlertDialog>
+            <AlertDialogTrigger asChild>
+              <Button
+                variant="destructive"
+                size="sm"
+                disabled={actionLoading !== null}
+              >
+                Delete Schedule
+              </Button>
+            </AlertDialogTrigger>
+            <AlertDialogContent>
+              <AlertDialogHeader>
+                <AlertDialogTitle>Delete {schedule.id}?</AlertDialogTitle>
+                <AlertDialogDescription>
+                  No more {schedule.job_type} jobs will be queued on this
+                  schedule. Jobs it already queued keep running.
+                </AlertDialogDescription>
+              </AlertDialogHeader>
+              <AlertDialogFooter>
+                <AlertDialogCancel>Cancel</AlertDialogCancel>
+                <AlertDialogAction
+                  variant="destructive"
+                  onClick={() =>
+                    run(
+                      "delete",
+                      () => deleteJobSchedule(schedule.id),
+                      "Schedule deleted",
+                      "Failed to delete schedule",
+                      onDeleted,
+                    )
+                  }
+                >
+                  Delete
+                </AlertDialogAction>
+              </AlertDialogFooter>
+            </AlertDialogContent>
+          </AlertDialog>
+        )}
+      </SheetFooter>
+    </>
   );
 }

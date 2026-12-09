@@ -18,8 +18,13 @@ use chrono::{DateTime, TimeZone, Utc};
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 
+use std::collections::BTreeMap;
+
+use sqlx::AnyPool;
+
 use crate::AppState;
-use crate::db::{adapt_sql, now_rfc3339};
+use crate::config::project::JobScheduleEntry;
+use crate::db::{DatabaseBackend, adapt_sql, now_rfc3339};
 use crate::error::AppError;
 
 use super::db::{CreatedOnce, RetryPolicy};
@@ -140,6 +145,22 @@ pub struct Schedule {
     pub created_at: String,
     #[serde(serialize_with = "crate::db::serialize_timestamp")]
     pub updated_at: String,
+    /// Where it was declared: the admin API, or happyview.toml's `[jobs]`.
+    pub source: Source,
+    /// The `[jobs]` entry a project schedule was last synced from.
+    #[serde(skip)]
+    pub project_spec: Option<String>,
+}
+
+/// Where a schedule was declared.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "snake_case")]
+pub enum Source {
+    /// Saved through the admin API, which may edit and delete it.
+    Admin,
+    /// Declared in happyview.toml's `[jobs]`. The file owns it: the admin
+    /// API may only pause and resume it.
+    Project,
 }
 
 /// What a schedule is saved from: the admin API's body, and project mode's
@@ -178,7 +199,7 @@ impl ScheduleSpec {
     }
 }
 
-const COLUMNS: &str = "id, job_type, cron, interval_secs, input, enabled, missed, max_retries, backoff_ms, next_run_at, last_job_id, last_run_at, created_by, created_at, updated_at";
+const COLUMNS: &str = "id, job_type, cron, interval_secs, input, enabled, missed, max_retries, backoff_ms, next_run_at, last_job_id, last_run_at, created_by, created_at, updated_at, project_spec";
 
 type Row = (
     String,
@@ -196,6 +217,7 @@ type Row = (
     String,
     String,
     String,
+    Option<String>,
 );
 
 fn from_row(
@@ -215,6 +237,7 @@ fn from_row(
         created_by,
         created_at,
         updated_at,
+        project_spec,
     ): Row,
 ) -> Schedule {
     Schedule {
@@ -233,6 +256,12 @@ fn from_row(
         created_by,
         created_at,
         updated_at,
+        source: if project_spec.is_some() {
+            Source::Project
+        } else {
+            Source::Admin
+        },
+        project_spec,
     }
 }
 
@@ -245,25 +274,37 @@ fn db_err(what: &str) -> impl Fn(sqlx::Error) -> AppError + '_ {
 }
 
 pub async fn list(state: &AppState) -> Result<Vec<Schedule>, AppError> {
+    list_in(&state.db, state.db_backend).await
+}
+
+async fn list_in(db: &AnyPool, backend: DatabaseBackend) -> Result<Vec<Schedule>, AppError> {
     let sql = adapt_sql(
         &format!("SELECT {COLUMNS} FROM happyview_job_schedules ORDER BY job_type, id"),
-        state.db_backend,
+        backend,
     );
     let rows: Vec<Row> = crate::db::query_as(&sql)
-        .fetch_all(&state.db)
+        .fetch_all(db)
         .await
         .map_err(db_err("list job schedules"))?;
     Ok(rows.into_iter().map(from_row).collect())
 }
 
 pub async fn get(state: &AppState, id: &str) -> Result<Option<Schedule>, AppError> {
+    get_in(&state.db, state.db_backend, id).await
+}
+
+async fn get_in(
+    db: &AnyPool,
+    backend: DatabaseBackend,
+    id: &str,
+) -> Result<Option<Schedule>, AppError> {
     let sql = adapt_sql(
         &format!("SELECT {COLUMNS} FROM happyview_job_schedules WHERE id = ?"),
-        state.db_backend,
+        backend,
     );
     let row: Option<Row> = crate::db::query_as(&sql)
         .bind(id)
-        .fetch_optional(&state.db)
+        .fetch_optional(db)
         .await
         .map_err(db_err("read job schedule"))?;
     Ok(row.map(from_row))
@@ -277,10 +318,37 @@ pub async fn put(
     spec: &ScheduleSpec,
     created_by: &str,
 ) -> Result<Schedule, AppError> {
+    save(
+        &state.db,
+        state.db_backend,
+        id,
+        spec,
+        created_by,
+        None,
+        None,
+    )
+    .await
+}
+
+/// Save schedule `id`. `project_spec` marks it as declared in
+/// happyview.toml; `keep_next_run_at` keeps a next run already worked out
+/// rather than starting the cadence again from now.
+async fn save(
+    db: &AnyPool,
+    backend: DatabaseBackend,
+    id: &str,
+    spec: &ScheduleSpec,
+    created_by: &str,
+    project_spec: Option<&str>,
+    keep_next_run_at: Option<i64>,
+) -> Result<Schedule, AppError> {
     let cadence = spec.validate().map_err(AppError::BadRequest)?;
-    let next_run_at = cadence
-        .next_after(now_millis())
-        .map_err(AppError::BadRequest)?;
+    let next_run_at = match keep_next_run_at {
+        Some(at) => at,
+        None => cadence
+            .next_after(now_millis())
+            .map_err(AppError::BadRequest)?,
+    };
     let input = serde_json::to_string(
         spec.input
             .as_ref()
@@ -290,13 +358,14 @@ pub async fn put(
     let now = now_rfc3339();
     let sql = adapt_sql(
         "INSERT INTO happyview_job_schedules \
-           (id, job_type, cron, interval_secs, input, enabled, missed, max_retries, backoff_ms, next_run_at, created_by, created_at, updated_at) \
-         VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?) \
+           (id, job_type, cron, interval_secs, input, enabled, missed, max_retries, backoff_ms, next_run_at, created_by, created_at, updated_at, project_spec) \
+         VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?) \
          ON CONFLICT (id) DO UPDATE SET job_type = excluded.job_type, cron = excluded.cron, \
            interval_secs = excluded.interval_secs, input = excluded.input, enabled = excluded.enabled, \
            missed = excluded.missed, max_retries = excluded.max_retries, backoff_ms = excluded.backoff_ms, \
-           next_run_at = excluded.next_run_at, updated_at = excluded.updated_at",
-        state.db_backend,
+           next_run_at = excluded.next_run_at, updated_at = excluded.updated_at, \
+           project_spec = excluded.project_spec",
+        backend,
     );
     crate::db::query(&sql)
         .bind(id)
@@ -312,24 +381,172 @@ pub async fn put(
         .bind(created_by)
         .bind(&now)
         .bind(&now)
-        .execute(&state.db)
+        .bind(project_spec)
+        .execute(db)
         .await
         .map_err(db_err("save job schedule"))?;
-    get(state, id)
+    get_in(db, backend, id)
         .await?
         .ok_or_else(|| AppError::Internal("a saved job schedule could not be read back".into()))
+}
+
+/// Pause or resume schedule `id`, whichever declared it. `None` when there
+/// is none. Resuming works its next run out afresh from now, so a schedule
+/// paused for a while doesn't fire at once for the runs it missed.
+pub async fn set_enabled(
+    state: &AppState,
+    id: &str,
+    enabled: bool,
+) -> Result<Option<Schedule>, AppError> {
+    let Some(schedule) = get(state, id).await? else {
+        return Ok(None);
+    };
+    if schedule.enabled == enabled {
+        return Ok(Some(schedule));
+    }
+    let next_run_at = if enabled {
+        Cadence::parse(schedule.cron.as_deref(), schedule.interval_secs)
+            .and_then(|c| c.next_after(now_millis()))
+            .map_err(AppError::Internal)?
+    } else {
+        schedule.next_run_at
+    };
+    let sql = adapt_sql(
+        "UPDATE happyview_job_schedules SET enabled = ?, next_run_at = ?, updated_at = ? WHERE id = ?",
+        state.db_backend,
+    );
+    crate::db::query(&sql)
+        .bind(i64::from(enabled))
+        .bind(next_run_at)
+        .bind(now_rfc3339())
+        .bind(id)
+        .execute(&state.db)
+        .await
+        .map_err(db_err("pause or resume job schedule"))?;
+    get(state, id).await
+}
+
+/// What syncing happyview.toml's `[jobs]` did.
+#[derive(Debug, Default, PartialEq, Eq)]
+pub struct Synced {
+    pub created: Vec<String>,
+    pub updated: Vec<String>,
+    pub deleted: Vec<String>,
+    /// Entries whose id an admin schedule already holds; left alone.
+    pub taken: Vec<String>,
+}
+
+/// Who a project schedule is saved as.
+pub const PROJECT_CREATOR: &str = "happyview.toml";
+
+/// Make the project schedules match happyview.toml's `[jobs]`: create the
+/// new entries, update the changed ones, and delete project schedules the
+/// file no longer declares. Schedules made through the admin API are never
+/// touched. An unchanged entry keeps its next run, and its pause if an
+/// operator paused it; a changed one takes the file's `enabled` and, if its
+/// cadence changed, starts the cadence again from now.
+pub async fn sync_project(
+    db: &AnyPool,
+    backend: DatabaseBackend,
+    entries: &BTreeMap<String, JobScheduleEntry>,
+) -> Result<Synced, AppError> {
+    let existing: BTreeMap<String, Schedule> = list_in(db, backend)
+        .await?
+        .into_iter()
+        .map(|s| (s.id.clone(), s))
+        .collect();
+    let mut synced = Synced::default();
+    for (id, entry) in entries {
+        let spec = entry.spec(id);
+        let declared = serde_json::to_string(entry)
+            .map_err(|e| AppError::Internal(format!("failed to serialize [jobs.{id}]: {e}")))?;
+        match existing.get(id) {
+            None => {
+                save(
+                    db,
+                    backend,
+                    id,
+                    &spec,
+                    PROJECT_CREATOR,
+                    Some(&declared),
+                    None,
+                )
+                .await?;
+                synced.created.push(id.clone());
+            }
+            Some(current) if current.source == Source::Admin => synced.taken.push(id.clone()),
+            Some(current) if current.project_spec.as_deref() == Some(declared.as_str()) => {}
+            Some(current) => {
+                let same_cadence = current.cron.as_deref() == spec.cron.as_deref().map(str::trim)
+                    && current.interval_secs == spec.interval_secs;
+                let keep = same_cadence.then_some(current.next_run_at);
+                save(
+                    db,
+                    backend,
+                    id,
+                    &spec,
+                    PROJECT_CREATOR,
+                    Some(&declared),
+                    keep,
+                )
+                .await?;
+                synced.updated.push(id.clone());
+            }
+        }
+    }
+    for (id, current) in &existing {
+        if current.source == Source::Project && !entries.contains_key(id) {
+            delete_in(db, backend, id).await?;
+            synced.deleted.push(id.clone());
+        }
+    }
+    Ok(synced)
+}
+
+/// Problems with happyview.toml's `[jobs]` that `happyview check` and a
+/// deploy report: an entry the admin API would refuse, and one whose job
+/// type no `job.run:` script in the project handles.
+pub fn project_diagnostics(
+    entries: &BTreeMap<String, JobScheduleEntry>,
+    handled: &std::collections::BTreeSet<String>,
+) -> Vec<crate::project::diagnostic::Diagnostic> {
+    use crate::config::project::PROJECT_FILE;
+    use crate::project::diagnostic::Diagnostic;
+    let mut out = Vec::new();
+    for (id, entry) in entries {
+        let spec = entry.spec(id);
+        if let Err(e) = spec.validate() {
+            out.push(Diagnostic::error(
+                PROJECT_FILE,
+                format!("[jobs.\"{id}\"]: {e}"),
+            ));
+            continue;
+        }
+        let trigger = format!("job.run:{}", spec.job_type);
+        if !handled.contains(&trigger) {
+            out.push(Diagnostic::error(
+                PROJECT_FILE,
+                format!(
+                    "[jobs.\"{id}\"] runs job type '{}', but no {trigger} script under src/ handles it",
+                    spec.job_type
+                ),
+            ));
+        }
+    }
+    out
 }
 
 /// Delete schedule `id`. `false` when there was none. Jobs it already
 /// enqueued are left alone.
 pub async fn delete(state: &AppState, id: &str) -> Result<bool, AppError> {
-    let sql = adapt_sql(
-        "DELETE FROM happyview_job_schedules WHERE id = ?",
-        state.db_backend,
-    );
+    delete_in(&state.db, state.db_backend, id).await
+}
+
+async fn delete_in(db: &AnyPool, backend: DatabaseBackend, id: &str) -> Result<bool, AppError> {
+    let sql = adapt_sql("DELETE FROM happyview_job_schedules WHERE id = ?", backend);
     let deleted = crate::db::query(&sql)
         .bind(id)
-        .execute(&state.db)
+        .execute(db)
         .await
         .map_err(db_err("delete job schedule"))?;
     Ok(deleted.rows_affected() > 0)
@@ -586,6 +803,163 @@ mod db_tests {
             .await
             .unwrap();
         n
+    }
+
+    fn entries(toml: &str) -> BTreeMap<String, JobScheduleEntry> {
+        crate::config::project::parse_project_config(toml, std::path::Path::new("happyview.toml"))
+            .unwrap()
+            .jobs
+    }
+
+    /// happyview.toml's `[jobs]` creates its schedules, leaves an unchanged
+    /// one (and an operator's pause) alone, updates a changed one, deletes a
+    /// removed one, and never touches an admin schedule.
+    #[tokio::test]
+    async fn project_sync_owns_only_its_own_schedules() {
+        for db in isolated_pools().await {
+            let state = test_state_with_pool_on(db.pool.clone(), db.backend);
+            put(&state, "admin.owned", &spec("caches.refresh"), "did:plc:op")
+                .await
+                .unwrap();
+
+            let first = entries(
+                "[jobs.\"wikidata.sync\"]\ncron = \"0 3 * * *\"\n\
+                 [jobs.sweep]\njob_type = \"contribution.auto-accept\"\ninterval_secs = 3600\n\
+                 [jobs.\"admin.owned\"]\ninterval_secs = 600\n",
+            );
+            let synced = sync_project(&state.db, state.db_backend, &first)
+                .await
+                .unwrap();
+            assert_eq!(synced.created, vec!["sweep", "wikidata.sync"]);
+            assert_eq!(synced.taken, vec!["admin.owned"]);
+
+            let wikidata = get(&state, "wikidata.sync").await.unwrap().unwrap();
+            assert_eq!(wikidata.job_type, "wikidata.sync");
+            assert_eq!(wikidata.source, Source::Project);
+            assert_eq!(wikidata.created_by, PROJECT_CREATOR);
+            let sweep = get(&state, "sweep").await.unwrap().unwrap();
+            assert_eq!(sweep.job_type, "contribution.auto-accept");
+            let admin = get(&state, "admin.owned").await.unwrap().unwrap();
+            assert_eq!(admin.source, Source::Admin);
+            assert_eq!(admin.interval_secs, Some(3600));
+
+            // An operator pauses the sweep; the next sync leaves it paused,
+            // with its next run where it was.
+            set_enabled(&state, "sweep", false).await.unwrap();
+            due_at(&state, "wikidata.sync", 42).await;
+            let again = sync_project(&state.db, state.db_backend, &first)
+                .await
+                .unwrap();
+            assert_eq!(
+                again,
+                Synced {
+                    taken: vec!["admin.owned".into()],
+                    ..Synced::default()
+                }
+            );
+            assert!(!get(&state, "sweep").await.unwrap().unwrap().enabled);
+            assert_eq!(
+                get(&state, "wikidata.sync")
+                    .await
+                    .unwrap()
+                    .unwrap()
+                    .next_run_at,
+                42
+            );
+
+            // Changing an entry's input keeps its cadence's next run; dropping
+            // an entry deletes its schedule.
+            let second = entries(
+                "[jobs.\"wikidata.sync\"]\ncron = \"0 3 * * *\"\ninput = { force = true }\n",
+            );
+            let synced = sync_project(&state.db, state.db_backend, &second)
+                .await
+                .unwrap();
+            assert_eq!(synced.updated, vec!["wikidata.sync"]);
+            assert_eq!(synced.deleted, vec!["sweep"]);
+            let wikidata = get(&state, "wikidata.sync").await.unwrap().unwrap();
+            assert_eq!(wikidata.input["force"], true);
+            assert_eq!(wikidata.next_run_at, 42);
+            assert!(get(&state, "sweep").await.unwrap().is_none());
+            assert!(get(&state, "admin.owned").await.unwrap().is_some());
+
+            // A new cadence starts again from now.
+            let third = entries("[jobs.\"wikidata.sync\"]\ncron = \"0 4 * * *\"\n");
+            sync_project(&state.db, state.db_backend, &third)
+                .await
+                .unwrap();
+            assert!(
+                get(&state, "wikidata.sync")
+                    .await
+                    .unwrap()
+                    .unwrap()
+                    .next_run_at
+                    > now_millis()
+            );
+        }
+    }
+
+    /// Resuming starts the cadence again from now, so a schedule paused for
+    /// a while doesn't fire at once.
+    #[tokio::test]
+    async fn resuming_moves_the_next_run_past_now() {
+        for db in isolated_pools().await {
+            let state = test_state_with_pool_on(db.pool.clone(), db.backend);
+            put(
+                &state,
+                "caches.nightly",
+                &spec("caches.refresh"),
+                "did:plc:op",
+            )
+            .await
+            .unwrap();
+            let paused = set_enabled(&state, "caches.nightly", false)
+                .await
+                .unwrap()
+                .unwrap();
+            assert!(!paused.enabled);
+            due_at(&state, "caches.nightly", 1).await;
+            let resumed = set_enabled(&state, "caches.nightly", true)
+                .await
+                .unwrap()
+                .unwrap();
+            assert!(resumed.enabled);
+            assert!(resumed.next_run_at > now_millis());
+            assert!(
+                set_enabled(&state, "missing", true)
+                    .await
+                    .unwrap()
+                    .is_none()
+            );
+        }
+    }
+
+    #[test]
+    fn project_diagnostics_name_bad_entries_and_missing_scripts() {
+        let declared = entries(
+            "[jobs.\"a.job\"]\ninterval_secs = 3600\n\
+             [jobs.\"b.job\"]\ncron = \"0 3 * * *\"\n\
+             [jobs.\"c.job\"]\ninterval_secs = 5\n",
+        );
+        let handled: std::collections::BTreeSet<String> =
+            ["job.run:a.job".to_string(), "job.run:c.job".to_string()].into();
+        let found: Vec<String> = project_diagnostics(&declared, &handled)
+            .into_iter()
+            .map(|d| d.to_string())
+            .collect();
+        assert_eq!(found.len(), 2, "{found:?}");
+        assert!(
+            found
+                .iter()
+                .any(|d| d.contains("[jobs.\"b.job\"]") && d.contains("job.run:b.job")),
+            "{found:?}"
+        );
+        assert!(
+            found
+                .iter()
+                .any(|d| d.contains("[jobs.\"c.job\"]") && d.contains("at least 60")),
+            "{found:?}"
+        );
     }
 
     /// Two instances on one database tick at the same moment: the run is

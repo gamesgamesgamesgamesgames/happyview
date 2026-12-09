@@ -44,6 +44,50 @@ pub struct ProjectConfig {
     pub scripts: BTreeMap<String, ScriptOverride>,
     #[serde(deserialize_with = "de_keyed::<_, IdentifierRule, _>")]
     pub modules: BTreeMap<String, ModuleDecl>,
+    /// Recurring job schedules, keyed by schedule id.
+    #[serde(deserialize_with = "de_keyed::<_, ScheduleIdRule, _>")]
+    pub jobs: BTreeMap<String, JobScheduleEntry>,
+}
+
+/// One `[jobs."<id>"]` entry: a recurring schedule the project owns. The
+/// fields are the admin API's schedule body, and `job_type` defaults to the
+/// entry's id, so `[jobs."wikidata.sync"]` schedules the `wikidata.sync`
+/// job without saying so twice.
+#[derive(Debug, Clone, Default, PartialEq, Deserialize, serde::Serialize)]
+#[serde(default, deny_unknown_fields)]
+pub struct JobScheduleEntry {
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub job_type: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub cron: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub interval_secs: Option<i64>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub input: Option<serde_json::Value>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub enabled: Option<bool>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub missed: Option<crate::jobs::schedule::Missed>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub max_retries: Option<i64>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub backoff_ms: Option<i64>,
+}
+
+impl JobScheduleEntry {
+    /// The entry as the schedule body the admin API takes.
+    pub fn spec(&self, id: &str) -> crate::jobs::schedule::ScheduleSpec {
+        crate::jobs::schedule::ScheduleSpec {
+            job_type: self.job_type.clone().unwrap_or_else(|| id.to_string()),
+            cron: self.cron.clone(),
+            interval_secs: self.interval_secs,
+            input: self.input.clone(),
+            enabled: self.enabled,
+            missed: self.missed,
+            max_retries: self.max_retries,
+            backoff_ms: self.backoff_ms,
+        }
+    }
 }
 
 #[derive(Debug, Clone, Default, PartialEq, Deserialize)]
@@ -260,6 +304,14 @@ impl Rule for IdentifierRule {
                 "'{value}' must be lowercase letters, digits, '-' or '_', starting with a letter"
             ))
         }
+    }
+}
+
+/// A `[jobs]` key: a schedule id, which has the job-type grammar.
+struct ScheduleIdRule;
+impl Rule for ScheduleIdRule {
+    fn check(value: &str) -> Result<(), String> {
+        crate::jobs::validate_job_type(value).map_err(|e| e.replace("job type", "schedule id"))
     }
 }
 
@@ -626,6 +678,40 @@ impl Drop for TempProject {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn jobs_entries_default_their_job_type_to_their_id() {
+        let config = parse_project_config(
+            "[jobs.\"wikidata.sync\"]\ncron = \"0 3 * * *\"\n\
+             [jobs.sweep]\njob_type = \"contribution.auto-accept\"\ninterval_secs = 86400\nmissed = \"skip\"\n",
+            Path::new(PROJECT_FILE),
+        )
+        .unwrap();
+        assert_eq!(
+            config.jobs["wikidata.sync"].spec("wikidata.sync").job_type,
+            "wikidata.sync"
+        );
+        let sweep = config.jobs["sweep"].spec("sweep");
+        assert_eq!(sweep.job_type, "contribution.auto-accept");
+        assert_eq!(sweep.interval_secs, Some(86400));
+        assert_eq!(sweep.missed, Some(crate::jobs::schedule::Missed::Skip));
+    }
+
+    #[test]
+    fn jobs_refuse_bad_ids_and_unknown_fields() {
+        let bad_id = parse_project_config(
+            "[jobs.\"Bad Id\"]\ninterval_secs = 60\n",
+            Path::new(PROJECT_FILE),
+        )
+        .unwrap_err()
+        .to_string();
+        assert!(bad_id.contains("schedule id"), "{bad_id}");
+        let unknown =
+            parse_project_config("[jobs.a]\nschedule = \"daily\"\n", Path::new(PROJECT_FILE))
+                .unwrap_err()
+                .to_string();
+        assert!(unknown.contains("schedule"), "{unknown}");
+    }
+
     use super::*;
 
     fn parse(text: &str) -> Result<ProjectConfig, ProjectConfigError> {
