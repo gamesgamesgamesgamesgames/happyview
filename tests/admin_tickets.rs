@@ -1037,7 +1037,8 @@ async fn a_deployer_ticket_edits_scripts_and_lexicons_and_not_users() {
         .await
         .is_success()
     );
-    assert!(
+    // Instance settings stay with `admin`.
+    assert_eq!(
         as_role(
             &app,
             &issuer,
@@ -1047,8 +1048,8 @@ async fn a_deployer_ticket_edits_scripts_and_lexicons_and_not_users() {
             "/admin/settings/app_name",
             json!({ "value": "Deployed" }),
         )
-        .await
-        .is_success()
+        .await,
+        StatusCode::FORBIDDEN
     );
 
     let super_id = super_user_id(&app).await;
@@ -1262,7 +1263,7 @@ async fn the_event_log_records_a_ticket_role() {
             &app,
             &issuer,
             MEMBER,
-            "deployer",
+            "admin",
             "PUT",
             "/admin/settings/app_name",
             json!({ "value": "Logged" }),
@@ -1273,7 +1274,7 @@ async fn the_event_log_records_a_ticket_role() {
     let updated = events(&app, "setting.updated").await;
     let (detail, actor) = updated.last().expect("a setting.updated event");
     assert_eq!(actor.as_deref(), Some(MEMBER));
-    assert_eq!(detail["ticket"]["role"], "deployer");
+    assert_eq!(detail["ticket"]["role"], "admin");
 }
 
 /// Role tickets don't manage instance users: membership is managed in the
@@ -1349,4 +1350,126 @@ async fn a_role_ticket_never_manages_users() {
         .await,
         StatusCode::OK
     );
+}
+
+/// Role tickets don't create lasting credentials: no role can make or change
+/// an API client, or add, revoke or rotate its secrets and keys. Listing them
+/// is a read, and never shows a secret.
+#[tokio::test]
+#[serial]
+async fn a_role_ticket_never_creates_a_lasting_credential() {
+    let issuer = Issuer::new();
+    let app = app_trusting(&issuer).await;
+    let (status, client) = app
+        .post_json_status(
+            "/admin/api-clients",
+            json!({
+                "name": "existing",
+                "client_id_url": "https://existing.example.com/oauth-client-metadata.json",
+                "client_uri": "https://existing.example.com",
+                "redirect_uris": ["https://existing.example.com/callback"],
+                "scopes": "atproto",
+                "client_type": "confidential",
+            }),
+        )
+        .await;
+    assert_eq!(status, 201, "{client}");
+    let id = client["id"].as_str().unwrap().to_string();
+
+    for role in ["admin", "deployer", "member"] {
+        for (method, path, body) in [
+            (
+                "POST",
+                "/admin/api-clients".to_string(),
+                json!({
+                    "name": "new",
+                    "client_id_url": "https://new.example.com/oauth-client-metadata.json",
+                    "client_uri": "https://new.example.com",
+                    "redirect_uris": ["https://new.example.com/callback"],
+                    "scopes": "atproto",
+                    "client_type": "confidential",
+                }),
+            ),
+            (
+                "POST",
+                format!("/admin/api-clients/{id}/secrets"),
+                json!({ "label": "another" }),
+            ),
+            (
+                "DELETE",
+                format!("/admin/api-clients/{id}/secrets/some-secret"),
+                Value::Null,
+            ),
+            (
+                "POST",
+                format!("/admin/api-clients/{id}/auth-key"),
+                json!({}),
+            ),
+            (
+                "POST",
+                format!("/admin/api-clients/{id}/auth-key/rotate"),
+                json!({}),
+            ),
+            (
+                "POST",
+                "/admin/api-keys".to_string(),
+                json!({ "name": "k", "permissions": [] }),
+            ),
+        ] {
+            assert_eq!(
+                as_role(&app, &issuer, MEMBER, role, method, &path, body).await,
+                StatusCode::FORBIDDEN,
+                "{role}: {method} {path}"
+            );
+        }
+        assert_eq!(
+            as_role(
+                &app,
+                &issuer,
+                MEMBER,
+                role,
+                "GET",
+                &format!("/admin/api-clients/{id}/secrets"),
+                Value::Null,
+            )
+            .await,
+            StatusCode::OK,
+            "{role}: list secrets"
+        );
+    }
+    let (n,): (i64,) = sqlx::query_as("SELECT COUNT(*) FROM happyview_api_clients")
+        .fetch_one(&app.state.db)
+        .await
+        .unwrap();
+    assert_eq!(n, 1);
+}
+
+/// An inspector grant is made by, and recorded against, one user, so no role
+/// ticket can make, list or end one.
+#[tokio::test]
+#[serial]
+async fn a_role_ticket_never_touches_inspector_grants() {
+    let issuer = Issuer::new();
+    let app = app_trusting(&issuer).await;
+    for role in ["admin", "deployer", "member"] {
+        for (method, path, body) in [
+            (
+                "POST",
+                "/admin/spaces/access-grants",
+                json!({ "scope": "account", "target": "did:plc:someone", "reason": "a report" }),
+            ),
+            ("GET", "/admin/spaces/access-grants", Value::Null),
+            (
+                "DELETE",
+                "/admin/spaces/access-grants/some-grant",
+                Value::Null,
+            ),
+        ] {
+            assert_eq!(
+                as_role(&app, &issuer, MEMBER, role, method, path, body).await,
+                StatusCode::FORBIDDEN,
+                "{role}: {method} {path}"
+            );
+        }
+    }
 }

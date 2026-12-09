@@ -791,17 +791,20 @@ impl Template {
 /// role ticket.
 ///
 /// No role includes [`ROLE_EXCLUDED`]. Role tickets don't manage instance
-/// users: membership is managed in the group, so access from a role ends
-/// with the role. `api-keys:create` needs a user to own the key, and
-/// `spaces:inspect` makes a grant recorded against one user.
+/// users, and don't create lasting credentials: membership is managed in the
+/// group, so access from a role ends with the role. That rules out user
+/// management, API keys, API clients and their secrets and keys, and
+/// `spaces:inspect`, whose grant is recorded against one user.
 /// The permissions no role ticket gets. See [`TicketRole::permissions`].
 ///
 /// [`TicketRole::permissions`]: crate::auth::ticket::TicketRole::permissions
-pub const ROLE_EXCLUDED: [Permission; 5] = [
+pub const ROLE_EXCLUDED: [Permission; 7] = [
     Permission::UsersCreate,
     Permission::UsersUpdate,
     Permission::UsersDelete,
     Permission::ApiKeysCreate,
+    Permission::ApiClientsCreate,
+    Permission::ApiClientsEdit,
     Permission::SpacesInspect,
 ];
 
@@ -833,7 +836,6 @@ impl crate::auth::ticket::TicketRole {
                     Permission::PluginsRead,
                     Permission::PluginsCreate,
                     Permission::PluginsDelete,
-                    Permission::SettingsManage,
                 ]);
                 perms
             }
@@ -893,7 +895,6 @@ mod tests {
             Permission::LabelersDelete,
             Permission::PluginsCreate,
             Permission::PluginsDelete,
-            Permission::SettingsManage,
         ] {
             assert!(deployer.contains(&p), "deployer lacks {}", p.as_str());
         }
@@ -907,6 +908,9 @@ mod tests {
             Permission::EventsPurge,
             Permission::SpacesManageIdentity,
             Permission::ProjectDeploy,
+            Permission::SettingsManage,
+            Permission::ApiClientsCreate,
+            Permission::ApiClientsEdit,
         ] {
             assert!(!deployer.contains(&p), "deployer holds {}", p.as_str());
         }
