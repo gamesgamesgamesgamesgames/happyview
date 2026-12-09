@@ -670,6 +670,7 @@ mod tests {
             pds_auth: Arc::new(crate::repo::PdsAuth::OAuth(Arc::new(session))),
             delegate_pds_auth: None,
             app_state: state,
+            read_only: false,
         };
         (caller, pds)
     }
