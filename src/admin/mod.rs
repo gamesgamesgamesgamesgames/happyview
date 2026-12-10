@@ -340,6 +340,10 @@ pub fn admin_routes(state: AppState) -> Router<AppState> {
             get(plugins::get_allowed_hosts).put(plugins::update_allowed_hosts),
         )
         .route(
+            "/plugins/{id}/settings",
+            get(plugins::get_settings).put(plugins::update_settings),
+        )
+        .route(
             "/api-clients",
             post(api_clients::create_api_client).get(api_clients::list_api_clients),
         )

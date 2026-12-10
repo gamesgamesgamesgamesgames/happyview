@@ -59,6 +59,7 @@ extern "C" {
     fn host_get_secret(name_ptr: i32, name_len: i32) -> i64;
     fn host_http_request(req_ptr: i32, req_len: i32) -> i64;
     fn host_allowed_hosts(req_ptr: i32, req_len: i32) -> i64;
+    fn host_settings_get(req_ptr: i32, req_len: i32) -> i64;
     fn host_kv_get(key_ptr: i32, key_len: i32) -> i64;
     fn host_kv_set(key_ptr: i32, key_len: i32, val_ptr: i32, val_len: i32, ttl_secs: i32) -> i32;
     fn host_kv_delete(key_ptr: i32, key_len: i32) -> i32;
@@ -279,6 +280,23 @@ pub fn allowed_hosts() -> Result<Vec<String>, HostError> {
         let bytes = serde_json::to_vec(&serde_json::json!({})).map_err(PluginError::from)?;
         // SAFETY: `bytes` is live for the duration of the call.
         let packed = unsafe { host_allowed_hosts(bytes.as_ptr() as i32, bytes.len() as i32) };
+        decode_required(packed)
+    }
+    #[cfg(not(target_arch = "wasm32"))]
+    {
+        Err(HostError::NotWasm)
+    }
+}
+
+/// The plugin's settings, as the operator set them on this instance: one
+/// entry for each setting the manifest declares, holding the operator's value
+/// or the setting's default (null when it has none). Needs no capability.
+pub fn settings() -> Result<serde_json::Map<String, Value>, HostError> {
+    #[cfg(target_arch = "wasm32")]
+    {
+        let bytes = serde_json::to_vec(&serde_json::json!({})).map_err(PluginError::from)?;
+        // SAFETY: `bytes` is live for the duration of the call.
+        let packed = unsafe { host_settings_get(bytes.as_ptr() as i32, bytes.len() as i32) };
         decode_required(packed)
     }
     #[cfg(not(target_arch = "wasm32"))]

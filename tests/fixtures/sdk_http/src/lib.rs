@@ -1,6 +1,7 @@
 //! `http` standard library plugin: outbound HTTP requests through the host.
 //! Exports `get`, `post`, `put`, `patch`, `delete`, `head` and
-//! `allowed_hosts` (the SDK conformance fixture for `host::allowed_hosts()`).
+//! `allowed_hosts` and `settings` (the SDK conformance fixture for
+//! `host::allowed_hosts()` and `host::settings()`).
 
 #![cfg_attr(target_arch = "wasm32", no_std)]
 
@@ -47,12 +48,20 @@ fn surface() -> ApiSurface {
                 .describe("The plugin's effective allowed-hosts list")
                 .returns(json!({"type": "array", "items": {"type": "string"}})),
         )
+        .export(
+            ApiExport::function("settings")
+                .describe("The plugin's settings on this instance")
+                .returns(json!({"type": "object"})),
+        )
 }
 
 fn dispatch(function: &str, args: &[Value], _ctx: &CallContext) -> Result<Value, PluginError> {
     if function == "allowed_hosts" {
         let hosts = host::allowed_hosts()?;
         return Ok(json!(hosts));
+    }
+    if function == "settings" {
+        return Ok(Value::Object(host::settings()?));
     }
     if !METHODS.contains(&function) {
         return Err(PluginError::unknown_function(function));

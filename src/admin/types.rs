@@ -574,6 +574,23 @@ pub(super) struct UpdatePluginAllowedHostsBody {
     pub(super) hosts: Vec<String>,
 }
 
+#[derive(Serialize)]
+pub(super) struct PluginSettingsResponse {
+    /// What the manifest declares.
+    pub(super) definitions: Vec<crate::plugin::settings::SettingDefinition>,
+    /// What the plugin reads: the operator's value, or the default.
+    pub(super) values: serde_json::Map<String, serde_json::Value>,
+    /// Only what the operator set; a key absent here reads its default.
+    pub(super) stored: serde_json::Map<String, serde_json::Value>,
+}
+
+#[derive(Deserialize)]
+pub(super) struct UpdatePluginSettingsBody {
+    /// Every value the operator sets. A key left out, or set to null, reads
+    /// its default.
+    pub(super) values: serde_json::Map<String, serde_json::Value>,
+}
+
 // ---------------------------------------------------------------------------
 // Domain types
 // ---------------------------------------------------------------------------

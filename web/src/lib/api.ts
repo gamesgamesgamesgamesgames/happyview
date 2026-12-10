@@ -1672,6 +1672,49 @@ export function updatePluginAllowedHosts(id: string, hosts: string[]) {
   );
 }
 
+/** A setting a plugin's manifest declares. */
+export type PluginSettingDefinition = {
+  key: string;
+  name: string;
+  description?: string | null;
+} & (
+  | { type: "string"; default?: string | null }
+  | { type: "bool"; default?: boolean | null }
+  | {
+      type: "number";
+      default?: number | null;
+      min?: number | null;
+      max?: number | null;
+    }
+  | { type: "list"; default?: string[] | null }
+  | { type: "enum"; options: string[]; default?: string | null }
+);
+
+export interface PluginSettingsResponse {
+  definitions: PluginSettingDefinition[];
+  /** What the plugin reads: the stored value, or the default. */
+  values: Record<string, unknown>;
+  /** Only what the operator set. */
+  stored: Record<string, unknown>;
+}
+
+export function getPluginSettings(id: string) {
+  return apiFetch<PluginSettingsResponse>(
+    `/admin/plugins/${encodeURIComponent(id)}/settings`,
+  );
+}
+
+/** Replace the stored settings. A key left out, or null, reads its default. */
+export function updatePluginSettings(
+  id: string,
+  values: Record<string, unknown>,
+) {
+  return apiFetch<PluginSettingsResponse>(
+    `/admin/plugins/${encodeURIComponent(id)}/settings`,
+    { method: "PUT", body: JSON.stringify({ values }) },
+  );
+}
+
 export interface SecretDefinition {
   key: string;
   name: string;

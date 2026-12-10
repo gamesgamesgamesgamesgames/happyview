@@ -14,6 +14,7 @@ pub mod prepared;
 pub mod registry_source;
 mod runtime;
 pub mod secrets;
+pub mod settings;
 mod types;
 
 pub use executor::{ExecutionError, PluginExecutor, PluginInstance};

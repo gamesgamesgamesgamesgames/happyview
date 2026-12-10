@@ -53,6 +53,8 @@ pub enum LoadError {
     InvalidDependency(String),
     #[error("Invalid capabilities: {0}")]
     InvalidCapabilities(String),
+    #[error("Invalid settings: {0}")]
+    InvalidSettings(String),
     #[error("Missing required secret: {0}")]
     MissingSecret(String),
     #[error(
@@ -556,6 +558,8 @@ pub fn validate_manifest(manifest: &PluginManifest) -> Result<(), LoadError> {
     if manifest.plugin_type == PluginType::Interpreter {
         validate_interpreter(manifest)?;
     }
+    crate::plugin::settings::validate_definitions(&manifest.settings)
+        .map_err(LoadError::InvalidSettings)?;
     // Neither an auth plugin nor an interpreter calls another plugin by name,
     // so a dependency edge would pin one it never reaches.
     if matches!(
@@ -769,6 +773,16 @@ mod tests {
                 "capabilities":["network:request:unrestricted"]}"#,
         );
         assert!(validate_manifest(&m).is_ok());
+    }
+
+    #[test]
+    fn validate_manifest_checks_declared_settings() {
+        let m = manifest(
+            r#"{"id":"x","name":"X","version":"1.0.0","api_version":"2","plugin_type":"library",
+                "settings":[{"key":"mode","name":"Mode","type":"enum","options":[]}]}"#,
+        );
+        let err = validate_manifest(&m).unwrap_err();
+        assert!(matches!(err, LoadError::InvalidSettings(_)), "{err}");
     }
 
     #[test]

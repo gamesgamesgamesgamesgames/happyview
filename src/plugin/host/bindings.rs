@@ -1049,6 +1049,13 @@ pub(crate) fn define_host_functions(
     )?;
 
     imports.define(
+        "host_settings_get",
+        |caller, (_req_ptr, _req_len): (i32, i32)| {
+            Box::pin(async move { host_settings_get_impl(caller).await })
+        },
+    )?;
+
+    imports.define(
         "host_call_library",
         |caller,
          (lib_ptr, lib_len, fn_ptr, fn_len, args_ptr, args_len): (i32, i32, i32, i32, i32, i32)| {
@@ -2050,6 +2057,51 @@ async fn host_allowed_hosts_impl(
     let hosts = resolved_allowed_hosts(caller.data());
     let response = serde_json::to_vec(&serde_json::json!({"ok": hosts})).unwrap_or_default();
     write_guest_response(caller, &response).await
+}
+
+/// `host_settings_get` is free: a plugin always reads its own settings. They
+/// are read on each call, so an operator's change reaches a running plugin
+/// on its next read.
+async fn host_settings_get_impl(caller: &mut wasmtime::Caller<'_, PluginState>) -> i64 {
+    let state = caller.data();
+    let (executor, db, backend, plugin_id) = (
+        state.executor.clone(),
+        state.db.clone(),
+        state.db_backend,
+        state.plugin_id.clone(),
+    );
+    let response = match plugin_settings(executor, db, backend, &plugin_id).await {
+        Ok(values) => serde_json::to_vec(&serde_json::json!({"ok": values})).unwrap_or_default(),
+        Err(e) => error_envelope("HOST_ERROR", e),
+    };
+    write_guest_response(caller, &response).await
+}
+
+/// The effective settings of `plugin_id`: its manifest's definitions over
+/// the operator's stored values.
+async fn plugin_settings(
+    executor: Option<crate::plugin::PluginExecutor>,
+    db: Option<sqlx::AnyPool>,
+    backend: crate::db::DatabaseBackend,
+    plugin_id: &str,
+) -> Result<serde_json::Map<String, serde_json::Value>, String> {
+    let Some(executor) = executor else {
+        return Ok(serde_json::Map::new());
+    };
+    let Some(plugin) = executor.plugin(plugin_id).await else {
+        return Ok(serde_json::Map::new());
+    };
+    let stored = match db {
+        Some(db) => crate::plugin::settings::load_stored(&db, backend, plugin_id)
+            .await
+            .map_err(|e| e.to_string())?,
+        None => serde_json::Map::new(),
+    };
+    Ok(crate::plugin::settings::effective(
+        plugin_id,
+        plugin.settings(),
+        &stored,
+    ))
 }
 
 /// The instance's shared record store, which carries the interned-id cache,

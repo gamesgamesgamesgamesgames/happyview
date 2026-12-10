@@ -708,6 +708,11 @@ impl PluginExecutor {
         self
     }
 
+    /// The installed plugin `id`, for a host import that reads its manifest.
+    pub(crate) async fn plugin(&self, id: &str) -> Option<Arc<LoadedPlugin>> {
+        self.registry.get(id).await
+    }
+
     /// Dispatch `function(args)` to library `lib_id` as `ctx`. `depth` is the
     /// number of `host_call_library` hops already taken.
     pub async fn call_library(
