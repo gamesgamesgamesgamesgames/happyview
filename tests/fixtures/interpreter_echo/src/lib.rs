@@ -5,7 +5,8 @@
 //! It interprets nothing: `source` is a directive. Anything it does not
 //! recognise echoes the whole `execute` input back as the returned value.
 //! `host:module_resolve` asks the host for `payload.specifier` imported from
-//! `payload.referrer`, the run's own chunk by default. `counted:<n>` returns
+//! `payload.referrer`, the run's own chunk by default. `host:cache_refresh`
+//! and `host:cache_invalidate` send `payload` as the cache target. `counted:<n>` returns
 //! nothing and reports `n` instructions used.
 //!
 //! `validate` with `prepare` returns the source's own bytes as an
@@ -97,6 +98,8 @@ extern "C" {
     fn host_job_should_stop(req_ptr: i32, req_len: i32) -> i64;
     fn host_job_wait(req_ptr: i32, req_len: i32) -> i64;
     fn host_module_resolve(req_ptr: i32, req_len: i32) -> i64;
+    fn host_cache_refresh(req_ptr: i32, req_len: i32) -> i64;
+    fn host_cache_invalidate(req_ptr: i32, req_len: i32) -> i64;
 }
 
 // The test runner's imports, defined only for a test file's run.
@@ -238,6 +241,14 @@ mod imports {
         send(host_module_resolve, request)
     }
 
+    pub fn cache_refresh(request: &Value) -> Value {
+        send(host_cache_refresh, request)
+    }
+
+    pub fn cache_invalidate(request: &Value) -> Value {
+        send(host_cache_invalidate, request)
+    }
+
     pub fn api_surface_of(lib: &str) -> Value {
         read_packed(unsafe { host_get_api_surface(lib.as_ptr() as i32, lib.len() as i32) })
     }
@@ -310,6 +321,14 @@ mod imports {
     pub fn job_wait(_request: &Value) -> Value {
         unavailable()
     }
+    pub fn cache_refresh(_request: &Value) -> Value {
+        unavailable()
+    }
+
+    pub fn cache_invalidate(_request: &Value) -> Value {
+        unavailable()
+    }
+
     pub fn module_resolve(_request: &Value) -> Value {
         unavailable()
     }
@@ -631,6 +650,8 @@ pub extern "C" fn execute(ptr: u32, len: u32) -> i64 {
                 returned(imports::job_progress(&json!({"data": payload})), "other")
             }
             "host:job_should_stop" => returned(imports::job_should_stop(), "other"),
+            "host:cache_refresh" => returned(imports::cache_refresh(&payload), "object"),
+            "host:cache_invalidate" => returned(imports::cache_invalidate(&payload), "object"),
             "host:job_wait" => returned(
                 imports::job_wait(&json!({"seconds": payload["seconds"].as_f64().unwrap_or(0.0)})),
                 "other",

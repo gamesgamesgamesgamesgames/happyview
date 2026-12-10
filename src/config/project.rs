@@ -47,6 +47,9 @@ pub struct ProjectConfig {
     /// Recurring job schedules, keyed by schedule id.
     #[serde(deserialize_with = "de_keyed::<_, ScheduleIdRule, _>")]
     pub jobs: BTreeMap<String, JobScheduleEntry>,
+    /// Cached queries, keyed by NSID.
+    #[serde(deserialize_with = "de_keyed::<_, NsidRule, _>")]
+    pub caches: BTreeMap<String, crate::xrpc_cache::CacheSpec>,
 }
 
 /// One `[jobs."<id>"]` entry: a recurring schedule the project owns. The
@@ -678,6 +681,30 @@ impl Drop for TempProject {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn caches_are_keyed_by_nsid() {
+        let config = parse_project_config(
+            "[caches.\"com.example.getThing\"]\nttl_secs = 300\nwarm = true\n",
+            Path::new(PROJECT_FILE),
+        )
+        .unwrap();
+        let spec = &config.caches["com.example.getThing"];
+        assert_eq!(spec.ttl_secs, 300);
+        assert_eq!(spec.warm, Some(true));
+        let bad = parse_project_config(
+            "[caches.\"Not An Nsid\"]\nttl_secs = 1\n",
+            Path::new(PROJECT_FILE),
+        );
+        assert!(bad.is_err());
+        let unknown = parse_project_config(
+            "[caches.\"com.example.getThing\"]\nttl = 1\n",
+            Path::new(PROJECT_FILE),
+        )
+        .unwrap_err()
+        .to_string();
+        assert!(unknown.contains("ttl"), "{unknown}");
+    }
+
     #[test]
     fn jobs_entries_default_their_job_type_to_their_id() {
         let config = parse_project_config(

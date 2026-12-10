@@ -266,7 +266,7 @@ impl PluginCapability {
             WasiRandom => "Read secure random numbers.",
             WasiStdio => "Write to this instance's plugin log.",
             ScriptHost => {
-                "Log, report progress, check for a stop request, wait, and load the project's own modules on behalf of the script run it is inside; the host supplies the run's identity, job and files."
+                "Log, report progress, check for a stop request, wait, load the project's own modules, and refresh or invalidate cached queries on behalf of the script run it is inside; the host supplies the run's identity, job and files."
             }
             ScriptTest => {
                 "Fire this project's triggers, mock its libraries and record results, only while the test command runs one of its test files."
@@ -569,6 +569,14 @@ const IMPORT_REQUIREMENTS: &[Requirement] = &[
     },
     Requirement {
         import: "host_job_wait",
+        any_of: &[PluginCapability::ScriptHost],
+    },
+    Requirement {
+        import: "host_cache_refresh",
+        any_of: &[PluginCapability::ScriptHost],
+    },
+    Requirement {
+        import: "host_cache_invalidate",
         any_of: &[PluginCapability::ScriptHost],
     },
     Requirement {
@@ -915,6 +923,8 @@ mod tests {
             "host_job_progress",
             "host_job_should_stop",
             "host_job_wait",
+            "host_cache_refresh",
+            "host_cache_invalidate",
             "host_caller_assertion",
             "host_script_panic",
             "host_module_resolve",
@@ -1434,7 +1444,7 @@ mod tests {
         assert!(reqs.is_empty());
     }
 
-    /// The five `env` imports only an interpreter reaches share one Low
+    /// The `env` imports only an interpreter reaches share one Low
     /// capability: each acts on the run it is inside, and the host supplies
     /// the identity and the job id.
     #[test]
@@ -1445,6 +1455,8 @@ mod tests {
             "host_job_should_stop",
             "host_job_wait",
             "host_module_resolve",
+            "host_cache_refresh",
+            "host_cache_invalidate",
         ] {
             let req = requirement_for_import(import).expect(import);
             assert_eq!(req.any_of, &[PluginCapability::ScriptHost], "{import}");

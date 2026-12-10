@@ -83,6 +83,12 @@ const STATUS_OPTIONS = [
 // "Scheduled" lists the recurring schedules rather than jobs.
 const SCHEDULED = "scheduled";
 
+const sourceLabel: Record<JobSchedule["source"], string> = {
+  admin: "admin",
+  project: "happyview.toml",
+  cache: "XRPC cache",
+};
+
 function statusBadge(status: string) {
   switch (status) {
     case "completed":
@@ -822,7 +828,7 @@ function SchedulesTable({
               </TableCell>
               <TableCell>
                 <Badge variant="secondary">
-                  {schedule.source === "project" ? "happyview.toml" : "admin"}
+                  {sourceLabel[schedule.source]}
                 </Badge>
               </TableCell>
             </TableRow>
@@ -929,9 +935,9 @@ function ScheduleDetail({
           <div>
             <span className="text-muted-foreground">Source</span>
             <p className="text-xs">
-              {schedule.source === "project"
-                ? "happyview.toml"
-                : schedule.created_by}
+              {schedule.source === "admin"
+                ? schedule.created_by
+                : sourceLabel[schedule.source]}
             </p>
           </div>
         </div>

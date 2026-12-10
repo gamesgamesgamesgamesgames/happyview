@@ -37,7 +37,7 @@ export interface JobSchedule {
   created_by: string;
   created_at: string;
   updated_at: string;
-  source: "admin" | "project";
+  source: "admin" | "project" | "cache";
 }
 
 export interface JobSchedulesResponse {

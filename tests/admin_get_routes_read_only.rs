@@ -796,6 +796,27 @@ async fn seed(app: &TestApp) -> BTreeMap<&'static str, String> {
     assert_eq!(response.status(), 200, "seeding a job schedule");
     ids.insert("job_schedule", "sweep.nightly".to_string());
 
+    let (status, body) = app
+        .post_json_status(
+            "/admin/lexicons",
+            json!({ "lexicon_json": fixtures::list_games_query_lexicon() }),
+        )
+        .await;
+    assert!(
+        status == 200 || status == 201,
+        "seeding a query lexicon: {body}"
+    );
+    let request = Request::builder()
+        .method("PUT")
+        .uri("/admin/xrpc-caches/games.gamesgamesgamesgames.listGames")
+        .header(app.admin_cookie().0, app.admin_cookie().1)
+        .header("content-type", "application/json")
+        .body(Body::from(json!({ "ttl_secs": 300 }).to_string()))
+        .unwrap();
+    let response = app.router.clone().oneshot(request).await.unwrap();
+    assert_eq!(response.status(), 200, "seeding an XRPC cache");
+    ids.insert("cache", "games.gamesgamesgamesgames.listGames".to_string());
+
     ids
 }
 
@@ -821,6 +842,7 @@ fn concrete_path(path: &str, ids: &BTreeMap<&'static str, String>) -> String {
         ("/users/", "user"),
         ("/jobs/", "job"),
         ("/job-schedules/", "job_schedule"),
+        ("/xrpc-caches/", "cache"),
     ];
     let fallback = "00000000-0000-4000-8000-000000000000".to_string();
     let value = BY_PREFIX

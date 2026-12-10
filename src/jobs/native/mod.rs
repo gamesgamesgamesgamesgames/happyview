@@ -29,6 +29,7 @@ const NATIVE_TYPES: &[&str] = &[
     reconcile_collection::JOB_TYPE,
     reseal::JOB_TYPE,
     crate::spaces::handoff::job::JOB_TYPE,
+    crate::xrpc_cache::refresh::JOB_TYPE,
 ];
 
 /// Whether a job type is reserved. Reserved-but-unimplemented types are still
@@ -65,6 +66,7 @@ pub async fn execute(state: &AppState, job: &Job) -> NativeOutcome {
         reconcile_collection::JOB_TYPE => reconcile_collection::run(state, job).await,
         reseal::JOB_TYPE => reseal::run(state, job).await,
         crate::spaces::handoff::job::JOB_TYPE => crate::spaces::handoff::job::run(state, job).await,
+        crate::xrpc_cache::refresh::JOB_TYPE => crate::xrpc_cache::refresh::run(state, job).await,
         other => NativeOutcome::Failed(format!("no native handler for job type '{other}'")),
     }
 }

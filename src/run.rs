@@ -1146,6 +1146,7 @@ async fn boot(
         repo_update_senders: Arc::default(),
         signing_keys: Arc::default(),
         list_caches: Arc::default(),
+        xrpc_caches: Arc::default(),
         managing_app_issuers: Arc::default(),
         rate_limiter,
         oauth: oauth_registry,

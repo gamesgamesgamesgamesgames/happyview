@@ -161,6 +161,9 @@ pub enum Source {
     /// Declared in happyview.toml's `[jobs]`. The file owns it: the admin
     /// API may only pause and resume it.
     Project,
+    /// Refreshes a warm XRPC cache, which owns it: the admin API may only
+    /// pause and resume it.
+    Cache,
 }
 
 /// What a schedule is saved from: the admin API's body, and project mode's
@@ -188,6 +191,10 @@ impl ScheduleSpec {
     /// Check everything a save needs, and return the parsed cadence.
     pub fn validate(&self) -> Result<Cadence, String> {
         super::validate_job_type(&self.job_type)?;
+        self.validate_timing()
+    }
+
+    fn validate_timing(&self) -> Result<Cadence, String> {
         let cadence = Cadence::parse(self.cron.as_deref(), self.interval_secs)?;
         if let Some(input) = &self.input
             && !input.is_object()
@@ -240,6 +247,13 @@ fn from_row(
         project_spec,
     ): Row,
 ) -> Schedule {
+    let source = if job_type == crate::xrpc_cache::refresh::JOB_TYPE {
+        Source::Cache
+    } else if project_spec.is_some() {
+        Source::Project
+    } else {
+        Source::Admin
+    };
     Schedule {
         id,
         job_type,
@@ -256,11 +270,7 @@ fn from_row(
         created_by,
         created_at,
         updated_at,
-        source: if project_spec.is_some() {
-            Source::Project
-        } else {
-            Source::Admin
-        },
+        source,
         project_spec,
     }
 }
@@ -318,11 +328,13 @@ pub async fn put(
     spec: &ScheduleSpec,
     created_by: &str,
 ) -> Result<Schedule, AppError> {
+    let cadence = spec.validate().map_err(AppError::BadRequest)?;
     save(
         &state.db,
         state.db_backend,
         id,
         spec,
+        cadence,
         created_by,
         None,
         None,
@@ -330,19 +342,45 @@ pub async fn put(
     .await
 }
 
-/// Save schedule `id`. `project_spec` marks it as declared in
-/// happyview.toml; `keep_next_run_at` keeps a next run already worked out
-/// rather than starting the cadence again from now.
-async fn save(
+/// Create or replace schedule `id` for one of HappyView's own job types,
+/// which the admin API and `[jobs]` refuse. A schedule whose cadence is
+/// unchanged keeps its next run.
+pub(crate) async fn put_builtin(
     db: &AnyPool,
     backend: DatabaseBackend,
     id: &str,
     spec: &ScheduleSpec,
     created_by: &str,
+) -> Result<Schedule, AppError> {
+    if !super::native::is_native(&spec.job_type) {
+        return Err(AppError::Internal(format!(
+            "{} is not a built-in job type",
+            spec.job_type
+        )));
+    }
+    let cadence = spec.validate_timing().map_err(AppError::BadRequest)?;
+    let keep = get_in(db, backend, id).await?.and_then(|current| {
+        (current.cron.as_deref() == spec.cron.as_deref()
+            && current.interval_secs == spec.interval_secs)
+            .then_some(current.next_run_at)
+    });
+    save(db, backend, id, spec, cadence, created_by, None, keep).await
+}
+
+/// Save schedule `id`. `project_spec` marks it as declared in
+/// happyview.toml; `keep_next_run_at` keeps a next run already worked out
+/// rather than starting the cadence again from now.
+#[allow(clippy::too_many_arguments)]
+async fn save(
+    db: &AnyPool,
+    backend: DatabaseBackend,
+    id: &str,
+    spec: &ScheduleSpec,
+    cadence: Cadence,
+    created_by: &str,
     project_spec: Option<&str>,
     keep_next_run_at: Option<i64>,
 ) -> Result<Schedule, AppError> {
-    let cadence = spec.validate().map_err(AppError::BadRequest)?;
     let next_run_at = match keep_next_run_at {
         Some(at) => at,
         None => cadence
@@ -462,11 +500,13 @@ pub async fn sync_project(
             .map_err(|e| AppError::Internal(format!("failed to serialize [jobs.{id}]: {e}")))?;
         match existing.get(id) {
             None => {
+                let cadence = spec.validate().map_err(AppError::BadRequest)?;
                 save(
                     db,
                     backend,
                     id,
                     &spec,
+                    cadence,
                     PROJECT_CREATOR,
                     Some(&declared),
                     None,
@@ -474,17 +514,19 @@ pub async fn sync_project(
                 .await?;
                 synced.created.push(id.clone());
             }
-            Some(current) if current.source == Source::Admin => synced.taken.push(id.clone()),
+            Some(current) if current.source != Source::Project => synced.taken.push(id.clone()),
             Some(current) if current.project_spec.as_deref() == Some(declared.as_str()) => {}
             Some(current) => {
                 let same_cadence = current.cron.as_deref() == spec.cron.as_deref().map(str::trim)
                     && current.interval_secs == spec.interval_secs;
                 let keep = same_cadence.then_some(current.next_run_at);
+                let cadence = spec.validate().map_err(AppError::BadRequest)?;
                 save(
                     db,
                     backend,
                     id,
                     &spec,
+                    cadence,
                     PROJECT_CREATOR,
                     Some(&declared),
                     keep,
@@ -542,7 +584,11 @@ pub async fn delete(state: &AppState, id: &str) -> Result<bool, AppError> {
     delete_in(&state.db, state.db_backend, id).await
 }
 
-async fn delete_in(db: &AnyPool, backend: DatabaseBackend, id: &str) -> Result<bool, AppError> {
+pub(crate) async fn delete_in(
+    db: &AnyPool,
+    backend: DatabaseBackend,
+    id: &str,
+) -> Result<bool, AppError> {
     let sql = adapt_sql("DELETE FROM happyview_job_schedules WHERE id = ?", backend);
     let deleted = crate::db::query(&sql)
         .bind(id)
