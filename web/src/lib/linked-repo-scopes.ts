@@ -93,6 +93,17 @@ function describeOtherScope(prefix: string, rest: string): Described {
       return { heading: "Access identity info", target: rest };
     case "account":
       return { heading: "Access account info", target: rest };
+    case "space": {
+      const [positional, query] = splitOnce(rest, "?");
+      const params = new URLSearchParams(query ?? "");
+      const spaceType =
+        positional || params.get("spaceType") || params.get("type");
+      return {
+        heading: "Use spaces",
+        target:
+          !spaceType || spaceType === "*" ? "every space type" : spaceType,
+      };
+    }
     default:
       return { heading: prefix, target: rest || null };
   }
