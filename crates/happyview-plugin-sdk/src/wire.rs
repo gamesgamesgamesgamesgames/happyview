@@ -1073,6 +1073,18 @@ pub struct JobCreate {
     pub input: Value,
     #[serde(default)]
     pub auth: bool,
+    /// Wait this many milliseconds before the first run. Absent runs it as
+    /// soon as a worker is free.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub delay_ms: Option<i64>,
+    /// Retry a failed run up to this many times. Absent or 0 means a failed
+    /// run stays failed.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub max_retries: Option<i64>,
+    /// The first retry's delay in milliseconds; each later retry doubles it.
+    /// Absent means the host's default.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub backoff_ms: Option<i64>,
 }
 
 /// Read one of the current user's jobs. Needs `jobs:read`.
@@ -3950,6 +3962,26 @@ mod jobs_tests {
         .unwrap();
         assert_eq!(create.input, Value::Null);
         assert!(!create.auth);
+        assert_eq!(create.delay_ms, None);
+        assert_eq!(create.max_retries, None);
+        assert_eq!(create.backoff_ms, None);
+    }
+
+    #[test]
+    fn job_create_omits_unset_options_on_the_wire() {
+        let create = JobCreate {
+            job_type: "example.sync".to_string(),
+            input: Value::Null,
+            auth: false,
+            delay_ms: None,
+            max_retries: None,
+            backoff_ms: None,
+        };
+        let value = serde_json::to_value(&create).unwrap();
+        let object = value.as_object().unwrap();
+        assert!(!object.contains_key("delay_ms"));
+        assert!(!object.contains_key("max_retries"));
+        assert!(!object.contains_key("backoff_ms"));
     }
 
     #[test]
@@ -3958,11 +3990,17 @@ mod jobs_tests {
             job_type: "example.sync".to_string(),
             input: json!({"n": 1}),
             auth: true,
+            delay_ms: Some(5_000),
+            max_retries: Some(3),
+            backoff_ms: Some(2_000),
         };
         let value = serde_json::to_value(&create).unwrap();
         assert_eq!(value["job_type"], "example.sync");
         assert_eq!(value["input"]["n"], 1);
         assert_eq!(value["auth"], true);
+        assert_eq!(value["delay_ms"], 5_000);
+        assert_eq!(value["max_retries"], 3);
+        assert_eq!(value["backoff_ms"], 2_000);
         assert_eq!(serde_json::from_value::<JobCreate>(value).unwrap(), create);
     }
 }
