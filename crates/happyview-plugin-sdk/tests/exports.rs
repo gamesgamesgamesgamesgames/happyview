@@ -27,14 +27,15 @@ const EXPECTED_LIBRARY_EXPORTS: &[&str] = &[
     "plugin_info",
 ];
 
-/// The `http` fixture uses three host functions (`host_http_request` and the
-/// free `host_allowed_hosts` and `host_settings_get`, exercised through its
-/// own `allowed_hosts` and `settings` exports). The SDK declares many more,
+/// The `http` fixture uses four host functions (`host_http_request` and the
+/// free `host_allowed_hosts`, `host_settings_get` and `host_hook_call`,
+/// exercised through its own `allowed_hosts`, `settings` and `hook` exports). The SDK declares many more,
 /// so this also shows the unused ones are dropped at link time; a plugin that
 /// imported them all would need capabilities it never declared, and the
 /// loader would refuse it.
 const EXPECTED_LIBRARY_IMPORTS: &[&str] = &[
     "env::host_allowed_hosts",
+    "env::host_hook_call",
     "env::host_http_request",
     "env::host_settings_get",
 ];

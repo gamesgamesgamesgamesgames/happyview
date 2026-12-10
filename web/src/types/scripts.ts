@@ -184,7 +184,8 @@ export type TriggerKind =
   | "job.run"
   | "identity"
   | "account"
-  | "repo";
+  | "repo"
+  | "hook";
 
 /** Display labels for each trigger kind. */
 export const TRIGGER_KIND_LABELS: Record<TriggerKind, string> = {
@@ -199,10 +200,12 @@ export const TRIGGER_KIND_LABELS: Record<TriggerKind, string> = {
   identity: "Identity event",
   account: "Account event",
   repo: "Repo sync",
+  hook: "Plugin hook",
 };
 
 /** Top-level grouping for the Scripts list page. */
-export type TriggerFamily = "record" | "xrpc" | "labeler" | "job" | "account";
+export type TriggerFamily =
+  "record" | "xrpc" | "labeler" | "job" | "account" | "hook";
 
 export const TRIGGER_FAMILY_LABELS: Record<TriggerFamily, string> = {
   record: "Record events",
@@ -210,6 +213,7 @@ export const TRIGGER_FAMILY_LABELS: Record<TriggerFamily, string> = {
   labeler: "Label arrivals",
   job: "Job runners",
   account: "Identity and account events",
+  hook: "Plugin hooks",
 };
 
 /** Map a trigger kind to its top-level family. */
@@ -219,6 +223,7 @@ export function familyOf(kind: TriggerKind): TriggerFamily {
   if (kind.startsWith("job.")) return "job";
   if (kind === "identity" || kind === "account" || kind === "repo")
     return "account";
+  if (kind === "hook") return "hook";
   return "labeler";
 }
 
@@ -247,6 +252,7 @@ export function parseTriggerId(
       "identity",
       "account",
       "repo",
+      "hook",
     ] as const
   ).find((k) => k === prefix);
   if (!kind) return null;

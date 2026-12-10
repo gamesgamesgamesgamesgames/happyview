@@ -28,9 +28,9 @@ use crate::wire::{
     ApiSurface, AtprotoBlobDownload, AttestSign, AttestVerify, BacklinksQuery, BlobData, BlobInfo,
     CallerAccount, CallerAssertion, CallerAssertionRequest, CallerBlobUpload, CallerEmail,
     CallerRecordCreate, CallerRecordDelete, CallerRecordPut, CallerSpaceGetRecord,
-    CallerSpaceListRecords, CallerSpacesList, CallerXrpcProcedure, CallerXrpcQuery, IndexDelete,
-    IndexPut, JobCreate, JobGet, JobListAny, JobProgressRequest, JobView, Label, LabelsGet,
-    LinkedRepoBlobUpload, LinkedRepoCall, LinkedRepoInfo, LinkedRepoRecordCreate,
+    CallerSpaceListRecords, CallerSpacesList, CallerXrpcProcedure, CallerXrpcQuery, HookCall,
+    HookResult, IndexDelete, IndexPut, JobCreate, JobGet, JobListAny, JobProgressRequest, JobView,
+    Label, LabelsGet, LinkedRepoBlobUpload, LinkedRepoCall, LinkedRepoInfo, LinkedRepoRecordCreate,
     LinkedRepoRecordDelete, LinkedRepoRecordPut, PanicReport, PluginError, RecordRef, RecordsCount,
     RecordsPage, RecordsQuery, RecordsSearch, ResolvedIdentity, ScriptLogRequest, SpaceDelete,
     SpaceInfo, SpaceInviteCreate, SpaceInviteInfo, SpaceMemberAdd, SpaceMemberInfo,
@@ -60,6 +60,7 @@ extern "C" {
     fn host_http_request(req_ptr: i32, req_len: i32) -> i64;
     fn host_allowed_hosts(req_ptr: i32, req_len: i32) -> i64;
     fn host_settings_get(req_ptr: i32, req_len: i32) -> i64;
+    fn host_hook_call(req_ptr: i32, req_len: i32) -> i64;
     fn host_kv_get(key_ptr: i32, key_len: i32) -> i64;
     fn host_kv_set(key_ptr: i32, key_len: i32, val_ptr: i32, val_len: i32, ttl_secs: i32) -> i32;
     fn host_kv_delete(key_ptr: i32, key_len: i32) -> i32;
@@ -301,6 +302,35 @@ pub fn settings() -> Result<serde_json::Map<String, Value>, HostError> {
     }
     #[cfg(not(target_arch = "wasm32"))]
     {
+        Err(HostError::NotWasm)
+    }
+}
+
+/// Call the operator's implementation of the plugin's hook `name` with
+/// `input`, and answer what its script returned. `Ok(None)` means the
+/// operator hasn't implemented it, so the plugin falls back to its own
+/// behaviour. Only a hook the manifest declares can be called. Needs no
+/// capability.
+pub fn hook_call(name: &str, input: Value) -> Result<Option<Value>, HostError> {
+    #[cfg(target_arch = "wasm32")]
+    {
+        let request = HookCall {
+            name: name.into(),
+            input,
+        };
+        let bytes = serde_json::to_vec(&request).map_err(PluginError::from)?;
+        // SAFETY: `bytes` is live for the duration of the call.
+        let packed = unsafe { host_hook_call(bytes.as_ptr() as i32, bytes.len() as i32) };
+        let result: HookResult = decode_required(packed)?;
+        Ok(result.implemented.then_some(result.value))
+    }
+    #[cfg(not(target_arch = "wasm32"))]
+    {
+        let _ = (
+            name,
+            input,
+            core::marker::PhantomData::<(HookCall, HookResult)>,
+        );
         Err(HostError::NotWasm)
     }
 }

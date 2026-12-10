@@ -1049,6 +1049,13 @@ pub(crate) fn define_host_functions(
     )?;
 
     imports.define(
+        "host_hook_call",
+        |caller, (req_ptr, req_len): (i32, i32)| {
+            Box::pin(async move { host_hook_call_impl(caller, req_ptr, req_len).await })
+        },
+    )?;
+
+    imports.define(
         "host_settings_get",
         |caller, (_req_ptr, _req_len): (i32, i32)| {
             Box::pin(async move { host_settings_get_impl(caller).await })
@@ -2056,6 +2063,65 @@ async fn host_allowed_hosts_impl(
 ) -> i64 {
     let hosts = resolved_allowed_hosts(caller.data());
     let response = serde_json::to_vec(&serde_json::json!({"ok": hosts})).unwrap_or_default();
+    write_guest_response(caller, &response).await
+}
+
+/// `host_hook_call` is free: a plugin calls only its own declared hooks, and
+/// the operator wrote the script that answers. The hook runs with the
+/// plugin's caller DID and no session.
+async fn host_hook_call_impl(
+    caller: &mut wasmtime::Caller<'_, PluginState>,
+    req_ptr: i32,
+    req_len: i32,
+) -> i64 {
+    let Some(bytes) = read_guest_bytes(caller, req_ptr, req_len) else {
+        return 0;
+    };
+    let spec: happyview_plugin_sdk::wire::HookCall = match serde_json::from_slice(&bytes) {
+        Ok(s) => s,
+        Err(e) => return write_guest_response(caller, &error_envelope("BAD_INPUT", e)).await,
+    };
+    let state = caller.data();
+    let (app_state, executor, plugin_id, caller_did) = (
+        state.app_state.clone(),
+        state.executor.clone(),
+        state.plugin_id.clone(),
+        state.call_ctx.caller_did.clone(),
+    );
+    let Some(app_state) = app_state else {
+        return write_guest_response(
+            caller,
+            &error_envelope("HOST_ERROR", "this instance has no app state"),
+        )
+        .await;
+    };
+    let declared = match executor {
+        Some(executor) => executor
+            .plugin(&plugin_id)
+            .await
+            .map(|p| p.hooks().to_vec())
+            .unwrap_or_default(),
+        None => Vec::new(),
+    };
+    let response = match crate::plugin::hooks::call(
+        &app_state,
+        &plugin_id,
+        &declared,
+        &spec.name,
+        &spec.input,
+        caller_did.as_deref(),
+    )
+    .await
+    {
+        Ok(value) => {
+            let result = happyview_plugin_sdk::wire::HookResult {
+                implemented: value.is_some(),
+                value: value.unwrap_or(serde_json::Value::Null),
+            };
+            serde_json::to_vec(&serde_json::json!({ "ok": result })).unwrap_or_default()
+        }
+        Err(e) => error_envelope(e.code(), e),
+    };
     write_guest_response(caller, &response).await
 }
 

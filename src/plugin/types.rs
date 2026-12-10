@@ -83,6 +83,10 @@ pub struct PluginManifest {
     /// through `host_settings_get`.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub settings: Vec<crate::plugin::settings::SettingDefinition>,
+    /// Hooks the operator may implement as scripts, which the plugin calls
+    /// through `host_hook_call`.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub hooks: Vec<crate::plugin::hooks::HookDefinition>,
 }
 
 fn default_wasm_file() -> String {
@@ -306,6 +310,14 @@ impl LoadedPlugin {
         self.manifest
             .as_ref()
             .map(|m| m.settings.as_slice())
+            .unwrap_or(&[])
+    }
+
+    /// The hooks the manifest declares; none without a manifest.
+    pub fn hooks(&self) -> &[crate::plugin::hooks::HookDefinition] {
+        self.manifest
+            .as_ref()
+            .map(|m| m.hooks.as_slice())
             .unwrap_or(&[])
     }
 

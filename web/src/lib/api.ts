@@ -1851,6 +1851,20 @@ export function bulkReindexDeadLetters(body: {
 }
 
 // Scripts (trigger-keyed)
+/** A script on a plugin hook nothing installed reaches. */
+export interface DerelictHook {
+  trigger_id: string;
+  plugin_id: string;
+  hook: string;
+  reason: "plugin_not_installed" | "hook_not_declared";
+  /** The project file, for a script that has one. */
+  path?: string;
+}
+
+export function getDerelictHooks() {
+  return apiFetch<DerelictHook[]>("/admin/scripts/derelict-hooks");
+}
+
 export function getScripts(opts?: { suffix?: string }) {
   const params = new URLSearchParams();
   if (opts?.suffix) params.set("suffix", opts.suffix);

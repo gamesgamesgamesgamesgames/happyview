@@ -5,6 +5,7 @@ pub mod config;
 pub mod encryption;
 pub mod executor;
 pub mod graph;
+pub mod hooks;
 pub mod host;
 pub mod library;
 pub mod loader;

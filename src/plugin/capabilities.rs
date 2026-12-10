@@ -662,6 +662,7 @@ const FREE_IMPORTS: &[&str] = &[
     "host_lexicon_get",
     "host_allowed_hosts",
     "host_settings_get",
+    "host_hook_call",
     "host_script_panic",
 ];
 
@@ -909,6 +910,7 @@ mod tests {
             "host_spaces_create_invite",
             "host_allowed_hosts",
             "host_settings_get",
+            "host_hook_call",
             "host_script_log",
             "host_job_progress",
             "host_job_should_stop",
@@ -1019,6 +1021,15 @@ mod tests {
     fn allowed_hosts_is_free() {
         assert!(is_free_import("host_allowed_hosts"));
         let reqs = analyze_imports(&module_importing(&["host_allowed_hosts"])).unwrap();
+        assert!(reqs.is_empty());
+    }
+
+    /// A plugin calls its own hooks with no capability declared: the scripts
+    /// are the operator's, and run with no session.
+    #[test]
+    fn hooks_are_free() {
+        assert!(is_free_import("host_hook_call"));
+        let reqs = analyze_imports(&module_importing(&["host_hook_call"])).unwrap();
         assert!(reqs.is_empty());
     }
 

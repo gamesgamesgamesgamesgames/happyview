@@ -489,6 +489,7 @@ fn summarize(
         enabled: true, // Currently all loaded plugins are enabled
         auth_type: p.info.auth_type.clone(),
         required_secrets: required_secrets(p),
+        hooks: p.hooks().to_vec(),
         secrets_configured,
         loaded_at,
         update_available: update.update_available,
