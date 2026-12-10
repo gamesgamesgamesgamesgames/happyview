@@ -499,6 +499,69 @@ async fn a_warm_cache_is_refreshed_on_its_schedule() {
     assert_eq!(status, 404);
 }
 
+/// Fire `nsid`'s warm schedule once and run the refresh, returning its result.
+async fn warm_run(app: &TestApp, nsid: &str) -> Value {
+    let id = format!("xrpc-cache:{nsid}");
+    let next = app.get_json(&format!("/admin/job-schedules/{id}")).await["next_run_at"]
+        .as_i64()
+        .unwrap();
+    happyview::jobs::schedule::tick_at(&app.state, next)
+        .await
+        .unwrap();
+    run_jobs(app).await;
+    let (job, status) = refresh_jobs(app).await.pop().unwrap();
+    assert_eq!(status, "completed");
+    job_result(app, &job).await
+}
+
+#[tokio::test]
+#[serial]
+async fn a_warm_cache_whose_query_requires_parameters_refreshes_only_answers_it_holds() {
+    require_echo!();
+    let app = TestApp::new().await;
+    let nsid = "com.example.cache.getPlayer";
+    seed_lexicon(
+        &app,
+        nsid,
+        json!({
+            "type": "query",
+            "parameters": { "type": "params", "required": ["did"], "properties": {
+                "did": { "type": "string" }
+            } },
+            "output": { "encoding": "application/json" }
+        }),
+    )
+    .await;
+    app.state
+        .plugin_registry
+        .register(echo_interpreter::plugin("lua"))
+        .await;
+    let (status, saved) = app
+        .post_json_status(
+            "/admin/scripts",
+            json!({ "id": format!("xrpc.query:{nsid}"), "body": "returns:{\"v\":1}" }),
+        )
+        .await;
+    assert!(status < 300, "{status} {saved}");
+    cache_at(&app, nsid, json!({ "ttl_secs": 60, "warm": true })).await;
+
+    let empty = warm_run(&app, nsid).await;
+    assert_eq!(empty["ok"], true, "{empty}");
+    assert_eq!(empty["refreshed"], 0, "{empty}");
+    let detail = app.get_json(&format!("/admin/xrpc-caches/{nsid}")).await;
+    assert_eq!(detail["entries"], json!([]), "{detail}");
+
+    let request = Request::builder()
+        .uri(format!("/xrpc/{nsid}?did=did:plc:abc"))
+        .header("host", "127.0.0.1:0")
+        .body(Body::empty())
+        .unwrap();
+    let response = app.router.clone().oneshot(request).await.unwrap();
+    assert_eq!(response.headers()["happyview-cache"], "miss");
+    let held = warm_run(&app, nsid).await;
+    assert_eq!(held["refreshed"], 1, "{held}");
+}
+
 #[tokio::test]
 #[serial]
 async fn the_admin_api_saves_lists_invalidates_and_deletes() {

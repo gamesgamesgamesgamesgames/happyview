@@ -23,24 +23,29 @@ const MAX_SECS: i64 = 30 * 24 * 60 * 60;
 const MAX_KEYS: i64 = 1000;
 const MAX_BODY_BYTES: i64 = 10 * 1024 * 1024;
 
-/// Whether a query's lexicon declares parameters, which sets the default
-/// `max_keys`.
+/// What parameters a query's lexicon declares, which sets the default
+/// `max_keys` and whether a call without any can be cached.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Params {
     None,
-    Declared,
+    Optional,
+    Required,
 }
 
 impl Params {
     pub fn of(lexicon: &ParsedLexicon) -> Self {
-        let declared = lexicon
-            .parameters
-            .as_ref()
-            .and_then(|p| p.get("properties"))
-            .and_then(Value::as_object)
-            .is_some_and(|p| !p.is_empty());
-        if declared {
-            Params::Declared
+        let schema = lexicon.parameters.as_ref();
+        let non_empty = |field: &str| {
+            schema.and_then(|p| p.get(field)).is_some_and(|v| match v {
+                Value::Object(o) => !o.is_empty(),
+                Value::Array(a) => !a.is_empty(),
+                _ => false,
+            })
+        };
+        if non_empty("required") {
+            Params::Required
+        } else if non_empty("properties") {
+            Params::Optional
         } else {
             Params::None
         }
@@ -49,7 +54,7 @@ impl Params {
     pub fn default_max_keys(self) -> i64 {
         match self {
             Params::None => 1,
-            Params::Declared => 100,
+            Params::Optional | Params::Required => 100,
         }
     }
 }
@@ -470,7 +475,7 @@ mod tests {
     fn defaults_fill_in() {
         let settings = spec(300).validate().unwrap();
         assert_eq!(settings.max_stale_secs, DEFAULT_MAX_STALE_SECS);
-        assert_eq!(settings.max_keys(Params::Declared), 100);
+        assert_eq!(settings.max_keys(Params::Optional), 100);
         assert_eq!(settings.max_keys(Params::None), 1);
         assert_eq!(settings.max_body_bytes, DEFAULT_MAX_BODY_BYTES);
         assert_eq!(settings.idle_secs, DEFAULT_IDLE_SECS);
@@ -501,6 +506,31 @@ mod tests {
         ] {
             assert!(bad.validate().is_err(), "{bad:?}");
         }
+    }
+
+    #[test]
+    fn params_are_none_optional_or_required() {
+        let lexicon = |parameters: Option<Value>| {
+            let mut main = serde_json::json!({ "type": "query" });
+            if let Some(parameters) = parameters {
+                main["parameters"] = parameters;
+            }
+            ParsedLexicon::parse(
+                serde_json::json!({ "lexicon": 1, "id": "com.example.getThing", "defs": { "main": main } }),
+                1,
+                None,
+            )
+            .unwrap()
+        };
+        assert_eq!(Params::of(&lexicon(None)), Params::None);
+        let optional = serde_json::json!({ "type": "params", "properties": {
+            "limit": { "type": "integer" }
+        } });
+        assert_eq!(Params::of(&lexicon(Some(optional))), Params::Optional);
+        let required = serde_json::json!({ "type": "params", "required": ["did"], "properties": {
+            "did": { "type": "string" }
+        } });
+        assert_eq!(Params::of(&lexicon(Some(required))), Params::Required);
     }
 
     #[test]
