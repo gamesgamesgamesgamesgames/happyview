@@ -12,6 +12,7 @@ use crate::jobs::db::{CreatedOnce, JobOptions, create_job_once_with};
 use crate::jobs::native::NativeOutcome;
 use crate::lexicon::ParsedLexicon;
 
+use super::policy::Params;
 use super::store::{CacheStore, SqlStore};
 use super::{CacheKey, CacheParams, CachePolicy, Nsid, now_millis};
 
@@ -201,10 +202,8 @@ async fn refresh(state: &AppState, job: &Job) -> Result<NativeOutcome, AppError>
         Some(params) => vec![CacheParams::validated(&lexicon, params)?],
         None => {
             let held = store.params(&policy.nsid).await?;
-            if held.is_empty() {
-                CacheParams::validated(&lexicon, &Value::Null)
-                    .into_iter()
-                    .collect()
+            if held.is_empty() && Params::of(&lexicon) != Params::Required {
+                vec![CacheParams::validated(&lexicon, &Value::Null)?]
             } else {
                 held
             }
