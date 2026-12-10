@@ -1851,7 +1851,7 @@ export function bulkReindexDeadLetters(body: {
 }
 
 // Scripts (trigger-keyed)
-/** A hook script nothing installed calls. */
+/** A script on a plugin hook nothing installed reaches. */
 export interface DerelictHook {
   trigger_id: string;
   plugin_id: string;

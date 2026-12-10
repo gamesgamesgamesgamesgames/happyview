@@ -251,7 +251,7 @@ pub(super) async fn languages(
     Ok(Json(languages))
 }
 
-/// `GET /admin/scripts/derelict-hooks` - hook scripts nothing installed calls:
+/// `GET /admin/scripts/derelict-hooks` - scripts on plugin hooks nothing installed reaches:
 /// their plugin isn't installed, or doesn't declare the hook (it was renamed
 /// or removed in an update). Sorted by trigger id. Like `languages`, the path
 /// can't shadow a script, because no trigger id lacks a colon.

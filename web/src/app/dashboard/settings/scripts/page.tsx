@@ -427,8 +427,8 @@ export default function ScriptsPage() {
             <div className="flex flex-col gap-1 text-xs text-amber-500">
               <p>
                 {derelict.length === 1
-                  ? "1 hook script never runs:"
-                  : `${derelict.length} hook scripts never run:`}
+                  ? "1 script on a plugin hook never runs:"
+                  : `${derelict.length} scripts on plugin hooks never run:`}
               </p>
               <ul className="flex flex-col gap-0.5">
                 {derelict.map((hook) => (

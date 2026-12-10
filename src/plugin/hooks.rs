@@ -1,15 +1,16 @@
-//! Hooks a plugin declares and an operator implements as scripts.
+//! Plugin hooks: triggers a plugin declares, for the operator's scripts.
 //!
-//! A manifest's `hooks` names each one. The operator implements a hook with
-//! a script bound to the trigger `hook:<plugin id>/<name>`: a project file at
-//! `src/hooks/<plugin id>/<name>.<ext>`, or a dashboard script. The plugin
-//! calls it through `host_hook_call` with any JSON input, and gets back what
-//! the script's `handle` returned, or word that the operator hasn't
-//! implemented it, so the plugin falls back to its own behaviour.
+//! A manifest's `hooks` names each one, and the trigger is
+//! `hook:<plugin id>/<name>`. What runs is an ordinary script with that
+//! trigger: a project file at `src/hooks/<plugin id>/<name>.<ext>`, or a
+//! dashboard script. The plugin reaches it through `host_hook_call` with any
+//! JSON input, and gets back what the script's `handle` returned, or word
+//! that no script has the trigger, so the plugin falls back to its own
+//! behaviour.
 //!
-//! A plugin reaches only its own hooks, and only the ones its manifest
-//! declares. A hook runs with no session: the plugin's caller DID travels
-//! with it, but nothing that can act as the caller does.
+//! A plugin reaches only its own plugin hooks, and only the ones its
+//! manifest declares. The script runs with no session: the plugin's caller
+//! DID travels with it, but nothing that can act as the caller does.
 
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
@@ -206,7 +207,7 @@ pub async fn call(
     }
 }
 
-/// A hook script nothing installed can call: its plugin isn't installed, or
+/// A script on a plugin hook nothing installed can reach: its plugin isn't installed, or
 /// doesn't declare the hook.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize)]
 pub struct DerelictHook {
@@ -221,7 +222,7 @@ pub struct DerelictHook {
     pub path: Option<String>,
 }
 
-/// Which of `scripts` (trigger id, project path) are hook scripts no
+/// Which of `scripts` (trigger id, project path) are scripts on plugin hooks no
 /// installed plugin calls. `declared` answers the hooks a plugin declares,
 /// or `None` for a plugin that isn't installed.
 pub fn derelict<'a>(

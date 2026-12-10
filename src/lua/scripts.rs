@@ -81,7 +81,7 @@ pub enum TriggerKind {
     Account,
     /// `repo:<event>`: a `#sync` event for an indexed repo.
     Repo,
-    /// `hook:<plugin>/<name>`: an operator's implementation of a hook the
+    /// `hook:<plugin>/<name>`: a script on a plugin hook, a trigger the
     /// plugin declares, run when the plugin calls it.
     Hook,
 }

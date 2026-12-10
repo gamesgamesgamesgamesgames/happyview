@@ -52,7 +52,7 @@ export const ACCOUNT_SOURCE = "_account";
  */
 export const HOOK_SOURCE = "_hook";
 
-/** A hook an installed plugin declares, as its trigger suffix names it. */
+/** A plugin hook an installed plugin declares, as its trigger suffix names it. */
 interface DeclaredHook {
   suffix: string;
   description: string | null;
@@ -523,7 +523,7 @@ function TriggerComposer({
                 <SelectItem value={HOOK_SOURCE}>
                   Plugin hook
                   <span className="text-muted-foreground ml-2 text-xs">
-                    (a hook an installed plugin declares)
+                    (a trigger an installed plugin declares)
                   </span>
                 </SelectItem>
               </SelectGroup>
@@ -560,14 +560,14 @@ function TriggerComposer({
           {isHook ? (
             <>
               <Label htmlFor="hook-pick" className="text-xs">
-                Hook
+                Plugin hook
               </Label>
               <Select
                 value={state.suffix || undefined}
                 onValueChange={(v) => onChange({ ...state, suffix: v })}
               >
                 <SelectTrigger id="hook-pick" size="sm" className="w-full">
-                  <SelectValue placeholder="Choose a hook" />
+                  <SelectValue placeholder="Choose a plugin hook" />
                 </SelectTrigger>
                 <SelectContent>
                   {hooks === null ? (
@@ -576,7 +576,7 @@ function TriggerComposer({
                     </SelectItem>
                   ) : hooks.length === 0 && !state.suffix ? (
                     <SelectItem value="__no_hooks__" disabled>
-                      No installed plugin declares a hook
+                      No installed plugin declares a plugin hook
                     </SelectItem>
                   ) : (
                     <>
@@ -680,7 +680,7 @@ function TriggerComposer({
               {isJob
                 ? "Enter a job type to compose the trigger id."
                 : isHook
-                  ? "Choose a hook to compose the trigger id."
+                  ? "Choose a plugin hook to compose the trigger id."
                   : "Pick a source to compose the trigger id."}
             </span>
           )}
