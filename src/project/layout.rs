@@ -192,6 +192,7 @@ pub fn classify(
         dir @ ("identity" | "account" | "repo") if nested => {
             repo_event(file, dir, base, extension, claim, claims)
         }
+        "hooks" if nested => hook(file, base, extension, claim, claims),
         _ => Ok(module_or_ignored(claim)),
     }
 }
@@ -260,6 +261,29 @@ fn repo_event(
     let claim = require_claim(file, extension, claim, claims)?;
     let trigger = ParsedTrigger::parse(&format!("{dir}:{base}"))
         .map_err(|e| Diagnostic::error(file.rel_path(), e))?;
+    Ok(Role::Handler { trigger, claim })
+}
+
+/// `src/hooks/<plugin id>/<name>.<ext>` implements a plugin's hook
+/// (`hook:<plugin id>/<name>`). Any other file there, or one whose path names
+/// no valid hook, is a module, as files there were before hooks existed.
+fn hook(
+    file: &SrcFile,
+    base: &str,
+    extension: &str,
+    claim: Option<Claim>,
+    claims: &ExtensionClaims,
+) -> Result<Role, Diagnostic> {
+    if file.segments.len() != 3 {
+        return Ok(module_or_ignored(claim));
+    }
+    let Ok(trigger) = ParsedTrigger::parse(&format!("hook:{}/{base}", file.segments[1])) else {
+        return Ok(module_or_ignored(claim));
+    };
+    if claim.is_none() && is_document(extension) {
+        return Ok(Role::Ignored);
+    }
+    let claim = require_claim(file, extension, claim, claims)?;
     Ok(Role::Handler { trigger, claim })
 }
 
@@ -625,6 +649,22 @@ mod tests {
             "job.run:instance.operation"
         );
         assert_eq!(trigger("jobs/test.lua"), "job.run:test");
+    }
+
+    #[test]
+    fn a_hook_file_is_named_by_its_plugin_and_hook() {
+        assert_eq!(
+            trigger("hooks/happyview-groups/declaration_filter.lua"),
+            "hook:happyview-groups/declaration_filter"
+        );
+        // Anything else under hooks/ is a module, as it was before hooks.
+        for path in [
+            "hooks/shared.lua",
+            "hooks/happyview-groups/Filter.lua",
+            "hooks/happyview-groups/nested/filter.lua",
+        ] {
+            assert!(matches!(role(path), Ok(Role::Module { .. })), "{path}");
+        }
     }
 
     #[test]

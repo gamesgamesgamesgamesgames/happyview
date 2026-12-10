@@ -55,6 +55,8 @@ pub enum LoadError {
     InvalidCapabilities(String),
     #[error("Invalid settings: {0}")]
     InvalidSettings(String),
+    #[error("Invalid hooks: {0}")]
+    InvalidHooks(String),
     #[error("Missing required secret: {0}")]
     MissingSecret(String),
     #[error(
@@ -560,6 +562,7 @@ pub fn validate_manifest(manifest: &PluginManifest) -> Result<(), LoadError> {
     }
     crate::plugin::settings::validate_definitions(&manifest.settings)
         .map_err(LoadError::InvalidSettings)?;
+    crate::plugin::hooks::validate_definitions(&manifest.hooks).map_err(LoadError::InvalidHooks)?;
     // Neither an auth plugin nor an interpreter calls another plugin by name,
     // so a dependency edge would pin one it never reaches.
     if matches!(

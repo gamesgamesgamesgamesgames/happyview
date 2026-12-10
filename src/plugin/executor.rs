@@ -669,7 +669,8 @@ fn guest_deadline(
         ScriptKind::XrpcQuery
         | ScriptKind::XrpcProcedure
         | ScriptKind::RecordEvent
-        | ScriptKind::Label => Some(wall_clock),
+        | ScriptKind::Label
+        | ScriptKind::Hook => Some(wall_clock),
     }
 }
 
@@ -4078,6 +4079,8 @@ mod job_deadline_tests {
             (ScriptKind::RecordEvent, true, wall),
             (ScriptKind::Label, false, wall),
             (ScriptKind::Label, true, wall),
+            (ScriptKind::Hook, false, wall),
+            (ScriptKind::Hook, true, wall),
         ];
         assert_eq!(table.len(), ScriptKind::ALL.len() * 2);
         for (kind, in_test_run, expected) in table {

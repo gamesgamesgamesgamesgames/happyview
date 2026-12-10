@@ -251,6 +251,38 @@ pub(super) async fn languages(
     Ok(Json(languages))
 }
 
+/// `GET /admin/scripts/derelict-hooks` - hook scripts nothing installed calls:
+/// their plugin isn't installed, or doesn't declare the hook (it was renamed
+/// or removed in an update). Sorted by trigger id. Like `languages`, the path
+/// can't shadow a script, because no trigger id lacks a colon.
+pub(super) async fn derelict_hooks(
+    State(state): State<AppState>,
+    auth: UserAuth,
+) -> Result<Json<Vec<crate::plugin::hooks::DerelictHook>>, AppError> {
+    auth.require(Permission::ScriptsRead).await?;
+    let scripts = state
+        .scripts
+        .list(None)
+        .await
+        .map_err(|e| AppError::Internal(e.to_string()))?;
+    let plugins = state.plugin_registry.list().await;
+    let found = crate::plugin::hooks::derelict(
+        scripts.iter().map(|s| {
+            (
+                s.id.as_str(),
+                s.path.as_ref().map(|p| crate::catalog::path_string(p)),
+            )
+        }),
+        |plugin_id| {
+            plugins
+                .iter()
+                .find(|p| p.info.id == plugin_id)
+                .map(|p| p.hooks().iter().map(|h| h.name.clone()).collect())
+        },
+    );
+    Ok(Json(found))
+}
+
 /// One interpreter module of the deployed project: a file under `src/` that
 /// scripts import and that is not itself a handler. Only what the project's
 /// files hold; what an interpreter prepared from it stays on the instance.

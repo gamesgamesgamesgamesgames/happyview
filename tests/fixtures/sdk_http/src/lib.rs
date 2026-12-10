@@ -1,7 +1,7 @@
 //! `http` standard library plugin: outbound HTTP requests through the host.
 //! Exports `get`, `post`, `put`, `patch`, `delete`, `head` and
-//! `allowed_hosts` and `settings` (the SDK conformance fixture for
-//! `host::allowed_hosts()` and `host::settings()`).
+//! `allowed_hosts`, `settings` and `hook` (the SDK conformance fixture for
+//! `host::allowed_hosts()`, `host::settings()` and `host::hook_call()`).
 
 #![cfg_attr(target_arch = "wasm32", no_std)]
 
@@ -53,12 +53,28 @@ fn surface() -> ApiSurface {
                 .describe("The plugin's settings on this instance")
                 .returns(json!({"type": "object"})),
         )
+        .export(
+            ApiExport::function("hook")
+                .describe("Call one of the plugin's hooks")
+                .param("name", "string", "The hook's name")
+                .param("input", "any", "What the hook's script receives")
+                .returns(json!({"type": "object"})),
+        )
 }
 
 fn dispatch(function: &str, args: &[Value], _ctx: &CallContext) -> Result<Value, PluginError> {
     if function == "allowed_hosts" {
         let hosts = host::allowed_hosts()?;
         return Ok(json!(hosts));
+    }
+    if function == "hook" {
+        let name = args
+            .first()
+            .and_then(Value::as_str)
+            .ok_or_else(|| PluginError::bad_input("name is required"))?;
+        let input = args.get(1).cloned().unwrap_or(Value::Null);
+        let answer = host::hook_call(name, input)?;
+        return Ok(json!({"implemented": answer.is_some(), "value": answer}));
     }
     if function == "settings" {
         return Ok(Value::Object(host::settings()?));

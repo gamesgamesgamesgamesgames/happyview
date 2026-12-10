@@ -289,6 +289,7 @@ pub fn admin_routes(state: AppState) -> Router<AppState> {
         .route("/scripts", get(scripts::list).post(scripts::upsert))
         .route("/scripts/languages", get(scripts::languages))
         .route("/scripts/modules", get(scripts::modules))
+        .route("/scripts/derelict-hooks", get(scripts::derelict_hooks))
         .route(
             "/scripts/{id}",
             get(scripts::get)

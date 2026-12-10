@@ -1238,6 +1238,25 @@ pub struct CallerSpaceListRecords {
     pub cursor: Option<String>,
 }
 
+/// Call the operator's implementation of one of the plugin's own hooks, by
+/// the name its manifest declares. Needs no capability.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct HookCall {
+    pub name: String,
+    /// What the hook script's `handle` receives.
+    #[serde(default)]
+    pub input: Value,
+}
+
+/// A hook call's answer. `implemented` is false when the operator has no
+/// script for the hook, and `value` is then null.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct HookResult {
+    pub implemented: bool,
+    #[serde(default)]
+    pub value: Value,
+}
+
 /// Look up a space's fields by URI. `Ok(None)` means no such space. Needs
 /// `spaces:read`.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -1642,16 +1661,22 @@ pub enum ScriptKind {
     /// reports each through `host_test_report`. An interpreter built before
     /// this variant existed fails to decode the input and answers `BAD_INPUT`.
     Test,
+    /// An operator's implementation of a hook a plugin declares, run when the
+    /// plugin calls it. `handle(input)` returns any value, which goes back to
+    /// the plugin as it stands. An interpreter built before this variant
+    /// existed fails to decode the input and answers `BAD_INPUT`.
+    Hook,
 }
 
 impl ScriptKind {
-    pub const ALL: [ScriptKind; 6] = [
+    pub const ALL: [ScriptKind; 7] = [
         ScriptKind::XrpcQuery,
         ScriptKind::XrpcProcedure,
         ScriptKind::RecordEvent,
         ScriptKind::Label,
         ScriptKind::Job,
         ScriptKind::Test,
+        ScriptKind::Hook,
     ];
 
     pub fn as_str(&self) -> &'static str {
@@ -1662,6 +1687,7 @@ impl ScriptKind {
             ScriptKind::Label => "label",
             ScriptKind::Job => "job",
             ScriptKind::Test => "test",
+            ScriptKind::Hook => "hook",
         }
     }
 }
@@ -4583,6 +4609,10 @@ mod interpreter_tests {
             ScriptKind::Test => {
                 ctx.trigger = "test:src/lib/format.test.lua".to_string();
             }
+            ScriptKind::Hook => {
+                ctx.trigger = "hook:example/filter".to_string();
+                ctx.has_pds_auth = false;
+            }
         }
         ctx
     }
@@ -4803,7 +4833,8 @@ mod interpreter_tests {
                 json!("record_event"),
                 json!("label"),
                 json!("job"),
-                json!("test")
+                json!("test"),
+                json!("hook")
             ]
         );
         for kind in ScriptKind::ALL {

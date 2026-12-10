@@ -340,6 +340,8 @@ pub(super) struct PluginSummary {
     pub(super) enabled: bool,
     pub(super) auth_type: String,
     pub(super) required_secrets: Vec<SecretDefinition>,
+    /// The hooks the operator may implement as scripts.
+    pub(super) hooks: Vec<crate::plugin::hooks::HookDefinition>,
     /// Whether all required secrets have been configured
     pub(super) secrets_configured: bool,
     #[serde(serialize_with = "crate::db::serialize_timestamp_opt")]

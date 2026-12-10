@@ -22,7 +22,12 @@ import { toast } from "sonner";
 
 import { useCurrentUser } from "@/hooks/use-current-user";
 import { toastError } from "@/lib/format";
-import { deleteScript, getScripts } from "@/lib/api";
+import {
+  deleteScript,
+  getDerelictHooks,
+  getScripts,
+  type DerelictHook,
+} from "@/lib/api";
 import { languageLabel } from "@/lib/script-templates";
 import type { Script } from "@/types/scripts";
 import {
@@ -62,11 +67,16 @@ export default function ScriptsPage() {
   const { hasPermission } = useCurrentUser();
   const router = useRouter();
   const [scripts, setScripts] = useState<Script[]>([]);
+  const [derelict, setDerelict] = useState<DerelictHook[]>([]);
 
   const load = useCallback(() => {
     getScripts()
       .then(setScripts)
       .catch((e) => toastError("Failed to load scripts", e));
+    // The notice is extra: a failure to read it leaves the list as it is.
+    getDerelictHooks()
+      .then(setDerelict)
+      .catch(() => setDerelict([]));
   }, []);
 
   useEffect(() => {
@@ -408,6 +418,33 @@ export default function ScriptsPage() {
     <>
       <SiteHeader title="Scripts" />
       <div className="flex flex-1 flex-col gap-4 p-4 md:p-6">
+        {derelict.length > 0 ? (
+          <div
+            role="status"
+            className="flex items-start gap-3 rounded-lg border border-amber-500/50 bg-amber-500/10 p-3"
+          >
+            <AlertTriangle className="size-4 text-amber-500 shrink-0 mt-0.5" />
+            <div className="flex flex-col gap-1 text-xs text-amber-500">
+              <p>
+                {derelict.length === 1
+                  ? "1 hook script never runs:"
+                  : `${derelict.length} hook scripts never run:`}
+              </p>
+              <ul className="flex flex-col gap-0.5">
+                {derelict.map((hook) => (
+                  <li key={hook.trigger_id}>
+                    <span className="font-mono">
+                      {hook.path ?? hook.trigger_id}
+                    </span>{" "}
+                    {hook.reason === "plugin_not_installed"
+                      ? `(${hook.plugin_id} isn't installed)`
+                      : `(${hook.plugin_id} doesn't declare ${hook.hook})`}
+                  </li>
+                ))}
+              </ul>
+            </div>
+          </div>
+        ) : null}
         <DataTable
           table={table}
           onRowClick={(row) =>
