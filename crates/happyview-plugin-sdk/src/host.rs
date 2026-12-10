@@ -26,18 +26,19 @@ use serde_json::{Map, Value};
 use crate::abi::read_packed;
 use crate::wire::{
     ApiSurface, AtprotoBlobDownload, AttestSign, AttestVerify, BacklinksQuery, BlobData, BlobInfo,
-    CallerAccount, CallerAssertion, CallerAssertionRequest, CallerBlobUpload, CallerEmail,
-    CallerRecordCreate, CallerRecordDelete, CallerRecordPut, CallerSpaceGetRecord,
-    CallerSpaceListRecords, CallerSpacesList, CallerXrpcProcedure, CallerXrpcQuery, HookCall,
-    HookResult, IndexDelete, IndexPut, JobCreate, JobGet, JobListAny, JobProgressRequest, JobView,
-    Label, LabelsGet, LinkedRepoBlobUpload, LinkedRepoCall, LinkedRepoInfo, LinkedRepoRecordCreate,
-    LinkedRepoRecordDelete, LinkedRepoRecordPut, PanicReport, PluginError, RecordRef, RecordsCount,
-    RecordsPage, RecordsQuery, RecordsSearch, ResolvedIdentity, ScriptLogRequest, SpaceDelete,
-    SpaceInfo, SpaceInviteCreate, SpaceInviteInfo, SpaceMemberAdd, SpaceMemberInfo,
-    SpaceMemberRemove, SpaceRecordDelete, SpaceRecordPut, SpaceRecordWrite, SpaceRecordsPage,
-    SpaceUpdate, SpacesAcceptInvite, SpacesAccess, SpacesCreate, SpacesInfo, SpacesMembers,
-    SpacesQuery, StrongRef, TableQuery, TestCall, TestCalls, TestMock, TestPdsWrite, TestReport,
-    TestTrigger, TestTriggerResult,
+    CacheInvalidated, CacheRefreshed, CacheTarget, CallerAccount, CallerAssertion,
+    CallerAssertionRequest, CallerBlobUpload, CallerEmail, CallerRecordCreate, CallerRecordDelete,
+    CallerRecordPut, CallerSpaceGetRecord, CallerSpaceListRecords, CallerSpacesList,
+    CallerXrpcProcedure, CallerXrpcQuery, HookCall, HookResult, IndexDelete, IndexPut, JobCreate,
+    JobGet, JobListAny, JobProgressRequest, JobView, Label, LabelsGet, LinkedRepoBlobUpload,
+    LinkedRepoCall, LinkedRepoInfo, LinkedRepoRecordCreate, LinkedRepoRecordDelete,
+    LinkedRepoRecordPut, PanicReport, PluginError, RecordRef, RecordsCount, RecordsPage,
+    RecordsQuery, RecordsSearch, ResolvedIdentity, ScriptLogRequest, SpaceDelete, SpaceInfo,
+    SpaceInviteCreate, SpaceInviteInfo, SpaceMemberAdd, SpaceMemberInfo, SpaceMemberRemove,
+    SpaceRecordDelete, SpaceRecordPut, SpaceRecordWrite, SpaceRecordsPage, SpaceUpdate,
+    SpacesAcceptInvite, SpacesAccess, SpacesCreate, SpacesInfo, SpacesMembers, SpacesQuery,
+    StrongRef, TableQuery, TestCall, TestCalls, TestMock, TestPdsWrite, TestReport, TestTrigger,
+    TestTriggerResult,
 };
 #[cfg(target_arch = "wasm32")]
 use crate::wire::{
@@ -123,6 +124,8 @@ extern "C" {
     fn host_test_pds_writes(req_ptr: i32, req_len: i32) -> i64;
     fn host_test_report(req_ptr: i32, req_len: i32) -> i64;
     fn host_module_resolve(req_ptr: i32, req_len: i32) -> i64;
+    fn host_cache_refresh(req_ptr: i32, req_len: i32) -> i64;
+    fn host_cache_invalidate(req_ptr: i32, req_len: i32) -> i64;
     fn host_linked_repos_list(req_ptr: i32, req_len: i32) -> i64;
     fn host_linked_repo_create_record(req_ptr: i32, req_len: i32) -> i64;
     fn host_linked_repo_put_record(req_ptr: i32, req_len: i32) -> i64;
@@ -1431,6 +1434,34 @@ pub fn job_wait(seconds: f64) -> Result<(), PluginError> {
     #[cfg(not(target_arch = "wasm32"))]
     {
         let _ = seconds;
+        Err(HostError::NotWasm.into())
+    }
+}
+
+/// Refresh a cached query's answer for `target.params`, or all of its
+/// answers. Deduped by the host. Needs `script:host`.
+pub fn cache_refresh(target: &CacheTarget) -> Result<CacheRefreshed, PluginError> {
+    #[cfg(target_arch = "wasm32")]
+    {
+        call_spec(host_cache_refresh, target)
+    }
+    #[cfg(not(target_arch = "wasm32"))]
+    {
+        let _ = target;
+        Err(HostError::NotWasm.into())
+    }
+}
+
+/// Drop a cached query's answer for `target.params`, or all of its answers.
+/// Needs `script:host`.
+pub fn cache_invalidate(target: &CacheTarget) -> Result<CacheInvalidated, PluginError> {
+    #[cfg(target_arch = "wasm32")]
+    {
+        call_spec(host_cache_invalidate, target)
+    }
+    #[cfg(not(target_arch = "wasm32"))]
+    {
+        let _ = target;
         Err(HostError::NotWasm.into())
     }
 }

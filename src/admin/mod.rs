@@ -46,6 +46,7 @@ pub(crate) mod types;
 mod update_status;
 mod users;
 mod verification_methods;
+mod xrpc_caches;
 
 use axum::Router;
 use axum::routing::{delete, get, patch, post, put};
@@ -208,6 +209,21 @@ pub fn admin_routes(state: AppState) -> Router<AppState> {
         .route(
             "/job-schedules/{id}/resume",
             post(job_schedules::resume_schedule),
+        )
+        .route("/xrpc-caches", get(xrpc_caches::list_caches))
+        .route(
+            "/xrpc-caches/{nsid}",
+            get(xrpc_caches::get_cache)
+                .put(xrpc_caches::put_cache)
+                .delete(xrpc_caches::delete_cache),
+        )
+        .route(
+            "/xrpc-caches/{nsid}/refresh",
+            post(xrpc_caches::refresh_cache),
+        )
+        .route(
+            "/xrpc-caches/{nsid}/invalidate",
+            post(xrpc_caches::invalidate_cache),
         )
         .route(
             "/linked-repos",

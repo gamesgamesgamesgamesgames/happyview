@@ -344,6 +344,9 @@ pub async fn build_snapshot_with(
         &config.jobs,
         &handled,
     ));
+    diagnostics.extend(crate::xrpc_cache::policy::project_diagnostics(
+        &config.caches,
+    ));
 
     let mut snapshot = ProjectSnapshot {
         root: Some(root.to_path_buf()),

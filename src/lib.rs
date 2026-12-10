@@ -78,6 +78,7 @@ pub mod update_check;
 pub mod verification_methods;
 pub mod version;
 pub mod xrpc;
+pub mod xrpc_cache;
 
 pub use run::{Providers, run};
 
@@ -139,6 +140,7 @@ pub struct AppState {
     pub signing_keys: Arc<auth::service_auth::SigningKeyCache>,
     /// Record counts and lexicon DNS answers the admin lists show.
     pub list_caches: Arc<admin::list_caches::ListCaches>,
+    pub xrpc_caches: Arc<xrpc_cache::XrpcCaches>,
     /// `checkAccess` calls per space authority, when this instance is a
     /// space's managing app.
     pub managing_app_issuers: Arc<spaces::managing_app::IssuerLimits>,

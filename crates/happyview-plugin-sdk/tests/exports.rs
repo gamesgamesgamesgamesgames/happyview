@@ -191,12 +191,14 @@ const EXPECTED_INTERPRETER_EXPORTS: &[&str] = &[
 ];
 
 /// The `interpreter_echo` fixture reaches every import an interpreter may use:
-/// the four library imports, the five the `script:host` capability covers and
+/// the four library imports, the seven the `script:host` capability covers and
 /// the five the `script:test` capability covers.
 const EXPECTED_INTERPRETER_IMPORTS: &[&str] = &[
     "env::host_call_library",
     "env::host_call_library_start",
     "env::host_call_library_wait_any",
+    "env::host_cache_invalidate",
+    "env::host_cache_refresh",
     "env::host_get_api_surface",
     "env::host_job_progress",
     "env::host_job_should_stop",

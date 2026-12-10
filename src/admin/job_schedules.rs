@@ -82,6 +82,9 @@ async fn refuse_project(state: &AppState, id: &str) -> Result<(), AppError> {
         Some(s) if s.source == schedule::Source::Project => Err(AppError::Conflict(format!(
             "job schedule {id} is declared in happyview.toml; change it there, or pause it"
         ))),
+        Some(s) if s.source == schedule::Source::Cache => Err(AppError::Conflict(format!(
+            "job schedule {id} refreshes a warm XRPC cache; change the cache, or pause it"
+        ))),
         _ => Ok(()),
     }
 }

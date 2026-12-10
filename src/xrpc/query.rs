@@ -14,6 +14,19 @@ pub(crate) async fn handle_query(
     lexicon: &crate::lexicon::ParsedLexicon,
     claims: Option<&Claims>,
 ) -> Result<Response, AppError> {
+    if let Some(policy) = state.xrpc_caches.policy(state, &lexicon.id).await {
+        return crate::xrpc_cache::serve(state, &policy, params, lexicon).await;
+    }
+    run_query(state, method, params, lexicon, claims).await
+}
+
+pub(crate) async fn run_query(
+    state: &AppState,
+    method: &str,
+    params: &HashMap<String, Value>,
+    lexicon: &crate::lexicon::ParsedLexicon,
+    claims: Option<&Claims>,
+) -> Result<Response, AppError> {
     // A query is its script, bound at `xrpc.query:<id>`. Without one, only
     // fetching a single record by `uri` needs nothing the lexicon cannot say.
     let trigger = crate::lua::ParsedTrigger::new(crate::lua::TriggerKind::XrpcQuery, &lexicon.id);

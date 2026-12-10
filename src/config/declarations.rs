@@ -136,6 +136,35 @@ async fn declare_with<T, Fut>(
         Err(e) => error!("could not sync the job schedules declared in happyview.toml: {e}"),
     }
 
+    match crate::xrpc_cache::policy::sync_project(db, backend, lexicons, &project.caches).await {
+        Ok(synced) => {
+            if !(synced.created.is_empty()
+                && synced.updated.is_empty()
+                && synced.deleted.is_empty())
+            {
+                info!(
+                    created = ?synced.created,
+                    updated = ?synced.updated,
+                    deleted = ?synced.deleted,
+                    "synced the XRPC caches declared in happyview.toml"
+                );
+            }
+            for nsid in synced.taken {
+                error!(
+                    nsid,
+                    "happyview.toml caches {nsid}, but the admin API already does; delete that cache or this entry"
+                );
+            }
+            for (nsid, why) in synced.refused {
+                error!(
+                    nsid,
+                    "happyview.toml caches {nsid}, which can't be cached: {why}"
+                );
+            }
+        }
+        Err(e) => error!("could not sync the XRPC caches declared in happyview.toml: {e}"),
+    }
+
     if let Err(e) = crate::admin::network_lexicons::track_declared(
         lexicons,
         db,

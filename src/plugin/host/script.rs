@@ -13,7 +13,8 @@ use crate::plugin::prepared::ArtifactStamp;
 use crate::project::snapshot::ProjectSnapshot;
 
 use happyview_plugin_sdk::wire::{
-    JobProgressRequest, JobWaitRequest, Level, ModuleResolve, ResolvedModule, ScriptLogRequest,
+    CacheInvalidated, CacheRefreshed, CacheTarget, JobProgressRequest, JobWaitRequest, Level,
+    ModuleResolve, ResolvedModule, ScriptLogRequest,
 };
 
 /// The longest a job may wait in one call, matching the range the `ctx.job`
@@ -94,6 +95,23 @@ pub enum ScriptHostError {
     ModuleNotFound(String),
     #[error("{0}")]
     Assertion(#[from] crate::auth::caller_assertion::AssertionError),
+    #[error("{0}")]
+    NotCached(String),
+    #[error("{0}")]
+    BadCacheTarget(String),
+}
+
+impl From<crate::error::AppError> for ScriptHostError {
+    fn from(e: crate::error::AppError) -> Self {
+        use crate::error::AppError;
+        match e {
+            AppError::NotFound(m) => Self::NotCached(m),
+            AppError::BadRequest(m) | AppError::XrpcError { message: m, .. } => {
+                Self::BadCacheTarget(m)
+            }
+            other => Self::Database(other.to_string()),
+        }
+    }
 }
 
 impl ScriptHostError {
@@ -107,6 +125,8 @@ impl ScriptHostError {
             Self::BadSpecifier(_) => "BAD_INPUT",
             Self::ModuleNotFound(_) => "NOT_FOUND",
             Self::Assertion(e) => e.code(),
+            Self::NotCached(_) => "NOT_FOUND",
+            Self::BadCacheTarget(_) => "BAD_INPUT",
         }
     }
 }
@@ -214,6 +234,32 @@ pub async fn log(
         tracing::warn!(job_id = %job_id, error = %e, "job log insert failed");
     }
     Ok(())
+}
+
+fn cache_nsid(target: &CacheTarget) -> Result<crate::xrpc_cache::Nsid, ScriptHostError> {
+    crate::xrpc_cache::Nsid::parse(&target.nsid).map_err(ScriptHostError::BadCacheTarget)
+}
+
+/// `internal.cache.refresh`: refresh a cached query's answers, deduped.
+pub async fn cache_refresh(
+    state: &AppState,
+    target: CacheTarget,
+) -> Result<CacheRefreshed, ScriptHostError> {
+    let nsid = cache_nsid(&target)?;
+    let params = target.params.unwrap_or(serde_json::Value::Null);
+    let job_id = crate::xrpc_cache::refresh::request(state, &nsid, &params).await?;
+    Ok(CacheRefreshed { job_id })
+}
+
+/// `internal.cache.invalidate`: drop a cached query's answers.
+pub async fn cache_invalidate(
+    state: &AppState,
+    target: CacheTarget,
+) -> Result<CacheInvalidated, ScriptHostError> {
+    let nsid = cache_nsid(&target)?;
+    let params = target.params.unwrap_or(serde_json::Value::Null);
+    let removed = crate::xrpc_cache::refresh::invalidate(state, &nsid, &params).await?;
+    Ok(CacheInvalidated { removed })
 }
 
 /// Store the run's progress on its job row.

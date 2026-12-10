@@ -1236,6 +1236,42 @@ pub(crate) fn define_host_functions(
         },
     )?;
 
+    imports.define(
+        "host_cache_refresh",
+        |caller, (req_ptr, req_len): (i32, i32)| {
+            Box::pin(async move {
+                host_script_impl(
+                    caller,
+                    "host_cache_refresh",
+                    req_ptr,
+                    req_len,
+                    |state, _run, spec: happyview_plugin_sdk::wire::CacheTarget| async move {
+                        super::script::cache_refresh(&state, spec).await
+                    },
+                )
+                .await
+            })
+        },
+    )?;
+
+    imports.define(
+        "host_cache_invalidate",
+        |caller, (req_ptr, req_len): (i32, i32)| {
+            Box::pin(async move {
+                host_script_impl(
+                    caller,
+                    "host_cache_invalidate",
+                    req_ptr,
+                    req_len,
+                    |state, _run, spec: happyview_plugin_sdk::wire::CacheTarget| async move {
+                        super::script::cache_invalidate(&state, spec).await
+                    },
+                )
+                .await
+            })
+        },
+    )?;
+
     imports.define("host_job_wait", |caller, (req_ptr, req_len): (i32, i32)| {
         Box::pin(async move {
             host_script_impl(

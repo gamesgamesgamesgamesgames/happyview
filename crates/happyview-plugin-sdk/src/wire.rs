@@ -2176,6 +2176,27 @@ pub struct JobWaitRequest {
     pub seconds: f64,
 }
 
+/// What `host_cache_refresh` and `host_cache_invalidate` receive: a cached
+/// query's NSID, and the parameters of one of its answers, or none for all.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct CacheTarget {
+    pub nsid: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub params: Option<Value>,
+}
+
+/// What `host_cache_refresh` answers: the refresh job, new or already queued.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct CacheRefreshed {
+    pub job_id: String,
+}
+
+/// What `host_cache_invalidate` answers: how many answers were dropped.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub struct CacheInvalidated {
+    pub removed: u64,
+}
+
 // ---------------------------------------------------------------------------
 // Test runner imports
 // ---------------------------------------------------------------------------
