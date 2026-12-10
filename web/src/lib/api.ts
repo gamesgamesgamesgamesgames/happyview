@@ -22,7 +22,13 @@ import type {
   PdsSummaryResponse,
   BackfillErrorsResponse,
 } from "@/types/backfill";
-import type { Job, JobLogsResponse, JobsListResponse } from "@/types/jobs";
+import type {
+  Job,
+  JobLogsResponse,
+  JobSchedule,
+  JobSchedulesResponse,
+  JobsListResponse,
+} from "@/types/jobs";
 import type {
   IngestMetricsResponse,
   LiveMetricsResponse,
@@ -583,6 +589,30 @@ export function pauseJob(id: string) {
 export function resumeJob(id: string) {
   return apiFetch<{ status: string }>(`/admin/jobs/${id}/resume`, {
     method: "POST",
+  });
+}
+
+export function getJobSchedules() {
+  return apiFetch<JobSchedulesResponse>("/admin/job-schedules");
+}
+
+export function pauseJobSchedule(id: string) {
+  return apiFetch<JobSchedule>(
+    `/admin/job-schedules/${encodeURIComponent(id)}/pause`,
+    { method: "POST" },
+  );
+}
+
+export function resumeJobSchedule(id: string) {
+  return apiFetch<JobSchedule>(
+    `/admin/job-schedules/${encodeURIComponent(id)}/resume`,
+    { method: "POST" },
+  );
+}
+
+export function deleteJobSchedule(id: string) {
+  return apiFetch(`/admin/job-schedules/${encodeURIComponent(id)}`, {
+    method: "DELETE",
   });
 }
 

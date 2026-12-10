@@ -54,6 +54,7 @@ pub async fn put_schedule(
     auth.require(Permission::JobsCreate).await?;
     auth.require(Permission::JobsManage).await?;
     check_id(&id)?;
+    refuse_project(&state, &id).await?;
     let saved = schedule::put(&state, &id, &spec, &auth.did).await?;
     Ok(Json(saved))
 }
@@ -66,9 +67,49 @@ pub async fn delete_schedule(
     Path(id): Path<String>,
 ) -> Result<StatusCode, AppError> {
     auth.require(Permission::JobsManage).await?;
+    refuse_project(&state, &id).await?;
     if schedule::delete(&state, &id).await? {
         Ok(StatusCode::NO_CONTENT)
     } else {
         Err(AppError::NotFound("job schedule not found".into()))
     }
+}
+
+/// happyview.toml owns a project schedule, and its next deploy would undo an
+/// edit made here, so the admin API only pauses and resumes one.
+async fn refuse_project(state: &AppState, id: &str) -> Result<(), AppError> {
+    match schedule::get(state, id).await? {
+        Some(s) if s.source == schedule::Source::Project => Err(AppError::Conflict(format!(
+            "job schedule {id} is declared in happyview.toml; change it there, or pause it"
+        ))),
+        _ => Ok(()),
+    }
+}
+
+/// `POST /admin/job-schedules/{id}/pause`: stop enqueuing runs until resumed.
+/// Works on any schedule, a project one included.
+pub async fn pause_schedule(
+    State(state): State<AppState>,
+    auth: UserAuth,
+    Path(id): Path<String>,
+) -> Result<Json<schedule::Schedule>, AppError> {
+    auth.require(Permission::JobsManage).await?;
+    schedule::set_enabled(&state, &id, false)
+        .await?
+        .map(Json)
+        .ok_or_else(|| AppError::NotFound("job schedule not found".into()))
+}
+
+/// `POST /admin/job-schedules/{id}/resume`: start enqueuing runs again, from
+/// the next time the schedule comes due.
+pub async fn resume_schedule(
+    State(state): State<AppState>,
+    auth: UserAuth,
+    Path(id): Path<String>,
+) -> Result<Json<schedule::Schedule>, AppError> {
+    auth.require(Permission::JobsManage).await?;
+    schedule::set_enabled(&state, &id, true)
+        .await?
+        .map(Json)
+        .ok_or_else(|| AppError::NotFound("job schedule not found".into()))
 }

@@ -340,6 +340,10 @@ pub async fn build_snapshot_with(
     diagnostics.extend(lexicons::stale_overrides(&config.lexicons, &lexicon_files));
     let handled: BTreeSet<String> = handled_by.into_keys().collect();
     diagnostics.extend(describe::stale_overrides(&config.scripts, &handled));
+    diagnostics.extend(crate::jobs::schedule::project_diagnostics(
+        &config.jobs,
+        &handled,
+    ));
 
     let mut snapshot = ProjectSnapshot {
         root: Some(root.to_path_buf()),

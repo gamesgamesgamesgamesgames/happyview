@@ -202,6 +202,14 @@ pub fn admin_routes(state: AppState) -> Router<AppState> {
                 .delete(job_schedules::delete_schedule),
         )
         .route(
+            "/job-schedules/{id}/pause",
+            post(job_schedules::pause_schedule),
+        )
+        .route(
+            "/job-schedules/{id}/resume",
+            post(job_schedules::resume_schedule),
+        )
+        .route(
             "/linked-repos",
             get(linked_repos::list_linked_repos).post(linked_repos::create_linked_repo),
         )
