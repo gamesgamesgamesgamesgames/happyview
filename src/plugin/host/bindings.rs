@@ -2398,9 +2398,12 @@ where
         Ok(s) => s,
         Err(e) => return write_guest_response(caller, &error_envelope("BAD_INPUT", e)).await,
     };
-    let response = match run(session, spec).await {
+    let response = match run(session.clone(), spec).await {
         Ok(value) => serde_json::to_vec(&serde_json::json!({"ok": value})).unwrap_or_default(),
-        Err(e) => error_envelope(e.code(), caller_error_message(&e)),
+        Err(e) => {
+            record_refusal(Some(&session), &e);
+            error_envelope(e.code(), caller_error_message(&e))
+        }
     };
     write_guest_response(caller, &response).await
 }
@@ -2558,7 +2561,10 @@ async fn host_caller_query_impl(
     .await
     {
         Ok(value) => serde_json::to_vec(&serde_json::json!({"ok": value})).unwrap_or_default(),
-        Err(e) => error_envelope(e.code(), caller_error_message(&e)),
+        Err(e) => {
+            record_refusal(session.as_deref(), &e);
+            error_envelope(e.code(), caller_error_message(&e))
+        }
     };
     write_guest_response(caller, &response).await
 }
@@ -2566,6 +2572,26 @@ async fn host_caller_query_impl(
 /// A dead session has to survive the trip out through the guest and the Lua
 /// bridge, which flatten everything into one error string. The prefix is what
 /// the script executor recognises there to answer 401 rather than 500.
+fn record_refusal(session: Option<&CallerSession>, e: &super::CallerError) {
+    if let (Some(session), Some(refusal)) = (session, refusal_of(e)) {
+        session.refusals.record(refusal);
+    }
+}
+
+fn refusal_of(e: &super::CallerError) -> Option<crate::plugin::caller::PdsRefusal> {
+    match e {
+        super::CallerError::Pds { status, body }
+            if crate::error::relayable_pds_refusal(*status) =>
+        {
+            Some(crate::plugin::caller::PdsRefusal {
+                status: *status,
+                body: body.clone(),
+            })
+        }
+        _ => None,
+    }
+}
+
 fn caller_error_message(e: &super::CallerError) -> String {
     match e {
         super::CallerError::Auth(_) => {
@@ -3564,6 +3590,32 @@ mod tests {
             !message.contains(crate::error::LUA_AUTH_ERROR_PREFIX),
             "{message}"
         );
+    }
+
+    #[test]
+    fn only_a_pds_client_error_is_kept_as_a_refusal_and_its_message_is_unchanged() {
+        let refused = super::super::CallerError::Pds {
+            status: 403,
+            body: r#"{"error":"InsufficientScope"}"#.into(),
+        };
+        assert_eq!(
+            caller_error_message(&refused),
+            r#"PDS returned 403: {"error":"InsufficientScope"}"#
+        );
+        assert_eq!(
+            refusal_of(&refused),
+            Some(crate::plugin::caller::PdsRefusal {
+                status: 403,
+                body: r#"{"error":"InsufficientScope"}"#.into(),
+            })
+        );
+        for status in [0, 401, 429, 502] {
+            let error = super::super::CallerError::Pds {
+                status,
+                body: "Bad Gateway".into(),
+            };
+            assert_eq!(refusal_of(&error), None, "{status}");
+        }
     }
 
     #[test]

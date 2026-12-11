@@ -310,6 +310,7 @@ async fn execute_job_under(state: &AppState, job: &super::Job, lease: &db::Lease
             claims,
             pds_auth,
             app_state: state.clone(),
+            refusals: Default::default(),
             delegate_pds_auth: None,
             read_only: false,
         })

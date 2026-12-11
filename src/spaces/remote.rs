@@ -671,6 +671,7 @@ mod tests {
             delegate_pds_auth: None,
             read_only: false,
             app_state: state,
+            refusals: Default::default(),
         };
         (caller, pds)
     }

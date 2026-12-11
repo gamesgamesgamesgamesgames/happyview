@@ -905,6 +905,7 @@ mod tests {
                 )),
                 pds_auth: std::sync::Arc::new(crate::repo::test_pds_auth(&state).unwrap()),
                 app_state: state.clone(),
+                refusals: Default::default(),
                 delegate_pds_auth: None,
                 read_only: false,
             };
@@ -969,6 +970,7 @@ mod tests {
                 session,
             ))),
             app_state: state,
+            refusals: Default::default(),
             delegate_pds_auth: None,
             read_only: false,
         };
@@ -1150,6 +1152,7 @@ mod tests {
             claims: std::sync::Arc::new(Claims::internal("did:plc:alice".into())),
             pds_auth: std::sync::Arc::new(crate::repo::test_pds_auth(&state).unwrap()),
             app_state: state.clone(),
+            refusals: Default::default(),
             delegate_pds_auth: None,
             read_only: false,
         };
@@ -1204,6 +1207,7 @@ mod tests {
             claims: std::sync::Arc::new(Claims::internal("did:plc:alice".into())),
             pds_auth: std::sync::Arc::new(crate::repo::test_pds_auth(&state).unwrap()),
             app_state: state.clone(),
+            refusals: Default::default(),
             delegate_pds_auth: None,
             read_only: false,
         };

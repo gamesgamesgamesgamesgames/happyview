@@ -60,6 +60,12 @@ impl From<crate::plugin::ScriptErrorKind> for ScriptErrorType {
 /// a generic `mlua::Error::runtime`, returning 401 instead of 500.
 pub const LUA_AUTH_ERROR_PREFIX: &str = "AUTH_ERROR:";
 
+/// A PDS refusal a script's caller gets as is. 401 and 429 stay script errors:
+/// a client reads those as HappyView's own sign-in and rate-limit answers.
+pub fn relayable_pds_refusal(status: u16) -> bool {
+    (400..500).contains(&status) && !matches!(status, 401 | 429)
+}
+
 /// mlua errors look like:
 /// - `[string "script"]:42: attempt to index a nil value`
 /// - `runtime error: [string "script"]:10: bad argument`
