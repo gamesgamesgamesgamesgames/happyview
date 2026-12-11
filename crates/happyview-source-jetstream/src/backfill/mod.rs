@@ -695,6 +695,22 @@ pub(crate) fn executor_owned_note(collection: Option<&str>) -> String {
     }
 }
 
+pub(crate) fn account_backfill_refusal(
+    state: &JobState,
+    collection: Option<&str>,
+) -> Option<String> {
+    let covered: Vec<String> = match collection {
+        Some(col) => vec![col.to_string()],
+        None => state.host.tracked_collections().borrow().clone(),
+    };
+    let all_executed =
+        !covered.is_empty() && covered.iter().all(|c| state.compose.executor(c).is_some());
+    all_executed.then(|| match collection {
+        Some(col) => format!("{col} is backfilled as a whole, not per account"),
+        None => "every collection is backfilled as a whole, not per account".to_string(),
+    })
+}
+
 pub(crate) async fn run_backfill_job(state: JobState, job_id: String) {
     let window = parse_discovery_window(
         happyview_provider::vars::var("BACKFILL_DISCOVERY_WINDOW").as_deref(),

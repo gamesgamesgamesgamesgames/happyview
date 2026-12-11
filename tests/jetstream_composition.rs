@@ -1100,6 +1100,43 @@ async fn an_account_backfill_of_an_executor_collection_completes_with_a_note() {
 
 #[tokio::test]
 #[serial]
+async fn an_account_backfill_of_only_executor_collections_is_refused() {
+    let Some((app, _tracked)) = app(&[A, B]).await else {
+        return;
+    };
+    let (executor, source) = every_collection_executed();
+    let router = attach_routed(&app.state, source);
+
+    for (body, reason) in [
+        (
+            json!({ "collection": B, "did": DID }),
+            "app.test.b is backfilled as a whole, not per account",
+        ),
+        (
+            json!({ "did": DID }),
+            "every collection is backfilled as a whole, not per account",
+        ),
+    ] {
+        let mut req = request(&app, "POST", "/admin/backfill");
+        req.headers_mut()
+            .insert("content-type", "application/json".parse().unwrap());
+        *req.body_mut() = Body::from(body.to_string());
+        let response = router.clone().oneshot(req).await.unwrap();
+        assert_eq!(response.status().as_u16(), 400);
+        let bytes = response.into_body().collect().await.unwrap().to_bytes();
+        let json: Value = serde_json::from_slice(&bytes).unwrap();
+        assert_eq!(json["error"], reason);
+    }
+    let jobs: i64 = happyview::db::query_scalar("SELECT COUNT(*) FROM happyview_backfill_jobs")
+        .fetch_one(&app.state.db)
+        .await
+        .unwrap();
+    assert_eq!(jobs, 0);
+    assert_eq!(executor.calls.load(Ordering::SeqCst), 0);
+}
+
+#[tokio::test]
+#[serial]
 async fn a_backfill_of_every_collection_all_with_executors_completes_with_a_note() {
     let Some((app, _tracked)) = app(&[A, B]).await else {
         return;
