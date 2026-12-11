@@ -282,10 +282,6 @@ async fn login(
         .oauth
         .get_or_default_with_kid(effective_client_id.as_deref());
 
-    // Hold the authorize lock so that authorize() + take_last_state_key() are atomic.
-    // This prevents concurrent logins from swapping each other's state keys.
-    let _authorize_guard = state.oauth_state_store.authorize_lock.lock().await;
-
     let options = AuthorizeOptions {
         scopes,
         prompt: query
@@ -301,20 +297,18 @@ async fn login(
         ..Default::default()
     };
 
-    let url = crate::auth::atrium_panic::catch(oauth_client.authorize(&query.handle, options))
-        .await
+    // The state key travels in the pushed request, not the URL, so it is
+    // taken from the store as authorize() writes it.
+    let (url, oauth_state) = crate::auth::oauth_store::capturing_state_key(
+        crate::auth::atrium_panic::catch(oauth_client.authorize(&query.handle, options)),
+    )
+    .await;
+    let url = url
         .map_err(|panic| {
             tracing::warn!(handle = %query.handle, panic = %panic, "OAuth authorize panicked");
             AppError::BadGateway(crate::auth::atrium_panic::NO_PAR_ENDPOINT.into())
         })?
         .map_err(|e| AppError::Internal(format!("OAuth authorize failed: {e}")))?;
-
-    // Capture the state key immediately after authorize(). We can't parse it from the URL
-    // because atrium uses PAR (Pushed Authorization Requests), so the state is embedded
-    // in the pushed request, not visible in the URL.
-    let oauth_state = state.oauth_state_store.take_last_state_key();
-
-    drop(_authorize_guard);
 
     tracing::debug!(authorize_url = %url, "authorize URL generated");
 
@@ -371,7 +365,6 @@ pub(crate) async fn start_attach_sign_in(
 ) -> Result<String, AppError> {
     let client_id = state.config.instance_client_id_url();
     let (oauth_client, authorize_kid) = state.oauth.get_or_default_with_kid(Some(&client_id));
-    let _authorize_guard = state.oauth_state_store.authorize_lock.lock().await;
     let options = AuthorizeOptions {
         scopes: parse_scope_string(&crate::admin::identity_setup::attached_account_scope()),
         prompt: Some(atrium_oauth::AuthorizeOptionPrompt::Login),
@@ -381,8 +374,11 @@ pub(crate) async fn start_attach_sign_in(
         )),
         ..Default::default()
     };
-    let url = crate::auth::atrium_panic::catch(oauth_client.authorize(identifier, options))
-        .await
+    let (url, oauth_state) = crate::auth::oauth_store::capturing_state_key(
+        crate::auth::atrium_panic::catch(oauth_client.authorize(identifier, options)),
+    )
+    .await;
+    let url = url
         .map_err(|panic| {
             tracing::warn!(panic = %panic, "OAuth authorize panicked");
             AppError::BadGateway(crate::auth::atrium_panic::NO_PAR_ENDPOINT.into())
@@ -390,11 +386,8 @@ pub(crate) async fn start_attach_sign_in(
         .map_err(|e| {
             AppError::BadRequest(format!("couldn't start a sign-in for that account: {e}"))
         })?;
-    let oauth_state = state
-        .oauth_state_store
-        .take_last_state_key()
+    let oauth_state = oauth_state
         .ok_or_else(|| AppError::Internal("no state key captured from OAuth authorize".into()))?;
-    drop(_authorize_guard);
     store_login_redirect(
         state,
         &oauth_state,
@@ -422,15 +415,17 @@ pub(crate) async fn start_owner_sign_in(
 ) -> Result<String, AppError> {
     let client_id = state.config.instance_client_id_url();
     let (oauth_client, authorize_kid) = state.oauth.get_or_default_with_kid(Some(&client_id));
-    let _authorize_guard = state.oauth_state_store.authorize_lock.lock().await;
     let options = AuthorizeOptions {
         scopes: vec![Scope::Known(KnownScope::Atproto)],
         prompt: Some(atrium_oauth::AuthorizeOptionPrompt::Login),
         state: Some(reauth_state(action)),
         ..Default::default()
     };
-    let url = crate::auth::atrium_panic::catch(oauth_client.authorize(handle, options))
-        .await
+    let (url, oauth_state) = crate::auth::oauth_store::capturing_state_key(
+        crate::auth::atrium_panic::catch(oauth_client.authorize(handle, options)),
+    )
+    .await;
+    let url = url
         .map_err(|panic| {
             tracing::warn!(panic = %panic, "OAuth authorize panicked");
             AppError::BadGateway(crate::auth::atrium_panic::NO_PAR_ENDPOINT.into())
@@ -438,11 +433,8 @@ pub(crate) async fn start_owner_sign_in(
         .map_err(|e| {
             AppError::BadRequest(format!("couldn't start a sign-in for that handle: {e}"))
         })?;
-    let oauth_state = state
-        .oauth_state_store
-        .take_last_state_key()
+    let oauth_state = oauth_state
         .ok_or_else(|| AppError::Internal("no state key captured from OAuth authorize".into()))?;
-    drop(_authorize_guard);
     store_login_redirect(
         state,
         &oauth_state,
