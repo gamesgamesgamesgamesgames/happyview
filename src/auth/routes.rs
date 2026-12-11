@@ -224,29 +224,23 @@ async fn login(
     // Select the appropriate OAuth client based on client_id
     let oauth_client = state.oauth.get_or_default(effective_client_id.as_deref());
 
-    // Hold the authorize lock so that authorize() + take_last_state_key() are atomic.
-    // This prevents concurrent logins from swapping each other's state keys.
-    let _authorize_guard = state.oauth_state_store.authorize_lock.lock().await;
-
     let options = AuthorizeOptions {
         scopes,
         ..Default::default()
     };
 
-    let url = crate::auth::atrium_panic::catch(oauth_client.authorize(&query.handle, options))
-        .await
+    // The state key travels in the pushed request, not the URL, so it is
+    // taken from the store as authorize() writes it.
+    let (url, oauth_state) = crate::auth::oauth_store::capturing_state_key(
+        crate::auth::atrium_panic::catch(oauth_client.authorize(&query.handle, options)),
+    )
+    .await;
+    let url = url
         .map_err(|panic| {
             tracing::warn!(handle = %query.handle, panic = %panic, "OAuth authorize panicked");
             AppError::BadGateway(crate::auth::atrium_panic::NO_PAR_ENDPOINT.into())
         })?
         .map_err(|e| AppError::Internal(format!("OAuth authorize failed: {e}")))?;
-
-    // Capture the state key immediately after authorize(). We can't parse it from the URL
-    // because atrium uses PAR (Pushed Authorization Requests), so the state is embedded
-    // in the pushed request, not visible in the URL.
-    let oauth_state = state.oauth_state_store.take_last_state_key();
-
-    drop(_authorize_guard);
 
     tracing::debug!(authorize_url = %url, "authorize URL generated");
 

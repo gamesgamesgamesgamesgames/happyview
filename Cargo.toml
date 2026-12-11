@@ -26,6 +26,8 @@ debug = "line-tables-only"
 aes-gcm = "0.11"
 anyhow = "1"
 arc-swap = "1"
+# auth::oauth_store::capturing_state_key needs authorize() to call
+# state_store.set inline, in its own task: re-check that on every bump.
 atrium-oauth = { version = "0.1", default-features = false }
 atrium-identity = "0.1"
 atrium-common = "0.1"

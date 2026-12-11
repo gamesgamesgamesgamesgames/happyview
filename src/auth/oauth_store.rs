@@ -4,7 +4,6 @@ use atrium_oauth::store::session::{Session, SessionStore};
 use atrium_oauth::store::state::{InternalStateData, StateStore};
 use sqlx::AnyPool;
 use std::fmt;
-use std::sync::{Arc, Mutex};
 
 use crate::db::{DatabaseBackend, adapt_sql};
 use crate::plugin::encryption::{EncryptionError, open, seal};
@@ -279,16 +278,28 @@ pub async fn repin_signing_kid(
 
 // --- DbStateStore ---
 
+tokio::task_local! {
+    /// Set while a sign-in's authorize runs. Holds the state key it stored.
+    static STATE_KEY: std::sync::Mutex<Option<String>>;
+}
+
+/// Run a sign-in's authorize, answering what it gives and the state key it
+/// stored. atrium stores the state in the same task, so each sign-in gets its
+/// own key without waiting on any other.
+pub async fn capturing_state_key<F: std::future::Future>(fut: F) -> (F::Output, Option<String>) {
+    STATE_KEY
+        .scope(std::sync::Mutex::new(None), async {
+            let out = fut.await;
+            let key = STATE_KEY.with(|key| key.lock().unwrap_or_else(|e| e.into_inner()).take());
+            (out, key)
+        })
+        .await
+}
+
 #[derive(Clone)]
 pub struct DbStateStore {
     pool: AnyPool,
     backend: DatabaseBackend,
-    /// Captures the most recently stored state key so callers can associate
-    /// additional data (e.g., redirect URIs) with the OAuth state.
-    last_state_key: Arc<Mutex<Option<String>>>,
-    /// Serializes authorize() + take_last_state_key() pairs so concurrent
-    /// logins cannot interleave and swap each other's state keys.
-    pub authorize_lock: Arc<tokio::sync::Mutex<()>>,
     encryption_key: Option<[u8; 32]>,
 }
 
@@ -298,14 +309,7 @@ impl DbStateStore {
             pool,
             backend,
             encryption_key: key.copied(),
-            last_state_key: Arc::new(Mutex::new(None)),
-            authorize_lock: Arc::new(tokio::sync::Mutex::new(())),
         }
-    }
-
-    /// Returns the state key from the most recent `set()` call, clearing it.
-    pub fn take_last_state_key(&self) -> Option<String> {
-        self.last_state_key.lock().unwrap().take()
     }
 }
 
@@ -342,7 +346,9 @@ impl Store<String, InternalStateData> for DbStateStore {
         .bind(sealed.encrypted)
         .execute(&self.pool)
         .await?;
-        *self.last_state_key.lock().unwrap() = Some(key);
+        let _ = STATE_KEY.try_with(|slot| {
+            *slot.lock().unwrap_or_else(|e| e.into_inner()) = Some(key);
+        });
         Ok(())
     }
 
@@ -774,5 +780,41 @@ mod tests {
             .unwrap(),
             Some("kid-1".to_string())
         );
+    }
+
+    #[tokio::test]
+    async fn each_sign_in_takes_its_own_state_key_without_waiting() {
+        let pool = crate::test_support::migrated_memory_pool().await;
+        let store = DbStateStore::new(pool, DatabaseBackend::Sqlite, None);
+        let slow_may_store = tokio::sync::Notify::new();
+
+        let slow = capturing_state_key(async {
+            slow_may_store.notified().await;
+            store.set("slow".to_string(), sample_state()).await.unwrap();
+        });
+        let fast = async {
+            let (_, key) = capturing_state_key(async {
+                store.set("fast".to_string(), sample_state()).await.unwrap();
+            })
+            .await;
+            slow_may_store.notify_one();
+            key
+        };
+        let ((_, slow_key), fast_key) = tokio::join!(slow, fast);
+
+        assert_eq!(slow_key.as_deref(), Some("slow"));
+        assert_eq!(fast_key.as_deref(), Some("fast"));
+    }
+
+    #[tokio::test]
+    async fn a_state_stored_outside_a_sign_in_is_not_captured() {
+        let pool = crate::test_support::migrated_memory_pool().await;
+        let store = DbStateStore::new(pool, DatabaseBackend::Sqlite, None);
+        store
+            .set("loose".to_string(), sample_state())
+            .await
+            .unwrap();
+        let (_, key) = capturing_state_key(async {}).await;
+        assert_eq!(key, None);
     }
 }
