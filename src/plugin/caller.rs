@@ -12,6 +12,7 @@ use crate::repo::PdsAuth;
 /// a procedure, a job created with `{ auth = true }`, and a query from a
 /// signed-in caller. A record-event or label script has none, and its library
 /// calls carry no session at all.
+#[derive(Clone)]
 pub struct CallerSession {
     pub did: String,
     /// The repo record writes default to, when the script runs on another

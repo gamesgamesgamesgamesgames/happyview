@@ -3,6 +3,7 @@ use crate::error::AppError;
 use crate::plugin::encryption::encrypt;
 
 /// Stored DPoP session data (decrypted).
+#[derive(Clone)]
 pub struct DpopSession {
     pub id: String,
     pub api_client_id: String,

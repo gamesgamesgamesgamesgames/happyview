@@ -711,8 +711,9 @@ fn caller_address_key(state: &AppState, parts: &Parts) -> String {
         .unwrap_or_else(|| ANONYMOUS_CLIENT_KEY.to_string())
 }
 
-/// Spend `cost` for an XRPC call. A proved API client or a service spends its
-/// own budget. Any other caller spends the shared anonymous one, or, with
+/// Spend `cost` for an XRPC call. A proved API client spends its own budget,
+/// and a service a budget of the instance default of its own. Any other
+/// caller spends the shared anonymous one, or, with
 /// [`CallerBudgets::PerCaller`], a budget of the instance default of its own:
 /// a signed-in user's, else its address's.
 fn spend_xrpc_budget(
@@ -722,8 +723,30 @@ fn spend_xrpc_budget(
     user: Option<&str>,
     cost: u32,
 ) -> CheckResult {
-    if rate_key != ANONYMOUS_CLIENT_KEY || state.config.xrpc_caller_budgets == CallerBudgets::Shared
-    {
+    let per_caller = state.config.xrpc_caller_budgets == CallerBudgets::PerCaller;
+    let spend_default = |key: &str| {
+        state.rate_limiter.check_or_default(
+            key,
+            None,
+            cost,
+            state.config.default_rate_limit_capacity,
+            state.config.default_rate_limit_refill_rate,
+        )
+    };
+    if rate_key.starts_with("service:") {
+        // As on the space routes, a service DID this instance hasn't seen
+        // lately also spends its address's budget.
+        if per_caller && !state.rate_limiter.has_bucket(rate_key) {
+            let address = caller_address_key(state, parts);
+            if address != ANONYMOUS_CLIENT_KEY
+                && let limited @ CheckResult::Limited { .. } = spend_default(&address)
+            {
+                return limited;
+            }
+        }
+        return spend_default(rate_key);
+    }
+    if rate_key != ANONYMOUS_CLIENT_KEY || !per_caller {
         return state.rate_limiter.check_as(rate_key, user, cost);
     }
     let key = match user {
@@ -733,13 +756,7 @@ fn spend_xrpc_budget(
     if key == ANONYMOUS_CLIENT_KEY {
         return state.rate_limiter.check(&key, cost);
     }
-    state.rate_limiter.check_or_default(
-        &key,
-        None,
-        cost,
-        state.config.default_rate_limit_capacity,
-        state.config.default_rate_limit_refill_rate,
-    )
+    spend_default(&key)
 }
 
 /// Spend one call of `kind` that `user` makes from `key`'s budget: its
@@ -1235,6 +1252,34 @@ mod tests {
         assert!(!limited(spend(&a, Some("did:plc:alice"))));
         assert!(limited(spend(&a, Some("did:plc:alice"))));
         assert!(!limited(spend(&a, Some("did:plc:bob"))));
+    }
+
+    #[tokio::test]
+    async fn each_service_has_a_budget_of_its_own() {
+        for budgets in [CallerBudgets::PerCaller, CallerBudgets::Shared] {
+            let state = state_with_budget_of_one(budgets).await;
+            let a = from("203.0.113.1");
+            let spend = |key: &str| spend_xrpc_budget(&state, &a, key, Some("did:plc:svc"), 1);
+            assert!(!limited(spend("service:did:plc:one")), "{budgets:?}");
+            assert!(limited(spend("service:did:plc:one")), "{budgets:?}");
+        }
+    }
+
+    #[tokio::test]
+    async fn an_unseen_service_also_spends_its_address() {
+        let state = state_with_budget_of_one(CallerBudgets::PerCaller).await;
+        let a = from("203.0.113.1");
+        let spend = |key: &str| spend_xrpc_budget(&state, &a, key, None, 1);
+        assert!(!limited(spend("service:did:plc:one")));
+        // A second new DID from the same address finds its address spent.
+        assert!(limited(spend("service:did:plc:two")));
+        assert!(!limited(spend_xrpc_budget(
+            &state,
+            &from("203.0.113.2"),
+            "service:did:plc:three",
+            None,
+            1
+        )));
     }
 
     #[tokio::test]

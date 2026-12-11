@@ -67,14 +67,23 @@ pub enum CallerBudgets {
 }
 
 impl CallerBudgets {
-    pub fn parse(raw: Option<&str>) -> Result<Self, String> {
+    /// `XRPC_CALLER_BUDGETS`, read beside whether `TRUSTED_PROXIES` names
+    /// the proxies in front of this instance. Unset, budgets are per caller
+    /// only when it does: behind a proxy this instance doesn't know, every
+    /// caller would share the proxy's address. Any other value is shared,
+    /// with the reason to log.
+    pub fn from_env(raw: Option<&str>, proxies_known: bool) -> (Self, Option<String>) {
         match raw.map(str::trim) {
-            None | Some("") => Ok(Self::default()),
-            Some("per_caller") => Ok(Self::PerCaller),
-            Some("shared") => Ok(Self::Shared),
-            Some(other) => Err(format!(
-                "XRPC_CALLER_BUDGETS must be `per_caller` or `shared`, got {other:?}"
-            )),
+            None | Some("") if proxies_known => (Self::PerCaller, None),
+            None | Some("") => (Self::Shared, None),
+            Some("per_caller") => (Self::PerCaller, None),
+            Some("shared") => (Self::Shared, None),
+            Some(other) => (
+                Self::Shared,
+                Some(format!(
+                    "XRPC_CALLER_BUDGETS must be `per_caller` or `shared`, got {other:?}; using `shared`"
+                )),
+            ),
         }
     }
 }
@@ -865,17 +874,21 @@ mod tests {
     }
 
     #[test]
-    fn caller_budgets_are_per_caller_unless_shared() {
-        assert_eq!(CallerBudgets::parse(None), Ok(CallerBudgets::PerCaller));
-        assert_eq!(CallerBudgets::parse(Some("")), Ok(CallerBudgets::PerCaller));
+    fn caller_budgets_are_per_caller_once_the_proxies_are_known() {
+        use CallerBudgets::{PerCaller, Shared};
+        assert_eq!(CallerBudgets::from_env(None, true), (PerCaller, None));
+        assert_eq!(CallerBudgets::from_env(Some(""), true), (PerCaller, None));
+        assert_eq!(CallerBudgets::from_env(None, false), (Shared, None));
         assert_eq!(
-            CallerBudgets::parse(Some("per_caller")),
-            Ok(CallerBudgets::PerCaller)
+            CallerBudgets::from_env(Some("per_caller"), false),
+            (PerCaller, None)
         );
         assert_eq!(
-            CallerBudgets::parse(Some(" shared ")),
-            Ok(CallerBudgets::Shared)
+            CallerBudgets::from_env(Some(" shared "), true),
+            (Shared, None)
         );
-        assert!(CallerBudgets::parse(Some("off")).is_err());
+        let (budgets, reason) = CallerBudgets::from_env(Some("off"), true);
+        assert_eq!(budgets, Shared);
+        assert!(reason.unwrap().contains("XRPC_CALLER_BUDGETS"));
     }
 }

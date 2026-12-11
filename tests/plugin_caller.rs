@@ -251,6 +251,69 @@ async fn create_record_through_a_procedure_script() {
     assert_eq!(body["cid"], "bafyreicaller");
 }
 
+/// A script stopped at its request time while the PDS is still answering a
+/// write: the record the PDS accepted is still indexed.
+#[tokio::test]
+#[serial]
+async fn a_write_the_pds_accepted_is_indexed_after_the_request_times_out() {
+    common::require_db!();
+    let app = TestApp::new_with_encryption().await;
+    install_caller_fixture(&app).await;
+    seed_procedure_lexicon(&app).await;
+    seed_script(&app, &format!("xrpc.procedure:{CREATE_GAME}"), REQUIRE).await;
+    app.state.script_limits.set_request_seconds(1);
+
+    const DID: &str = "did:plc:sdkcallerslowwriter";
+    let (client_key, dpop_key, access_token) = setup_dpop_session(&app, DID).await;
+    let pds_url = format!("{}/pds/{DID}", app.mock_server.uri());
+    update_session_pds_url(&app, DID, &pds_url).await;
+    let uri = format!("at://{DID}/com.example.post/slow");
+
+    Mock::given(method("POST"))
+        .and(path(format!(
+            "/pds/{DID}/xrpc/com.atproto.repo.createRecord"
+        )))
+        .respond_with(
+            ResponseTemplate::new(200)
+                .set_delay(std::time::Duration::from_secs(2))
+                .set_body_json(json!({ "uri": &uri, "cid": "bafyreislow" })),
+        )
+        .expect(1)
+        .mount(&app.mock_server)
+        .await;
+
+    let resp = dpop_post(
+        &app,
+        &format!("/xrpc/{CREATE_GAME}"),
+        &call("create_record", json!({ "collection": "com.example.post", "rkey": "slow", "record": { "text": "hello" }, "validate": false })),
+        &client_key,
+        &dpop_key,
+        &access_token,
+    )
+    .await;
+    assert_eq!(resp.status(), StatusCode::REQUEST_TIMEOUT);
+
+    let count = || async {
+        let (count,): (i64,) = happyview::db::query_as(&happyview::db::adapt_sql(
+            "SELECT COUNT(*) FROM happyview_records WHERE uri = ?",
+            app.state.db_backend,
+        ))
+        .bind(&uri)
+        .fetch_one(&app.state.db)
+        .await
+        .unwrap();
+        count
+    };
+    let deadline = tokio::time::Instant::now() + std::time::Duration::from_secs(10);
+    while count().await == 0 {
+        assert!(
+            tokio::time::Instant::now() < deadline,
+            "the accepted write was never indexed"
+        );
+        tokio::time::sleep(std::time::Duration::from_millis(100)).await;
+    }
+}
+
 #[tokio::test]
 #[serial]
 async fn no_session_is_a_plugin_error() {

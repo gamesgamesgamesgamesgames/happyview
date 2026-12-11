@@ -13,6 +13,7 @@ use crate::error::AppError;
 use super::sessions::DpopSession;
 
 /// Resolved DPoP credentials needed to make authenticated PDS requests.
+#[derive(Clone)]
 struct DpopCredentials {
     session: DpopSession,
     pds_url: String,
@@ -387,8 +388,11 @@ async fn retry_after_refresh(
     // Scoped so the slot is released before the retried PDS request goes out —
     // it guards the refresh, not the work that follows it.
     {
-        let slot = refresh_lock(&api_client_id, &user_did, &dpop_key_id);
-        let _guard = slot.lock().await;
+        let mut slot = Some(
+            refresh_lock(&api_client_id, &user_did, &dpop_key_id)
+                .lock_owned()
+                .await,
+        );
 
         // Whoever held this slot before us may already have done the work.
         // Re-reading here is what collapses N concurrent refreshes into one.
@@ -409,9 +413,16 @@ async fn retry_after_refresh(
                 "another request refreshed this session, using its token"
             );
             creds.session = fresh_session;
-        } else if let Err(e) =
-            refresh_and_record_grant(http, pool, backend, encryption_key, oauth_registry, creds)
-                .await
+        } else if let Err(e) = refresh_and_record_grant(
+            http,
+            pool,
+            backend,
+            encryption_key,
+            oauth_registry,
+            creds,
+            &mut slot,
+        )
+        .await
         {
             if !is_invalid_grant_error(&e) {
                 return Err(e);
@@ -763,8 +774,11 @@ pub async fn refresh_if_expired(
         return Ok(());
     }
 
-    let slot = refresh_lock(api_client_id, user_did, dpop_key_id);
-    let _guard = slot.lock().await;
+    let mut slot = Some(
+        refresh_lock(api_client_id, user_did, dpop_key_id)
+            .lock_owned()
+            .await,
+    );
     // Read again under the lock, so a refresh that just finished is seen.
     let seen = expiry().await?;
     if !token_expired(seen.as_deref()) {
@@ -788,6 +802,7 @@ pub async fn refresh_if_expired(
         encryption_key,
         oauth_registry,
         &mut creds,
+        &mut slot,
     )
     .await
     {
@@ -966,6 +981,7 @@ async fn refresh_access_token(
     encryption_key: &crate::plugin::encryption::Keyring,
     oauth_registry: &Arc<OAuthClientRegistry>,
     creds: &mut DpopCredentials,
+    slot: &mut RefreshSlot,
 ) -> Result<Option<String>, AppError> {
     let refresh_token = creds
         .session
@@ -1029,41 +1045,67 @@ async fn refresh_access_token(
         None => None,
     };
 
-    // Cloned so the request builder borrows nothing from `creds`, which
-    // `apply_refresh_response` needs mutably once the exchange is done.
-    let private_jwk = creds.private_jwk.clone();
+    // The exchange and saving its answer run as a task of their own, holding
+    // the refresh slot, so a request dropped partway (a client gone, a
+    // script past its request time) can't stop between the two. A refresh
+    // token is spent once the server answers, and an answer never saved
+    // leaves the session with a token the server has already used.
+    let http = http.clone();
+    let pool = pool.clone();
+    let encryption_key = *encryption_key.current();
     let refresh_token = refresh_token.to_string();
+    let mut owned = creds.clone();
+    let held = slot.take();
+    let exchange = tokio::spawn(async move {
+        let result = async {
+            let (buffered, _) = send_with_nonce_retry(
+                NoncePolicy::AuthServer,
+                None,
+                "token refresh request",
+                |nonce| {
+                    let proof = generate_dpop_proof_no_ath(
+                        &owned.private_jwk,
+                        "POST",
+                        &token_endpoint,
+                        nonce,
+                    )?;
+                    Ok(http
+                        .post(&token_endpoint)
+                        .header("DPoP", proof)
+                        .header("Content-Type", "application/x-www-form-urlencoded")
+                        .form(&build_refresh_form(
+                            &refresh_token,
+                            &client_id,
+                            assertion.clone(),
+                        )))
+                },
+            )
+            .await?;
 
-    let (buffered, _) = send_with_nonce_retry(
-        NoncePolicy::AuthServer,
-        None,
-        "token refresh request",
-        |nonce| {
-            let proof = generate_dpop_proof_no_ath(&private_jwk, "POST", &token_endpoint, nonce)?;
-            Ok(http
-                .post(&token_endpoint)
-                .header("DPoP", proof)
-                .header("Content-Type", "application/x-www-form-urlencoded")
-                .form(&build_refresh_form(
-                    &refresh_token,
-                    &client_id,
-                    assertion.clone(),
-                )))
-        },
-    )
-    .await?;
-
-    let status = buffered.status;
-    let body = String::from_utf8_lossy(&buffered.body).to_string();
-
-    if status.is_success() {
-        return apply_refresh_response(pool, backend, encryption_key.current(), creds, &body).await;
-    }
-
-    Err(AppError::Auth(format!(
-        "token refresh failed ({status}): {body}"
-    )))
+            let status = buffered.status;
+            let body = String::from_utf8_lossy(&buffered.body).to_string();
+            if status.is_success() {
+                return apply_refresh_response(&pool, backend, &encryption_key, &mut owned, &body)
+                    .await;
+            }
+            Err(AppError::Auth(format!(
+                "token refresh failed ({status}): {body}"
+            )))
+        }
+        .await;
+        (result, owned, held)
+    });
+    let (result, refreshed, held) = exchange
+        .await
+        .map_err(|e| AppError::Internal(format!("token refresh task failed: {e}")))?;
+    *creds = refreshed;
+    *slot = held;
+    result
 }
+
+/// The refresh slot's guard, moved into a refresh's task while it runs and
+/// handed back when it ends.
+type RefreshSlot = Option<tokio::sync::OwnedMutexGuard<()>>;
 
 /// The scope a DPoP session's authorization server granted, as HappyView read
 /// it from a token response of its own.
@@ -1090,8 +1132,11 @@ pub async fn verified_granted_scope(
     user_did: &str,
     dpop_key_id: &str,
 ) -> Result<String, AppError> {
-    let slot = refresh_lock(api_client_id, user_did, dpop_key_id);
-    let _guard = slot.lock().await;
+    let mut slot = Some(
+        refresh_lock(api_client_id, user_did, dpop_key_id)
+            .lock_owned()
+            .await,
+    );
 
     // A live cached answer needs neither the tokens nor the network.
     if let Some((Some(scope), expires_at)) = super::sessions::get_granted_scope_and_expiry(
@@ -1128,6 +1173,7 @@ pub async fn verified_granted_scope(
         encryption_key,
         oauth_registry,
         &mut creds,
+        &mut slot,
     )
     .await?
     .ok_or_else(|| {
@@ -1161,9 +1207,18 @@ async fn refresh_and_record_grant(
     encryption_key: &crate::plugin::encryption::Keyring,
     oauth_registry: &Arc<OAuthClientRegistry>,
     creds: &mut DpopCredentials,
+    slot: &mut RefreshSlot,
 ) -> Result<(), AppError> {
-    let granted =
-        refresh_access_token(http, pool, backend, encryption_key, oauth_registry, creds).await?;
+    let granted = refresh_access_token(
+        http,
+        pool,
+        backend,
+        encryption_key,
+        oauth_registry,
+        creds,
+        slot,
+    )
+    .await?;
     super::sessions::set_granted_scope(
         pool,
         backend,

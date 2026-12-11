@@ -226,6 +226,29 @@ pub fn utf8_env(
 
 /// `TRUSTED_PROXIES`: comma-separated IPs or CIDR ranges. An entry that
 /// parses as neither is logged and left out.
+/// `XRPC_CALLER_BUDGETS`, logged when it isn't what an operator would
+/// expect from the variable alone.
+fn xrpc_caller_budgets(
+    raw: Option<&str>,
+    trusted_proxies: Option<&str>,
+) -> crate::rate_limit::CallerBudgets {
+    let proxies_known = trusted_proxies.is_some_and(|v| !v.trim().is_empty());
+    let (budgets, invalid) = crate::rate_limit::CallerBudgets::from_env(raw, proxies_known);
+    if let Some(reason) = invalid {
+        tracing::error!("{reason}");
+    } else if budgets == crate::rate_limit::CallerBudgets::Shared
+        && raw.is_none_or(|v| v.trim().is_empty())
+    {
+        tracing::info!(
+            "XRPC callers without an API client share one rate budget because \
+             TRUSTED_PROXIES is unset. Set TRUSTED_PROXIES to the reverse proxies in front \
+             of HappyView, or XRPC_CALLER_BUDGETS=per_caller if there are none, to give \
+             each caller a budget of its own."
+        );
+    }
+    budgets
+}
+
 fn parse_trusted_proxies(value: Option<&str>) -> Vec<ipnet::IpNet> {
     value
         .unwrap_or_default()
@@ -563,13 +586,10 @@ impl Config {
                 .and_then(|v| v.parse().ok())
                 .unwrap_or(2.0),
             trusted_proxies: parse_trusted_proxies(var("TRUSTED_PROXIES").as_deref()),
-            xrpc_caller_budgets: crate::rate_limit::CallerBudgets::parse(
+            xrpc_caller_budgets: xrpc_caller_budgets(
                 var("XRPC_CALLER_BUDGETS").as_deref(),
-            )
-            .unwrap_or_else(|reason| {
-                tracing::error!("{reason}; using the default");
-                crate::rate_limit::CallerBudgets::default()
-            }),
+                var("TRUSTED_PROXIES").as_deref(),
+            ),
             platform_api_key_hash: match parse_platform_api_key_hash(
                 var("PLATFORM_API_KEY_HASH").as_deref(),
             ) {
