@@ -1056,7 +1056,7 @@ async fn refresh_access_token(
     let refresh_token = refresh_token.to_string();
     let mut owned = creds.clone();
     let held = slot.take();
-    let exchange = tokio::spawn(async move {
+    let exchange = async move {
         let result = async {
             let (buffered, _) = send_with_nonce_retry(
                 NoncePolicy::AuthServer,
@@ -1094,7 +1094,11 @@ async fn refresh_access_token(
         }
         .await;
         (result, owned, held)
-    });
+    };
+    let exchange = tokio::spawn(tracing::Instrument::instrument(
+        exchange,
+        tracing::Span::current(),
+    ));
     let (result, refreshed, held) = exchange
         .await
         .map_err(|e| AppError::Internal(format!("token refresh task failed: {e}")))?;

@@ -224,16 +224,14 @@ pub fn utf8_env(
     entries.filter_map(|(k, v)| Some((k.into_string().ok()?, v.into_string().ok()?)))
 }
 
-/// `TRUSTED_PROXIES`: comma-separated IPs or CIDR ranges. An entry that
-/// parses as neither is logged and left out.
 /// `XRPC_CALLER_BUDGETS`, logged when it isn't what an operator would
 /// expect from the variable alone.
 fn xrpc_caller_budgets(
     raw: Option<&str>,
-    trusted_proxies: Option<&str>,
+    trusted_proxies: &[ipnet::IpNet],
 ) -> crate::rate_limit::CallerBudgets {
-    let proxies_known = trusted_proxies.is_some_and(|v| !v.trim().is_empty());
-    let (budgets, invalid) = crate::rate_limit::CallerBudgets::from_env(raw, proxies_known);
+    let (budgets, invalid) =
+        crate::rate_limit::CallerBudgets::from_env(raw, !trusted_proxies.is_empty());
     if let Some(reason) = invalid {
         tracing::error!("{reason}");
     } else if budgets == crate::rate_limit::CallerBudgets::Shared
@@ -241,7 +239,7 @@ fn xrpc_caller_budgets(
     {
         tracing::info!(
             "XRPC callers without an API client share one rate budget because \
-             TRUSTED_PROXIES is unset. Set TRUSTED_PROXIES to the reverse proxies in front \
+             TRUSTED_PROXIES names no proxy. Set TRUSTED_PROXIES to the reverse proxies in front \
              of HappyView, or XRPC_CALLER_BUDGETS=per_caller if there are none, to give \
              each caller a budget of its own."
         );
@@ -249,12 +247,18 @@ fn xrpc_caller_budgets(
     budgets
 }
 
+/// `TRUSTED_PROXIES`: comma-separated IPs or CIDR ranges. An entry that
+/// parses as neither is logged and left out.
 fn parse_trusted_proxies(value: Option<&str>) -> Vec<ipnet::IpNet> {
-    value
+    let entries: Vec<&str> = value
         .unwrap_or_default()
         .split(',')
         .map(str::trim)
         .filter(|v| !v.is_empty())
+        .collect();
+    let parsed: Vec<ipnet::IpNet> = entries
+        .iter()
+        .copied()
         .filter_map(|v| {
             v.parse::<ipnet::IpNet>()
                 .ok()
@@ -267,7 +271,11 @@ fn parse_trusted_proxies(value: Option<&str>) -> Vec<ipnet::IpNet> {
                     None
                 })
         })
-        .collect()
+        .collect();
+    if parsed.is_empty() && !entries.is_empty() {
+        tracing::warn!("TRUSTED_PROXIES has no usable entry, so no proxy is trusted");
+    }
+    parsed
 }
 
 #[derive(Clone, Debug)]
@@ -529,6 +537,7 @@ impl Config {
             token_encryption_key.as_ref(),
         )
         .unwrap_or_default();
+        let trusted_proxies = parse_trusted_proxies(var("TRUSTED_PROXIES").as_deref());
 
         Self {
             host: var("HOST").unwrap_or_else(|| "0.0.0.0".into()),
@@ -585,11 +594,11 @@ impl Config {
             default_rate_limit_refill_rate: var("DEFAULT_RATE_LIMIT_REFILL_RATE")
                 .and_then(|v| v.parse().ok())
                 .unwrap_or(2.0),
-            trusted_proxies: parse_trusted_proxies(var("TRUSTED_PROXIES").as_deref()),
             xrpc_caller_budgets: xrpc_caller_budgets(
                 var("XRPC_CALLER_BUDGETS").as_deref(),
-                var("TRUSTED_PROXIES").as_deref(),
+                &trusted_proxies,
             ),
+            trusted_proxies,
             platform_api_key_hash: match parse_platform_api_key_hash(
                 var("PLATFORM_API_KEY_HASH").as_deref(),
             ) {
@@ -707,6 +716,17 @@ impl Config {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn caller_budgets_follow_the_proxies_that_parsed() {
+        use crate::rate_limit::CallerBudgets::{PerCaller, Shared};
+        let budgets =
+            |proxies: &str| xrpc_caller_budgets(None, &parse_trusted_proxies(Some(proxies)));
+        assert_eq!(budgets("172.20.0.0/14"), PerCaller);
+        assert_eq!(budgets("caddy"), Shared);
+        assert_eq!(budgets("caddy, 10.0.0.1"), PerCaller);
+        assert_eq!(budgets(""), Shared);
+    }
     use serial_test::serial;
     use std::env;
 

@@ -282,9 +282,12 @@ pub async fn delete_record(
 async fn to_completion<T: Send + 'static>(
     write: impl std::future::Future<Output = Result<T, CallerError>> + Send + 'static,
 ) -> Result<T, CallerError> {
-    tokio::spawn(write)
-        .await
-        .map_err(|e| CallerError::Other(format!("record write task failed: {e}")))?
+    tokio::spawn(tracing::Instrument::instrument(
+        write,
+        tracing::Span::current(),
+    ))
+    .await
+    .map_err(|e| CallerError::Other(format!("record write task failed: {e}")))?
 }
 
 /// Where a write was sent: the repo and collection, and the record key when
