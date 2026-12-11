@@ -253,6 +253,52 @@ async fn create_record_through_a_procedure_script() {
 
 #[tokio::test]
 #[serial]
+async fn a_pds_refusing_a_write_keeps_its_status_and_error_name() {
+    common::require_db!();
+    let app = TestApp::new_with_encryption().await;
+    install_caller_fixture(&app).await;
+    seed_procedure_lexicon(&app).await;
+    seed_script(&app, &format!("xrpc.procedure:{CREATE_GAME}"), REQUIRE).await;
+
+    const DID: &str = "did:plc:sdkcallerscope";
+    let (client_key, dpop_key, access_token) = setup_dpop_session(&app, DID).await;
+    let pds_url = format!("{}/pds/{DID}", app.mock_server.uri());
+    update_session_pds_url(&app, DID, &pds_url).await;
+
+    Mock::given(method("POST"))
+        .and(path(format!(
+            "/pds/{DID}/xrpc/com.atproto.repo.createRecord"
+        )))
+        .respond_with(ResponseTemplate::new(403).set_body_json(json!({
+            "error": "InsufficientScope",
+            "message": "requires repo:com.example.post?action=create",
+        })))
+        .expect(1)
+        .mount(&app.mock_server)
+        .await;
+
+    let resp = dpop_post(
+        &app,
+        &format!("/xrpc/{CREATE_GAME}"),
+        &call("create_record", json!({ "collection": "com.example.post", "record": { "text": "hello" }, "validate": false })),
+        &client_key,
+        &dpop_key,
+        &access_token,
+    )
+    .await;
+    assert_eq!(resp.status(), StatusCode::FORBIDDEN);
+    let body = response_json(resp).await;
+    assert_eq!(
+        body,
+        json!({
+            "error": "InsufficientScope",
+            "message": "requires repo:com.example.post?action=create",
+        })
+    );
+}
+
+#[tokio::test]
+#[serial]
 async fn no_session_is_a_plugin_error() {
     common::require_db!();
     let app = TestApp::new_with_encryption().await;

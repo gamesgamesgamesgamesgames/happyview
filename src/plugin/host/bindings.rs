@@ -2571,6 +2571,9 @@ fn caller_error_message(e: &super::CallerError) -> String {
         super::CallerError::Auth(_) => {
             format!("{}{e}", crate::error::LUA_AUTH_ERROR_PREFIX)
         }
+        super::CallerError::Pds { status, .. } if (400..500).contains(status) => {
+            format!("{}{status} {e}", crate::error::LUA_PDS_REFUSAL_PREFIX)
+        }
         other => other.to_string(),
     }
 }
@@ -3564,6 +3567,28 @@ mod tests {
             !message.contains(crate::error::LUA_AUTH_ERROR_PREFIX),
             "{message}"
         );
+    }
+
+    #[test]
+    fn only_a_pds_client_error_is_tagged_as_a_refusal() {
+        let refused = caller_error_message(&super::super::CallerError::Pds {
+            status: 403,
+            body: r#"{"error":"InsufficientScope"}"#.into(),
+        });
+        assert!(
+            refused.starts_with(&format!("{}403 ", crate::error::LUA_PDS_REFUSAL_PREFIX)),
+            "{refused}"
+        );
+        for status in [0, 502] {
+            let message = caller_error_message(&super::super::CallerError::Pds {
+                status,
+                body: "Bad Gateway".into(),
+            });
+            assert!(
+                !message.contains(crate::error::LUA_PDS_REFUSAL_PREFIX),
+                "{message}"
+            );
+        }
     }
 
     #[test]

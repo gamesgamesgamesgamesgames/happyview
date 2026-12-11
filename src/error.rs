@@ -60,6 +60,10 @@ impl From<crate::plugin::ScriptErrorKind> for ScriptErrorType {
 /// a generic `mlua::Error::runtime`, returning 401 instead of 500.
 pub const LUA_AUTH_ERROR_PREFIX: &str = "AUTH_ERROR:";
 
+/// Tags a PDS's 4xx refusal of a script's call (`PDS_REFUSED:403 …`), so the
+/// executor can answer with the PDS's status and error name instead of 500.
+pub const LUA_PDS_REFUSAL_PREFIX: &str = "PDS_REFUSED:";
+
 /// mlua errors look like:
 /// - `[string "script"]:42: attempt to index a nil value`
 /// - `runtime error: [string "script"]:10: bad argument`

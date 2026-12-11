@@ -7,7 +7,9 @@ use std::time::Instant;
 
 use crate::AppState;
 use crate::auth::Claims;
-use crate::error::{AppError, LUA_AUTH_ERROR_PREFIX, ScriptErrorType, file_of};
+use crate::error::{
+    AppError, LUA_AUTH_ERROR_PREFIX, LUA_PDS_REFUSAL_PREFIX, ScriptErrorType, file_of,
+};
 use crate::event_log::{EventLog, Severity, log_event};
 use crate::lexicon::ParsedLexicon;
 use crate::plugin::{ExecutionError, ScriptExecuteOutput, ScriptSpace};
@@ -45,6 +47,30 @@ fn auth_error(texts: &[&str]) -> Option<AppError> {
         .iter()
         .find(|text| text.contains(LUA_AUTH_ERROR_PREFIX))
         .map(|text| AppError::Auth(auth_message_after_prefix(text)))
+}
+
+/// A PDS's 4xx refusal of the script's call keeps its status and its atproto
+/// `error` name, so a caller can tell "sign in again" from a broken script.
+fn pds_refusal_error(texts: &[&str]) -> Option<AppError> {
+    texts.iter().find_map(|text| {
+        let rest = &text[text.find(LUA_PDS_REFUSAL_PREFIX)? + LUA_PDS_REFUSAL_PREFIX.len()..];
+        let status: u16 = rest.get(..3)?.parse().ok()?;
+        let status = axum::http::StatusCode::from_u16(status)
+            .ok()
+            .filter(|s| s.is_client_error())?;
+        let marker = format!("PDS returned {}: ", status.as_u16());
+        let body = &rest[rest.find(&marker)? + marker.len()..];
+        let body: Value = serde_json::Deserializer::from_str(body)
+            .into_iter()
+            .next()?
+            .ok()?;
+        let name = body.get("error")?.as_str()?;
+        let mut refusal = serde_json::json!({ "error": name });
+        if let Some(message) = body.get("message").and_then(Value::as_str) {
+            refusal["message"] = message.into();
+        }
+        Some(AppError::PdsError(status, refusal.to_string().into()))
+    })
 }
 
 /// The 400 a record page cursor the caller sent and the store refused
@@ -115,6 +141,7 @@ fn returned_value(
             chunk,
         }) => {
             let error = auth_error(&[&message, &raw])
+                .or_else(|| pds_refusal_error(&[&message, &raw]))
                 .or_else(|| invalid_cursor_error(&[&message, &raw]))
                 .or_else(|| storage_unavailable_error(&[&message, &raw]))
                 .unwrap_or_else(|| {
@@ -711,6 +738,41 @@ mod tests {
             }
             other => panic!("expected a 400, got {other:?}"),
         }
+    }
+
+    #[test]
+    fn a_pds_refusal_keeps_its_status_and_error_name_but_not_the_trace() {
+        let message = format!(
+            "runtime error: caller.create_record: Plugin returned error: PDS_ERROR - {LUA_PDS_REFUSAL_PREFIX}403 PDS returned 403: {{\"error\":\"InsufficientScope\",\"message\":\"requires repo:x\"}}\nstack traceback:\n\t[C]: in ?"
+        );
+        let (_, error) = returned_value(
+            "com.example.probe",
+            failed(ScriptErrorKind::Runtime, &message),
+        )
+        .expect_err("a failed run has no value");
+        match error {
+            AppError::PdsError(status, body) => {
+                assert_eq!(status, axum::http::StatusCode::FORBIDDEN);
+                let body: Value = serde_json::from_slice(&body).unwrap();
+                assert_eq!(
+                    body,
+                    serde_json::json!({ "error": "InsufficientScope", "message": "requires repo:x" })
+                );
+            }
+            other => panic!("expected the PDS's 403, got {other:?}"),
+        }
+    }
+
+    #[test]
+    fn a_pds_refusal_without_an_error_name_stays_a_script_error() {
+        let message =
+            format!("runtime error: {LUA_PDS_REFUSAL_PREFIX}413 PDS returned 413: BlobTooLarge");
+        let (_, error) = returned_value(
+            "com.example.probe",
+            failed(ScriptErrorKind::Runtime, &message),
+        )
+        .expect_err("a failed run has no value");
+        assert!(matches!(error, AppError::ScriptError { .. }), "{error:?}");
     }
 
     #[test]
