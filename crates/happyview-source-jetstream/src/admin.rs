@@ -90,6 +90,12 @@ pub async fn create_backfill(
         ));
     }
 
+    if let Some(col) = &body.collection
+        && !state.host.tracked_collections().borrow().contains(col)
+    {
+        return Err(AdminError::BadRequest(crate::backfill::not_indexed(col)));
+    }
+
     if !dids.is_empty()
         && let Some(reason) =
             crate::backfill::account_backfill_refusal(&state, body.collection.as_deref())

@@ -1107,6 +1107,7 @@ async fn an_account_backfill_of_only_executor_collections_is_refused() {
     let (executor, source) = every_collection_executed();
     let router = attach_routed(&app.state, source);
 
+    let unindexed = happyview_source_jetstream::backfill::not_indexed("app.test.unindexed");
     for (body, reason) in [
         (
             json!({ "collection": B, "did": DID }),
@@ -1115,6 +1116,10 @@ async fn an_account_backfill_of_only_executor_collections_is_refused() {
         (
             json!({ "did": DID }),
             "every collection is backfilled as a whole, not per account",
+        ),
+        (
+            json!({ "collection": "app.test.unindexed", "did": DID }),
+            unindexed.as_str(),
         ),
     ] {
         let mut req = request(&app, "POST", "/admin/backfill");
@@ -1132,6 +1137,57 @@ async fn an_account_backfill_of_only_executor_collections_is_refused() {
         .await
         .unwrap();
     assert_eq!(jobs, 0);
+    assert_eq!(executor.calls.load(Ordering::SeqCst), 0);
+}
+
+#[tokio::test]
+#[serial]
+async fn an_account_backfill_with_one_crawled_collection_still_starts() {
+    use wiremock::matchers::{method, path, query_param};
+    use wiremock::{Mock, ResponseTemplate};
+
+    let Some((app, _tracked)) = app(&[A, B]).await else {
+        return;
+    };
+    let executor = Arc::new(Unused {
+        calls: AtomicUsize::new(0),
+    });
+    let routed = executor.clone();
+    let source = JetstreamSource::builder()
+        .executor_for(move |c| (c == B).then(|| routed.clone() as Arc<dyn BackfillExecutor>))
+        .build_detached();
+    let router = attach_routed(&app.state, source);
+
+    let pds = app.mock_server.uri();
+    Mock::given(method("GET"))
+        .and(path(format!("/{DID}")))
+        .respond_with(
+            ResponseTemplate::new(200).set_body_json(common::fixtures::did_document(DID, &pds)),
+        )
+        .mount(&app.mock_server)
+        .await;
+    Mock::given(method("GET"))
+        .and(path("/xrpc/com.atproto.repo.listRecords"))
+        .and(query_param("collection", A))
+        .respond_with(ResponseTemplate::new(200).set_body_json(json!({ "records": [] })))
+        .mount(&app.mock_server)
+        .await;
+
+    let mut req = request(&app, "POST", "/admin/backfill");
+    req.headers_mut()
+        .insert("content-type", "application/json".parse().unwrap());
+    *req.body_mut() = Body::from(json!({ "did": DID }).to_string());
+    let response = router.clone().oneshot(req).await.unwrap();
+    assert_eq!(response.status().as_u16(), 201);
+    let bytes = response.into_body().collect().await.unwrap().to_bytes();
+    let id = serde_json::from_slice::<Value>(&bytes).unwrap()["id"]
+        .as_str()
+        .unwrap()
+        .to_string();
+    wait_until!(
+        "the job to finish",
+        job(&app, &id).await.status != "running"
+    );
     assert_eq!(executor.calls.load(Ordering::SeqCst), 0);
 }
 
