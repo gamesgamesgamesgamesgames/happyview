@@ -10,8 +10,8 @@
     "status": 200
   },
   {
-    "body": "{\"id\":\"<id>\",\"status\":\"running\"}",
+    "body": "{\"error\":\"no indexed record lexicon for collection 'app.pinned.missing': add its record lexicon, or turn on Indexed for it, then start the backfill again\"}",
     "call": "POST /admin/backfill",
-    "status": 201
+    "status": 400
   }
 ]
