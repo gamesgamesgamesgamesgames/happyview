@@ -68,6 +68,82 @@ pub enum CallerBudgets {
 
 pub const CALLER_BUDGETS_KEY: &str = "xrpc_caller_budgets";
 
+/// The kind of budget a refused call spent, as a 429 names it. Never the
+/// caller's address, DID or client key.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum RateBudget {
+    /// A signed-in user's own budget.
+    User,
+    /// The budget of the address the call came from.
+    Address,
+    /// An API client's budget.
+    Client,
+    /// A calling service's budget.
+    Service,
+    /// The one budget calls with no API client share.
+    Shared,
+}
+
+impl RateBudget {
+    /// The kind of budget a rate-limit key names.
+    pub fn of_key(key: &str) -> Self {
+        if key == "anonymous" {
+            Self::Shared
+        } else if key.starts_with("service:") {
+            Self::Service
+        } else if key.starts_with("user:") {
+            Self::User
+        } else if key.starts_with("ip:") || key.starts_with("ip6:") {
+            Self::Address
+        } else {
+            Self::Client
+        }
+    }
+
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::User => "user",
+            Self::Address => "address",
+            Self::Client => "client",
+            Self::Service => "service",
+            Self::Shared => "shared",
+        }
+    }
+
+    /// What a refused caller is told: which budget ran out, when to try
+    /// again, and how to get a budget of its own where there is one.
+    pub fn message(self, retry_after: u64) -> String {
+        let wait = match retry_after {
+            1 => "1 second".to_string(),
+            n => format!("{n} seconds"),
+        };
+        match self {
+            Self::User => format!(
+                "This account has used its request budget on this server. Try again in {wait}. \
+                 An app that needs more can register an API client with this server and send \
+                 its key."
+            ),
+            Self::Address => format!(
+                "Requests from your network address have used their budget on this server. \
+                 Try again in {wait}. Signing in gives you a budget of your own, and an app can \
+                 register an API client with this server and send its key for one."
+            ),
+            Self::Client => format!(
+                "This app's API client has reached its rate limit on this server. Try again in \
+                 {wait}. The server's operator can raise the client's limit."
+            ),
+            Self::Service => format!(
+                "This service has used its request budget on this server. Try again in {wait}."
+            ),
+            Self::Shared => format!(
+                "Requests without an API client share one budget on this server, and it's used \
+                 up. Try again in {wait}. An app can register an API client with this server \
+                 and send its key for a budget of its own."
+            ),
+        }
+    }
+}
+
 impl CallerBudgets {
     pub fn parse(raw: &str) -> Option<Self> {
         match raw.trim() {
@@ -972,6 +1048,28 @@ mod tests {
             assert_eq!(BudgetScope::from_column(scope.as_str()), scope);
         }
         assert_eq!(BudgetScope::from_column("unknown"), BudgetScope::Client);
+    }
+
+    #[test]
+    fn a_budget_is_named_by_its_kind_alone() {
+        assert_eq!(RateBudget::of_key("anonymous"), RateBudget::Shared);
+        assert_eq!(RateBudget::of_key("service:did:plc:x"), RateBudget::Service);
+        assert_eq!(RateBudget::of_key("user:did:plc:x"), RateBudget::User);
+        assert_eq!(RateBudget::of_key("ip:203.0.113.1"), RateBudget::Address);
+        assert_eq!(RateBudget::of_key("ip6:2001:db8::/64"), RateBudget::Address);
+        assert_eq!(RateBudget::of_key("hvc_0123"), RateBudget::Client);
+        for budget in [
+            RateBudget::User,
+            RateBudget::Address,
+            RateBudget::Client,
+            RateBudget::Service,
+            RateBudget::Shared,
+        ] {
+            let message = budget.message(3);
+            for private in ["did:", "203.0.113", "hvc_"] {
+                assert!(!message.contains(private), "{message}");
+            }
+        }
     }
 
     #[test]

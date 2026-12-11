@@ -44,7 +44,8 @@ pub async fn create_api_client(
         reset,
     }) = check
     {
-        return Err(AppError::RateLimited {
+        return Err(AppError::OverBudget {
+            budget: crate::rate_limit::RateBudget::Client,
             retry_after,
             limit,
             reset,

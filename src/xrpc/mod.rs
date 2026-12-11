@@ -16,7 +16,7 @@ use crate::AppState;
 use crate::auth::{Claims, XrpcClaims};
 use crate::error::AppError;
 use crate::lexicon::LexiconType;
-use crate::rate_limit::{CallerBudgets, CheckResult, RateLimiter};
+use crate::rate_limit::{CallerBudgets, CheckResult, RateBudget, RateLimiter};
 use crate::resolve::resolve_nsid_authority;
 
 /// Decode one query-string component.
@@ -645,7 +645,8 @@ fn over_budget(route: &str, key: &str, retry_after: u64, limit: u32, reset: u64)
         budget = budget_kind(key),
         "space call refused: rate limit reached"
     );
-    AppError::RateLimited {
+    AppError::OverBudget {
+        budget: crate::rate_limit::RateBudget::of_key(key),
         retry_after,
         limit,
         reset,
@@ -722,7 +723,7 @@ fn spend_xrpc_budget(
     rate_key: &str,
     user: Option<&str>,
     cost: u32,
-) -> CheckResult {
+) -> (CheckResult, RateBudget) {
     let per_caller = state
         .caller_budgets
         .effective(!state.config.trusted_proxies.is_empty())
@@ -744,22 +745,25 @@ fn spend_xrpc_budget(
             if address != ANONYMOUS_CLIENT_KEY
                 && let limited @ CheckResult::Limited { .. } = spend_default(&address)
             {
-                return limited;
+                return (limited, RateBudget::Address);
             }
         }
-        return spend_default(rate_key);
+        return (spend_default(rate_key), RateBudget::Service);
     }
     if rate_key != ANONYMOUS_CLIENT_KEY || !per_caller {
-        return state.rate_limiter.check_as(rate_key, user, cost);
+        return (
+            state.rate_limiter.check_as(rate_key, user, cost),
+            RateBudget::of_key(rate_key),
+        );
     }
     let key = match user {
         Some(did) => format!("user:{did}"),
         None => caller_address_key(state, parts),
     };
     if key == ANONYMOUS_CLIENT_KEY {
-        return state.rate_limiter.check(&key, cost);
+        return (state.rate_limiter.check(&key, cost), RateBudget::Shared);
     }
-    spend_default(&key)
+    (spend_default(&key), RateBudget::of_key(&key))
 }
 
 /// Spend one call of `kind` that `user` makes from `key`'s budget: its
@@ -872,8 +876,8 @@ pub async fn xrpc_get(
     };
 
     // A lexicon with rate limiting turned off spends nothing.
-    let check = if lexicon.as_ref().is_some_and(|l| !l.rate_limited) {
-        CheckResult::Disabled
+    let (check, budget) = if lexicon.as_ref().is_some_and(|l| !l.rate_limited) {
+        (CheckResult::Disabled, RateBudget::Shared)
     } else {
         spend_xrpc_budget(
             &state,
@@ -890,7 +894,8 @@ pub async fn xrpc_get(
             limit,
             reset,
         } => {
-            return Err(AppError::RateLimited {
+            return Err(AppError::OverBudget {
+                budget,
                 retry_after,
                 limit,
                 reset,
@@ -1085,8 +1090,8 @@ pub async fn xrpc_post(
     };
 
     // A lexicon with rate limiting turned off spends nothing.
-    let check = if lexicon.as_ref().is_some_and(|l| !l.rate_limited) {
-        CheckResult::Disabled
+    let (check, budget) = if lexicon.as_ref().is_some_and(|l| !l.rate_limited) {
+        (CheckResult::Disabled, RateBudget::Shared)
     } else {
         spend_xrpc_budget(
             &state,
@@ -1103,7 +1108,8 @@ pub async fn xrpc_post(
             limit,
             reset,
         } => {
-            return Err(AppError::RateLimited {
+            return Err(AppError::OverBudget {
+                budget,
                 retry_after,
                 limit,
                 reset,
@@ -1237,7 +1243,7 @@ mod tests {
         request.into_parts().0
     }
 
-    fn limited(check: CheckResult) -> bool {
+    fn limited((check, _): (CheckResult, RateBudget)) -> bool {
         matches!(check, CheckResult::Limited { .. })
     }
 
@@ -1294,7 +1300,7 @@ mod tests {
         for _ in 0..5 {
             assert!(matches!(
                 spend_xrpc_budget(&state, &a, ANONYMOUS_CLIENT_KEY, None, 1),
-                CheckResult::Disabled
+                (CheckResult::Disabled, RateBudget::Shared)
             ));
         }
     }
@@ -1306,7 +1312,7 @@ mod tests {
         for _ in 0..5 {
             assert!(matches!(
                 spend_xrpc_budget(&state, &a, ANONYMOUS_CLIENT_KEY, None, 1),
-                CheckResult::Disabled
+                (CheckResult::Disabled, RateBudget::Shared)
             ));
         }
     }

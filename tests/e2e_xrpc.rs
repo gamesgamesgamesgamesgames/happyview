@@ -470,6 +470,10 @@ async fn a_clients_users_share_its_budget_by_default() {
 }
 
 async fn list_games_from(app: &TestApp, addr: &str) -> StatusCode {
+    list_games_response_from(app, addr).await.status()
+}
+
+async fn list_games_response_from(app: &TestApp, addr: &str) -> axum::response::Response {
     app.router
         .clone()
         .oneshot(
@@ -485,7 +489,6 @@ async fn list_games_from(app: &TestApp, addr: &str) -> StatusCode {
         )
         .await
         .unwrap()
-        .status()
 }
 
 #[tokio::test]
@@ -512,10 +515,16 @@ async fn each_address_has_a_budget_of_its_own() {
 
     let first = list_games_from(&app, "203.0.113.1").await;
     assert_ne!(first, StatusCode::TOO_MANY_REQUESTS);
-    assert_eq!(
-        list_games_from(&app, "203.0.113.1").await,
-        StatusCode::TOO_MANY_REQUESTS
-    );
+    let refused = list_games_response_from(&app, "203.0.113.1").await;
+    assert_eq!(refused.status(), StatusCode::TOO_MANY_REQUESTS);
+    assert!(refused.headers().contains_key("retry-after"));
+    let body = refused.into_body().collect().await.unwrap().to_bytes();
+    let body: serde_json::Value = serde_json::from_slice(&body).unwrap();
+    assert_eq!(body["error"], "RateLimited");
+    assert_eq!(body["budget"], "address");
+    let message = body["message"].as_str().unwrap();
+    assert!(message.contains("Try again in"), "{message}");
+    assert!(!body.to_string().contains("203.0.113"), "{body}");
     assert_eq!(list_games_from(&app, "203.0.113.2").await, first);
 }
 

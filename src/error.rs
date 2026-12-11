@@ -169,6 +169,14 @@ pub enum AppError {
         limit: u32,
         reset: u64,
     },
+    /// `429` for a caller whose own rate budget ran out: as `RateLimited`,
+    /// with a message naming the kind of budget and how to get more.
+    OverBudget {
+        budget: crate::rate_limit::RateBudget,
+        retry_after: u64,
+        limit: u32,
+        reset: u64,
+    },
     /// `503`, with `Retry-After`: the request can succeed if sent again
     /// after `retry_after` seconds. `code` is the XRPC error name.
     Unavailable {
@@ -267,6 +275,11 @@ impl std::fmt::Display for AppError {
             AppError::RateLimited { retry_after, .. } => {
                 write!(f, "rate limited: retry after {retry_after}s")
             }
+            AppError::OverBudget {
+                budget,
+                retry_after,
+                ..
+            } => f.write_str(&budget.message(*retry_after)),
             AppError::Unavailable {
                 code,
                 message,
@@ -463,6 +476,27 @@ impl IntoResponse for AppError {
                 headers.insert("Retry-After", retry_after.into());
                 response
             }
+            AppError::OverBudget {
+                budget,
+                retry_after,
+                limit,
+                reset,
+            } => {
+                let body = serde_json::json!({
+                    "error": "RateLimited",
+                    "message": budget.message(retry_after),
+                    "budget": budget.as_str(),
+                    "retryAfter": retry_after,
+                });
+                let mut response =
+                    (StatusCode::TOO_MANY_REQUESTS, axum::Json(body)).into_response();
+                let headers = response.headers_mut();
+                headers.insert("RateLimit-Limit", limit.into());
+                headers.insert("RateLimit-Remaining", 0u32.into());
+                headers.insert("RateLimit-Reset", reset.into());
+                headers.insert("Retry-After", retry_after.into());
+                response
+            }
             other => {
                 let (status, message) = match &other {
                     AppError::Auth(msg) => (StatusCode::UNAUTHORIZED, msg.clone()),
@@ -482,6 +516,7 @@ impl IntoResponse for AppError {
                     | AppError::InvalidLexicon(..)
                     | AppError::InvalidProject { .. }
                     | AppError::RateLimited { .. }
+                    | AppError::OverBudget { .. }
                     | AppError::XrpcError { .. }
                     | AppError::Unavailable { .. }
                     | AppError::ScriptError { .. } => unreachable!(),
@@ -627,6 +662,41 @@ mod tests {
         assert_eq!(body["method"], "games.gamesgamesgamesgames.search");
         assert_eq!(body["line"], 42);
         assert!(body["file"].is_null());
+    }
+
+    #[tokio::test]
+    async fn an_over_budget_429_names_the_budget_and_when_to_retry() {
+        use crate::rate_limit::RateBudget;
+        let resp = AppError::OverBudget {
+            budget: RateBudget::Address,
+            retry_after: 7,
+            limit: 100,
+            reset: 1_800_000_000,
+        }
+        .into_response();
+        assert_eq!(resp.status(), StatusCode::TOO_MANY_REQUESTS);
+        assert_eq!(resp.headers()["retry-after"], "7");
+        assert_eq!(resp.headers()["ratelimit-remaining"], "0");
+        let body = resp.into_body().collect().await.unwrap().to_bytes();
+        let body: serde_json::Value = serde_json::from_slice(&body).unwrap();
+        assert_eq!(body["error"], "RateLimited");
+        assert_eq!(body["budget"], "address");
+        assert_eq!(body["retryAfter"], 7);
+        let message = body["message"].as_str().unwrap();
+        assert!(message.contains("network address"), "{message}");
+        assert!(message.contains("Try again in 7 seconds"), "{message}");
+        assert!(message.contains("API client"), "{message}");
+
+        for (budget, says) in [
+            (RateBudget::User, "This account"),
+            (RateBudget::Client, "API client has reached"),
+            (RateBudget::Service, "This service"),
+            (RateBudget::Shared, "share one budget"),
+        ] {
+            let message = budget.message(1);
+            assert!(message.contains(says), "{message}");
+            assert!(message.contains("Try again in 1 second."), "{message}");
+        }
     }
 
     #[tokio::test]
