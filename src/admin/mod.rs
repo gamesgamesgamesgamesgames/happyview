@@ -330,6 +330,7 @@ pub fn admin_routes(state: AppState) -> Router<AppState> {
         .route("/feature-flags/{name}", put(feature_flags::set))
         .route("/settings", get(settings::list))
         .route("/settings/db-info", get(settings::db_info))
+        .route("/settings/caller-budgets", get(settings::caller_budgets))
         .route(
             "/settings/logo",
             put(settings::upload_logo).delete(settings::delete_logo),

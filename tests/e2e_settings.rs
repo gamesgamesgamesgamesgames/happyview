@@ -153,6 +153,48 @@ async fn seed_domain(app: &TestApp, id: &str, url: &str, is_primary: bool) {
 
 #[tokio::test]
 #[serial]
+async fn caller_budgets_are_chosen_in_the_settings() {
+    common::require_db!();
+    let app = TestApp::new().await;
+    let status = |app: &TestApp| {
+        let router = app.router.clone();
+        let cookie = app.admin_cookie();
+        async move {
+            let resp = router
+                .oneshot(admin_get("/admin/settings/caller-budgets", cookie))
+                .await
+                .unwrap();
+            assert_eq!(resp.status(), StatusCode::OK);
+            json_body(resp).await
+        }
+    };
+    let put = |value: &str| {
+        app.router.clone().oneshot(admin_put(
+            "/admin/settings/xrpc_caller_budgets",
+            app.admin_cookie(),
+            &json!({ "value": value }),
+        ))
+    };
+
+    assert_eq!(
+        status(&app).await,
+        json!({ "chosen": "shared", "effective": "shared", "trusted_proxies_configured": false })
+    );
+
+    assert_eq!(
+        put("sometimes").await.unwrap().status(),
+        StatusCode::BAD_REQUEST
+    );
+    assert!(put("per_caller").await.unwrap().status().is_success());
+    // Chosen, but without a trusted proxy it stays shared.
+    assert_eq!(
+        status(&app).await,
+        json!({ "chosen": "per_caller", "effective": "shared", "trusted_proxies_configured": false })
+    );
+}
+
+#[tokio::test]
+#[serial]
 async fn settings_crud() {
     common::require_db!();
     let app = TestApp::new().await;

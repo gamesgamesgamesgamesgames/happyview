@@ -495,8 +495,20 @@ async fn each_address_has_a_budget_of_its_own() {
     let mut app = TestApp::new().await;
     app.state.config.default_rate_limit_capacity = 1;
     app.state.config.default_rate_limit_refill_rate = 0.000_1;
+    app.state.config.trusted_proxies = vec!["10.0.0.0/8".parse().unwrap()];
     app.rebuild_router();
     upload_list_games(&app, json!({})).await;
+
+    // Shared until chosen.
+    for _ in 0..3 {
+        assert_ne!(
+            list_games_from(&app, "203.0.113.1").await,
+            StatusCode::TOO_MANY_REQUESTS
+        );
+    }
+    app.state
+        .caller_budgets
+        .set(happyview::rate_limit::CallerBudgets::PerCaller);
 
     let first = list_games_from(&app, "203.0.113.1").await;
     assert_ne!(first, StatusCode::TOO_MANY_REQUESTS);

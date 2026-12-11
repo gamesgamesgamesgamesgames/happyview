@@ -713,9 +713,9 @@ fn caller_address_key(state: &AppState, parts: &Parts) -> String {
 
 /// Spend `cost` for an XRPC call. A proved API client spends its own budget,
 /// and a service a budget of the instance default of its own. Any other
-/// caller spends the shared anonymous one, or, with
-/// [`CallerBudgets::PerCaller`], a budget of the instance default of its own:
-/// a signed-in user's, else its address's.
+/// caller spends the shared anonymous one, or, with per-caller budgets
+/// chosen and `TRUSTED_PROXIES` set, a budget of the instance default of its
+/// own: a signed-in user's, else its address's.
 fn spend_xrpc_budget(
     state: &AppState,
     parts: &Parts,
@@ -723,7 +723,10 @@ fn spend_xrpc_budget(
     user: Option<&str>,
     cost: u32,
 ) -> CheckResult {
-    let per_caller = state.config.xrpc_caller_budgets == CallerBudgets::PerCaller;
+    let per_caller = state
+        .caller_budgets
+        .effective(!state.config.trusted_proxies.is_empty())
+        == CallerBudgets::PerCaller;
     let spend_default = |key: &str| {
         state.rate_limiter.check_or_default(
             key,
@@ -1219,7 +1222,8 @@ mod tests {
         let mut state = crate::test_support::test_state_with_pool(pool);
         state.config.default_rate_limit_capacity = 1;
         state.config.default_rate_limit_refill_rate = 0.000_1;
-        state.config.xrpc_caller_budgets = budgets;
+        state.config.trusted_proxies = vec!["10.0.0.0/8".parse().unwrap()];
+        state.caller_budgets.set(budgets);
         state
     }
 
@@ -1280,6 +1284,19 @@ mod tests {
             None,
             1
         )));
+    }
+
+    #[tokio::test]
+    async fn per_caller_budgets_need_a_trusted_proxy() {
+        let mut state = state_with_budget_of_one(CallerBudgets::PerCaller).await;
+        state.config.trusted_proxies.clear();
+        let a = from("203.0.113.1");
+        for _ in 0..5 {
+            assert!(matches!(
+                spend_xrpc_budget(&state, &a, ANONYMOUS_CLIENT_KEY, None, 1),
+                CheckResult::Disabled
+            ));
+        }
     }
 
     #[tokio::test]

@@ -1222,6 +1222,16 @@ export function getDbInfo() {
   return apiFetch<DbInfo>("/admin/settings/db-info");
 }
 
+export type CallerBudgetsStatus = {
+  chosen: "per_caller" | "shared";
+  effective: "per_caller" | "shared";
+  trusted_proxies_configured: boolean;
+};
+
+export function getCallerBudgets() {
+  return apiFetch<CallerBudgetsStatus>("/admin/settings/caller-budgets");
+}
+
 export function upsertSetting(key: string, value: string) {
   return apiFetch(`/admin/settings/${encodeURIComponent(key)}`, {
     method: "PUT",

@@ -44,6 +44,7 @@ const ENV_FALLBACKS: &[(&str, &str)] = &[
     (crate::metrics::ENABLED_KEY, "SCRIPT_METRICS_ENABLED"),
     ("script_request_seconds", "SCRIPT_REQUEST_SECONDS"),
     ("script_wall_clock_seconds", "SCRIPT_WALL_CLOCK_SECONDS"),
+    ("xrpc_caller_budgets", "XRPC_CALLER_BUDGETS"),
     (
         crate::spaces::managing_app::FRAGMENT_SETTING,
         "SPACES_MANAGING_APP_FRAGMENT",
@@ -425,6 +426,16 @@ pub(super) async fn write_audited(
 /// than the database on every run, so a write to one of them is folded in
 /// here instead of waiting for the next poll.
 async fn refresh_cached_setting(state: &AppState, key: &str) {
+    if key == crate::rate_limit::CALLER_BUDGETS_KEY {
+        state
+            .caller_budgets
+            .refresh(&state.db, state.db_backend)
+            .await;
+        crate::rate_limit::note_caller_budgets(
+            &state.caller_budgets,
+            !state.config.trusted_proxies.is_empty(),
+        );
+    }
     if script_limits::is_limit_key(key) {
         state
             .script_limits
@@ -534,6 +545,7 @@ pub(super) async fn upsert(
     }
     script_limits::validate(&key, &body.value).map_err(AppError::BadRequest)?;
     crate::metrics::validate(&key, &body.value).map_err(AppError::BadRequest)?;
+    crate::rate_limit::validate_caller_budgets(&key, &body.value).map_err(AppError::BadRequest)?;
     // A retention value has to be a number of days before the ceiling can
     // judge it: the ceiling check passes anything that doesn't parse.
     validate_retention(&key, &body.value).map_err(AppError::BadRequest)?;
@@ -634,6 +646,22 @@ pub async fn backfill_concurrency(pool: &AnyPool, backend: DatabaseBackend) -> (
 }
 
 /// GET /admin/settings/db-info — return database connection pool info.
+/// GET /admin/settings/caller-budgets: the `xrpc_caller_budgets` setting as
+/// chosen and as in effect, and whether `TRUSTED_PROXIES` names a proxy,
+/// which per-caller budgets need.
+pub(super) async fn caller_budgets(
+    State(state): State<AppState>,
+    auth: UserAuth,
+) -> Result<Json<serde_json::Value>, AppError> {
+    auth.require(Permission::SettingsManage).await?;
+    let proxies_known = !state.config.trusted_proxies.is_empty();
+    Ok(Json(serde_json::json!({
+        "chosen": state.caller_budgets.chosen().as_str(),
+        "effective": state.caller_budgets.effective(proxies_known).as_str(),
+        "trusted_proxies_configured": proxies_known,
+    })))
+}
+
 pub(super) async fn db_info(
     State(state): State<AppState>,
     auth: UserAuth,

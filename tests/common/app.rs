@@ -158,7 +158,6 @@ impl TestApp {
             default_rate_limit_capacity: 1_000_000,
             default_rate_limit_refill_rate: 2.0,
             trusted_proxies: Vec::new(),
-            xrpc_caller_budgets: Default::default(),
             telemetry_collector_url: String::new(),
             telemetry_managed_by: None,
             plugin_cache_dir: None,
