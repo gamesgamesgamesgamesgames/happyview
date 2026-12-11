@@ -96,6 +96,13 @@ pub async fn create_backfill(
         return Err(AdminError::BadRequest(crate::backfill::not_indexed(col)));
     }
 
+    if !dids.is_empty()
+        && let Some(reason) =
+            crate::backfill::account_backfill_refusal(&state, body.collection.as_deref())
+    {
+        return Err(AdminError::BadRequest(reason));
+    }
+
     let requested = body.source.is_some().then_some(source);
     let job_id = start_backfill_with(&state, body.collection, dids, &admin.did, requested).await?;
 
