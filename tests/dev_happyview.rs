@@ -411,6 +411,45 @@ async fn get_api_client_not_found() {
 // createApiClient tests
 // ---------------------------------------------------------------------------
 
+/// A key-only client (no redirect URIs) can be created through XRPC too.
+#[tokio::test]
+#[serial]
+async fn create_key_only_api_client_via_xrpc() {
+    common::require_db!();
+    let app = common::app::TestApp::new_with_encryption().await;
+    let user_did = "did:plc:testkeyonly";
+    let (client_key, dpop_key, access_token) = setup_dpop_session(&app, user_did).await;
+
+    let request_url = "http://127.0.0.1:0/xrpc/dev.happyview.createApiClient";
+    let proof = generate_dpop_proof(&dpop_key, "POST", request_url, &access_token, None)
+        .expect("failed to generate DPoP proof");
+    let body = json!({
+        "name": "Key-only Server",
+        "clientIdUrl": "https://server.example.com/oauth/client",
+        "clientUri": "https://server.example.com",
+        "redirectUris": [],
+        "clientType": "confidential",
+    });
+    let req = post_json_with_headers(
+        "/xrpc/dev.happyview.createApiClient",
+        &body,
+        vec![
+            ("x-client-key", &client_key),
+            ("authorization", &format!("DPoP {}", access_token)),
+            ("dpop", &proof),
+        ],
+    );
+
+    let resp = app.router.clone().oneshot(req).await.unwrap();
+    assert_eq!(resp.status(), StatusCode::CREATED);
+    assert!(
+        app.state
+            .oauth
+            .get("https://server.example.com/oauth/client")
+            .is_none()
+    );
+}
+
 /// DPoP-authenticated request creates a confidential client and returns
 /// clientKey (hvc_) and clientSecret (hvs_) in the response.
 #[tokio::test]

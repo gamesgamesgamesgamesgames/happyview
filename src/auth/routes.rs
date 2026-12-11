@@ -241,6 +241,15 @@ async fn login(
         }
     }
 
+    if let Some(id) = query.client_id.as_deref()
+        && state.oauth.get(id).is_none()
+        && crate::auth::client_registry::is_key_only_client(&state.db, state.db_backend, id).await?
+    {
+        return Err(AppError::BadRequest(
+            crate::auth::client_registry::KEY_ONLY_SIGN_IN.into(),
+        ));
+    }
+
     tracing::debug!(handle = %query.handle, redirect_uri = ?query.redirect_uri, scope = ?query.scope, "login request");
 
     // Use scopes from the query param if provided, otherwise fall back to the
