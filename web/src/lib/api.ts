@@ -1,4 +1,5 @@
 import type { LimitReached } from "@/types/limits";
+import { errorMessage } from "@/lib/error-message";
 import { parseLimitReached } from "@/lib/limits";
 import { sendsJson } from "@/lib/json-request";
 import type { ApiKeySummary, CreateApiKeyResponse } from "@/types/api-keys";
@@ -250,7 +251,7 @@ async function apiFetch<T = unknown>(
     let limitReached: LimitReached | undefined;
     try {
       const parsed = JSON.parse(text);
-      if (typeof parsed.error === "string") message = parsed.error;
+      message = errorMessage(parsed) ?? message;
       // A refused project change names each file it would break.
       if (
         parsed.error === "InvalidProject" &&
@@ -811,7 +812,7 @@ export async function xrpcQuery<T = unknown>(
     let message = text;
     try {
       const parsed = JSON.parse(text);
-      if (typeof parsed.error === "string") message = parsed.error;
+      message = errorMessage(parsed) ?? message;
     } catch {
       /* not JSON, use raw text */
     }
@@ -1258,7 +1259,7 @@ export async function uploadLogo(file: File) {
     let message = text;
     try {
       const parsed = JSON.parse(text);
-      if (typeof parsed.error === "string") message = parsed.error;
+      message = errorMessage(parsed) ?? message;
     } catch {
       /* not JSON, use raw text */
     }
