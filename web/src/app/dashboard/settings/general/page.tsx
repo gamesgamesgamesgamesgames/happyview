@@ -9,6 +9,7 @@ import { useConfig } from "@/lib/config-context";
 import {
   getSettings,
   getDbInfo,
+  getCallerBudgets,
   upsertSetting,
   deleteSetting,
   uploadLogo,
@@ -20,6 +21,7 @@ import {
   type ScriptLimitSettings,
   type SettingEntry,
   type DbInfo,
+  type CallerBudgetsStatus,
   type EventPurgeFilter,
 } from "@/lib/api";
 import { SiteHeader } from "@/components/site-header";
@@ -94,6 +96,12 @@ const SCRIPT_LIMIT_FIELDS: {
     description:
       "How long a query, procedure, record or label script may run by the clock. Time spent waiting on the host isn't counted, and jobs are exempt.",
   },
+  {
+    key: "script_request_seconds",
+    label: "Request time (seconds)",
+    description:
+      "How long a query or procedure's script may take in all, including time spent waiting on the host, before the request fails with a timeout.",
+  },
 ];
 
 // A number input hands over "1e6", "1.5" and "-1" as typed, and the
@@ -143,9 +151,11 @@ export default function GeneralSettingsPage() {
     policy_uri: "",
     script_instruction_limit: "",
     script_wall_clock_seconds: "",
+    script_request_seconds: "",
     space_access_log_retention_days: "",
     space_inspector_max_grant_minutes: "60",
     verbose_event_logging: "",
+    xrpc_caller_budgets: "",
   });
   const [sources, setSources] = useState<Record<FieldKey, SettingSource>>({
     app_name: "unset",
@@ -161,12 +171,16 @@ export default function GeneralSettingsPage() {
     policy_uri: "unset",
     script_instruction_limit: "unset",
     script_wall_clock_seconds: "unset",
+    script_request_seconds: "unset",
     space_access_log_retention_days: "unset",
     space_inspector_max_grant_minutes: "unset",
     verbose_event_logging: "unset",
+    xrpc_caller_budgets: "unset",
   });
   const [logoUploaded, setLogoUploaded] = useState(false);
   const [dbInfo, setDbInfo] = useState<DbInfo | null>(null);
+  const [callerBudgets, setCallerBudgets] =
+    useState<CallerBudgetsStatus | null>(null);
   const [error, setError] = useState<string | null>(null);
   const [saving, setSaving] = useState(false);
   const [notice, setNotice] = useState<string | null>(null);
@@ -209,6 +223,7 @@ export default function GeneralSettingsPage() {
         policy_uri: val("policy_uri", ""),
         script_instruction_limit: val("script_instruction_limit", ""),
         script_wall_clock_seconds: val("script_wall_clock_seconds", ""),
+        script_request_seconds: val("script_request_seconds", ""),
         // Left empty when unset: an empty field isn't saved, so the setting
         // keeps following the event log retention.
         space_access_log_retention_days: val(
@@ -220,6 +235,7 @@ export default function GeneralSettingsPage() {
           "60",
         ),
         verbose_event_logging: val("verbose_event_logging", ""),
+        xrpc_caller_budgets: val("xrpc_caller_budgets", ""),
       });
       setSources({
         app_name: src("app_name"),
@@ -239,15 +255,22 @@ export default function GeneralSettingsPage() {
         policy_uri: src("policy_uri"),
         script_instruction_limit: src("script_instruction_limit"),
         script_wall_clock_seconds: src("script_wall_clock_seconds"),
+        script_request_seconds: src("script_request_seconds"),
         space_access_log_retention_days: src("space_access_log_retention_days"),
         space_inspector_max_grant_minutes: src(
           "space_inspector_max_grant_minutes",
         ),
         verbose_event_logging: src("verbose_event_logging"),
+        xrpc_caller_budgets: src("xrpc_caller_budgets"),
       });
       setLogoUploaded(byKey.has("logo_data"));
       try {
         setDbInfo(await getDbInfo());
+      } catch {
+        // non-critical
+      }
+      try {
+        setCallerBudgets(await getCallerBudgets());
       } catch {
         // non-critical
       }
@@ -620,6 +643,45 @@ export default function GeneralSettingsPage() {
             <p className="text-muted-foreground text-xs">{field.description}</p>
           </div>
         ))}
+
+        <h2 className="text-lg font-semibold">Rate Limits</h2>
+
+        <div className="flex items-center justify-between gap-4">
+          <div className="flex flex-col gap-1">
+            <div className="flex items-center gap-2">
+              <Label htmlFor="xrpc_caller_budgets">
+                Per-Caller Rate Budgets
+              </Label>
+              <SourceLabel source={sources["xrpc_caller_budgets"]} />
+            </div>
+            <p className="text-muted-foreground text-xs">
+              Give each caller without an API client a rate budget of its own on
+              every XRPC route: a signed-in user&apos;s, else one per address.
+              Off, they share one budget. Needs TRUSTED_PROXIES set to the
+              reverse proxies in front of HappyView, so each caller is seen at
+              its own address.
+            </p>
+            {callerBudgets && !callerBudgets.trusted_proxies_configured && (
+              <p className="text-destructive text-xs">
+                TRUSTED_PROXIES isn&apos;t set, so callers stay on one shared
+                budget even with this on.
+              </p>
+            )}
+          </div>
+          <Switch
+            id="xrpc_caller_budgets"
+            checked={values.xrpc_caller_budgets.trim() === "per_caller"}
+            onCheckedChange={(checked) =>
+              setValues((v) => ({
+                ...v,
+                xrpc_caller_budgets: checked ? "per_caller" : "shared",
+              }))
+            }
+            disabled={
+              !canManage || sources["xrpc_caller_budgets"] === "platform"
+            }
+          />
+        </div>
 
         <h2 className="text-lg font-semibold">Space Inspector</h2>
 

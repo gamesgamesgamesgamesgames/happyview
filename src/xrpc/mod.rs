@@ -16,7 +16,7 @@ use crate::AppState;
 use crate::auth::{Claims, XrpcClaims};
 use crate::error::AppError;
 use crate::lexicon::LexiconType;
-use crate::rate_limit::{CheckResult, RateLimiter};
+use crate::rate_limit::{CallerBudgets, CheckResult, RateLimiter};
 use crate::resolve::resolve_nsid_authority;
 
 /// Decode one query-string component.
@@ -458,7 +458,7 @@ fn resolve_client_key(
                     return Ok(ANONYMOUS_CLIENT_KEY.to_string());
                 }
                 None => {
-                    tracing::warn!("No Origin or X-Client-Secret for client {client_key}");
+                    tracing::debug!("No Origin or X-Client-Secret for client {client_key}");
                     return Ok(ANONYMOUS_CLIENT_KEY.to_string());
                 }
             }
@@ -529,25 +529,7 @@ pub(crate) async fn space_rate_limit(
     // The address's budget, which an unidentified caller spends, and which a
     // request that fails to authenticate spends before it is refused: proving
     // who one is costs this instance work, a DID resolution for service auth.
-    let address_key = {
-        let peer = parts
-            .extensions
-            .get::<axum::extract::ConnectInfo<std::net::SocketAddr>>()
-            .map(|info| info.0.ip());
-        // Every `X-Forwarded-For` line, in order: a proxy may add its own
-        // rather than append to the one it was sent.
-        let forwarded_for = parts
-            .headers
-            .get_all("x-forwarded-for")
-            .iter()
-            .filter_map(|v| v.to_str().ok())
-            .collect::<Vec<_>>()
-            .join(",");
-        let forwarded_for = (!forwarded_for.is_empty()).then_some(forwarded_for.as_str());
-        crate::rate_limit::client_ip(peer, forwarded_for, &state.config.trusted_proxies)
-            .map(crate::rate_limit::address_key)
-            .unwrap_or_else(|| ANONYMOUS_CLIENT_KEY.to_string())
-    };
+    let address_key = caller_address_key(&state, &parts);
     let claims =
         match <XrpcClaims as axum::extract::FromRequestParts<AppState>>::from_request_parts(
             &mut parts, &state,
@@ -678,6 +660,108 @@ fn method_kind(parts: &Parts) -> &'static str {
     }
 }
 
+/// `run`, a query or procedure's script run, unless it outlasts the
+/// operator's request time for one, host imports included; then a timeout.
+/// Boxed, because a script run's future is large and every XRPC call's
+/// future would otherwise carry it.
+async fn within_request_time<F>(
+    state: &AppState,
+    method: &str,
+    run: std::pin::Pin<Box<F>>,
+) -> Result<Response, AppError>
+where
+    F: std::future::Future<Output = Result<Response, AppError>>,
+{
+    let limit = state.script_limits.request_time();
+    tokio::time::timeout(limit, run).await.unwrap_or_else(|_| {
+        tracing::warn!(
+            method,
+            seconds = limit.as_secs(),
+            "script run stopped at its request time"
+        );
+        Err(AppError::ScriptError {
+            error_type: crate::error::ScriptErrorType::Timeout,
+            message: format!("script exceeded the request time of {}s", limit.as_secs()),
+            method: method.to_string(),
+            line: None,
+            file: None,
+        })
+    })
+}
+
+/// The budget key for the address a request came from, or the shared
+/// anonymous key when it isn't known.
+fn caller_address_key(state: &AppState, parts: &Parts) -> String {
+    let peer = parts
+        .extensions
+        .get::<axum::extract::ConnectInfo<std::net::SocketAddr>>()
+        .map(|info| info.0.ip());
+    // Every `X-Forwarded-For` line, in order: a proxy may add its own rather
+    // than append to the one it was sent.
+    let forwarded_for = parts
+        .headers
+        .get_all("x-forwarded-for")
+        .iter()
+        .filter_map(|v| v.to_str().ok())
+        .collect::<Vec<_>>()
+        .join(",");
+    let forwarded_for = (!forwarded_for.is_empty()).then_some(forwarded_for.as_str());
+    crate::rate_limit::client_ip(peer, forwarded_for, &state.config.trusted_proxies)
+        .map(crate::rate_limit::address_key)
+        .unwrap_or_else(|| ANONYMOUS_CLIENT_KEY.to_string())
+}
+
+/// Spend `cost` for an XRPC call. A proved API client spends its own budget,
+/// and a service a budget of the instance default of its own. Any other
+/// caller spends the shared anonymous one, or, with per-caller budgets
+/// chosen and `TRUSTED_PROXIES` set, a budget of the instance default of its
+/// own: a signed-in user's, else its address's.
+fn spend_xrpc_budget(
+    state: &AppState,
+    parts: &Parts,
+    rate_key: &str,
+    user: Option<&str>,
+    cost: u32,
+) -> CheckResult {
+    let per_caller = state
+        .caller_budgets
+        .effective(!state.config.trusted_proxies.is_empty())
+        == CallerBudgets::PerCaller;
+    let spend_default = |key: &str| {
+        state.rate_limiter.check_or_default(
+            key,
+            None,
+            cost,
+            state.config.default_rate_limit_capacity,
+            state.config.default_rate_limit_refill_rate,
+        )
+    };
+    if rate_key.starts_with("service:") {
+        // As on the space routes, a service DID this instance hasn't seen
+        // lately also spends its address's budget.
+        if per_caller && !state.rate_limiter.has_bucket(rate_key) {
+            let address = caller_address_key(state, parts);
+            if address != ANONYMOUS_CLIENT_KEY
+                && let limited @ CheckResult::Limited { .. } = spend_default(&address)
+            {
+                return limited;
+            }
+        }
+        return spend_default(rate_key);
+    }
+    if rate_key != ANONYMOUS_CLIENT_KEY || !per_caller {
+        return state.rate_limiter.check_as(rate_key, user, cost);
+    }
+    let key = match user {
+        Some(did) => format!("user:{did}"),
+        None => caller_address_key(state, parts),
+    };
+    if key == ANONYMOUS_CLIENT_KEY {
+        return state.rate_limiter.check(&key, cost);
+    }
+    spend_default(&key)
+}
+
 /// Spend one call of `kind` that `user` makes from `key`'s budget: its
 /// registered one, or one sized by the instance's defaults. With no address
 /// to key on, which only an in-process call lacks, the shared anonymous
@@ -791,9 +875,13 @@ pub async fn xrpc_get(
     let check = if lexicon.as_ref().is_some_and(|l| !l.rate_limited) {
         CheckResult::Disabled
     } else {
-        state
-            .rate_limiter
-            .check_as(&rate_key, claims.as_ref().map(|c| c.did()), cost)
+        spend_xrpc_budget(
+            &state,
+            &parts,
+            &rate_key,
+            claims.as_ref().map(|c| c.did()),
+            cost,
+        )
     };
 
     match check {
@@ -1000,9 +1088,13 @@ pub async fn xrpc_post(
     let check = if lexicon.as_ref().is_some_and(|l| !l.rate_limited) {
         CheckResult::Disabled
     } else {
-        state
-            .rate_limiter
-            .check_as(&rate_key, claims.as_ref().map(|c| c.did()), cost)
+        spend_xrpc_budget(
+            &state,
+            &parts,
+            &rate_key,
+            claims.as_ref().map(|c| c.did()),
+            cost,
+        )
     };
 
     match check {
@@ -1125,6 +1217,126 @@ pub async fn xrpc_post(
 
 #[cfg(test)]
 mod tests {
+    async fn state_with_budget_of_one(budgets: CallerBudgets) -> AppState {
+        let pool = crate::test_support::migrated_memory_pool().await;
+        let mut state = crate::test_support::test_state_with_pool(pool);
+        state.config.default_rate_limit_capacity = 1;
+        state.config.default_rate_limit_refill_rate = 0.000_1;
+        state.config.trusted_proxies = vec!["10.0.0.0/8".parse().unwrap()];
+        state.caller_budgets.set(budgets);
+        state
+    }
+
+    fn from(addr: &str) -> Parts {
+        let mut request = axum::http::Request::new(());
+        request.extensions_mut().insert(axum::extract::ConnectInfo(
+            format!("{addr}:4000")
+                .parse::<std::net::SocketAddr>()
+                .unwrap(),
+        ));
+        request.into_parts().0
+    }
+
+    fn limited(check: CheckResult) -> bool {
+        matches!(check, CheckResult::Limited { .. })
+    }
+
+    #[tokio::test]
+    async fn each_unproved_caller_has_a_budget_of_its_own() {
+        let state = state_with_budget_of_one(CallerBudgets::PerCaller).await;
+        let spend = |parts: &Parts, user: Option<&str>| {
+            spend_xrpc_budget(&state, parts, ANONYMOUS_CLIENT_KEY, user, 1)
+        };
+        let (a, b) = (from("203.0.113.1"), from("203.0.113.2"));
+
+        assert!(!limited(spend(&a, None)));
+        assert!(limited(spend(&a, None)));
+        assert!(!limited(spend(&b, None)));
+
+        assert!(!limited(spend(&a, Some("did:plc:alice"))));
+        assert!(limited(spend(&a, Some("did:plc:alice"))));
+        assert!(!limited(spend(&a, Some("did:plc:bob"))));
+    }
+
+    #[tokio::test]
+    async fn each_service_has_a_budget_of_its_own() {
+        for budgets in [CallerBudgets::PerCaller, CallerBudgets::Shared] {
+            let state = state_with_budget_of_one(budgets).await;
+            let a = from("203.0.113.1");
+            let spend = |key: &str| spend_xrpc_budget(&state, &a, key, Some("did:plc:svc"), 1);
+            assert!(!limited(spend("service:did:plc:one")), "{budgets:?}");
+            assert!(limited(spend("service:did:plc:one")), "{budgets:?}");
+        }
+    }
+
+    #[tokio::test]
+    async fn an_unseen_service_also_spends_its_address() {
+        let state = state_with_budget_of_one(CallerBudgets::PerCaller).await;
+        let a = from("203.0.113.1");
+        let spend = |key: &str| spend_xrpc_budget(&state, &a, key, None, 1);
+        assert!(!limited(spend("service:did:plc:one")));
+        // A second new DID from the same address finds its address spent.
+        assert!(limited(spend("service:did:plc:two")));
+        assert!(!limited(spend_xrpc_budget(
+            &state,
+            &from("203.0.113.2"),
+            "service:did:plc:three",
+            None,
+            1
+        )));
+    }
+
+    #[tokio::test]
+    async fn per_caller_budgets_need_a_trusted_proxy() {
+        let mut state = state_with_budget_of_one(CallerBudgets::PerCaller).await;
+        state.config.trusted_proxies.clear();
+        let a = from("203.0.113.1");
+        for _ in 0..5 {
+            assert!(matches!(
+                spend_xrpc_budget(&state, &a, ANONYMOUS_CLIENT_KEY, None, 1),
+                CheckResult::Disabled
+            ));
+        }
+    }
+
+    #[tokio::test]
+    async fn shared_caller_budgets_leave_unproved_callers_on_the_anonymous_budget() {
+        let state = state_with_budget_of_one(CallerBudgets::Shared).await;
+        let a = from("203.0.113.1");
+        for _ in 0..5 {
+            assert!(matches!(
+                spend_xrpc_budget(&state, &a, ANONYMOUS_CLIENT_KEY, None, 1),
+                CheckResult::Disabled
+            ));
+        }
+    }
+
+    #[tokio::test]
+    async fn a_script_run_past_its_request_time_is_a_timeout() {
+        let state = state_with_budget_of_one(CallerBudgets::PerCaller).await;
+        state.script_limits.set_request_seconds(1);
+        let slow = async {
+            tokio::time::sleep(std::time::Duration::from_secs(5)).await;
+            Ok(axum::response::IntoResponse::into_response(
+                axum::http::StatusCode::OK,
+            ))
+        };
+        let started = std::time::Instant::now();
+        let err = within_request_time(&state, "com.example.slow", Box::pin(slow))
+            .await
+            .unwrap_err();
+        assert!(started.elapsed() < std::time::Duration::from_secs(3));
+        assert!(
+            matches!(
+                err,
+                AppError::ScriptError {
+                    error_type: crate::error::ScriptErrorType::Timeout,
+                    ..
+                }
+            ),
+            "{err:?}"
+        );
+    }
 
     #[test]
     fn a_budget_key_is_logged_only_by_its_kind() {
@@ -1503,16 +1715,16 @@ mod tests {
                 vec![("x-client-key", VICTIM), ("x-client-secret", "hvs_guess")],
                 "Invalid client secret",
             ),
-            (
-                "neither",
-                vec![("x-client-key", VICTIM)],
-                "No Origin or X-Client-Secret",
-            ),
         ] {
             let (key, log) = resolve_against(&rate_limiter, &parts_with(&headers));
             assert_eq!(key, "anonymous", "{case}");
             assert!(log.contains(warning), "{case}: got {log}");
         }
+
+        // A public CLI sends its key with no way to prove it, on every call.
+        let (key, log) = resolve_against(&rate_limiter, &parts_with(&[("x-client-key", VICTIM)]));
+        assert_eq!(key, "anonymous");
+        assert_eq!(log, "", "an unproved key logged at warn level");
     }
 
     #[test]

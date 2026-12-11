@@ -53,6 +53,142 @@ impl BudgetScope {
     }
 }
 
+/// What an XRPC call made with no proved API client and no service auth
+/// spends: the `xrpc_caller_budgets` setting (`XRPC_CALLER_BUDGETS`).
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum CallerBudgets {
+    /// A budget of the instance default for each caller: a signed-in user's
+    /// own, and anyone else's address's.
+    PerCaller,
+    /// One `anonymous` budget for all of them, limited only when one is
+    /// registered.
+    #[default]
+    Shared,
+}
+
+pub const CALLER_BUDGETS_KEY: &str = "xrpc_caller_budgets";
+
+impl CallerBudgets {
+    pub fn parse(raw: &str) -> Option<Self> {
+        match raw.trim() {
+            "per_caller" => Some(Self::PerCaller),
+            "shared" => Some(Self::Shared),
+            _ => None,
+        }
+    }
+
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::PerCaller => "per_caller",
+            Self::Shared => "shared",
+        }
+    }
+}
+
+/// The rule a stored `xrpc_caller_budgets` must satisfy. Any other key
+/// passes.
+pub fn validate_caller_budgets(key: &str, value: &str) -> Result<(), String> {
+    if key == CALLER_BUDGETS_KEY && CallerBudgets::parse(value).is_none() {
+        return Err(format!(
+            "{CALLER_BUDGETS_KEY} must be \"per_caller\" or \"shared\""
+        ));
+    }
+    Ok(())
+}
+
+/// The `xrpc_caller_budgets` setting as the XRPC routes read it: database
+/// value, then environment variable, then `shared`.
+#[derive(Default)]
+pub struct CallerBudgetsSetting {
+    per_caller: std::sync::atomic::AtomicBool,
+}
+
+impl CallerBudgetsSetting {
+    pub async fn load(pool: &sqlx::AnyPool, backend: crate::db::DatabaseBackend) -> Self {
+        let setting = Self::default();
+        setting.refresh(pool, backend).await;
+        setting
+    }
+
+    /// What the operator chose. Per caller takes effect only with
+    /// `TRUSTED_PROXIES` set; see [`CallerBudgetsSetting::effective`].
+    pub fn chosen(&self) -> CallerBudgets {
+        if self.per_caller.load(std::sync::atomic::Ordering::Relaxed) {
+            CallerBudgets::PerCaller
+        } else {
+            CallerBudgets::Shared
+        }
+    }
+
+    /// What the XRPC routes do. Without a trusted proxy, an instance behind
+    /// one would see every caller at the proxy's address, so per caller
+    /// stays shared.
+    pub fn effective(&self, proxies_known: bool) -> CallerBudgets {
+        match self.chosen() {
+            CallerBudgets::PerCaller if proxies_known => CallerBudgets::PerCaller,
+            _ => CallerBudgets::Shared,
+        }
+    }
+
+    pub fn set(&self, budgets: CallerBudgets) {
+        self.per_caller.store(
+            budgets == CallerBudgets::PerCaller,
+            std::sync::atomic::Ordering::Relaxed,
+        );
+    }
+
+    /// Re-read the setting. An unacceptable value can only come from the
+    /// environment or a hand-edited row; it is reported and budgets stay
+    /// shared. A database that cannot be read leaves the setting as it is.
+    pub async fn refresh(&self, pool: &sqlx::AnyPool, backend: crate::db::DatabaseBackend) {
+        match crate::admin::settings::try_get_setting(pool, CALLER_BUDGETS_KEY, backend).await {
+            Ok(raw) => self.set(match raw {
+                None => CallerBudgets::Shared,
+                Some(raw) => CallerBudgets::parse(&raw).unwrap_or_else(|| {
+                    tracing::error!(
+                        key = CALLER_BUDGETS_KEY,
+                        value = %raw,
+                        "not \"per_caller\" or \"shared\"; using \"shared\""
+                    );
+                    CallerBudgets::Shared
+                }),
+            }),
+            Err(e) => tracing::warn!(
+                error = %e,
+                "could not read {CALLER_BUDGETS_KEY}; keeping the current value"
+            ),
+        }
+    }
+}
+
+/// Log once when per-caller budgets are chosen but can't take effect.
+pub fn note_caller_budgets(setting: &CallerBudgetsSetting, proxies_known: bool) {
+    if setting.chosen() == CallerBudgets::PerCaller && !proxies_known {
+        tracing::warn!(
+            "{CALLER_BUDGETS_KEY} is per_caller, but TRUSTED_PROXIES names no proxy, so XRPC \
+             callers without an API client share one budget. Set TRUSTED_PROXIES to the \
+             reverse proxies in front of HappyView."
+        );
+    }
+}
+
+/// Keep `setting` converged with the database for the life of the process.
+pub async fn run_caller_budgets_refresh_loop(
+    setting: Arc<CallerBudgetsSetting>,
+    pool: sqlx::AnyPool,
+    backend: crate::db::DatabaseBackend,
+    proxies_known: bool,
+) {
+    loop {
+        tokio::time::sleep(std::time::Duration::from_secs(10)).await;
+        let before = setting.chosen();
+        setting.refresh(&pool, backend).await;
+        if setting.chosen() != before {
+            note_caller_budgets(&setting, proxies_known);
+        }
+    }
+}
+
 pub struct RateLimitConfig {
     pub capacity: u32,
     pub refill_rate: f64,
@@ -836,5 +972,42 @@ mod tests {
             assert_eq!(BudgetScope::from_column(scope.as_str()), scope);
         }
         assert_eq!(BudgetScope::from_column("unknown"), BudgetScope::Client);
+    }
+
+    #[test]
+    fn caller_budgets_are_shared_unless_chosen_with_known_proxies() {
+        use CallerBudgets::{PerCaller, Shared};
+        assert_eq!(CallerBudgets::parse(" per_caller "), Some(PerCaller));
+        assert_eq!(CallerBudgets::parse("shared"), Some(Shared));
+        assert_eq!(CallerBudgets::parse("on"), None);
+        assert!(validate_caller_budgets(CALLER_BUDGETS_KEY, "on").is_err());
+        assert!(validate_caller_budgets("app_name", "on").is_ok());
+
+        let setting = CallerBudgetsSetting::default();
+        assert_eq!(setting.chosen(), Shared);
+        assert_eq!(setting.effective(true), Shared);
+        setting.set(PerCaller);
+        assert_eq!(setting.effective(true), PerCaller);
+        assert_eq!(setting.effective(false), Shared);
+    }
+
+    #[tokio::test]
+    async fn the_setting_follows_the_database() {
+        let pool = crate::test_support::migrated_memory_pool().await;
+        let backend = crate::db::DatabaseBackend::Sqlite;
+        let setting = CallerBudgetsSetting::load(&pool, backend).await;
+        assert_eq!(setting.chosen(), CallerBudgets::Shared);
+
+        crate::admin::settings::put_setting(&pool, CALLER_BUDGETS_KEY, "per_caller", backend)
+            .await
+            .unwrap();
+        setting.refresh(&pool, backend).await;
+        assert_eq!(setting.chosen(), CallerBudgets::PerCaller);
+
+        crate::admin::settings::put_setting(&pool, CALLER_BUDGETS_KEY, "bogus", backend)
+            .await
+            .unwrap();
+        setting.refresh(&pool, backend).await;
+        assert_eq!(setting.chosen(), CallerBudgets::Shared);
     }
 }

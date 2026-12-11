@@ -150,6 +150,7 @@ pub fn state_with_pool_on(
         client_jwks: Vec::new(),
         telemetry_counters: Arc::new(crate::telemetry::counters::Counters::new()),
         script_limits: Arc::new(crate::lua::limits::ScriptLimits::default()),
+        caller_budgets: Arc::default(),
         limits: Arc::new(happyview_provider::FixedLimits::default()),
         metrics: Arc::new(crate::metrics::ScriptMetrics::new()),
         test: None,

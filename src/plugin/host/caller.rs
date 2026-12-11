@@ -206,15 +206,19 @@ pub async fn create_record(
         &record,
         spec.validate,
     );
-    let result = post(caller, &repo, "com.atproto.repo.createRecord", &body).await?;
-    let reference = record_ref(&result)?;
-    let written = Written {
-        repo: &repo,
-        collection: &spec.collection,
-        rkey: spec.rkey.as_deref(),
-    };
-    mirror_write(caller, written, &reference, &record).await;
-    Ok(reference)
+    let caller = caller.clone();
+    to_completion(async move {
+        let result = post(&caller, &repo, "com.atproto.repo.createRecord", &body).await?;
+        let reference = record_ref(&result)?;
+        let written = Written {
+            repo: &repo,
+            collection: &spec.collection,
+            rkey: spec.rkey.as_deref(),
+        };
+        mirror_write(&caller, written, &reference, &record).await;
+        Ok(reference)
+    })
+    .await
 }
 
 pub async fn put_record(
@@ -237,15 +241,19 @@ pub async fn put_record(
         spec.swap_cid.as_deref(),
         spec.validate,
     );
-    let result = post(caller, &repo, "com.atproto.repo.putRecord", &body).await?;
-    let reference = record_ref(&result)?;
-    let written = Written {
-        repo: &repo,
-        collection: &collection,
-        rkey: Some(&rkey),
-    };
-    mirror_write(caller, written, &reference, &record).await;
-    Ok(reference)
+    let caller = caller.clone();
+    to_completion(async move {
+        let result = post(&caller, &repo, "com.atproto.repo.putRecord", &body).await?;
+        let reference = record_ref(&result)?;
+        let written = Written {
+            repo: &repo,
+            collection: &collection,
+            rkey: Some(&rkey),
+        };
+        mirror_write(&caller, written, &reference, &record).await;
+        Ok(reference)
+    })
+    .await
 }
 
 pub async fn delete_record(
@@ -256,12 +264,30 @@ pub async fn delete_record(
     check_writable_repo(&repo, &caller.did, caller.delegate_did.as_deref())
         .map_err(CallerError::WritableRepo)?;
     let body = delete_body(&repo, &collection, &rkey);
-    post(caller, &repo, "com.atproto.repo.deleteRecord", &body).await?;
-    let state = &caller.app_state;
-    if let Err(e) = super::mirror_network_delete(&state.records, &spec.uri).await {
-        tracing::warn!(uri = %spec.uri, "record deleted on the PDS but still in the index: {e}");
-    }
-    Ok(())
+    let caller = caller.clone();
+    to_completion(async move {
+        post(&caller, &repo, "com.atproto.repo.deleteRecord", &body).await?;
+        let state = &caller.app_state;
+        if let Err(e) = super::mirror_network_delete(&state.records, &spec.uri).await {
+            tracing::warn!(uri = %spec.uri, "record deleted on the PDS but still in the index: {e}");
+        }
+        Ok(())
+    })
+    .await
+}
+
+/// A write and its index mirror, run as a task of their own so that a
+/// script stopped partway (past its request time, or its client gone) can't
+/// leave a record the PDS accepted out of the index.
+async fn to_completion<T: Send + 'static>(
+    write: impl std::future::Future<Output = Result<T, CallerError>> + Send + 'static,
+) -> Result<T, CallerError> {
+    tokio::spawn(tracing::Instrument::instrument(
+        write,
+        tracing::Span::current(),
+    ))
+    .await
+    .map_err(|e| CallerError::Other(format!("record write task failed: {e}")))?
 }
 
 /// Where a write was sent: the repo and collection, and the record key when

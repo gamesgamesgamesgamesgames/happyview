@@ -1102,6 +1102,10 @@ async fn boot(
 
     let script_limits =
         std::sync::Arc::new(crate::lua::limits::ScriptLimits::load(&db_pool, db_backend).await);
+    let caller_budgets = std::sync::Arc::new(
+        crate::rate_limit::CallerBudgetsSetting::load(&db_pool, db_backend).await,
+    );
+    crate::rate_limit::note_caller_budgets(&caller_budgets, !config.trusted_proxies.is_empty());
     let limits = match crate::limits::load() {
         Ok(limits) => limits,
         Err(e) => {
@@ -1166,6 +1170,7 @@ async fn boot(
         client_jwks,
         telemetry_counters,
         script_limits,
+        caller_budgets,
         limits: limits.provider,
         metrics,
         test: None,
@@ -1259,6 +1264,12 @@ async fn boot(
         state.script_limits.clone(),
         state.db.clone(),
         state.db_backend,
+    ));
+    tokio::spawn(crate::rate_limit::run_caller_budgets_refresh_loop(
+        state.caller_budgets.clone(),
+        state.db.clone(),
+        state.db_backend,
+        !state.config.trusted_proxies.is_empty(),
     ));
     tokio::spawn(crate::metrics::run_refresh_loop(
         state.metrics.clone(),

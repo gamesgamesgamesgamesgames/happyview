@@ -137,16 +137,20 @@ pub(crate) async fn handle_procedure(
             obj.remove("delegateDid");
         }
 
-        return crate::lua::execute_procedure_script(
+        return super::within_request_time(
             state,
             method,
-            claims,
-            &script_input,
-            params,
-            lexicon,
-            &resolved,
-            None,
-            delegate_did.as_deref(),
+            Box::pin(crate::lua::execute_procedure_script(
+                state,
+                method,
+                claims,
+                &script_input,
+                params,
+                lexicon,
+                &resolved,
+                None,
+                delegate_did.as_deref(),
+            )),
         )
         .await;
     }
