@@ -183,6 +183,7 @@ mod tests {
                 encryption_key: [0u8; 32].into(),
             }),
             app_state: state.clone(),
+            refusals: Default::default(),
             delegate_pds_auth: None,
             read_only: false,
         }
@@ -538,6 +539,7 @@ mod tests {
             claims: Arc::new(Claims::internal(did.to_string())),
             pds_auth: Arc::new(PdsAuth::OAuth(Arc::new(session))),
             app_state: state.clone(),
+            refusals: Default::default(),
             delegate_pds_auth: None,
             read_only: false,
         };

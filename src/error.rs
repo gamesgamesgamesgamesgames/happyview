@@ -60,10 +60,6 @@ impl From<crate::plugin::ScriptErrorKind> for ScriptErrorType {
 /// a generic `mlua::Error::runtime`, returning 401 instead of 500.
 pub const LUA_AUTH_ERROR_PREFIX: &str = "AUTH_ERROR:";
 
-/// Tags a PDS's 4xx refusal of a script's call (`PDS_REFUSED:403 …`), so the
-/// executor can answer with the PDS's status and error name instead of 500.
-pub const LUA_PDS_REFUSAL_PREFIX: &str = "PDS_REFUSED:";
-
 /// A PDS refusal a script's caller gets as is. 401 and 429 stay script errors:
 /// a client reads those as HappyView's own sign-in and rate-limit answers.
 pub fn relayable_pds_refusal(status: u16) -> bool {

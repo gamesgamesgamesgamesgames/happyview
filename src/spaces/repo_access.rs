@@ -1284,6 +1284,7 @@ mod tests {
             delegate_pds_auth: None,
             read_only: false,
             app_state: state.clone(),
+            refusals: Default::default(),
         };
         let app = session(crate::repo::pds::PdsAuth::Dpop {
             api_client_id: "c-app".into(),
