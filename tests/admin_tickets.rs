@@ -1520,3 +1520,128 @@ async fn a_role_ticket_never_touches_inspector_grants() {
         .unwrap();
     assert_eq!(all, 1);
 }
+
+/// Every route that reads, changes or exports the service identity, or what
+/// its DID document publishes, with a body that gets past its own parsing.
+const IDENTITY_ROUTES: &[(&str, &str)] = &[
+    ("GET", "/admin/service-identity"),
+    ("PUT", "/admin/service-identity"),
+    ("GET", "/admin/service-identity/setup"),
+    ("PUT", "/admin/service-identity/mode"),
+    ("POST", "/admin/service-identity/setup/did-web/check"),
+    ("POST", "/admin/service-identity/setup/plc/register"),
+    ("POST", "/admin/service-identity/setup/plc/request"),
+    ("POST", "/admin/service-identity/setup/plc/submit"),
+    ("POST", "/admin/service-identity/setup/plc/check"),
+    ("GET", "/admin/service-identity/setup/rotation-key"),
+    ("GET", "/admin/service-identity/setup/did-document"),
+    ("POST", "/admin/service-identity/setup/attach/start"),
+    ("POST", "/admin/service-identity/setup/attach/confirm"),
+    ("POST", "/admin/service-identity/setup/complete"),
+    ("POST", "/admin/service-entries"),
+    ("POST", "/admin/service-entries/sync-plc"),
+    ("POST", "/admin/verification-methods"),
+    ("POST", "/admin/oauth/instance-key/rotate"),
+];
+
+fn identity_body() -> Value {
+    json!({
+        "mode": "not_exposed",
+        "host": "x",
+        "token": "x",
+        "state": "x",
+        "identifier": "x",
+        "return_to": "http://127.0.0.1:0/",
+        "fragment_id": "#x",
+        "service_type": "X",
+    })
+}
+
+async fn identity_rows(app: &TestApp) -> i64 {
+    let (n,): (i64,) = sqlx::query_as("SELECT COUNT(*) FROM happyview_service_identity")
+        .fetch_one(&app.state.db)
+        .await
+        .unwrap();
+    n
+}
+
+#[tokio::test]
+#[serial]
+async fn the_service_identity_needs_settings_manage_from_every_ticket() {
+    let issuer = Issuer::new();
+    let app = app_trusting(&issuer).await;
+    let app = {
+        let mut app = app;
+        app.state.config.token_encryption_key = Some(common::db::TEST_ENCRYPTION_KEY);
+        app.rebuild_router();
+        app
+    };
+    // A project member: a user of the instance whose permissions stop short
+    // of settings.
+    let member = "did:plc:projectmember";
+    add_user(
+        &app,
+        member,
+        &["lexicons:read", "lexicons:create", "scripts:manage"],
+    )
+    .await;
+    let manager = "did:plc:settingsmanager";
+    add_user(&app, manager, &["settings:manage"]).await;
+    let before = identity_rows(&app).await;
+
+    for (method, path) in IDENTITY_ROUTES {
+        let body = if *method == "GET" {
+            Vec::new()
+        } else {
+            serde_json::to_vec(&identity_body()).unwrap()
+        };
+        let req = issuer
+            .request(member, method, path, &body, &body, ORIGIN)
+            .body(Body::from(body.clone()))
+            .unwrap();
+        assert_eq!(
+            send(&app, req).await,
+            StatusCode::FORBIDDEN,
+            "user ticket: {method} {path}"
+        );
+        for role in ["member", "deployer"] {
+            let body = if *method == "GET" {
+                Value::Null
+            } else {
+                identity_body()
+            };
+            assert_eq!(
+                as_role(&app, &issuer, MEMBER, role, method, path, body).await,
+                StatusCode::FORBIDDEN,
+                "{role}: {method} {path}"
+            );
+        }
+    }
+    assert_eq!(identity_rows(&app).await, before);
+
+    let req = issuer
+        .request(
+            manager,
+            "GET",
+            "/admin/service-identity/setup",
+            b"",
+            b"",
+            ORIGIN,
+        )
+        .body(Body::empty())
+        .unwrap();
+    assert_eq!(send(&app, req).await, StatusCode::OK);
+    assert_eq!(
+        as_role(
+            &app,
+            &issuer,
+            MEMBER,
+            "admin",
+            "GET",
+            "/admin/service-identity/setup",
+            Value::Null
+        )
+        .await,
+        StatusCode::OK
+    );
+}
