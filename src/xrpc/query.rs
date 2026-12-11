@@ -32,8 +32,12 @@ pub(crate) async fn run_query(
     let trigger = crate::lua::ParsedTrigger::new(crate::lua::TriggerKind::XrpcQuery, &lexicon.id);
     let project = state.project.load_full();
     if let Some(resolved) = state.scripts.resolve_in(&project, &trigger).await {
-        return crate::lua::execute_query_script(
-            state, method, params, lexicon, &resolved, claims, None,
+        return super::within_request_time(
+            state,
+            method,
+            crate::lua::execute_query_script(
+                state, method, params, lexicon, &resolved, claims, None,
+            ),
         )
         .await;
     }

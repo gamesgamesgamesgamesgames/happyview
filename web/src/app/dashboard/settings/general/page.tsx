@@ -94,6 +94,12 @@ const SCRIPT_LIMIT_FIELDS: {
     description:
       "How long a query, procedure, record or label script may run by the clock. Time spent waiting on the host isn't counted, and jobs are exempt.",
   },
+  {
+    key: "script_request_seconds",
+    label: "Request time (seconds)",
+    description:
+      "How long a query or procedure's script may take in all, including time spent waiting on the host, before the request fails with a timeout.",
+  },
 ];
 
 // A number input hands over "1e6", "1.5" and "-1" as typed, and the
@@ -143,6 +149,7 @@ export default function GeneralSettingsPage() {
     policy_uri: "",
     script_instruction_limit: "",
     script_wall_clock_seconds: "",
+    script_request_seconds: "",
     space_access_log_retention_days: "",
     space_inspector_max_grant_minutes: "60",
     verbose_event_logging: "",
@@ -161,6 +168,7 @@ export default function GeneralSettingsPage() {
     policy_uri: "unset",
     script_instruction_limit: "unset",
     script_wall_clock_seconds: "unset",
+    script_request_seconds: "unset",
     space_access_log_retention_days: "unset",
     space_inspector_max_grant_minutes: "unset",
     verbose_event_logging: "unset",
@@ -209,6 +217,7 @@ export default function GeneralSettingsPage() {
         policy_uri: val("policy_uri", ""),
         script_instruction_limit: val("script_instruction_limit", ""),
         script_wall_clock_seconds: val("script_wall_clock_seconds", ""),
+        script_request_seconds: val("script_request_seconds", ""),
         // Left empty when unset: an empty field isn't saved, so the setting
         // keeps following the event log retention.
         space_access_log_retention_days: val(
@@ -239,6 +248,7 @@ export default function GeneralSettingsPage() {
         policy_uri: src("policy_uri"),
         script_instruction_limit: src("script_instruction_limit"),
         script_wall_clock_seconds: src("script_wall_clock_seconds"),
+        script_request_seconds: src("script_request_seconds"),
         space_access_log_retention_days: src("space_access_log_retention_days"),
         space_inspector_max_grant_minutes: src(
           "space_inspector_max_grant_minutes",

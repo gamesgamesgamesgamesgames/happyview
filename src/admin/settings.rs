@@ -42,6 +42,7 @@ const ENV_FALLBACKS: &[(&str, &str)] = &[
     ("policy_uri", "POLICY_URI"),
     ("script_instruction_limit", "SCRIPT_INSTRUCTION_LIMIT"),
     (crate::metrics::ENABLED_KEY, "SCRIPT_METRICS_ENABLED"),
+    ("script_request_seconds", "SCRIPT_REQUEST_SECONDS"),
     ("script_wall_clock_seconds", "SCRIPT_WALL_CLOCK_SECONDS"),
     (
         crate::spaces::managing_app::FRAGMENT_SETTING,

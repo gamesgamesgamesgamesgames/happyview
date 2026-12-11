@@ -285,6 +285,7 @@ pub struct Config {
     /// `X-Forwarded-For` names the client. Empty trusts none, and the
     /// connection's own address is the client's.
     pub trusted_proxies: Vec<ipnet::IpNet>,
+    pub xrpc_caller_budgets: crate::rate_limit::CallerBudgets,
     /// Where compiled plugin modules are kept between restarts, when there
     /// is a directory this instance owns. `None` keeps the cache in memory.
     pub plugin_cache_dir: Option<PathBuf>,
@@ -562,6 +563,13 @@ impl Config {
                 .and_then(|v| v.parse().ok())
                 .unwrap_or(2.0),
             trusted_proxies: parse_trusted_proxies(var("TRUSTED_PROXIES").as_deref()),
+            xrpc_caller_budgets: crate::rate_limit::CallerBudgets::parse(
+                var("XRPC_CALLER_BUDGETS").as_deref(),
+            )
+            .unwrap_or_else(|reason| {
+                tracing::error!("{reason}; using the default");
+                crate::rate_limit::CallerBudgets::default()
+            }),
             platform_api_key_hash: match parse_platform_api_key_hash(
                 var("PLATFORM_API_KEY_HASH").as_deref(),
             ) {
@@ -898,6 +906,7 @@ mod tests {
             default_rate_limit_capacity: 100,
             default_rate_limit_refill_rate: 2.0,
             trusted_proxies: Vec::new(),
+            xrpc_caller_budgets: Default::default(),
             telemetry_collector_url: String::new(),
             telemetry_managed_by: None,
             plugin_cache_dir: None,
@@ -1360,6 +1369,7 @@ mod tests {
             default_rate_limit_capacity: 100,
             default_rate_limit_refill_rate: 2.0,
             trusted_proxies: Vec::new(),
+            xrpc_caller_budgets: Default::default(),
             telemetry_collector_url: String::new(),
             telemetry_managed_by: None,
             plugin_cache_dir: None,
@@ -1405,6 +1415,7 @@ mod tests {
             default_rate_limit_capacity: 100,
             default_rate_limit_refill_rate: 2.0,
             trusted_proxies: Vec::new(),
+            xrpc_caller_budgets: Default::default(),
             telemetry_collector_url: String::new(),
             telemetry_managed_by: None,
             plugin_cache_dir: None,
@@ -1450,6 +1461,7 @@ mod tests {
             default_rate_limit_capacity: 100,
             default_rate_limit_refill_rate: 2.0,
             trusted_proxies: Vec::new(),
+            xrpc_caller_budgets: Default::default(),
             telemetry_collector_url: String::new(),
             telemetry_managed_by: None,
             plugin_cache_dir: None,
@@ -1495,6 +1507,7 @@ mod tests {
             default_rate_limit_capacity: 100,
             default_rate_limit_refill_rate: 2.0,
             trusted_proxies: Vec::new(),
+            xrpc_caller_budgets: Default::default(),
             telemetry_collector_url: String::new(),
             telemetry_managed_by: None,
             plugin_cache_dir: None,
@@ -1570,6 +1583,7 @@ mod tests {
             default_rate_limit_capacity: 100,
             default_rate_limit_refill_rate: 2.0,
             trusted_proxies: Vec::new(),
+            xrpc_caller_budgets: Default::default(),
             telemetry_collector_url: String::new(),
             telemetry_managed_by: None,
             plugin_cache_dir: None,

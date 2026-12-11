@@ -53,6 +53,32 @@ impl BudgetScope {
     }
 }
 
+/// What an XRPC call made with no proved API client and no service auth
+/// spends (`XRPC_CALLER_BUDGETS`).
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum CallerBudgets {
+    /// A budget of the instance default for each caller: a signed-in user's
+    /// own, and anyone else's address's.
+    #[default]
+    PerCaller,
+    /// One `anonymous` budget for all of them, limited only when one is
+    /// registered.
+    Shared,
+}
+
+impl CallerBudgets {
+    pub fn parse(raw: Option<&str>) -> Result<Self, String> {
+        match raw.map(str::trim) {
+            None | Some("") => Ok(Self::default()),
+            Some("per_caller") => Ok(Self::PerCaller),
+            Some("shared") => Ok(Self::Shared),
+            Some(other) => Err(format!(
+                "XRPC_CALLER_BUDGETS must be `per_caller` or `shared`, got {other:?}"
+            )),
+        }
+    }
+}
+
 pub struct RateLimitConfig {
     pub capacity: u32,
     pub refill_rate: f64,
@@ -836,5 +862,20 @@ mod tests {
             assert_eq!(BudgetScope::from_column(scope.as_str()), scope);
         }
         assert_eq!(BudgetScope::from_column("unknown"), BudgetScope::Client);
+    }
+
+    #[test]
+    fn caller_budgets_are_per_caller_unless_shared() {
+        assert_eq!(CallerBudgets::parse(None), Ok(CallerBudgets::PerCaller));
+        assert_eq!(CallerBudgets::parse(Some("")), Ok(CallerBudgets::PerCaller));
+        assert_eq!(
+            CallerBudgets::parse(Some("per_caller")),
+            Ok(CallerBudgets::PerCaller)
+        );
+        assert_eq!(
+            CallerBudgets::parse(Some(" shared ")),
+            Ok(CallerBudgets::Shared)
+        );
+        assert!(CallerBudgets::parse(Some("off")).is_err());
     }
 }
