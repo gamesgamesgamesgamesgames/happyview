@@ -2571,7 +2571,7 @@ fn caller_error_message(e: &super::CallerError) -> String {
         super::CallerError::Auth(_) => {
             format!("{}{e}", crate::error::LUA_AUTH_ERROR_PREFIX)
         }
-        super::CallerError::Pds { status, .. } if (400..500).contains(status) => {
+        super::CallerError::Pds { status, .. } if crate::error::relayable_pds_refusal(*status) => {
             format!("{}{status} {e}", crate::error::LUA_PDS_REFUSAL_PREFIX)
         }
         other => other.to_string(),
@@ -3579,7 +3579,7 @@ mod tests {
             refused.starts_with(&format!("{}403 ", crate::error::LUA_PDS_REFUSAL_PREFIX)),
             "{refused}"
         );
-        for status in [0, 502] {
+        for status in [0, 401, 429, 502] {
             let message = caller_error_message(&super::super::CallerError::Pds {
                 status,
                 body: "Bad Gateway".into(),

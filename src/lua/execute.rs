@@ -53,11 +53,14 @@ fn auth_error(texts: &[&str]) -> Option<AppError> {
 /// `error` name, so a caller can tell "sign in again" from a broken script.
 fn pds_refusal_error(texts: &[&str]) -> Option<AppError> {
     texts.iter().find_map(|text| {
-        let rest = &text[text.find(LUA_PDS_REFUSAL_PREFIX)? + LUA_PDS_REFUSAL_PREFIX.len()..];
-        let status: u16 = rest.get(..3)?.parse().ok()?;
-        let status = axum::http::StatusCode::from_u16(status)
+        let tag = format!("PDS_ERROR - {LUA_PDS_REFUSAL_PREFIX}");
+        let rest = &text[text.find(&tag)? + tag.len()..];
+        let status: u16 = rest
+            .get(..3)?
+            .parse()
             .ok()
-            .filter(|s| s.is_client_error())?;
+            .filter(|s| crate::error::relayable_pds_refusal(*s))?;
+        let status = axum::http::StatusCode::from_u16(status).ok()?;
         let marker = format!("PDS returned {}: ", status.as_u16());
         let body = &rest[rest.find(&marker)? + marker.len()..];
         let body: Value = serde_json::Deserializer::from_str(body)
@@ -765,14 +768,40 @@ mod tests {
 
     #[test]
     fn a_pds_refusal_without_an_error_name_stays_a_script_error() {
-        let message =
-            format!("runtime error: {LUA_PDS_REFUSAL_PREFIX}413 PDS returned 413: BlobTooLarge");
+        let message = format!(
+            "runtime error: PDS_ERROR - {LUA_PDS_REFUSAL_PREFIX}413 PDS returned 413: BlobTooLarge"
+        );
         let (_, error) = returned_value(
             "com.example.probe",
             failed(ScriptErrorKind::Runtime, &message),
         )
         .expect_err("a failed run has no value");
         assert!(matches!(error, AppError::ScriptError { .. }), "{error:?}");
+    }
+
+    #[test]
+    fn a_tag_the_host_did_not_write_or_a_401_or_429_stays_a_script_error() {
+        for message in [
+            format!(
+                "runtime error: {LUA_PDS_REFUSAL_PREFIX}403 PDS returned 403: {{\"error\":\"InsufficientScope\"}}"
+            ),
+            format!(
+                "runtime error: PDS_ERROR - {LUA_PDS_REFUSAL_PREFIX}401 PDS returned 401: {{\"error\":\"InvalidToken\"}}"
+            ),
+            format!(
+                "runtime error: PDS_ERROR - {LUA_PDS_REFUSAL_PREFIX}429 PDS returned 429: {{\"error\":\"RateLimitExceeded\"}}"
+            ),
+        ] {
+            let (_, error) = returned_value(
+                "com.example.probe",
+                failed(ScriptErrorKind::Runtime, &message),
+            )
+            .expect_err("a failed run has no value");
+            assert!(
+                matches!(error, AppError::ScriptError { .. }),
+                "{message}: {error:?}"
+            );
+        }
     }
 
     #[test]
