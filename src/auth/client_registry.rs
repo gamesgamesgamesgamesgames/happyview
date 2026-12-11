@@ -99,6 +99,20 @@ pub fn build_instance_client(
     client.map_err(|e| AppError::Internal(format!("failed to create OAuth client: {e}")))
 }
 
+/// A non-loopback client signs in only through a registered redirect URI.
+pub fn require_redirect_uris(
+    client_id_url: &str,
+    redirect_uris: &[String],
+) -> Result<(), AppError> {
+    if redirect_uris.is_empty() && !is_loopback_url(client_id_url) {
+        return Err(AppError::BadRequest(
+            "redirect_uris must list at least one URI for a client that isn't a loopback client"
+                .into(),
+        ));
+    }
+    Ok(())
+}
+
 pub fn is_loopback_url(url: &str) -> bool {
     match reqwest::Url::parse(url) {
         Ok(parsed) => matches!(
@@ -754,6 +768,13 @@ impl OAuthClientRegistry {
 
             let redirect_uris: Vec<String> =
                 serde_json::from_str(&redirect_uris_json).unwrap_or_default();
+            if require_redirect_uris(&client_id_url, &redirect_uris).is_err() {
+                tracing::warn!(
+                    client_id = %client_id_url,
+                    "API client has no redirect URIs, so it can't sign anyone in: add one on the client's page"
+                );
+                continue;
+            }
 
             let scopes = crate::auth::parse_scope_string(&scopes_str);
             let scopes = if scopes.is_empty() {

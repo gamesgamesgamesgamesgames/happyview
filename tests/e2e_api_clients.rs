@@ -161,6 +161,55 @@ async fn create_api_client_registers_in_oauth_registry() {
     );
 }
 
+#[tokio::test]
+#[serial]
+async fn a_client_without_redirect_uris_is_refused_unless_loopback() {
+    common::require_db!();
+    let app = TestApp::new().await;
+
+    let mut body = sample_api_client_body();
+    body["redirect_uris"] = json!([]);
+    let resp = app
+        .router
+        .clone()
+        .oneshot(admin_post("/admin/api-clients", app.admin_cookie(), &body))
+        .await
+        .unwrap();
+    assert_eq!(resp.status(), StatusCode::BAD_REQUEST);
+
+    body["client_id_url"] = json!("http://localhost");
+    let resp = app
+        .router
+        .clone()
+        .oneshot(admin_post("/admin/api-clients", app.admin_cookie(), &body))
+        .await
+        .unwrap();
+    assert_eq!(resp.status(), StatusCode::CREATED);
+
+    let resp = app
+        .router
+        .clone()
+        .oneshot(admin_post(
+            "/admin/api-clients",
+            app.admin_cookie(),
+            &sample_api_client_body(),
+        ))
+        .await
+        .unwrap();
+    let id = json_body(resp).await["id"].as_str().unwrap().to_string();
+    let resp = app
+        .router
+        .clone()
+        .oneshot(admin_put(
+            &format!("/admin/api-clients/{id}"),
+            app.admin_cookie(),
+            &json!({ "redirect_uris": [] }),
+        ))
+        .await
+        .unwrap();
+    assert_eq!(resp.status(), StatusCode::BAD_REQUEST);
+}
+
 // ---------------------------------------------------------------------------
 // List
 // ---------------------------------------------------------------------------

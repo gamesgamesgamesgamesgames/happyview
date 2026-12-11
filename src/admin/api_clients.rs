@@ -9,6 +9,7 @@ use sqlx::Row;
 use uuid::Uuid;
 
 use crate::AppState;
+use crate::auth::client_registry::require_redirect_uris;
 use crate::db::{adapt_sql, now_rfc3339};
 use crate::error::AppError;
 use crate::event_log::{EventLog, Severity, log_event};
@@ -58,6 +59,8 @@ pub(super) async fn create_api_client(
             "client_type must be 'confidential' or 'public'".into(),
         ));
     }
+
+    require_redirect_uris(&body.client_id_url, &body.redirect_uris)?;
 
     if state.oauth.is_domain_client_id(&body.client_id_url) {
         return Err(AppError::Conflict(format!(
@@ -453,6 +456,9 @@ pub(super) async fn update_api_client(
 
     let name = body.name.unwrap_or(cur_name);
     let client_uri = body.client_uri.unwrap_or(cur_client_uri);
+    if let Some(uris) = &body.redirect_uris {
+        require_redirect_uris(&client_id_url, uris)?;
+    }
     let redirect_uris_json = body
         .redirect_uris
         .map(|uris| serde_json::to_string(&uris).unwrap_or_else(|_| "[]".to_string()))
