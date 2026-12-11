@@ -99,18 +99,34 @@ pub fn build_instance_client(
     client.map_err(|e| AppError::Internal(format!("failed to create OAuth client: {e}")))
 }
 
-/// A non-loopback client signs in only through a registered redirect URI.
-pub fn require_redirect_uris(
+pub const KEY_ONLY_SIGN_IN: &str =
+    "this API client has no redirect URIs, so it can't sign users in";
+
+/// No redirect URIs: the client only calls with its key and never signs users in.
+pub fn is_key_only(client_id_url: &str, redirect_uris: &[String]) -> bool {
+    redirect_uris.is_empty() && !is_loopback_url(client_id_url)
+}
+
+pub async fn is_key_only_client(
+    db: &sqlx::AnyPool,
+    db_backend: DatabaseBackend,
     client_id_url: &str,
-    redirect_uris: &[String],
-) -> Result<(), AppError> {
-    if redirect_uris.is_empty() && !is_loopback_url(client_id_url) {
-        return Err(AppError::BadRequest(
-            "redirect_uris must list at least one URI for a client that isn't a loopback client"
-                .into(),
-        ));
-    }
-    Ok(())
+) -> Result<bool, AppError> {
+    let sql = adapt_sql(
+        "SELECT redirect_uris FROM happyview_api_clients WHERE client_id_url = ? AND is_active = 1",
+        db_backend,
+    );
+    let row: Option<(String,)> = crate::db::query_as(&sql)
+        .bind(client_id_url)
+        .fetch_optional(db)
+        .await
+        .map_err(|e| AppError::Internal(format!("failed to look up API client: {e}")))?;
+    Ok(row.is_some_and(|(json,)| {
+        is_key_only(
+            client_id_url,
+            &serde_json::from_str::<Vec<String>>(&json).unwrap_or_default(),
+        )
+    }))
 }
 
 pub fn is_loopback_url(url: &str) -> bool {
@@ -556,6 +572,10 @@ impl OAuthClientRegistry {
                 client_id_url
             ));
         }
+        if is_key_only(client_id_url, &redirect_uris) {
+            self.remove(client_id_url);
+            return Ok(());
+        }
         let ApiClientOAuthParams {
             plc_url,
             state_store,
@@ -768,10 +788,10 @@ impl OAuthClientRegistry {
 
             let redirect_uris: Vec<String> =
                 serde_json::from_str(&redirect_uris_json).unwrap_or_default();
-            if require_redirect_uris(&client_id_url, &redirect_uris).is_err() {
-                tracing::warn!(
+            if is_key_only(&client_id_url, &redirect_uris) {
+                tracing::info!(
                     client_id = %client_id_url,
-                    "API client has no redirect URIs, so it can't sign anyone in: add one on the client's page"
+                    "API client has no redirect URIs: key-only, so no OAuth client"
                 );
                 continue;
             }

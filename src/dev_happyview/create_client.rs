@@ -9,7 +9,6 @@ use uuid::Uuid;
 use super::CreateApiClientInput;
 use crate::AppState;
 use crate::auth::XrpcClaims;
-use crate::auth::client_registry::require_redirect_uris;
 use crate::db::{adapt_sql, now_rfc3339};
 use crate::error::AppError;
 use crate::event_log::{EventLog, Severity, log_event};
@@ -89,8 +88,6 @@ pub async fn create_api_client(
             "client_type must be 'confidential' or 'public'".into(),
         ));
     }
-
-    require_redirect_uris(&input.client_id_url, &input.redirect_uris)?;
 
     // 5. Check for duplicate client_id_url
     let dup_check_sql = adapt_sql(

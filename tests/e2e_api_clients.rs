@@ -163,9 +163,10 @@ async fn create_api_client_registers_in_oauth_registry() {
 
 #[tokio::test]
 #[serial]
-async fn a_client_without_redirect_uris_is_refused_unless_loopback() {
+async fn a_key_only_client_has_no_oauth_client_and_cannot_sign_users_in() {
     common::require_db!();
     let app = TestApp::new().await;
+    let client_id_url = "https://testapp.example.com/oauth-client-metadata.json";
 
     let mut body = sample_api_client_body();
     body["redirect_uris"] = json!([]);
@@ -175,16 +176,41 @@ async fn a_client_without_redirect_uris_is_refused_unless_loopback() {
         .oneshot(admin_post("/admin/api-clients", app.admin_cookie(), &body))
         .await
         .unwrap();
-    assert_eq!(resp.status(), StatusCode::BAD_REQUEST);
+    assert_eq!(resp.status(), StatusCode::CREATED);
+    assert!(app.state.oauth.get(client_id_url).is_none());
 
-    body["client_id_url"] = json!("http://localhost");
+    app.state
+        .oauth
+        .load_from_db(
+            &app.state.db,
+            app.state.db_backend,
+            &app.state.config.plc_url,
+            app.state.oauth_state_store.clone(),
+            app.state.db.clone(),
+        )
+        .await;
+    assert!(app.state.oauth.get(client_id_url).is_none());
+
+    let login = format!("/auth/login?handle=alice.test&client_id={client_id_url}");
     let resp = app
         .router
         .clone()
-        .oneshot(admin_post("/admin/api-clients", app.admin_cookie(), &body))
+        .oneshot(Request::builder().uri(&login).body(Body::empty()).unwrap())
         .await
         .unwrap();
-    assert_eq!(resp.status(), StatusCode::CREATED);
+    assert_eq!(resp.status(), StatusCode::BAD_REQUEST);
+    assert_eq!(
+        json_body(resp).await["error"],
+        happyview::auth::client_registry::KEY_ONLY_SIGN_IN
+    );
+}
+
+#[tokio::test]
+#[serial]
+async fn clearing_and_restoring_redirect_uris_unregisters_and_registers_the_oauth_client() {
+    common::require_db!();
+    let app = TestApp::new().await;
+    let client_id_url = "https://testapp.example.com/oauth-client-metadata.json";
 
     let resp = app
         .router
@@ -197,17 +223,25 @@ async fn a_client_without_redirect_uris_is_refused_unless_loopback() {
         .await
         .unwrap();
     let id = json_body(resp).await["id"].as_str().unwrap().to_string();
-    let resp = app
-        .router
-        .clone()
-        .oneshot(admin_put(
-            &format!("/admin/api-clients/{id}"),
-            app.admin_cookie(),
-            &json!({ "redirect_uris": [] }),
-        ))
-        .await
-        .unwrap();
-    assert_eq!(resp.status(), StatusCode::BAD_REQUEST);
+    assert!(app.state.oauth.get(client_id_url).is_some());
+
+    for (uris, registered) in [
+        (json!([]), false),
+        (json!(["https://testapp.example.com/callback"]), true),
+    ] {
+        let resp = app
+            .router
+            .clone()
+            .oneshot(admin_put(
+                &format!("/admin/api-clients/{id}"),
+                app.admin_cookie(),
+                &json!({ "redirect_uris": uris }),
+            ))
+            .await
+            .unwrap();
+        assert!(resp.status().is_success(), "{}", resp.status());
+        assert_eq!(app.state.oauth.get(client_id_url).is_some(), registered);
+    }
 }
 
 // ---------------------------------------------------------------------------
