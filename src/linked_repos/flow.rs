@@ -196,41 +196,38 @@ pub async fn start_authorization(
     let scopes = crate::auth::parse_scope_string(&grant.scopes);
     let (client, authorize_kid) = client_for_new_authorization(state, grant).await?;
 
-    let guard = state.oauth_state_store.authorize_lock.lock().await;
-
-    let url = crate::auth::atrium_panic::catch(client.authorize(
-        identifier,
-        AuthorizeOptions {
-            scopes,
-            ..Default::default()
-        },
-    ))
-    .await
-    .map_err(|panic| {
-        tracing::warn!(grant_id = %grant.id, panic = %panic, "linked repo authorize panicked");
-        AppError::BadGateway(crate::auth::atrium_panic::NO_PAR_ENDPOINT.into())
-    })?
-    .map_err(|e| {
-        let msg = format!("{e}");
-        if msg.contains("invalid_scope") {
-            AppError::BadRequest(format!(
-                "the authorization server rejected the requested scopes ({msg}). \
+    let (url, oauth_state) = crate::auth::oauth_store::capturing_state_key(
+        crate::auth::atrium_panic::catch(client.authorize(
+            identifier,
+            AuthorizeOptions {
+                scopes,
+                ..Default::default()
+            },
+        )),
+    )
+    .await;
+    let url = url
+        .map_err(|panic| {
+            tracing::warn!(grant_id = %grant.id, panic = %panic, "linked repo authorize panicked");
+            AppError::BadGateway(crate::auth::atrium_panic::NO_PAR_ENDPOINT.into())
+        })?
+        .map_err(|e| {
+            let msg = format!("{e}");
+            if msg.contains("invalid_scope") {
+                AppError::BadRequest(format!(
+                    "the authorization server rejected the requested scopes ({msg}). \
                      Either it does not accept one of this grant's scopes — in which \
                      case the grant must be recreated with scopes it does accept — or \
                      it is serving a cached copy of our client metadata, which a retry \
                      in a minute will clear."
-            ))
-        } else {
-            AppError::Internal(format!("authorize failed: {msg}"))
-        }
-    })?;
+                ))
+            } else {
+                AppError::Internal(format!("authorize failed: {msg}"))
+            }
+        })?;
 
-    let oauth_state = state
-        .oauth_state_store
-        .take_last_state_key()
+    let oauth_state = oauth_state
         .ok_or_else(|| AppError::Internal("no OAuth state captured for linked repo".into()))?;
-
-    drop(guard);
 
     let sql = adapt_sql(
         "INSERT INTO happyview_linked_repo_auth_state (state, grant_id, expires_at, origin, kid) \
