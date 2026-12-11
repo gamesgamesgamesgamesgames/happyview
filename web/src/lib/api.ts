@@ -22,7 +22,13 @@ import type {
   PdsSummaryResponse,
   BackfillErrorsResponse,
 } from "@/types/backfill";
-import type { Job, JobLogsResponse, JobsListResponse } from "@/types/jobs";
+import type {
+  Job,
+  JobLogsResponse,
+  JobSchedule,
+  JobSchedulesResponse,
+  JobsListResponse,
+} from "@/types/jobs";
 import type {
   IngestMetricsResponse,
   LiveMetricsResponse,
@@ -583,6 +589,30 @@ export function pauseJob(id: string) {
 export function resumeJob(id: string) {
   return apiFetch<{ status: string }>(`/admin/jobs/${id}/resume`, {
     method: "POST",
+  });
+}
+
+export function getJobSchedules() {
+  return apiFetch<JobSchedulesResponse>("/admin/job-schedules");
+}
+
+export function pauseJobSchedule(id: string) {
+  return apiFetch<JobSchedule>(
+    `/admin/job-schedules/${encodeURIComponent(id)}/pause`,
+    { method: "POST" },
+  );
+}
+
+export function resumeJobSchedule(id: string) {
+  return apiFetch<JobSchedule>(
+    `/admin/job-schedules/${encodeURIComponent(id)}/resume`,
+    { method: "POST" },
+  );
+}
+
+export function deleteJobSchedule(id: string) {
+  return apiFetch(`/admin/job-schedules/${encodeURIComponent(id)}`, {
+    method: "DELETE",
   });
 }
 
@@ -1236,6 +1266,8 @@ export type FeatureFlag = {
   name: string;
   description: string;
   enabled: boolean;
+  /** The hosting platform fixes this flag, so it can't be changed here. */
+  locked: boolean;
 };
 
 export function getFeatureFlags() {
@@ -1243,10 +1275,13 @@ export function getFeatureFlags() {
 }
 
 export function setFeatureFlag(key: string, enabled: boolean) {
-  if (enabled) {
-    return upsertSetting(key, "true");
-  }
-  return deleteSetting(key);
+  return apiFetch<FeatureFlag>(
+    `/admin/feature-flags/${encodeURIComponent(key)}`,
+    {
+      method: "PUT",
+      body: JSON.stringify({ enabled }),
+    },
+  );
 }
 
 // Proxy config
@@ -1318,8 +1353,9 @@ export function createApiClient(body: {
   scopes?: string;
   client_type?: string;
   allowed_origins?: string[];
-  rate_limit_capacity: number | null;
-  rate_limit_refill_rate: number | null;
+  rate_limit_enabled?: boolean;
+  rate_limit_capacity?: number | null;
+  rate_limit_refill_rate?: number | null;
   require_space_consent?: boolean;
 }) {
   return apiFetch<CreateApiClientResponse>("/admin/api-clients", {
@@ -1336,6 +1372,7 @@ export function updateApiClient(
     redirect_uris?: string[];
     scopes?: string;
     allowed_origins?: string[] | null;
+    rate_limit_enabled?: boolean;
     rate_limit_capacity?: number | null;
     rate_limit_refill_rate?: number | null;
     is_active?: boolean;
@@ -1665,6 +1702,49 @@ export function updatePluginAllowedHosts(id: string, hosts: string[]) {
   );
 }
 
+/** A setting a plugin's manifest declares. */
+export type PluginSettingDefinition = {
+  key: string;
+  name: string;
+  description?: string | null;
+} & (
+  | { type: "string"; default?: string | null }
+  | { type: "bool"; default?: boolean | null }
+  | {
+      type: "number";
+      default?: number | null;
+      min?: number | null;
+      max?: number | null;
+    }
+  | { type: "list"; default?: string[] | null }
+  | { type: "enum"; options: string[]; default?: string | null }
+);
+
+export interface PluginSettingsResponse {
+  definitions: PluginSettingDefinition[];
+  /** What the plugin reads: the stored value, or the default. */
+  values: Record<string, unknown>;
+  /** Only what the operator set. */
+  stored: Record<string, unknown>;
+}
+
+export function getPluginSettings(id: string) {
+  return apiFetch<PluginSettingsResponse>(
+    `/admin/plugins/${encodeURIComponent(id)}/settings`,
+  );
+}
+
+/** Replace the stored settings. A key left out, or null, reads its default. */
+export function updatePluginSettings(
+  id: string,
+  values: Record<string, unknown>,
+) {
+  return apiFetch<PluginSettingsResponse>(
+    `/admin/plugins/${encodeURIComponent(id)}/settings`,
+    { method: "PUT", body: JSON.stringify({ values }) },
+  );
+}
+
 export interface SecretDefinition {
   key: string;
   name: string;
@@ -1801,6 +1881,20 @@ export function bulkReindexDeadLetters(body: {
 }
 
 // Scripts (trigger-keyed)
+/** A script on a plugin hook nothing installed reaches. */
+export interface DerelictHook {
+  trigger_id: string;
+  plugin_id: string;
+  hook: string;
+  reason: "plugin_not_installed" | "hook_not_declared";
+  /** The project file, for a script that has one. */
+  path?: string;
+}
+
+export function getDerelictHooks() {
+  return apiFetch<DerelictHook[]>("/admin/scripts/derelict-hooks");
+}
+
 export function getScripts(opts?: { suffix?: string }) {
   const params = new URLSearchParams();
   if (opts?.suffix) params.set("suffix", opts.suffix);

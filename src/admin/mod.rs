@@ -11,11 +11,15 @@ mod encryption;
 mod events;
 mod feature_flags;
 mod identity;
+pub(crate) mod identity_setup;
+mod job_schedules;
 mod jobs;
 mod labelers;
 mod lexicon_publishing;
 mod lexicons;
 mod linked_repos;
+pub mod list_caches;
+mod list_params;
 mod metrics;
 pub(crate) mod network_lexicons;
 pub(crate) mod permissions;
@@ -31,6 +35,8 @@ mod service_entries;
 mod service_identity;
 pub mod settings;
 pub(crate) mod space_access;
+mod space_handoff;
+pub(crate) mod space_identity;
 mod spaces;
 pub mod spaces_migration;
 mod stats;
@@ -40,6 +46,7 @@ pub(crate) mod types;
 mod update_status;
 mod users;
 mod verification_methods;
+mod xrpc_caches;
 
 use axum::Router;
 use axum::routing::{delete, get, patch, post, put};
@@ -137,6 +144,32 @@ pub fn admin_routes(state: AppState) -> Router<AppState> {
         .route("/spaces/{id}", get(spaces::get_space))
         .route("/spaces/{id}/access", get(spaces::covering_grant))
         .route("/spaces/{id}/convert", post(spaces::convert_space))
+        .route(
+            "/spaces/identity-settings/{key}",
+            axum::routing::put(space_identity::put_setting),
+        )
+        .route("/spaces/{id}/identity", get(space_identity::get_identity))
+        .route(
+            "/spaces/{id}/identity/rotation-keys",
+            post(space_identity::add_rotation_key),
+        )
+        .route(
+            "/spaces/{id}/identity/operations",
+            post(space_identity::submit_operation),
+        )
+        .route(
+            "/spaces/{id}/identity/export-rotation-key",
+            post(space_identity::export_rotation_key),
+        )
+        .route(
+            "/spaces/{id}/handoff",
+            get(space_handoff::status).post(space_handoff::start),
+        )
+        .route(
+            "/spaces/{id}/handoff/{handoff}/cancel",
+            post(space_handoff::cancel),
+        )
+        .route("/spaces/{id}/undelegate", post(space_handoff::undelegate))
         // Each of these records the read it serves, so a cookie only counts
         // on a request from the dashboard itself; see `csrf::audited_read`.
         .route(
@@ -162,6 +195,36 @@ pub fn admin_routes(state: AppState) -> Router<AppState> {
         .route("/jobs/{id}/pause", post(jobs::pause_job))
         .route("/jobs/{id}/resume", post(jobs::resume_job))
         .route("/jobs/{id}/logs", get(jobs::list_job_logs))
+        .route("/job-schedules", get(job_schedules::list_schedules))
+        .route(
+            "/job-schedules/{id}",
+            get(job_schedules::get_schedule)
+                .put(job_schedules::put_schedule)
+                .delete(job_schedules::delete_schedule),
+        )
+        .route(
+            "/job-schedules/{id}/pause",
+            post(job_schedules::pause_schedule),
+        )
+        .route(
+            "/job-schedules/{id}/resume",
+            post(job_schedules::resume_schedule),
+        )
+        .route("/xrpc-caches", get(xrpc_caches::list_caches))
+        .route(
+            "/xrpc-caches/{nsid}",
+            get(xrpc_caches::get_cache)
+                .put(xrpc_caches::put_cache)
+                .delete(xrpc_caches::delete_cache),
+        )
+        .route(
+            "/xrpc-caches/{nsid}/refresh",
+            post(xrpc_caches::refresh_cache),
+        )
+        .route(
+            "/xrpc-caches/{nsid}/invalidate",
+            post(xrpc_caches::invalidate_cache),
+        )
         .route(
             "/linked-repos",
             get(linked_repos::list_linked_repos).post(linked_repos::create_linked_repo),
@@ -250,6 +313,7 @@ pub fn admin_routes(state: AppState) -> Router<AppState> {
         .route("/scripts", get(scripts::list).post(scripts::upsert))
         .route("/scripts/languages", get(scripts::languages))
         .route("/scripts/modules", get(scripts::modules))
+        .route("/scripts/derelict-hooks", get(scripts::derelict_hooks))
         .route(
             "/scripts/{id}",
             get(scripts::get)
@@ -263,6 +327,7 @@ pub fn admin_routes(state: AppState) -> Router<AppState> {
             patch(labelers::update).delete(labelers::delete),
         )
         .route("/feature-flags", get(feature_flags::list))
+        .route("/feature-flags/{name}", put(feature_flags::set))
         .route("/settings", get(settings::list))
         .route("/settings/db-info", get(settings::db_info))
         .route(
@@ -298,6 +363,10 @@ pub fn admin_routes(state: AppState) -> Router<AppState> {
         .route(
             "/plugins/{id}/allowed-hosts",
             get(plugins::get_allowed_hosts).put(plugins::update_allowed_hosts),
+        )
+        .route(
+            "/plugins/{id}/settings",
+            get(plugins::get_settings).put(plugins::update_settings),
         )
         .route(
             "/api-clients",
@@ -368,6 +437,48 @@ pub fn admin_routes(state: AppState) -> Router<AppState> {
         .route(
             "/service-identity",
             get(service_identity::get).put(service_identity::update),
+        )
+        .route("/service-identity/setup", get(identity_setup::status))
+        .route("/service-identity/mode", put(identity_setup::change_mode))
+        .route(
+            "/service-identity/setup/did-web/check",
+            post(identity_setup::check_host),
+        )
+        .route(
+            "/service-identity/setup/plc/register",
+            post(identity_setup::plc_register),
+        )
+        .route(
+            "/service-identity/setup/plc/request",
+            post(crate::setup::plc_request),
+        )
+        .route(
+            "/service-identity/setup/plc/submit",
+            post(crate::setup::plc_submit),
+        )
+        .route(
+            "/service-identity/setup/plc/check",
+            post(crate::setup::plc_check),
+        )
+        .route(
+            "/service-identity/setup/complete",
+            post(crate::setup::complete),
+        )
+        .route(
+            "/service-identity/setup/rotation-key",
+            get(crate::setup::export_rotation_key),
+        )
+        .route(
+            "/service-identity/setup/did-document",
+            get(identity_setup::did_document),
+        )
+        .route(
+            "/service-identity/setup/attach/start",
+            post(identity_setup::attach_start),
+        )
+        .route(
+            "/service-identity/setup/attach/confirm",
+            post(identity_setup::attach_confirm),
         )
         .route(
             "/service-entries",

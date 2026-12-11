@@ -809,3 +809,103 @@ async fn allowed_hosts_requires_permission() {
         .unwrap();
     assert_eq!(resp.status().as_u16(), 403);
 }
+
+// ---------------------------------------------------------------------------
+// Typed plugin settings
+// ---------------------------------------------------------------------------
+
+fn library_with_settings(id: &str, settings: Value) -> LoadedPlugin {
+    let mut plugin = library(id, "1.0.0", &[]);
+    let mut manifest = serde_json::to_value(plugin.manifest.take().unwrap()).unwrap();
+    manifest["settings"] = settings;
+    plugin.manifest = Some(serde_json::from_value(manifest).unwrap());
+    plugin
+}
+
+#[tokio::test]
+#[serial]
+async fn settings_round_trip_and_fill_in_defaults() {
+    common::require_db!();
+    let app = TestApp::new().await;
+    app.state
+        .plugin_registry
+        .install(library_with_settings(
+            "settingslib",
+            json!([
+                { "key": "hosts", "name": "Hosts", "type": "list", "default": [] },
+                { "key": "strict", "name": "Strict", "type": "bool", "default": true },
+                { "key": "mode", "name": "Mode", "type": "enum", "options": ["allow", "block"] },
+            ]),
+        ))
+        .await
+        .unwrap();
+    insert_plugin_row(&app, "settingslib").await;
+    // The harness keeps plugin config rows between runs; start from none set.
+    happyview::plugin::settings::store(
+        &app.state.db,
+        app.state.db_backend,
+        "settingslib",
+        serde_json::Map::new(),
+    )
+    .await
+    .unwrap();
+
+    let resp = app
+        .router
+        .clone()
+        .oneshot(admin_get(
+            "/admin/plugins/settingslib/settings",
+            app.admin_cookie(),
+        ))
+        .await
+        .unwrap();
+    assert_eq!(resp.status().as_u16(), 200);
+    let body = json_body(resp).await;
+    assert_eq!(body["definitions"].as_array().unwrap().len(), 3);
+    assert_eq!(
+        body["values"],
+        json!({ "hosts": [], "strict": true, "mode": null })
+    );
+    assert_eq!(body["stored"], json!({}));
+
+    let resp = app
+        .router
+        .clone()
+        .oneshot(admin_put(
+            "/admin/plugins/settingslib/settings",
+            app.admin_cookie(),
+            &json!({ "values": { "hosts": ["groups.example"], "mode": "block" } }),
+        ))
+        .await
+        .unwrap();
+    assert_eq!(resp.status().as_u16(), 200);
+    let body = json_body(resp).await;
+    assert_eq!(
+        body["values"],
+        json!({ "hosts": ["groups.example"], "strict": true, "mode": "block" })
+    );
+    assert_eq!(
+        body["stored"],
+        json!({ "hosts": ["groups.example"], "mode": "block" })
+    );
+
+    let resp = app
+        .router
+        .clone()
+        .oneshot(admin_put(
+            "/admin/plugins/settingslib/settings",
+            app.admin_cookie(),
+            &json!({ "values": { "mode": "sometimes" } }),
+        ))
+        .await
+        .unwrap();
+    assert_eq!(resp.status().as_u16(), 400);
+    let body = json_body(resp).await;
+    assert!(
+        body["error"]
+            .as_str()
+            .unwrap()
+            .contains("one of allow, block"),
+        "{body}"
+    );
+}

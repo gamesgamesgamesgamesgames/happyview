@@ -200,7 +200,23 @@ async fn get_space(
     claims: XrpcClaims,
     Query(query): Query<SpaceInput>,
 ) -> Result<Json<serde_json::Value>, AppError> {
-    let space = resolve(&state, &query.space).await?;
+    // A caller with neither a session nor a credential is refused before the
+    // space is looked up.
+    if claims.space_credential.is_none() {
+        require_identity(&claims)?;
+    }
+    // A caller with only a credential is told the same for a space that
+    // doesn't exist as for a credential that doesn't verify.
+    let credential_only = claims.identity.is_none();
+    let space = match resolve(&state, &query.space).await {
+        Err(e) if credential_only && !matches!(e, AppError::Internal(_)) => {
+            if let Some(token) = &claims.space_credential {
+                service::check_credential_against_nothing(token);
+            }
+            return Err(service::invalid_space_credential());
+        }
+        result => result?,
+    };
     authorize_reader(&state, &claims, &space).await?;
     let policy = SpacePolicy::of(&space)?;
     let mut body = space_ref_body(&space, crate::spaces::UriForm::of(&query.space));
@@ -227,6 +243,9 @@ pub(crate) async fn authorize_reader(
     if !owner {
         match &claims.space_credential {
             Some(token) => {
+                // Verified first, so only a credential this instance issued
+                // learns anything about the space.
+                service::verify_space_credential(state, space, token).await?;
                 if claims.space_audience.as_deref() != Some(space.authority_did.as_str()) {
                     return Err(AppError::XrpcError {
                         status: StatusCode::UNAUTHORIZED,
@@ -234,7 +253,6 @@ pub(crate) async fn authorize_reader(
                         message: format!("request is not addressed to {}", space.authority_did),
                     });
                 }
-                service::verify_space_credential(state, space, token).await?;
             }
             None => {
                 require_identity(claims)?;

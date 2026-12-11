@@ -40,6 +40,7 @@ import { Button } from "@/components/ui/button";
 import { MigrateScriptDialog } from "../migrate-dialog";
 import {
   ACCOUNT_SOURCE,
+  HOOK_SOURCE,
   JOB_SOURCE,
   ScriptForm,
   type ScriptFormState,
@@ -295,10 +296,17 @@ function initialState(
         parsed.kind === "identity" ||
         parsed.kind === "account" ||
         parsed.kind === "repo";
+      const isHook = parsed.kind === "hook";
       return {
         kind: parsed.kind,
         suffix: parsed.suffix,
-        source: isJob ? JOB_SOURCE : isAccount ? ACCOUNT_SOURCE : parsed.suffix,
+        source: isJob
+          ? JOB_SOURCE
+          : isAccount
+            ? ACCOUNT_SOURCE
+            : isHook
+              ? HOOK_SOURCE
+              : parsed.suffix,
         description: "",
         body: defaultBodyFor(parsed.kind, language),
         language,

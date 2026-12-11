@@ -101,6 +101,7 @@ export default function ApiKeysPage() {
             <CreateApiKeyDialog
               onSuccess={load}
               permissions={permissionEntries}
+              canGrant={hasPermission}
             />
           )}
         </div>
@@ -198,12 +199,19 @@ export default function ApiKeysPage() {
 function CreateApiKeyDialog({
   onSuccess,
   permissions,
+  canGrant,
 }: {
   onSuccess: () => void;
   permissions: PermissionEntry[];
+  /** Whether the creator holds a permission, so a key can be given it. */
+  canGrant: (permission: string) => boolean;
 }) {
   const categories = useMemo(() => buildCategories(permissions), [permissions]);
   const allKeys = useMemo(() => permissions.map((p) => p.key), [permissions]);
+  const grantableKeys = useMemo(
+    () => allKeys.filter((key) => canGrant(key)),
+    [allKeys, canGrant],
+  );
 
   const [name, setName] = useState("");
   const [selectedPermissions, setSelectedPermissions] = useState<string[]>([]);
@@ -216,7 +224,7 @@ function CreateApiKeyDialog({
   function handleOpenChange(nextOpen: boolean) {
     setOpen(nextOpen);
     if (nextOpen) {
-      setSelectedPermissions(allKeys);
+      setSelectedPermissions(grantableKeys);
     } else {
       setName("");
       setSelectedPermissions([]);
@@ -233,7 +241,9 @@ function CreateApiKeyDialog({
     );
   }
 
-  function toggleCategory(perms: string[]) {
+  function toggleCategory(categoryPerms: string[]) {
+    const perms = categoryPerms.filter((p) => canGrant(p));
+    if (perms.length === 0) return;
     const allSelected = perms.every((p) => selectedPermissions.includes(p));
     if (allSelected) {
       setSelectedPermissions((prev) => prev.filter((p) => !perms.includes(p)));
@@ -331,9 +341,10 @@ function CreateApiKeyDialog({
                 )}
                 {Object.entries(categories).map(([category, perms]) => {
                   const keys = perms.map((p) => p.key);
-                  const allSelected = keys.every((k) =>
-                    selectedPermissions.includes(k),
-                  );
+                  const grantable = keys.filter((k) => canGrant(k));
+                  const allSelected =
+                    grantable.length > 0 &&
+                    grantable.every((k) => selectedPermissions.includes(k));
                   const someSelected = keys.some((k) =>
                     selectedPermissions.includes(k),
                   );
@@ -341,8 +352,9 @@ function CreateApiKeyDialog({
                     <div key={category} className="flex flex-col gap-2">
                       <button
                         type="button"
-                        className="flex items-center gap-2 text-left"
+                        className="flex items-center gap-2 text-left disabled:cursor-not-allowed disabled:opacity-50"
                         onClick={() => toggleCategory(keys)}
+                        disabled={grantable.length === 0}
                       >
                         <Checkbox
                           checked={allSelected}
@@ -359,11 +371,21 @@ function CreateApiKeyDialog({
                         {perms.map((perm) => (
                           <label
                             key={perm.key}
-                            className="flex items-start gap-2 cursor-pointer"
+                            className={
+                              canGrant(perm.key)
+                                ? "flex items-start gap-2 cursor-pointer"
+                                : "flex items-start gap-2 cursor-not-allowed opacity-50"
+                            }
+                            title={
+                              canGrant(perm.key)
+                                ? undefined
+                                : "You don't have this permission"
+                            }
                           >
                             <Checkbox
                               checked={selectedPermissions.includes(perm.key)}
                               onCheckedChange={() => togglePermission(perm.key)}
+                              disabled={!canGrant(perm.key)}
                               className="mt-0.5"
                             />
                             <span className="flex flex-col">

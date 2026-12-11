@@ -126,8 +126,11 @@ pub struct Grant {
     pub scope: GrantScope,
     pub target: String,
     pub reason: String,
+    #[serde(serialize_with = "crate::db::serialize_timestamp")]
     pub created_at: String,
+    #[serde(serialize_with = "crate::db::serialize_timestamp")]
     pub expires_at: String,
+    #[serde(serialize_with = "crate::db::serialize_timestamp_opt")]
     pub revoked_at: Option<String>,
     pub revoked_by: Option<String>,
 }
@@ -353,6 +356,7 @@ pub async fn require_enabled(state: &AppState) -> Result<(), AppError> {
 /// The caller's active grants, after checking the permission and the switch.
 pub async fn active_grants(state: &AppState, auth: &UserAuth) -> Result<Vec<Grant>, AppError> {
     auth.require(Permission::SpacesInspect).await?;
+    auth.require_user_row()?;
     require_enabled(state).await?;
     let now = chrono::Utc::now();
     Ok(
@@ -457,6 +461,7 @@ pub(super) async fn create_grant(
     Json(body): Json<CreateGrantBody>,
 ) -> Result<(StatusCode, Json<Grant>), AppError> {
     auth.require(Permission::SpacesInspect).await?;
+    auth.require_user_row()?;
     let config = load_config(&state.db, state.db_backend).await;
     if !config.enabled {
         return Err(inspector_disabled());
@@ -501,7 +506,7 @@ pub(super) async fn create_grant(
             "scope": grant.scope.as_str(),
             "target": grant.target,
             "reason": grant.reason,
-            "expires_at": grant.expires_at,
+            "expires_at": crate::db::rfc3339_timestamp(&grant.expires_at),
             "user_id": grant.user_id,
         }),
     };
@@ -531,6 +536,7 @@ pub(super) async fn list_grants(
     Query(params): Query<ListGrantsParams>,
 ) -> Result<Json<serde_json::Value>, AppError> {
     auth.require(Permission::SpacesInspect).await?;
+    auth.require_user_row()?;
     let grants: Vec<Grant> = if params.active.unwrap_or(false) {
         // Active grants come from the uncapped query, so an older long-lived
         // grant is never pushed out of the list by newer ones.
@@ -557,6 +563,8 @@ pub(super) async fn revoke_grant(
     auth: UserAuth,
     Path(id): Path<String>,
 ) -> Result<Json<Grant>, AppError> {
+    // The revocation is recorded against the revoking user.
+    auth.require_user_row()?;
     let grant = get_grant(&state.db, state.db_backend, &id)
         .await?
         .ok_or_else(|| AppError::NotFound("Access grant not found".into()))?;

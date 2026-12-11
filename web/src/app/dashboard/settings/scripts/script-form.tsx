@@ -1,6 +1,6 @@
 "use client";
 
-import { useEffect, useMemo, useRef } from "react";
+import { useEffect, useMemo, useRef, useState } from "react";
 
 import { MonacoEditor } from "@/components/monaco-editor";
 import { Badge } from "@/components/ui/badge";
@@ -18,6 +18,7 @@ import {
 } from "@/components/ui/select";
 import { Textarea } from "@/components/ui/textarea";
 import type { LexiconSummary } from "@/types/lexicons";
+import { getPlugins } from "@/lib/api";
 import {
   defaultBodyFor,
   isDefaultBody,
@@ -44,6 +45,18 @@ export const JOB_SOURCE = "_job";
  * account and sync events. The action picks both the kind and the event.
  */
 export const ACCOUNT_SOURCE = "_account";
+
+/**
+ * Sentinel value for the source selector when the operator implements a
+ * hook an installed plugin declares. The suffix is `<plugin>/<hook>`.
+ */
+export const HOOK_SOURCE = "_hook";
+
+/** A plugin hook an installed plugin declares, as its trigger suffix names it. */
+interface DeclaredHook {
+  suffix: string;
+  description: string | null;
+}
 
 function isAccountKind(kind: TriggerKind): boolean {
   return kind === "identity" || kind === "account" || kind === "repo";
@@ -99,6 +112,7 @@ export function stateFromScript(args: {
   const suffix = parsed?.suffix ?? "";
   let source = suffix;
   if (kind === "job.run") source = JOB_SOURCE;
+  else if (kind === "hook") source = HOOK_SOURCE;
   else if (isAccountKind(kind)) source = ACCOUNT_SOURCE;
   else if (suffix === ACTOR_SUFFIX) source = ACTOR_SUFFIX;
   return {
@@ -153,6 +167,8 @@ const PROCEDURE_ACTIONS: ActionOption[] = [
 ];
 
 const JOB_ACTIONS: ActionOption[] = [{ kind: "job.run", label: "Job runner" }];
+
+const HOOK_ACTIONS: ActionOption[] = [{ kind: "hook", label: "Plugin hook" }];
 
 const ACCOUNT_ACTIONS: ActionOption[] = [
   { kind: "identity", suffix: "update", label: "Identity update" },
@@ -235,6 +251,7 @@ function actionsFor(
   if (source === ACTOR_SUFFIX) return ACTOR_ACTIONS;
   if (source === JOB_SOURCE) return JOB_ACTIONS;
   if (source === ACCOUNT_SOURCE) return ACCOUNT_ACTIONS;
+  if (source === HOOK_SOURCE) return HOOK_ACTIONS;
   const lex = lexicons.find((l) => l.id === source);
   if (!lex) return [];
   switch (lex.lexicon_type) {
@@ -389,6 +406,30 @@ function TriggerComposer({
   );
 
   const isJob = state.source === JOB_SOURCE;
+  const isHook = state.source === HOOK_SOURCE;
+  const [hooks, setHooks] = useState<DeclaredHook[] | null>(null);
+  useEffect(() => {
+    if (!isHook || hooks !== null) return;
+    let cancelled = false;
+    getPlugins()
+      .then((response) => {
+        if (cancelled) return;
+        setHooks(
+          response.plugins.flatMap((plugin) =>
+            (plugin.hooks ?? []).map((hook) => ({
+              suffix: `${plugin.id}/${hook.name}`,
+              description: hook.description ?? null,
+            })),
+          ),
+        );
+      })
+      .catch(() => {
+        if (!cancelled) setHooks([]);
+      });
+    return () => {
+      cancelled = true;
+    };
+  }, [isHook, hooks]);
   const jobProblem =
     state.suffix.length > 0 ? jobTypeProblem(state.suffix) : null;
 
@@ -413,6 +454,14 @@ function TriggerComposer({
       onChange({
         ...withKind(state, "job.run"),
         source: JOB_SOURCE,
+        suffix: "",
+      });
+      return;
+    }
+    if (next === HOOK_SOURCE) {
+      onChange({
+        ...withKind(state, "hook"),
+        source: HOOK_SOURCE,
         suffix: "",
       });
       return;
@@ -471,6 +520,12 @@ function TriggerComposer({
                     (identity, account and sync events)
                   </span>
                 </SelectItem>
+                <SelectItem value={HOOK_SOURCE}>
+                  Plugin hook
+                  <span className="text-muted-foreground ml-2 text-xs">
+                    (a trigger an installed plugin declares)
+                  </span>
+                </SelectItem>
               </SelectGroup>
               <SelectSeparator />
               <SelectGroup>
@@ -502,7 +557,51 @@ function TriggerComposer({
           </p>
         </div>
         <div className="flex flex-col gap-1">
-          {isJob ? (
+          {isHook ? (
+            <>
+              <Label htmlFor="hook-pick" className="text-xs">
+                Plugin hook
+              </Label>
+              <Select
+                value={state.suffix || undefined}
+                onValueChange={(v) => onChange({ ...state, suffix: v })}
+              >
+                <SelectTrigger id="hook-pick" size="sm" className="w-full">
+                  <SelectValue placeholder="Choose a plugin hook" />
+                </SelectTrigger>
+                <SelectContent>
+                  {hooks === null ? (
+                    <SelectItem value="__loading__" disabled>
+                      Loading…
+                    </SelectItem>
+                  ) : hooks.length === 0 && !state.suffix ? (
+                    <SelectItem value="__no_hooks__" disabled>
+                      No installed plugin declares a plugin hook
+                    </SelectItem>
+                  ) : (
+                    <>
+                      {state.suffix &&
+                      !hooks.some((h) => h.suffix === state.suffix) ? (
+                        <SelectItem value={state.suffix}>
+                          <span className="font-mono">{state.suffix}</span>
+                        </SelectItem>
+                      ) : null}
+                      {hooks.map((hook) => (
+                        <SelectItem key={hook.suffix} value={hook.suffix}>
+                          <span className="font-mono">{hook.suffix}</span>
+                        </SelectItem>
+                      ))}
+                    </>
+                  )}
+                </SelectContent>
+              </Select>
+              {hooks?.find((h) => h.suffix === state.suffix)?.description ? (
+                <p className="text-xs text-muted-foreground">
+                  {hooks.find((h) => h.suffix === state.suffix)?.description}
+                </p>
+              ) : null}
+            </>
+          ) : isJob ? (
             <>
               <Label htmlFor="job-type-input" className="text-xs">
                 Job type
@@ -580,7 +679,9 @@ function TriggerComposer({
             <span className="text-muted-foreground">
               {isJob
                 ? "Enter a job type to compose the trigger id."
-                : "Pick a source to compose the trigger id."}
+                : isHook
+                  ? "Choose a plugin hook to compose the trigger id."
+                  : "Pick a source to compose the trigger id."}
             </span>
           )}
         </p>

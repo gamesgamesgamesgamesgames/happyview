@@ -82,19 +82,8 @@ pub async fn pre_upgrade_pools() -> Vec<PreUpgradePool> {
     if let Ok(url) = std::env::var("TEST_DATABASE_URL")
         && DatabaseBackend::from_url(&url) == DatabaseBackend::Postgres
     {
-        crate::db::install_drivers();
-        let admin = sqlx::AnyPool::connect(&url)
-            .await
-            .expect("connect to the test server");
-        let name = format!("hv_pre_{}", uuid::Uuid::new_v4().simple());
-        crate::db::query(&format!("CREATE DATABASE {name}"))
-            .execute(&admin)
-            .await
-            .expect("create a scratch database");
-        let (server, _) = url
-            .rsplit_once('/')
-            .expect("TEST_DATABASE_URL names a database");
-        let pool = sqlx::AnyPool::connect(&format!("{server}/{name}"))
+        let (admin, name, scratch_url) = create_scratch_database(&url, "hv_pre").await;
+        let pool = sqlx::AnyPool::connect(&scratch_url)
             .await
             .expect("connect to the scratch database");
         let dir = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("migrations/postgres");
@@ -109,6 +98,57 @@ pub async fn pre_upgrade_pools() -> Vec<PreUpgradePool> {
             backend: DatabaseBackend::Postgres,
             scratch: Some((admin, name)),
         });
+    }
+    out
+}
+
+/// An empty database named `{prefix}_<uuid>` on the `url` server, with the
+/// admin pool that created it (and drops it) and its own URL.
+async fn create_scratch_database(url: &str, prefix: &str) -> (sqlx::AnyPool, String, String) {
+    crate::db::install_drivers();
+    let admin = sqlx::AnyPool::connect(url)
+        .await
+        .expect("connect to the test server");
+    let name = format!("{prefix}_{}", uuid::Uuid::new_v4().simple());
+    crate::db::query(&format!("CREATE DATABASE {name}"))
+        .execute(&admin)
+        .await
+        .expect("create a scratch database");
+    let (server, _) = url
+        .rsplit_once('/')
+        .expect("TEST_DATABASE_URL names a database");
+    let scratch_url = format!("{server}/{name}");
+    (admin, name, scratch_url)
+}
+
+/// A migrated SQLite database, plus a migrated scratch Postgres database of
+/// the test's own when `TEST_DATABASE_URL` names a Postgres server.
+///
+/// For a test whose rows must not be seen by any other test: every test
+/// shares the `TEST_DATABASE_URL` schema, and a row one test writes there is
+/// read by every concurrent statement that scans the table, whatever its
+/// `WHERE` clause narrows to afterwards. Call [`PreUpgradePool::finish`] on
+/// each to drop the scratch database.
+pub async fn isolated_pools() -> Vec<PreUpgradePool> {
+    use crate::db::DatabaseBackend;
+    let mut out = vec![PreUpgradePool {
+        pool: migrated_memory_pool().await,
+        backend: DatabaseBackend::Sqlite,
+        scratch: None,
+    }];
+    match std::env::var("TEST_DATABASE_URL") {
+        Ok(url) if DatabaseBackend::from_url(&url) == DatabaseBackend::Postgres => {
+            let (admin, name, scratch_url) = create_scratch_database(&url, "hv_iso").await;
+            let pool = crate::db::connect(&scratch_url, DatabaseBackend::Postgres).await;
+            out.push(PreUpgradePool {
+                pool,
+                backend: DatabaseBackend::Postgres,
+                scratch: Some((admin, name)),
+            });
+        }
+        // A SQLite URL adds nothing the in-memory database does not cover.
+        Ok(_) => {}
+        Err(_) => unavailable(NO_DATABASE),
     }
     out
 }
@@ -241,6 +281,7 @@ pub fn test_config(backend: crate::db::DatabaseBackend) -> Config {
         database_backend: backend,
         sqlite_journal_size_limit: crate::db::DEFAULT_JOURNAL_SIZE_LIMIT,
         space_blob_max_bytes: crate::spaces::blob_store::DEFAULT_MAX_BYTES,
+        space_handoff_mailbox: None,
         public_url: String::new(),
         user_agent: String::new(),
         session_secret: "test-secret".into(),
@@ -257,12 +298,15 @@ pub fn test_config(backend: crate::db::DatabaseBackend) -> Config {
         token_encryption_key_previous: None,
         default_rate_limit_capacity: 100,
         default_rate_limit_refill_rate: 2.0,
+        trusted_proxies: Vec::new(),
         telemetry_collector_url: String::new(),
         telemetry_managed_by: None,
         plugin_cache_dir: None,
         platform_api_key_hash: None,
         caller_assertions: None,
         management_tickets: None,
+        did_web_host: None,
+        management_return_origins: Vec::new(),
         job_worker_concurrency: 1,
         superadmin_did: None,
         project_root: None,
@@ -304,12 +348,18 @@ pub async fn test_pools() -> Vec<(sqlx::AnyPool, crate::db::DatabaseBackend)> {
 }
 
 /// `sql` with each `?` replaced, in order, by the matching literal, for
-/// handing a test's query to `EXPLAIN` as plain SQL on either backend.
+/// handing a test's query to `EXPLAIN` as plain SQL on either backend. A `?`
+/// inside a string literal is text, as `adapt_sql` reads it: the record
+/// field chain carries a regex with `(?<!` in one.
 pub fn inline_binds(sql: &str, literals: &[&str]) -> String {
     let mut out = String::with_capacity(sql.len());
     let mut values = literals.iter();
+    let mut in_string = false;
     for ch in sql.chars() {
-        if ch == '?' {
+        if ch == '\'' {
+            in_string = !in_string;
+            out.push(ch);
+        } else if ch == '?' && !in_string {
             out.push_str(values.next().expect("a literal for every placeholder"));
         } else {
             out.push(ch);
@@ -430,6 +480,16 @@ pub fn unavailable(what: &str) {
 /// The message for a test that needs `TEST_DATABASE_URL`.
 pub const NO_DATABASE: &str =
     "TEST_DATABASE_URL is not set (e.g. sqlite:///tmp/happyview-test.db?mode=rwc)";
+
+/// A fixed P-256 public key as a DID document's multikey: a `#atproto_kem`
+/// key for an account that tests treat as ready to receive its space repos.
+pub fn kem_multikey() -> String {
+    use p256::elliptic_curve::sec1::ToSec1Point;
+    let key = p256::SecretKey::from_slice(&[0x11u8; 32]).expect("a valid scalar");
+    let mut bytes = vec![0x80, 0x24];
+    bytes.extend_from_slice(key.public_key().to_sec1_point(true).as_bytes());
+    multibase::encode(multibase::Base::Base58Btc, bytes)
+}
 
 #[cfg(test)]
 mod tests {

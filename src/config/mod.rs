@@ -224,6 +224,29 @@ pub fn utf8_env(
     entries.filter_map(|(k, v)| Some((k.into_string().ok()?, v.into_string().ok()?)))
 }
 
+/// `TRUSTED_PROXIES`: comma-separated IPs or CIDR ranges. An entry that
+/// parses as neither is logged and left out.
+fn parse_trusted_proxies(value: Option<&str>) -> Vec<ipnet::IpNet> {
+    value
+        .unwrap_or_default()
+        .split(',')
+        .map(str::trim)
+        .filter(|v| !v.is_empty())
+        .filter_map(|v| {
+            v.parse::<ipnet::IpNet>()
+                .ok()
+                .or_else(|| v.parse::<std::net::IpAddr>().ok().map(ipnet::IpNet::from))
+                .or_else(|| {
+                    tracing::warn!(
+                        entry = v,
+                        "TRUSTED_PROXIES entry is not an IP or CIDR range"
+                    );
+                    None
+                })
+        })
+        .collect()
+}
+
 #[derive(Clone, Debug)]
 pub struct Config {
     pub host: String,
@@ -234,6 +257,10 @@ pub struct Config {
     /// The largest space blob HappyView keeps a copy of, from
     /// `SPACES_BLOB_MAX_BYTES` (see `spaces::blob_store`).
     pub space_blob_max_bytes: u64,
+    /// The mailbox a handed-off space's account gets its email address from,
+    /// plus-addressed per space, from `SPACE_HANDOFF_ACCOUNT_MAILBOX`. A PDS
+    /// may require an email to create an account.
+    pub space_handoff_mailbox: Option<String>,
     pub public_url: String,
     pub user_agent: String,
     pub session_secret: String,
@@ -254,6 +281,10 @@ pub struct Config {
     pub token_encryption_key_previous: Option<[u8; 32]>,
     pub default_rate_limit_capacity: u32,
     pub default_rate_limit_refill_rate: f64,
+    /// `TRUSTED_PROXIES`: the proxies, as IPs or CIDR ranges, whose
+    /// `X-Forwarded-For` names the client. Empty trusts none, and the
+    /// connection's own address is the client's.
+    pub trusted_proxies: Vec<ipnet::IpNet>,
     /// Where compiled plugin modules are kept between restarts, when there
     /// is a directory this instance owns. `None` keeps the cache in memory.
     pub plugin_cache_dir: Option<PathBuf>,
@@ -267,6 +298,14 @@ pub struct Config {
     /// The issuer whose management tickets this instance accepts, from
     /// `MANAGEMENT_TICKET_*`. `None` turns tickets off. See `auth::ticket`.
     pub management_tickets: Option<crate::auth::ticket::TicketTrust>,
+    /// `DID_WEB_HOST`: on a managed instance, the one host did:web may be
+    /// set up on, the address the platform gave it. Unset, did:web is
+    /// allowed on the primary domain.
+    pub did_web_host: Option<String>,
+    /// `MANAGEMENT_RETURN_ORIGINS`: origins, beside the instance's own, an
+    /// attached account's sign-in started through the admin API may return
+    /// to. Comma-separated.
+    pub management_return_origins: Vec<String>,
     /// Number of background job workers. 1 unless `JOB_WORKER_CONCURRENCY` says
     /// otherwise.
     pub job_worker_concurrency: usize,
@@ -477,6 +516,9 @@ impl Config {
             space_blob_max_bytes: crate::spaces::blob_store::parse_max_bytes(
                 var(crate::spaces::blob_store::MAX_BYTES_VAR).as_deref(),
             ),
+            space_handoff_mailbox: var("SPACE_HANDOFF_ACCOUNT_MAILBOX")
+                .map(|m| m.trim().to_string())
+                .filter(|m| !m.is_empty()),
             user_agent: build_user_agent(var("HAPPYVIEW_USER_AGENT"), &public_url),
             public_url,
             // Not required and never defaulted to a placeholder: an unset,
@@ -519,6 +561,7 @@ impl Config {
             default_rate_limit_refill_rate: var("DEFAULT_RATE_LIMIT_REFILL_RATE")
                 .and_then(|v| v.parse().ok())
                 .unwrap_or(2.0),
+            trusted_proxies: parse_trusted_proxies(var("TRUSTED_PROXIES").as_deref()),
             platform_api_key_hash: match parse_platform_api_key_hash(
                 var("PLATFORM_API_KEY_HASH").as_deref(),
             ) {
@@ -540,6 +583,17 @@ impl Config {
                     None
                 }
             },
+            did_web_host: var("DID_WEB_HOST")
+                .map(|h| h.trim().to_ascii_lowercase())
+                .filter(|h| !h.is_empty()),
+            management_return_origins: var("MANAGEMENT_RETURN_ORIGINS")
+                .map(|list| {
+                    list.split(',')
+                        .map(|o| o.trim().trim_end_matches('/').to_string())
+                        .filter(|o| !o.is_empty())
+                        .collect()
+                })
+                .unwrap_or_default(),
             management_tickets: match crate::auth::ticket::TicketTrust::parse(
                 var("MANAGEMENT_TICKET_ISSUER").as_deref(),
                 var("MANAGEMENT_TICKET_AUDIENCE").as_deref(),
@@ -828,6 +882,7 @@ mod tests {
             database_backend: DatabaseBackend::Postgres,
             sqlite_journal_size_limit: crate::db::DEFAULT_JOURNAL_SIZE_LIMIT,
             space_blob_max_bytes: crate::spaces::blob_store::DEFAULT_MAX_BYTES,
+            space_handoff_mailbox: None,
             public_url: String::new(),
             user_agent: String::new(),
             session_secret: String::new(),
@@ -842,12 +897,15 @@ mod tests {
             token_encryption_key_previous: None,
             default_rate_limit_capacity: 100,
             default_rate_limit_refill_rate: 2.0,
+            trusted_proxies: Vec::new(),
             telemetry_collector_url: String::new(),
             telemetry_managed_by: None,
             plugin_cache_dir: None,
             platform_api_key_hash: None,
             caller_assertions: None,
             management_tickets: None,
+            did_web_host: None,
+            management_return_origins: Vec::new(),
             job_worker_concurrency: 1,
             superadmin_did: None,
             project_root: None,
@@ -1286,6 +1344,7 @@ mod tests {
             database_backend: DatabaseBackend::Postgres,
             sqlite_journal_size_limit: crate::db::DEFAULT_JOURNAL_SIZE_LIMIT,
             space_blob_max_bytes: crate::spaces::blob_store::DEFAULT_MAX_BYTES,
+            space_handoff_mailbox: None,
             public_url: "https://example.com".into(),
             user_agent: String::new(),
             session_secret: String::new(),
@@ -1300,12 +1359,15 @@ mod tests {
             token_encryption_key_previous: None,
             default_rate_limit_capacity: 100,
             default_rate_limit_refill_rate: 2.0,
+            trusted_proxies: Vec::new(),
             telemetry_collector_url: String::new(),
             telemetry_managed_by: None,
             plugin_cache_dir: None,
             platform_api_key_hash: None,
             caller_assertions: None,
             management_tickets: None,
+            did_web_host: None,
+            management_return_origins: Vec::new(),
             job_worker_concurrency: 1,
             superadmin_did: None,
             project_root: None,
@@ -1327,6 +1389,7 @@ mod tests {
             database_backend: DatabaseBackend::Postgres,
             sqlite_journal_size_limit: crate::db::DEFAULT_JOURNAL_SIZE_LIMIT,
             space_blob_max_bytes: crate::spaces::blob_store::DEFAULT_MAX_BYTES,
+            space_handoff_mailbox: None,
             public_url: "https://example.com".into(),
             user_agent: String::new(),
             session_secret: String::new(),
@@ -1341,12 +1404,15 @@ mod tests {
             token_encryption_key_previous: None,
             default_rate_limit_capacity: 100,
             default_rate_limit_refill_rate: 2.0,
+            trusted_proxies: Vec::new(),
             telemetry_collector_url: String::new(),
             telemetry_managed_by: None,
             plugin_cache_dir: None,
             platform_api_key_hash: None,
             caller_assertions: None,
             management_tickets: None,
+            did_web_host: None,
+            management_return_origins: Vec::new(),
             job_worker_concurrency: 1,
             superadmin_did: None,
             project_root: None,
@@ -1368,6 +1434,7 @@ mod tests {
             database_backend: DatabaseBackend::Postgres,
             sqlite_journal_size_limit: crate::db::DEFAULT_JOURNAL_SIZE_LIMIT,
             space_blob_max_bytes: crate::spaces::blob_store::DEFAULT_MAX_BYTES,
+            space_handoff_mailbox: None,
             public_url: "https://example.com/".into(),
             user_agent: String::new(),
             session_secret: String::new(),
@@ -1382,12 +1449,15 @@ mod tests {
             token_encryption_key_previous: None,
             default_rate_limit_capacity: 100,
             default_rate_limit_refill_rate: 2.0,
+            trusted_proxies: Vec::new(),
             telemetry_collector_url: String::new(),
             telemetry_managed_by: None,
             plugin_cache_dir: None,
             platform_api_key_hash: None,
             caller_assertions: None,
             management_tickets: None,
+            did_web_host: None,
+            management_return_origins: Vec::new(),
             job_worker_concurrency: 1,
             superadmin_did: None,
             project_root: None,
@@ -1409,6 +1479,7 @@ mod tests {
             database_backend: DatabaseBackend::Postgres,
             sqlite_journal_size_limit: crate::db::DEFAULT_JOURNAL_SIZE_LIMIT,
             space_blob_max_bytes: crate::spaces::blob_store::DEFAULT_MAX_BYTES,
+            space_handoff_mailbox: None,
             public_url: String::new(),
             user_agent: String::new(),
             session_secret: String::new(),
@@ -1423,12 +1494,15 @@ mod tests {
             token_encryption_key_previous: None,
             default_rate_limit_capacity: 100,
             default_rate_limit_refill_rate: 2.0,
+            trusted_proxies: Vec::new(),
             telemetry_collector_url: String::new(),
             telemetry_managed_by: None,
             plugin_cache_dir: None,
             platform_api_key_hash: None,
             caller_assertions: None,
             management_tickets: None,
+            did_web_host: None,
+            management_return_origins: Vec::new(),
             job_worker_concurrency: 1,
             superadmin_did: None,
             project_root: None,
@@ -1480,6 +1554,7 @@ mod tests {
             database_backend: DatabaseBackend::Postgres,
             sqlite_journal_size_limit: crate::db::DEFAULT_JOURNAL_SIZE_LIMIT,
             space_blob_max_bytes: crate::spaces::blob_store::DEFAULT_MAX_BYTES,
+            space_handoff_mailbox: None,
             public_url: String::new(),
             user_agent: String::new(),
             session_secret: String::new(),
@@ -1494,12 +1569,15 @@ mod tests {
             token_encryption_key_previous: None,
             default_rate_limit_capacity: 100,
             default_rate_limit_refill_rate: 2.0,
+            trusted_proxies: Vec::new(),
             telemetry_collector_url: String::new(),
             telemetry_managed_by: None,
             plugin_cache_dir: None,
             platform_api_key_hash: None,
             caller_assertions: None,
             management_tickets: None,
+            did_web_host: None,
+            management_return_origins: Vec::new(),
             job_worker_concurrency: 1,
             superadmin_did: None,
             project_root: None,

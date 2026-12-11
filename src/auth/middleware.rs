@@ -411,9 +411,17 @@ pub struct ServiceAuthClaims {
     /// only for an account whose repo in that space this instance holds.
     pub repo_audience: Option<String>,
     pub aud_fragment: String,
+    /// The token's whole `aud`, as signed.
+    pub aud: String,
     /// The method the token is bound to, if it names one.
     pub lxm: Option<String>,
 }
+
+/// Claims a middleware already resolved for this request, so the handler's
+/// extractor reuses them rather than authenticating twice: a DPoP proof is
+/// single use, and would be refused the second time.
+#[derive(Debug, Clone)]
+pub(crate) struct ResolvedXrpcClaims(pub(crate) XrpcClaims);
 
 impl FromRequestParts<AppState> for XrpcClaims {
     type Rejection = AppError;
@@ -422,6 +430,9 @@ impl FromRequestParts<AppState> for XrpcClaims {
         parts: &mut Parts,
         state: &AppState,
     ) -> Result<Self, Self::Rejection> {
+        if let Some(resolved) = parts.extensions.get::<ResolvedXrpcClaims>() {
+            return Ok(resolved.0.clone());
+        }
         // A test run forges its caller the way the browser suite forges a
         // session cookie. The extension cannot arrive over a socket, and a
         // state without a harness ignores it, so neither half alone opens
@@ -649,9 +660,10 @@ async fn verify_service_auth(
             Err(AppError::Auth("service auth disabled".into()))
         }
         Some(identity) => match &identity.mode {
-            crate::service_identity::IdentityMode::DidWeb => host
-                .map(|h| format!("did:web:{}", h.replace(':', "%3A")))
-                .ok_or_else(|| AppError::Auth("missing Host header for did:web".into())),
+            crate::service_identity::IdentityMode::DidWeb => {
+                did_web_audience(identity.did.as_deref(), host)
+                    .ok_or_else(|| AppError::Auth("missing Host header for did:web".into()))
+            }
             _ => identity
                 .did
                 .clone()
@@ -705,6 +717,7 @@ async fn verify_service_auth(
                 space_audience: None,
                 repo_audience: Some(aud_did.to_string()),
                 aud_fragment,
+                aud: aud.clone(),
                 lxm: payload.lxm,
             });
         }
@@ -713,6 +726,7 @@ async fn verify_service_auth(
             space_audience: Some(aud_did.to_string()),
             repo_audience: None,
             aud_fragment,
+            aud: aud.clone(),
             lxm: payload.lxm,
         });
     };
@@ -740,6 +754,7 @@ async fn verify_service_auth(
         space_audience: None,
         repo_audience: None,
         aud_fragment: fragment,
+        aud,
         lxm: payload.lxm,
     })
 }
@@ -770,8 +785,30 @@ fn is_lxm_refusal(err: &AppError) -> bool {
     matches!(err, AppError::XrpcError { code, .. } if *code == BAD_JWT_LEXICON_METHOD)
 }
 
+/// The DID a did:web instance answers service auth as: the one on its
+/// chosen domain, or with none chosen, the domain the request names.
+fn did_web_audience(chosen: Option<&str>, host: Option<&str>) -> Option<String> {
+    match chosen {
+        Some(did) => Some(did.to_string()),
+        None => host.map(|h| format!("did:web:{}", h.replace(':', "%3A"))),
+    }
+}
+
 #[cfg(test)]
 mod tests {
+
+    #[test]
+    fn a_chosen_did_web_is_the_audience_whatever_the_request_names() {
+        assert_eq!(
+            super::did_web_audience(Some("did:web:a.example"), Some("b.example")).as_deref(),
+            Some("did:web:a.example")
+        );
+        assert_eq!(
+            super::did_web_audience(None, Some("b.example:8080")).as_deref(),
+            Some("did:web:b.example%3A8080")
+        );
+        assert_eq!(super::did_web_audience(None, None), None);
+    }
     use super::is_space_route;
 
     #[test]

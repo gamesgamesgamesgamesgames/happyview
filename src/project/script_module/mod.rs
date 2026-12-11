@@ -350,7 +350,8 @@ fn check_trigger(
         | TriggerKind::LabelerApply
         | TriggerKind::Identity
         | TriggerKind::Account
-        | TriggerKind::Repo => return Ok(()),
+        | TriggerKind::Repo
+        | TriggerKind::Hook => return Ok(()),
     };
     let Some(lexicon) = lexicons.get(&parsed.suffix) else {
         return Err(format!(

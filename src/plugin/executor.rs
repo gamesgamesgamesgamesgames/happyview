@@ -669,7 +669,8 @@ fn guest_deadline(
         ScriptKind::XrpcQuery
         | ScriptKind::XrpcProcedure
         | ScriptKind::RecordEvent
-        | ScriptKind::Label => Some(wall_clock),
+        | ScriptKind::Label
+        | ScriptKind::Hook => Some(wall_clock),
     }
 }
 
@@ -706,6 +707,11 @@ impl PluginExecutor {
     pub fn with_app_state(mut self, app_state: crate::AppState) -> Self {
         self.app_state = Some(app_state);
         self
+    }
+
+    /// The installed plugin `id`, for a host import that reads its manifest.
+    pub(crate) async fn plugin(&self, id: &str) -> Option<Arc<LoadedPlugin>> {
+        self.registry.get(id).await
     }
 
     /// Dispatch `function(args)` to library `lib_id` as `ctx`. `depth` is the
@@ -4073,6 +4079,8 @@ mod job_deadline_tests {
             (ScriptKind::RecordEvent, true, wall),
             (ScriptKind::Label, false, wall),
             (ScriptKind::Label, true, wall),
+            (ScriptKind::Hook, false, wall),
+            (ScriptKind::Hook, true, wall),
         ];
         assert_eq!(table.len(), ScriptKind::ALL.len() * 2);
         for (kind, in_test_run, expected) in table {

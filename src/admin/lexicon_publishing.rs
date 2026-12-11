@@ -61,8 +61,31 @@ pub(super) async fn dns(
         .map(|a| a.to_ascii_lowercase())
         .collect();
 
+    // An answer from the last few minutes is reused, so the list needs no
+    // lookups on most page loads. `/dns/{nsid}` always looks again.
+    let caches = state.list_caches.clone();
     let mut entries: Vec<DnsEntry> = futures_util::stream::iter(authorities)
-        .map(check_authority)
+        .map(|authority| {
+            let caches = caches.clone();
+            async move {
+                match caches.dns(&authority) {
+                    Some((did, error)) => DnsEntry {
+                        record_name: format!("_lexicon.{authority}"),
+                        authority,
+                        did,
+                        error,
+                    },
+                    None => {
+                        let entry = check_authority(authority).await;
+                        caches.remember_dns(
+                            &entry.authority,
+                            (entry.did.clone(), entry.error.clone()),
+                        );
+                        entry
+                    }
+                }
+            }
+        })
         .buffer_unordered(DNS_CONCURRENCY)
         .collect()
         .await;
@@ -118,6 +141,9 @@ pub(super) async fn dns_for_lexicon(
         publishing::expected_dns_did(&state, &nsid, can_see_linked_repos),
         check_authority(authority),
     );
+    state
+        .list_caches
+        .remember_dns(&entry.authority, (entry.did.clone(), entry.error.clone()));
     Ok(Json(LexiconDnsCheck {
         nsid,
         expected_did: expected_did?,

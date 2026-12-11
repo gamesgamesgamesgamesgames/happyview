@@ -893,6 +893,11 @@ async fn sync_plc_updates_did_document() {
         "services should contain the chess entry"
     );
     assert_eq!(updated["services"]["chess"]["type"], "ChessAppView");
+    // Chained on the head's CID, which only the audit log carries.
+    assert_eq!(
+        updated["prev"],
+        "bafyreiaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"
+    );
 }
 
 #[tokio::test]

@@ -578,6 +578,70 @@ pub(crate) fn define_host_functions(
     // Async functions - spaces. Four reads need no caller; the eleven writes
     // act as `ctx.caller_did` and refuse before reaching the module when the
     // script context has none, via `require_spaces_caller`.
+    // Spaces anywhere, read as the caller with their session (HAP-652).
+    imports.define(
+        "host_caller_spaces_list",
+        |caller, (req_ptr, req_len): (i32, i32)| {
+            Box::pin(async move {
+                host_app_caller_impl(
+                    caller,
+                    "host_caller_spaces_list",
+                    req_ptr,
+                    req_len,
+                    crate::spaces::remote::RemoteSpaceError::code,
+                    |_state, _did, session, spec: happyview_plugin_sdk::wire::CallerSpacesList| async move {
+                        super::remote_spaces::list(session, spec).await
+                    },
+                )
+                .await
+            })
+        },
+    )?;
+
+    imports.define(
+        "host_caller_space_get_record",
+        |caller, (req_ptr, req_len): (i32, i32)| {
+            Box::pin(async move {
+                host_app_caller_impl(
+                    caller,
+                    "host_caller_space_get_record",
+                    req_ptr,
+                    req_len,
+                    crate::spaces::remote::RemoteSpaceError::code,
+                    |_state,
+                     _did,
+                     session,
+                     spec: happyview_plugin_sdk::wire::CallerSpaceGetRecord| async move {
+                        super::remote_spaces::get_record(session, spec).await
+                    },
+                )
+                .await
+            })
+        },
+    )?;
+
+    imports.define(
+        "host_caller_space_list_records",
+        |caller, (req_ptr, req_len): (i32, i32)| {
+            Box::pin(async move {
+                host_app_caller_impl(
+                    caller,
+                    "host_caller_space_list_records",
+                    req_ptr,
+                    req_len,
+                    crate::spaces::remote::RemoteSpaceError::code,
+                    |_state,
+                     _did,
+                     session,
+                     spec: happyview_plugin_sdk::wire::CallerSpaceListRecords| async move {
+                        super::remote_spaces::list_records(session, spec).await
+                    },
+                )
+                .await
+            })
+        },
+    )?;
+
     imports.define(
         "host_spaces_info",
         |caller, (req_ptr, req_len): (i32, i32)| {
@@ -985,6 +1049,20 @@ pub(crate) fn define_host_functions(
     )?;
 
     imports.define(
+        "host_hook_call",
+        |caller, (req_ptr, req_len): (i32, i32)| {
+            Box::pin(async move { host_hook_call_impl(caller, req_ptr, req_len).await })
+        },
+    )?;
+
+    imports.define(
+        "host_settings_get",
+        |caller, (_req_ptr, _req_len): (i32, i32)| {
+            Box::pin(async move { host_settings_get_impl(caller).await })
+        },
+    )?;
+
+    imports.define(
         "host_call_library",
         |caller,
          (lib_ptr, lib_len, fn_ptr, fn_len, args_ptr, args_len): (i32, i32, i32, i32, i32, i32)| {
@@ -1151,6 +1229,42 @@ pub(crate) fn define_host_functions(
                      run,
                      _spec: happyview_plugin_sdk::wire::JobShouldStopRequest| async move {
                         super::script::should_stop(&state, &run).await
+                    },
+                )
+                .await
+            })
+        },
+    )?;
+
+    imports.define(
+        "host_cache_refresh",
+        |caller, (req_ptr, req_len): (i32, i32)| {
+            Box::pin(async move {
+                host_script_impl(
+                    caller,
+                    "host_cache_refresh",
+                    req_ptr,
+                    req_len,
+                    |state, _run, spec: happyview_plugin_sdk::wire::CacheTarget| async move {
+                        super::script::cache_refresh(&state, spec).await
+                    },
+                )
+                .await
+            })
+        },
+    )?;
+
+    imports.define(
+        "host_cache_invalidate",
+        |caller, (req_ptr, req_len): (i32, i32)| {
+            Box::pin(async move {
+                host_script_impl(
+                    caller,
+                    "host_cache_invalidate",
+                    req_ptr,
+                    req_len,
+                    |state, _run, spec: happyview_plugin_sdk::wire::CacheTarget| async move {
+                        super::script::cache_invalidate(&state, spec).await
                     },
                 )
                 .await
@@ -1986,6 +2100,110 @@ async fn host_allowed_hosts_impl(
     let hosts = resolved_allowed_hosts(caller.data());
     let response = serde_json::to_vec(&serde_json::json!({"ok": hosts})).unwrap_or_default();
     write_guest_response(caller, &response).await
+}
+
+/// `host_hook_call` is free: a plugin calls only its own declared hooks, and
+/// the operator wrote the script that answers. The hook runs with the
+/// plugin's caller DID and no session.
+async fn host_hook_call_impl(
+    caller: &mut wasmtime::Caller<'_, PluginState>,
+    req_ptr: i32,
+    req_len: i32,
+) -> i64 {
+    let Some(bytes) = read_guest_bytes(caller, req_ptr, req_len) else {
+        return 0;
+    };
+    let spec: happyview_plugin_sdk::wire::HookCall = match serde_json::from_slice(&bytes) {
+        Ok(s) => s,
+        Err(e) => return write_guest_response(caller, &error_envelope("BAD_INPUT", e)).await,
+    };
+    let state = caller.data();
+    let (app_state, executor, plugin_id, caller_did) = (
+        state.app_state.clone(),
+        state.executor.clone(),
+        state.plugin_id.clone(),
+        state.call_ctx.caller_did.clone(),
+    );
+    let Some(app_state) = app_state else {
+        return write_guest_response(
+            caller,
+            &error_envelope("HOST_ERROR", "this instance has no app state"),
+        )
+        .await;
+    };
+    let declared = match executor {
+        Some(executor) => executor
+            .plugin(&plugin_id)
+            .await
+            .map(|p| p.hooks().to_vec())
+            .unwrap_or_default(),
+        None => Vec::new(),
+    };
+    let response = match crate::plugin::hooks::call(
+        &app_state,
+        &plugin_id,
+        &declared,
+        &spec.name,
+        &spec.input,
+        caller_did.as_deref(),
+    )
+    .await
+    {
+        Ok(value) => {
+            let result = happyview_plugin_sdk::wire::HookResult {
+                implemented: value.is_some(),
+                value: value.unwrap_or(serde_json::Value::Null),
+            };
+            serde_json::to_vec(&serde_json::json!({ "ok": result })).unwrap_or_default()
+        }
+        Err(e) => error_envelope(e.code(), e),
+    };
+    write_guest_response(caller, &response).await
+}
+
+/// `host_settings_get` is free: a plugin always reads its own settings. They
+/// are read on each call, so an operator's change reaches a running plugin
+/// on its next read.
+async fn host_settings_get_impl(caller: &mut wasmtime::Caller<'_, PluginState>) -> i64 {
+    let state = caller.data();
+    let (executor, db, backend, plugin_id) = (
+        state.executor.clone(),
+        state.db.clone(),
+        state.db_backend,
+        state.plugin_id.clone(),
+    );
+    let response = match plugin_settings(executor, db, backend, &plugin_id).await {
+        Ok(values) => serde_json::to_vec(&serde_json::json!({"ok": values})).unwrap_or_default(),
+        Err(e) => error_envelope("HOST_ERROR", e),
+    };
+    write_guest_response(caller, &response).await
+}
+
+/// The effective settings of `plugin_id`: its manifest's definitions over
+/// the operator's stored values.
+async fn plugin_settings(
+    executor: Option<crate::plugin::PluginExecutor>,
+    db: Option<sqlx::AnyPool>,
+    backend: crate::db::DatabaseBackend,
+    plugin_id: &str,
+) -> Result<serde_json::Map<String, serde_json::Value>, String> {
+    let Some(executor) = executor else {
+        return Ok(serde_json::Map::new());
+    };
+    let Some(plugin) = executor.plugin(plugin_id).await else {
+        return Ok(serde_json::Map::new());
+    };
+    let stored = match db {
+        Some(db) => crate::plugin::settings::load_stored(&db, backend, plugin_id)
+            .await
+            .map_err(|e| e.to_string())?,
+        None => serde_json::Map::new(),
+    };
+    Ok(crate::plugin::settings::effective(
+        plugin_id,
+        plugin.settings(),
+        &stored,
+    ))
 }
 
 /// The instance's shared record store, which carries the interned-id cache,

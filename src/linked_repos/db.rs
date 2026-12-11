@@ -66,7 +66,7 @@ pub async fn create(
 
 pub async fn list(state: &AppState) -> Result<Vec<LinkedRepo>, AppError> {
     let sql = adapt_sql(
-        &format!("SELECT {COLUMNS} FROM happyview_linked_repos ORDER BY created_at DESC"),
+        &format!("SELECT {COLUMNS} FROM happyview_linked_repos ORDER BY created_at DESC, id DESC"),
         state.db_backend,
     );
     let rows = crate::db::query(&sql)
@@ -213,18 +213,48 @@ pub async fn bind_did(
     Ok(())
 }
 
+/// Flag a grant as needing reauthorization. The first time a grant is
+/// flagged, an error event goes to the event log, so an operator sees it
+/// before the writes that depend on the grant start failing.
 pub async fn mark_needs_reauth(state: &AppState, id: &str, error: &str) -> Result<(), AppError> {
+    // Read before flagging, so a failed read can't leave a grant flagged with
+    // no event.
+    let did = get(state, id).await?.and_then(|grant| grant.did);
     let sql = adapt_sql(
-        "UPDATE happyview_linked_repos SET status = ?, last_error = ? WHERE id = ?",
+        "UPDATE happyview_linked_repos SET status = ?, last_error = ? WHERE id = ? AND status <> ?",
         state.db_backend,
     );
-    crate::db::query(&sql)
+    let flagged = crate::db::query(&sql)
         .bind(STATUS_NEEDS_REAUTH)
         .bind(error)
         .bind(id)
+        .bind(STATUS_NEEDS_REAUTH)
         .execute(&state.db)
         .await
-        .map_err(|e| AppError::Internal(format!("failed to mark needs_reauth: {e}")))?;
+        .map_err(|e| AppError::Internal(format!("failed to mark needs_reauth: {e}")))?
+        .rows_affected()
+        > 0;
+
+    if !flagged {
+        // Already flagged: keep the newest error, and don't log it again.
+        return record_error(state, id, error).await;
+    }
+
+    crate::event_log::log_event(
+        &state.db,
+        crate::event_log::EventLog {
+            event_type: "linked_repo.needs_reauth".to_string(),
+            severity: crate::event_log::Severity::Error,
+            actor_did: None,
+            subject: did,
+            detail: serde_json::json!({
+                "linked_repo_id": id,
+                "error": error,
+            }),
+        },
+        state.db_backend,
+    )
+    .await;
     Ok(())
 }
 
@@ -268,4 +298,69 @@ pub async fn all_scopes(state: &AppState) -> Result<Vec<String>, AppError> {
         .await
         .map_err(|e| AppError::Internal(format!("failed to load linked repo scopes: {e}")))?;
     Ok(rows.into_iter().map(|(s,)| s).collect())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    async fn needs_reauth_events(state: &AppState, id: &str) -> Vec<(String, String)> {
+        crate::db::query_as(&adapt_sql(
+            "SELECT severity, detail FROM happyview_event_logs \
+             WHERE event_type = 'linked_repo.needs_reauth' AND detail LIKE ?",
+            state.db_backend,
+        ))
+        .bind(format!("%{id}%"))
+        .fetch_all(&state.db)
+        .await
+        .unwrap()
+    }
+
+    /// A grant that starts needing reauthorization logs one error event, and
+    /// flagging it again only updates its error.
+    #[tokio::test]
+    async fn flagging_a_grant_logs_one_error_event() {
+        for (pool, backend) in crate::test_support::test_pools().await {
+            let state = crate::test_support::test_state_with_pool_on(pool, backend);
+            let grant = create(&state, None, None, None, "atproto", "did:plc:admin")
+                .await
+                .unwrap();
+            bind_did(&state, &grant.id, "did:plc:linkedreauth", None)
+                .await
+                .unwrap();
+
+            mark_needs_reauth(&state, &grant.id, "invalid_grant")
+                .await
+                .unwrap();
+            mark_needs_reauth(&state, &grant.id, "invalid_grant again")
+                .await
+                .unwrap();
+
+            let events = needs_reauth_events(&state, &grant.id).await;
+            assert_eq!(events.len(), 1, "{backend:?}: {events:?}");
+            assert_eq!(events[0].0, "error", "{backend:?}");
+            assert!(events[0].1.contains("invalid_grant"), "{backend:?}");
+
+            let grant = get(&state, &grant.id).await.unwrap().unwrap();
+            assert_eq!(grant.status, STATUS_NEEDS_REAUTH, "{backend:?}");
+            assert_eq!(
+                grant.last_error.as_deref(),
+                Some("invalid_grant again"),
+                "{backend:?}"
+            );
+
+            // Authorized again, then refused again: a new event.
+            bind_did(&state, &grant.id, "did:plc:linkedreauth", None)
+                .await
+                .unwrap();
+            mark_needs_reauth(&state, &grant.id, "revoked")
+                .await
+                .unwrap();
+            assert_eq!(
+                needs_reauth_events(&state, &grant.id).await.len(),
+                2,
+                "{backend:?}"
+            );
+        }
+    }
 }

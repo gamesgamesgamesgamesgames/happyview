@@ -8,6 +8,7 @@
 mod detect;
 mod edits;
 mod polyfills;
+mod rename;
 mod requires;
 mod rewrite;
 

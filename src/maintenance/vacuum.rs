@@ -36,12 +36,15 @@ pub struct VacuumResult {
 
 #[derive(Debug, Clone, Serialize)]
 pub struct VacuumStatus {
+    #[serde(serialize_with = "crate::db::serialize_timestamp_opt")]
     pub requested_at: Option<String>,
+    #[serde(serialize_with = "crate::db::serialize_timestamp_opt")]
     pub attempt_started_at: Option<String>,
     /// When a vacuum last completed, or when one was marked unnecessary via
     /// `mark_not_needed`. Purely informational — it suppresses the
     /// dashboard's "you should vacuum" prompt but does not gate
     /// `run_if_requested`, which is driven by `requested_at` alone.
+    #[serde(serialize_with = "crate::db::serialize_timestamp_opt")]
     pub completed_at: Option<String>,
     pub last_result: Option<VacuumResult>,
 }

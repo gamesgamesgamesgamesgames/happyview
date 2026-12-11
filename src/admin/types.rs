@@ -24,9 +24,12 @@ pub(super) struct LexiconSummary {
     /// is refused: the file would restore it at the next boot.
     pub(super) declared: bool,
     pub(super) authority_did: Option<String>,
+    #[serde(serialize_with = "crate::db::serialize_timestamp_opt")]
     pub(super) last_fetched_at: Option<String>,
     /// `None` for a project lexicon, which has no row.
+    #[serde(serialize_with = "crate::db::serialize_timestamp_opt")]
     pub(super) created_at: Option<String>,
+    #[serde(serialize_with = "crate::db::serialize_timestamp_opt")]
     pub(super) updated_at: Option<String>,
     /// For record-type lexicons: the `properties` object from `defs.main.record`.
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -43,11 +46,21 @@ pub(super) struct LexiconSummary {
     /// Defined by a file on this instance's disk (`HAPPYVIEW_PROJECT`), so the
     /// dashboard can't change it. A deployed project's lexicons are editable.
     pub(super) locked: bool,
+    /// `defs.main.description`, when the lexicon has one.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub(super) description: Option<String>,
+    /// Records indexed under a record lexicon's collection, when the list was
+    /// asked for counts (`?counts=true`).
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub(super) record_count: Option<i64>,
 }
 
 impl From<crate::catalog::LexiconListing> for LexiconSummary {
     fn from(l: crate::catalog::LexiconListing) -> Self {
         use crate::lexicon::{LexiconType, ParsedLexicon};
+        let description = l.lexicon_json["defs"]["main"]["description"]
+            .as_str()
+            .map(str::to_string);
         let parsed = ParsedLexicon::parse(l.lexicon_json, l.revision, None);
         let lexicon_type = parsed
             .as_ref()
@@ -77,6 +90,8 @@ impl From<crate::catalog::LexiconListing> for LexiconSummary {
             rate_limited: l.rate_limited,
             edited_since_deploy: None,
             locked: false,
+            description,
+            record_count: None,
         }
     }
 }
@@ -152,7 +167,9 @@ pub(super) struct AddNetworkLexiconBody {
 pub(super) struct NetworkLexiconSummary {
     pub(super) nsid: String,
     pub(super) authority_did: String,
+    #[serde(serialize_with = "crate::db::serialize_timestamp_opt")]
     pub(super) last_fetched_at: Option<String>,
+    #[serde(serialize_with = "crate::db::serialize_timestamp")]
     pub(super) created_at: String,
     pub(super) declared: bool,
     pub(super) indexed: bool,
@@ -175,7 +192,9 @@ pub(super) struct UserSummary {
     pub(super) did: String,
     pub(super) is_super: bool,
     pub(super) permissions: Vec<String>,
+    #[serde(serialize_with = "crate::db::serialize_timestamp")]
     pub(super) created_at: String,
+    #[serde(serialize_with = "crate::db::serialize_timestamp_opt")]
     pub(super) last_used_at: Option<String>,
 }
 
@@ -195,8 +214,11 @@ pub(super) struct ApiKeySummary {
     pub(super) name: String,
     pub(super) key_prefix: String,
     pub(super) permissions: Vec<String>,
+    #[serde(serialize_with = "crate::db::serialize_timestamp")]
     pub(super) created_at: String,
+    #[serde(serialize_with = "crate::db::serialize_timestamp_opt")]
     pub(super) last_used_at: Option<String>,
+    #[serde(serialize_with = "crate::db::serialize_timestamp_opt")]
     pub(super) revoked_at: Option<String>,
 }
 
@@ -220,7 +242,9 @@ pub(super) struct ScriptVariableSummary {
     /// The value can't be read with this instance's key. Setting the variable
     /// again replaces it.
     pub(super) unreadable: bool,
+    #[serde(serialize_with = "crate::db::serialize_timestamp")]
     pub(super) created_at: String,
+    #[serde(serialize_with = "crate::db::serialize_timestamp")]
     pub(super) updated_at: String,
 }
 
@@ -245,7 +269,9 @@ pub(super) struct LabelerSummary {
     pub(super) did: String,
     pub(super) status: String,
     pub(super) cursor: Option<i64>,
+    #[serde(serialize_with = "crate::db::serialize_timestamp")]
     pub(super) created_at: String,
+    #[serde(serialize_with = "crate::db::serialize_timestamp")]
     pub(super) updated_at: String,
 }
 
@@ -314,8 +340,11 @@ pub(super) struct PluginSummary {
     pub(super) enabled: bool,
     pub(super) auth_type: String,
     pub(super) required_secrets: Vec<SecretDefinition>,
+    /// The hooks the operator may implement as scripts.
+    pub(super) hooks: Vec<crate::plugin::hooks::HookDefinition>,
     /// Whether all required secrets have been configured
     pub(super) secrets_configured: bool,
+    #[serde(serialize_with = "crate::db::serialize_timestamp_opt")]
     pub(super) loaded_at: Option<String>,
     #[serde(default)]
     pub(super) update_available: bool,
@@ -406,6 +435,7 @@ pub(super) struct OfficialPluginSummary {
 #[derive(Serialize)]
 pub(super) struct OfficialPluginsListResponse {
     pub(super) plugins: Vec<OfficialPluginSummary>,
+    #[serde(serialize_with = "crate::db::serialize_timestamp_opt")]
     pub(super) last_refreshed_at: Option<String>,
 }
 
@@ -546,6 +576,23 @@ pub(super) struct UpdatePluginAllowedHostsBody {
     pub(super) hosts: Vec<String>,
 }
 
+#[derive(Serialize)]
+pub(super) struct PluginSettingsResponse {
+    /// What the manifest declares.
+    pub(super) definitions: Vec<crate::plugin::settings::SettingDefinition>,
+    /// What the plugin reads: the operator's value, or the default.
+    pub(super) values: serde_json::Map<String, serde_json::Value>,
+    /// Only what the operator set; a key absent here reads its default.
+    pub(super) stored: serde_json::Map<String, serde_json::Value>,
+}
+
+#[derive(Deserialize)]
+pub(super) struct UpdatePluginSettingsBody {
+    /// Every value the operator sets. A key left out, or set to null, reads
+    /// its default.
+    pub(super) values: serde_json::Map<String, serde_json::Value>,
+}
+
 // ---------------------------------------------------------------------------
 // Domain types
 // ---------------------------------------------------------------------------
@@ -555,7 +602,9 @@ pub(super) struct DomainResponse {
     pub(super) id: String,
     pub(super) url: String,
     pub(super) is_primary: bool,
+    #[serde(serialize_with = "crate::db::serialize_timestamp")]
     pub(super) created_at: String,
+    #[serde(serialize_with = "crate::db::serialize_timestamp")]
     pub(super) updated_at: String,
 }
 
@@ -576,6 +625,11 @@ pub(super) struct CreateApiClientBody {
     pub(super) redirect_uris: Vec<String>,
     #[serde(default = "default_scopes")]
     pub(super) scopes: String,
+    /// Whether the client is rate limited at all. Omitted, it is: by its own
+    /// capacity and refill rate when both are set, by the instance default
+    /// otherwise.
+    #[serde(default = "default_rate_limit_enabled")]
+    pub(super) rate_limit_enabled: bool,
     pub(super) rate_limit_capacity: Option<i32>,
     pub(super) rate_limit_refill_rate: Option<f64>,
     #[serde(default = "default_client_type")]
@@ -591,6 +645,10 @@ fn default_scopes() -> String {
     "atproto".to_string()
 }
 
+fn default_rate_limit_enabled() -> bool {
+    true
+}
+
 fn default_client_type() -> String {
     "confidential".to_string()
 }
@@ -603,6 +661,7 @@ pub(super) struct UpdateApiClientBody {
     pub(super) scopes: Option<String>,
     #[serde(default, deserialize_with = "double_option")]
     pub(super) allowed_origins: Option<Option<Vec<String>>>,
+    pub(super) rate_limit_enabled: Option<bool>,
     #[serde(default, deserialize_with = "double_option")]
     pub(super) rate_limit_capacity: Option<Option<i32>>,
     #[serde(default, deserialize_with = "double_option")]
@@ -633,11 +692,21 @@ pub(super) struct ApiClientSummary {
     pub(super) scopes: String,
     pub(super) client_type: String,
     pub(super) allowed_origins: Option<Vec<String>>,
+    /// False: the client has no rate limit. True: it is limited by
+    /// `rate_limit_capacity` and `rate_limit_refill_rate` when both are set,
+    /// and by the instance default when they are not.
+    pub(super) rate_limit_enabled: bool,
+    /// The client's rate limit as one of three states: `"default"` (the
+    /// instance default), `"custom"` (its own capacity and refill rate) or
+    /// `"off"` (no limit).
+    pub(super) rate_limit_mode: &'static str,
     pub(super) rate_limit_capacity: Option<i32>,
     pub(super) rate_limit_refill_rate: Option<f64>,
     pub(super) is_active: bool,
     pub(super) created_by: String,
+    #[serde(serialize_with = "crate::db::serialize_timestamp")]
     pub(super) created_at: String,
+    #[serde(serialize_with = "crate::db::serialize_timestamp")]
     pub(super) updated_at: String,
     pub(super) parent_client_id: Option<String>,
     pub(super) owner_did: Option<String>,

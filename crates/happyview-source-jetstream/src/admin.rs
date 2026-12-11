@@ -377,6 +377,12 @@ pub async fn backfill_status(
     AdminUser(auth): AdminUser,
 ) -> Result<Json<Vec<BackfillJob>>, AdminError> {
     auth.require("backfill:read")?;
+    Ok(Json(list_backfills(&state).await?))
+}
+
+/// Every backfill job, newest first, as `GET /admin/backfill/status` lists
+/// them.
+pub(crate) async fn list_backfills(state: &JobState) -> Result<Vec<BackfillJob>, AdminError> {
     let backend = state.db_backend;
 
     let sql = adapt_sql(
@@ -419,9 +425,11 @@ pub async fn backfill_status(
         Option<String>,
         Option<String>,
         i64,
+        Option<String>,
+        i32,
     )> =
         happyview_provider::db::query_as(&adapt_sql(
-            "SELECT id, source, replay_after_seq, replay_through_seq, replay_tip_seq, replay_bytes, replay_blocks_failed, note, hook_stats, rate_limited FROM happyview_backfill_jobs",
+            "SELECT id, source, replay_after_seq, replay_through_seq, replay_tip_seq, replay_bytes, replay_blocks_failed, note, hook_stats, rate_limited, progress_unit, total_is_estimate FROM happyview_backfill_jobs",
             backend,
         ))
         .fetch_all(&state.backfill_db)
@@ -440,11 +448,26 @@ pub async fn backfill_status(
             Option<String>,
             Option<String>,
             i64,
+            Option<String>,
+            i32,
         ),
     > = replay_rows
         .into_iter()
         .map(
-            |(id, source, after, through, tip, bytes, failed, note, hook_stats, rate_limited)| {
+            |(
+                id,
+                source,
+                after,
+                through,
+                tip,
+                bytes,
+                failed,
+                note,
+                hook_stats,
+                rate_limited,
+                unit,
+                estimate,
+            )| {
                 (
                     id,
                     (
@@ -457,6 +480,8 @@ pub async fn backfill_status(
                         note,
                         hook_stats,
                         rate_limited,
+                        unit,
+                        estimate,
                     ),
                 )
             },
@@ -502,10 +527,33 @@ pub async fn backfill_status(
                 queue_version,
                 discovery_complete,
             )| {
-                let (source, after, through, tip, bytes, failed, note, hook_stats, rate_limited) =
-                    replay.remove(&id).unwrap_or_else(|| {
-                        ("crawl".to_string(), None, None, None, 0, 0, None, None, 0)
-                    });
+                let (
+                    source,
+                    after,
+                    through,
+                    tip,
+                    bytes,
+                    failed,
+                    note,
+                    hook_stats,
+                    rate_limited,
+                    progress_unit,
+                    total_is_estimate,
+                ) = replay.remove(&id).unwrap_or_else(|| {
+                    (
+                        "crawl".to_string(),
+                        None,
+                        None,
+                        None,
+                        0,
+                        0,
+                        None,
+                        None,
+                        0,
+                        None,
+                        0,
+                    )
+                });
                 let hooks = state.host.job_hook_stats(&id);
                 // An executor checkpoints in the same cursor table, always
                 // with `done = 0`; only a crawl's cursors are discovery.
@@ -553,12 +601,14 @@ pub async fn backfill_status(
                     hooks,
                     hook_stats,
                     rate_limited,
+                    progress_unit,
+                    total_is_estimate: total_is_estimate != 0,
                 }
             },
         )
         .collect();
 
-    Ok(Json(jobs))
+    Ok(jobs)
 }
 
 /// GET /admin/backfill/collections/{nsid} — who backfills a collection, and

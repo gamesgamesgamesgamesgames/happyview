@@ -13,6 +13,7 @@ pub mod db;
 pub mod delegation;
 pub mod dev;
 pub mod dev_happyview;
+pub mod did_web_probe;
 pub mod dns;
 pub mod domain;
 pub mod domain_middleware;
@@ -77,6 +78,7 @@ pub mod update_check;
 pub mod verification_methods;
 pub mod version;
 pub mod xrpc;
+pub mod xrpc_cache;
 
 pub use run::{Providers, run};
 
@@ -134,6 +136,14 @@ pub struct AppState {
     pub repo_event_held: Arc<repo_events::HeldCache>,
     /// Each `notifyRepoUpdate` sender's calls in its current hour and day.
     pub repo_update_senders: Arc<spaces::notifications::SenderLimits>,
+    /// Service-auth issuers' signing keys, as their DID documents gave them.
+    pub signing_keys: Arc<auth::service_auth::SigningKeyCache>,
+    /// Record counts and lexicon DNS answers the admin lists show.
+    pub list_caches: Arc<admin::list_caches::ListCaches>,
+    pub xrpc_caches: Arc<xrpc_cache::XrpcCaches>,
+    /// `checkAccess` calls per space authority, when this instance is a
+    /// space's managing app.
+    pub managing_app_issuers: Arc<spaces::managing_app::IssuerLimits>,
     pub rate_limiter: Arc<RateLimiter>,
     pub oauth: Arc<auth::OAuthClientRegistry>,
     pub oauth_state_store: DbStateStore,

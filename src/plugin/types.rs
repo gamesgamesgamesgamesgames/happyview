@@ -79,6 +79,14 @@ pub struct PluginManifest {
     /// which is empty for everything but an interpreter.
     #[serde(default = "default_supports_libraries")]
     pub supports_libraries: Vec<String>,
+    /// Typed settings the operator sets per instance, which the plugin reads
+    /// through `host_settings_get`.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub settings: Vec<crate::plugin::settings::SettingDefinition>,
+    /// Hooks the operator may implement as scripts, which the plugin calls
+    /// through `host_hook_call`.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub hooks: Vec<crate::plugin::hooks::HookDefinition>,
 }
 
 fn default_wasm_file() -> String {
@@ -295,6 +303,22 @@ impl LoadedPlugin {
     /// both, or neither. Only a manifest carries one.
     pub fn banner_url(&self) -> Option<&str> {
         self.manifest.as_ref().and_then(|m| m.banner_url.as_deref())
+    }
+
+    /// The settings the manifest declares; none without a manifest.
+    pub fn settings(&self) -> &[crate::plugin::settings::SettingDefinition] {
+        self.manifest
+            .as_ref()
+            .map(|m| m.settings.as_slice())
+            .unwrap_or(&[])
+    }
+
+    /// The hooks the manifest declares; none without a manifest.
+    pub fn hooks(&self) -> &[crate::plugin::hooks::HookDefinition] {
+        self.manifest
+            .as_ref()
+            .map(|m| m.hooks.as_slice())
+            .unwrap_or(&[])
     }
 
     /// Import name for library plugins; `None` for every other type.

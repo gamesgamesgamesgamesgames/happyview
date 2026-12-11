@@ -2061,6 +2061,152 @@ mod tests {
         }
     }
 
+    /// The rkeys and record bodies a query returns, in order.
+    async fn queried(
+        db: &sqlx::AnyPool,
+        backend: DatabaseBackend,
+        collection: &str,
+        filter: Option<Filter>,
+    ) -> Vec<(String, Value)> {
+        let page = records_query(
+            db,
+            backend,
+            RecordsQuery {
+                collection: collection.into(),
+                did: None,
+                filter,
+                sort: Some(Sort {
+                    field: "publishedAt".into(),
+                    direction: "asc".into(),
+                }),
+                limit: Some(MAX_LIMIT),
+                cursor: None,
+            },
+        )
+        .await
+        .unwrap_or_else(|e| panic!("the query should run on {backend:?}: {e}"));
+        page.records
+            .into_iter()
+            .map(|r| {
+                (
+                    r["rkey"].as_str().expect("an rkey").to_string(),
+                    r["record"].clone(),
+                )
+            })
+            .collect()
+    }
+
+    /// A `\u0000` escape is valid JSON and valid atproto data, and Postgres
+    /// `jsonb` refuses it. One record carrying it must not fail a sort or a
+    /// filter on another field over its whole collection, and an escaped
+    /// backslash followed by `u0000` is text, not a NUL, so it is left alone.
+    ///
+    /// The records go in a database of this test's own: anywhere shared, a
+    /// concurrent test's raw `record::jsonb` would read them and fail.
+    #[tokio::test]
+    #[serial]
+    async fn a_nul_escape_in_one_record_does_not_fail_its_collection() {
+        let collection = "host.records.nul";
+        let rows = [
+            (
+                "nul",
+                r#"{"publishedAt": "2026-01-02", "text": "x\u0000y"}"#,
+            ),
+            ("plain", r#"{"publishedAt": "2026-01-01", "text": "ok"}"#),
+            (
+                "literal",
+                r#"{"publishedAt": "2026-01-03", "text": "\\u0000"}"#,
+            ),
+            (
+                "pair",
+                r#"{"publishedAt": "2026-01-04", "text": "\u0000\u0000"}"#,
+            ),
+            (
+                "bsnul",
+                r#"{"publishedAt": "2026-01-05", "text": "\\\u0000"}"#,
+            ),
+        ];
+        let rkeys = |rows: Vec<(String, Value)>| -> Vec<String> {
+            rows.into_iter().map(|(rkey, _)| rkey).collect()
+        };
+        for isolated in crate::test_support::isolated_pools().await {
+            let (db, backend) = (isolated.pool.clone(), isolated.backend);
+            seed_sort_rows(&db, backend, collection, &rows).await;
+
+            let all = queried(&db, backend, collection, None).await;
+            assert_eq!(
+                all.iter()
+                    .map(|(rkey, _)| rkey.as_str())
+                    .collect::<Vec<_>>(),
+                ["plain", "nul", "literal", "pair", "bsnul"],
+                "sorted on {backend:?}"
+            );
+            // What a query compares is not what it returns: every body comes
+            // back exactly as stored.
+            let texts: Vec<&str> = all
+                .iter()
+                .map(|(_, record)| record["text"].as_str().expect("a text"))
+                .collect();
+            assert_eq!(
+                texts,
+                ["ok", "x\0y", "\\u0000", "\0\0", "\\\0"],
+                "bodies on {backend:?}"
+            );
+
+            assert_eq!(
+                rkeys(
+                    queried(
+                        &db,
+                        backend,
+                        collection,
+                        one_filter("publishedAt", ">", json!("2026-01-02")),
+                    )
+                    .await
+                ),
+                ["literal", "pair", "bsnul"],
+                "filtered on {backend:?}"
+            );
+            assert_eq!(
+                rkeys(
+                    queried(
+                        &db,
+                        backend,
+                        collection,
+                        one_filter("text", "=", json!("\\u0000")),
+                    )
+                    .await
+                ),
+                ["literal"],
+                "an escaped backslash before u0000 is text on {backend:?}"
+            );
+
+            if backend == Postgres {
+                // On Postgres a NUL compares as U+FFFD, the replacement
+                // character, one for one.
+                for (text, rkey) in [
+                    ("x\u{fffd}y", "nul"),
+                    ("\u{fffd}\u{fffd}", "pair"),
+                    ("\\\u{fffd}", "bsnul"),
+                ] {
+                    assert_eq!(
+                        rkeys(
+                            queried(
+                                &db,
+                                backend,
+                                collection,
+                                one_filter("text", "=", json!(text))
+                            )
+                            .await
+                        ),
+                        [rkey],
+                        "{text:?}"
+                    );
+                }
+            }
+            isolated.finish().await;
+        }
+    }
+
     /// A field absent from some rows, and JSON null in others. Both read as
     /// no value, and both sort at the ascending end on either backend:
     /// SQLite puts a SQL NULL first by default and Postgres puts one last,

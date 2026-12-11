@@ -11,13 +11,77 @@ use crate::db::{adapt_sql, now_rfc3339};
 use crate::error::AppError;
 
 use super::auth::UserAuth;
+use super::list_params::{self, Dir};
 use super::permissions::Permission;
+use crate::record_store::RecordListFilter;
 
 #[derive(Deserialize)]
 pub(super) struct ListRecordsParams {
     pub collection: String,
     pub limit: Option<i64>,
     pub cursor: Option<String>,
+    /// Only this account's records.
+    pub did: Option<String>,
+    /// Indexed at or after this RFC 3339 time.
+    pub after: Option<String>,
+    /// Indexed before this RFC 3339 time.
+    pub before: Option<String>,
+    /// A field path in the record, such as `title` or `subject.uri`, that
+    /// must equal `value`. Both or neither.
+    pub field: Option<String>,
+    /// Compared by its JSON type: a number numerically, `true` or `false` as
+    /// a boolean, and anything else as a string. Quote it (`"1000"`) to
+    /// compare a number-looking value as a string.
+    pub value: Option<String>,
+    /// `indexed_at`, the only order a collection is listed in.
+    pub sort: Option<String>,
+    /// `desc` (newest first, the default) or `asc`.
+    pub dir: Option<Dir>,
+}
+
+/// A `value` as the JSON it compares as: a number or `true`/`false` as
+/// itself, a quoted string as that string, and anything else as the text
+/// given.
+fn field_value(raw: &str) -> Value {
+    match serde_json::from_str::<Value>(raw) {
+        Ok(v @ (Value::Number(_) | Value::Bool(_) | Value::String(_))) => v,
+        _ => Value::String(raw.to_string()),
+    }
+}
+
+impl ListRecordsParams {
+    fn filter(&self) -> Result<RecordListFilter, AppError> {
+        list_params::sort_key(self.sort.as_deref(), &["indexed_at"])?;
+        let micros = |name: &str, at: &Option<String>| -> Result<Option<i64>, AppError> {
+            at.as_deref()
+                .map(|at| {
+                    chrono::DateTime::parse_from_rfc3339(at)
+                        .map(|t| t.timestamp_micros())
+                        .map_err(|_| {
+                            AppError::BadRequest(format!("{name} must be an RFC 3339 time"))
+                        })
+                })
+                .transpose()
+        };
+        let field = match (&self.field, &self.value) {
+            (None, None) => None,
+            (Some(path), Some(value)) => {
+                crate::record_store::query::record_text_field_sql(path)
+                    .map_err(|_| AppError::BadRequest(format!("'{path}' is not a field path")))?;
+                Some((path.clone(), field_value(value)))
+            }
+            _ => {
+                return Err(AppError::BadRequest("field and value go together".into()));
+            }
+        };
+        Ok(RecordListFilter {
+            did: self.did.clone(),
+            after_us: micros("after", &self.after)?,
+            before_us: micros("before", &self.before)?,
+            field,
+            oldest_first: self.dir == Some(Dir::Asc),
+        })
+    }
 }
 
 #[derive(Deserialize)]
@@ -39,6 +103,7 @@ pub(super) struct RecordEntry {
     pub collection: String,
     pub rkey: String,
     pub cid: String,
+    #[serde(serialize_with = "crate::db::serialize_timestamp_opt")]
     pub indexed_at: Option<String>,
     pub record: Value,
     pub labels: Vec<RecordLabel>,
@@ -61,7 +126,8 @@ type RecordRow = (
     String,
 );
 
-/// GET /admin/records?collection=X&limit=N&cursor=C — browse records by collection.
+/// GET /admin/records?collection=X — browse a collection's records, newest
+/// arrival first, narrowed by [`ListRecordsParams`]; `cursor` is an offset.
 pub(super) async fn list_records(
     State(state): State<AppState>,
     auth: UserAuth,
@@ -69,16 +135,19 @@ pub(super) async fn list_records(
 ) -> Result<Json<ListRecordsResponse>, AppError> {
     auth.require(Permission::RecordsRead).await?;
     let backend = state.db_backend;
-    let limit = params.limit.unwrap_or(20).min(100);
-    let offset: i64 = params
-        .cursor
-        .as_deref()
-        .and_then(|c| c.parse().ok())
-        .unwrap_or(0);
+    let filter = params.filter()?;
+    let limit = params.limit.unwrap_or(20).clamp(1, 100);
+    let offset: i64 = match params.cursor.as_deref() {
+        None => 0,
+        Some(cursor) => cursor
+            .parse::<u32>()
+            .map(i64::from)
+            .map_err(|_| AppError::BadRequest("cursor is not one this route issued".into()))?,
+    };
 
     let rows: Vec<RecordRow> = state
         .records
-        .list_recent(&params.collection, None, limit + 1, offset)
+        .list_filtered(&params.collection, &filter, limit + 1, offset)
         .await
         .map_err(|e| record_error(&state, Some(&params.collection), "list records", e))?
         .into_iter()

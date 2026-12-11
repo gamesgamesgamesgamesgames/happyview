@@ -418,6 +418,18 @@ const QUERY: &[(&str, &str)] = &[
 /// listed route that now answers, so the list cannot rot in either direction.
 const EXEMPT_FROM_SEEDING: &[(&str, &str)] = &[
     (
+        "/service-identity/setup/rotation-key",
+        "it answers only while the identity is did:plc with keys and setup isn't \
+         complete, and the sweep's seeded instance is in no mode. The handler reads \
+         the stored identity and decrypts a key; it writes nothing either way",
+    ),
+    (
+        "/service-identity/setup/did-document",
+        "it answers only while the identity is did:web, and the sweep's seeded \
+         instance is in no mode. It builds the document from what is stored and \
+         writes nothing",
+    ),
+    (
         "/identity/resolve",
         "it resolves an identifier against a PLC directory and verifies the handle \
          round-trips, which this harness does not stub, so it answers 400. Its whole \
@@ -429,6 +441,13 @@ const EXEMPT_FROM_SEEDING: &[(&str, &str)] = &[
         "it records the read and then fetches the blob from its author's PDS, which \
      this harness does not stub, so it answers 404 after the write AUDITED_READS \
      lists it for. The fetch is its last step, and an outbound read",
+    ),
+    (
+        "/spaces/{id}/identity",
+        "it reads the space's DID from its PLC directory's audit log, which this harness \
+         does not stub, and the seeded space isn't on a DID this instance created, so it \
+         answers 400. Past that lookup it only reads the directory and the operations \
+         table; the head cache and read limit it touches are in memory, not tables",
     ),
 ];
 
@@ -764,6 +783,40 @@ async fn seed(app: &TestApp) -> BTreeMap<&'static str, String> {
         String::from_utf8_lossy(&body)
     );
 
+    let request = Request::builder()
+        .method("PUT")
+        .uri("/admin/job-schedules/sweep.nightly")
+        .header(app.admin_cookie().0, app.admin_cookie().1)
+        .header("content-type", "application/json")
+        .body(Body::from(
+            json!({ "job_type": "sweep.run", "interval_secs": 3600 }).to_string(),
+        ))
+        .unwrap();
+    let response = app.router.clone().oneshot(request).await.unwrap();
+    assert_eq!(response.status(), 200, "seeding a job schedule");
+    ids.insert("job_schedule", "sweep.nightly".to_string());
+
+    let (status, body) = app
+        .post_json_status(
+            "/admin/lexicons",
+            json!({ "lexicon_json": fixtures::list_games_query_lexicon() }),
+        )
+        .await;
+    assert!(
+        status == 200 || status == 201,
+        "seeding a query lexicon: {body}"
+    );
+    let request = Request::builder()
+        .method("PUT")
+        .uri("/admin/xrpc-caches/games.gamesgamesgamesgames.listGames")
+        .header(app.admin_cookie().0, app.admin_cookie().1)
+        .header("content-type", "application/json")
+        .body(Body::from(json!({ "ttl_secs": 300 }).to_string()))
+        .unwrap();
+    let response = app.router.clone().oneshot(request).await.unwrap();
+    assert_eq!(response.status(), 200, "seeding an XRPC cache");
+    ids.insert("cache", "games.gamesgamesgamesgames.listGames".to_string());
+
     ids
 }
 
@@ -788,6 +841,8 @@ fn concrete_path(path: &str, ids: &BTreeMap<&'static str, String>) -> String {
         ("/accounts/", "account"),
         ("/users/", "user"),
         ("/jobs/", "job"),
+        ("/job-schedules/", "job_schedule"),
+        ("/xrpc-caches/", "cache"),
     ];
     let fallback = "00000000-0000-4000-8000-000000000000".to_string();
     let value = BY_PREFIX

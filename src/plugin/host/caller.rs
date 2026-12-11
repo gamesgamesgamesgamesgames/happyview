@@ -492,6 +492,9 @@ pub async fn xrpc_procedure(
     caller: &CallerSession,
     spec: CallerXrpcProcedure,
 ) -> Result<Value, CallerError> {
+    // A procedure the call reaches would run with the caller's full session,
+    // so a query's read-only one can't start it.
+    caller.check_may_write().map_err(CallerError::NoSession)?;
     let mut params: HashMap<String, Value> = spec.params.into_iter().collect();
     let response = crate::xrpc::local::execute_local_procedure(
         &caller.app_state,
@@ -524,7 +527,10 @@ async fn check_against_lexicon(
     validate_required_fields(record, &schema).map_err(CallerError::Validation)
 }
 
+/// Every write to a PDS as the caller gets its credentials here, so a query's
+/// read-only session is refused in one place.
 fn auth_for<'a>(caller: &'a CallerSession, repo: &str) -> Result<&'a PdsAuth, CallerError> {
+    caller.check_may_write().map_err(CallerError::NoSession)?;
     caller.auth_for(repo).map_err(|did| {
         CallerError::NoSession(format!(
             "{did} has no session with this app, so nothing can sign a write to its \
@@ -874,6 +880,7 @@ mod tests {
                 pds_auth: std::sync::Arc::new(crate::repo::test_pds_auth(&state).unwrap()),
                 app_state: state.clone(),
                 delegate_pds_auth: None,
+                read_only: false,
             };
             let err = get_session(&caller, json!({})).await.unwrap_err();
             assert_eq!(err.code(), "NO_SESSION", "{err}");
@@ -937,6 +944,7 @@ mod tests {
             ))),
             app_state: state,
             delegate_pds_auth: None,
+            read_only: false,
         };
         (caller, pds)
     }
@@ -1117,6 +1125,7 @@ mod tests {
             pds_auth: std::sync::Arc::new(crate::repo::test_pds_auth(&state).unwrap()),
             app_state: state.clone(),
             delegate_pds_auth: None,
+            read_only: false,
         };
         let reference = create_record(
             &caller,
@@ -1170,6 +1179,7 @@ mod tests {
             pds_auth: std::sync::Arc::new(crate::repo::test_pds_auth(&state).unwrap()),
             app_state: state.clone(),
             delegate_pds_auth: None,
+            read_only: false,
         };
         let reference = create_record(
             &caller,
@@ -1195,5 +1205,58 @@ mod tests {
                 .await
                 .unwrap();
         assert_eq!(indexed_at, None);
+    }
+
+    /// A query's session reads as the caller but never writes: every write
+    /// is refused with `NO_SESSION` before anything reaches the PDS, and the
+    /// account read still goes through.
+    #[tokio::test]
+    async fn a_read_only_session_reads_but_never_writes() {
+        let did = "did:plc:querycaller";
+        let (mut caller, pds) = cookie_caller(did).await;
+        caller.read_only = true;
+        get_session_mock(json!({ "did": did, "handle": "query.test" }))
+            .expect(1)
+            .mount(&pds)
+            .await;
+        wiremock::Mock::given(wiremock::matchers::method("POST"))
+            .respond_with(wiremock::ResponseTemplate::new(500))
+            .expect(0)
+            .mount(&pds)
+            .await;
+
+        let account = get_session(&caller, json!({})).await.unwrap();
+        assert_eq!(account.handle.as_deref(), Some("query.test"));
+
+        let create: CallerRecordCreate =
+            serde_json::from_value(json!({ "collection": "app.test.rec", "record": {} })).unwrap();
+        let err = create_record(&caller, create).await.unwrap_err();
+        assert_eq!(err.code(), "NO_SESSION", "{err}");
+        let put: CallerRecordPut = serde_json::from_value(json!({
+            "uri": format!("at://{did}/app.test.rec/1"), "record": {},
+        }))
+        .unwrap();
+        assert_eq!(
+            put_record(&caller, put).await.unwrap_err().code(),
+            "NO_SESSION"
+        );
+        let delete: CallerRecordDelete =
+            serde_json::from_value(json!({ "uri": format!("at://{did}/app.test.rec/1") })).unwrap();
+        assert_eq!(
+            delete_record(&caller, delete).await.unwrap_err().code(),
+            "NO_SESSION"
+        );
+        let blob: CallerBlobUpload =
+            serde_json::from_value(json!({ "mime_type": "text/plain", "bytes": "hi" })).unwrap();
+        assert_eq!(
+            upload_blob(&caller, blob).await.unwrap_err().code(),
+            "NO_SESSION"
+        );
+        let procedure: CallerXrpcProcedure =
+            serde_json::from_value(json!({ "method": "app.test.doThing", "input": {} })).unwrap();
+        assert_eq!(
+            xrpc_procedure(&caller, procedure).await.unwrap_err().code(),
+            "NO_SESSION"
+        );
     }
 }

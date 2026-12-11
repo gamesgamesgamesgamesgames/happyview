@@ -300,9 +300,18 @@ impl From<happyview_provider::LimitReached> for AppError {
 impl IntoResponse for AppError {
     fn into_response(self) -> Response {
         match self {
+            // Another server's error body, relayed: labelled JSON, and never
+            // sniffed or run.
             AppError::PdsError(status, body) => (
                 status,
-                [(axum::http::header::CONTENT_TYPE, "application/json")],
+                [
+                    (axum::http::header::CONTENT_TYPE, "application/json"),
+                    (axum::http::header::X_CONTENT_TYPE_OPTIONS, "nosniff"),
+                    (
+                        axum::http::header::CONTENT_SECURITY_POLICY,
+                        "default-src 'none'; sandbox",
+                    ),
+                ],
                 body,
             )
                 .into_response(),
@@ -498,6 +507,19 @@ impl AppError {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_relayed_error_body_is_never_sniffed() {
+        let response = AppError::PdsError(
+            axum::http::StatusCode::BAD_GATEWAY,
+            Bytes::from_static(b"<html></html>"),
+        )
+        .into_response();
+        let h = response.headers();
+        assert_eq!(h["content-type"], "application/json");
+        assert_eq!(h["x-content-type-options"], "nosniff");
+        assert_eq!(h["content-security-policy"], "default-src 'none'; sandbox");
+    }
     use axum::response::IntoResponse;
     use http_body_util::BodyExt;
 

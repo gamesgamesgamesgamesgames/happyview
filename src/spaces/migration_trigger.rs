@@ -18,7 +18,9 @@
 //!   never refreshes a session), permits
 //!   creating the repo's records in that space, as the job itself checks. An
 //!   empty repo needs a grant to create some record there;
-//! - the user's PDS serves spaces ([`Verdict::Present`]), as last detected.
+//! - the user's PDS serves spaces ([`Verdict::Present`]), as last detected;
+//! - the user's DID document names a `#atproto_kem` key, and that PDS as its
+//!   PDS (`migrate_space_repo::kem_key_ready`).
 //!
 //! The last one is what lets a PDS that gains spaces support trigger the
 //! migration: the verdict is read again at each check, so the first check
@@ -199,7 +201,15 @@ pub async fn check(state: &AppState, session: &ApiSession) -> Result<Vec<String>
         return Ok(Vec::new());
     }
 
-    if pds_verdict(state, session).await? != Verdict::Present {
+    let Some(pds) =
+        consent::session_pds(state, &session.api_client_id, &session.dpop_key_id).await?
+    else {
+        return Ok(Vec::new());
+    };
+    if pds_verdict(state, session, &pds).await != Verdict::Present {
+        return Ok(Vec::new());
+    }
+    if !kem_key_ready(state, session, &pds).await {
         return Ok(Vec::new());
     }
 
@@ -219,11 +229,11 @@ pub async fn check(state: &AppState, session: &ApiSession) -> Result<Vec<String>
                 );
                 enqueued.push(space_id);
             }
-            Ok(Enqueued::CoolingDown { until, reason }) => {
-                tracing::debug!(did = %session.did, space_id, %until, reason, "migration cooling down");
+            Ok(Enqueued::CoolingDown { until, after }) => {
+                tracing::debug!(did = %session.did, space_id, %until, %after, "migration cooling down");
             }
             Ok(Enqueued::Skipped(reason)) => {
-                tracing::debug!(did = %session.did, space_id, reason, "repo not migrated");
+                tracing::debug!(did = %session.did, space_id, %reason, "repo not migrated");
             }
             Ok(Enqueued::AlreadyPending(_)) => {}
             Err(e) => {
@@ -258,9 +268,8 @@ async fn granted_scope(state: &AppState, session: &ApiSession) -> Option<String>
     granted
 }
 
-/// Whether `granted` lets the job move this repo: create each of its
-/// collections, as the job checks, or, for an empty repo, create some record
-/// in the space (a bare grant taking the space type's `declared` collections).
+/// Whether `granted` lets the job move this repo, by the rule the job itself
+/// applies ([`migrate::scope_permits_migration`]).
 fn may_migrate(
     granted: &str,
     author_did: &str,
@@ -268,36 +277,60 @@ fn may_migrate(
     collections: &[String],
     declared: &[String],
 ) -> bool {
-    if !collections.is_empty() {
-        return migrate::scope_permits_migration(granted, author_did, space, collections);
-    }
-    crate::spaces::scope::grants_action_somewhere(
-        granted,
-        author_did,
-        declared,
-        &space.type_nsid,
-        &space.authority_did,
-        &space.skey,
-        happyview_scopes::SpaceAction::Create,
-    )
+    migrate::scope_permits_migration(granted, author_did, space, collections, declared)
 }
 
 /// Whether the session user's PDS serves spaces, as last detected. Never
 /// probes here: a missing or stale verdict starts the one background refresh
 /// `cached_verdict` allows, and reads `Unknown` until it lands; a later check
 /// picks it up.
-async fn pds_verdict(state: &AppState, session: &ApiSession) -> Result<Verdict, AppError> {
-    let Some(pds) =
-        consent::session_pds(state, &session.api_client_id, &session.dpop_key_id).await?
-    else {
-        return Ok(Verdict::Unknown);
-    };
+async fn pds_verdict(state: &AppState, session: &ApiSession, pds: &str) -> Verdict {
     let probe = consent::ProbeSession {
         did: session.did.clone(),
         api_client_id: session.api_client_id.clone(),
         dpop_key_id: session.dpop_key_id.clone(),
     };
-    Ok(consent::cached_verdict(state, &pds, Some(probe)).await)
+    consent::cached_verdict(state, pds, Some(probe)).await
+}
+
+/// Whether the user's account is ready for its repos to move to `pds`: its
+/// DID document names a `#atproto_kem` key, and names `pds` as its PDS. Not
+/// yet, or not known (the document can't be read), is no migration for now,
+/// and a later check asks again.
+async fn kem_key_ready(state: &AppState, session: &ApiSession, pds: &str) -> bool {
+    match migrate::kem_key_ready(state, &session.did, Some(pds)).await {
+        Ok(true) => true,
+        Ok(false) => {
+            tracing::debug!(did = %session.did, pds, "no #atproto_kem key on the account's PDS yet");
+            false
+        }
+        Err(e) => {
+            // One account's document failing is routine; the directory
+            // failing for everyone would stall every migration in silence,
+            // so that is said, at most once per interval.
+            if warn_slot(&LAST_KEM_WARNING) {
+                tracing::warn!(error = %e, "could not read DID documents to check #atproto_kem keys; migrations wait until they can be read");
+            } else {
+                tracing::debug!(did = %session.did, error = %e, "could not check the account's #atproto_kem key");
+            }
+            false
+        }
+    }
+}
+
+/// When a failure to read DID documents was last warned of.
+static LAST_KEM_WARNING: std::sync::Mutex<Option<Instant>> = std::sync::Mutex::new(None);
+
+/// Whether a warning last given at `slot` may be given again: at most once
+/// per [`USE_INTERVAL`]. Claims the slot when it may.
+fn warn_slot(slot: &std::sync::Mutex<Option<Instant>>) -> bool {
+    let now = Instant::now();
+    let mut last = slot.lock().unwrap_or_else(|e| e.into_inner());
+    if last.is_some_and(|at| now.duration_since(at) < USE_INTERVAL) {
+        return false;
+    }
+    *last = Some(now);
+    true
 }
 
 /// The collections a repo holds records in.
@@ -333,6 +366,40 @@ mod tests {
         state: AppState,
         session: ApiSession,
         space_id: String,
+        /// The PLC directory the user's DID document is read from.
+        plc: wiremock::MockServer,
+    }
+
+    /// Serve the fixture user's DID document, naming `pds` as their PDS and,
+    /// with `kem`, a `#atproto_kem` key.
+    async fn serve_did_doc(f: &Fixture, kem: bool, pds: &str) {
+        let did = &f.session.did;
+        let methods = if kem {
+            serde_json::json!([{
+                "id": format!("{did}#atproto_kem"),
+                "type": "Multikey",
+                "controller": did,
+                "publicKeyMultibase": crate::test_support::kem_multikey(),
+            }])
+        } else {
+            serde_json::json!([])
+        };
+        f.plc.reset().await;
+        wiremock::Mock::given(wiremock::matchers::method("GET"))
+            .and(wiremock::matchers::path(format!("/{did}")))
+            .respond_with(
+                wiremock::ResponseTemplate::new(200).set_body_json(serde_json::json!({
+                    "id": did,
+                    "verificationMethod": methods,
+                    "service": [{
+                        "id": "#atproto_pds",
+                        "type": "AtprotoPersonalDataServer",
+                        "serviceEndpoint": pds,
+                    }],
+                })),
+            )
+            .mount(&f.plc)
+            .await;
     }
 
     /// The migration flag is instance-wide, and the Postgres database is
@@ -343,18 +410,24 @@ mod tests {
         let serial = SERIAL.lock().await;
         let mut out = Vec::new();
         for (pool, backend) in crate::test_support::test_pools().await {
-            let state = crate::test_support::test_state_with_pool_on(pool, backend);
+            let mut state = crate::test_support::test_state_with_pool_on(pool, backend);
+            let plc = wiremock::MockServer::start().await;
+            state.config.plc_url = plc.uri();
             let n = uuid::Uuid::new_v4().simple().to_string();
             let session = ApiSession {
                 api_client_id: format!("c-{n}"),
                 did: format!("did:plc:{}", &n[..24]),
                 dpop_key_id: format!("k-{n}"),
             };
-            out.push(Fixture {
+            let f = Fixture {
                 state,
                 session,
                 space_id: format!("space-{n}"),
-            });
+                plc,
+            };
+            // Ready by default: a key, on the session's PDS.
+            serve_did_doc(&f, true, PDS).await;
+            out.push(f);
         }
         (serial, out)
     }
@@ -550,6 +623,74 @@ mod tests {
             assert_eq!(input["author_did"], f.session.did.as_str());
             assert_eq!(client.as_deref(), Some(f.session.api_client_id.as_str()));
             assert_eq!(key.as_deref(), Some(f.session.dpop_key_id.as_str()));
+            disable_flag(&f.state).await;
+        }
+    }
+
+    /// A repo whose last migration failed a moment ago is cooling down: the
+    /// next check enqueues nothing.
+    #[tokio::test]
+    async fn a_repo_cooling_down_after_a_failed_run_is_not_enqueued() {
+        let (_serial, fixtures) = fixtures().await;
+        for f in fixtures {
+            enable_flag(&f.state).await;
+            seed_api_session(&f, Some(COVERING)).await;
+            seed_polyfill_repo(&f).await;
+            set_verdict(&f, "present").await;
+            assert_eq!(
+                check(&f.state, &f.session).await.unwrap(),
+                vec![f.space_id.clone()]
+            );
+            exec(
+                &f.state,
+                "UPDATE happyview_jobs SET status = 'failed', completed_at = ? WHERE input LIKE ?",
+                &[&now_rfc3339(), &format!("%{}%", f.space_id)],
+            )
+            .await;
+            assert!(
+                check(&f.state, &f.session).await.unwrap().is_empty(),
+                "{}",
+                backend(&f)
+            );
+            assert_eq!(jobs_for(&f).await.len(), 1, "{}", backend(&f));
+            disable_flag(&f.state).await;
+        }
+    }
+
+    /// The user's own repo in a space whose authority they are is never
+    /// enqueued.
+    #[tokio::test]
+    async fn the_authoritys_own_repo_is_not_enqueued() {
+        let (_serial, fixtures) = fixtures().await;
+        for f in fixtures {
+            enable_flag(&f.state).await;
+            seed_api_session(&f, Some(COVERING)).await;
+            seed_polyfill_repo(&f).await;
+            set_verdict(&f, "present").await;
+            // Everything else lets it through: as a member's repo, it
+            // would be enqueued.
+            assert_eq!(
+                check(&f.state, &f.session).await.unwrap(),
+                vec![f.space_id.clone()]
+            );
+            exec(
+                &f.state,
+                "DELETE FROM happyview_jobs WHERE input LIKE ?",
+                &[&format!("%{}%", f.space_id)],
+            )
+            .await;
+            exec(
+                &f.state,
+                "UPDATE happyview_spaces SET did = ?, authority_did = ? WHERE id = ?",
+                &[&f.session.did, &f.session.did, &f.space_id],
+            )
+            .await;
+            assert!(
+                check(&f.state, &f.session).await.unwrap().is_empty(),
+                "{}",
+                backend(&f)
+            );
+            assert!(jobs_for(&f).await.is_empty(), "{}", backend(&f));
             disable_flag(&f.state).await;
         }
     }
@@ -787,6 +928,65 @@ mod tests {
             );
             disable_flag(&f.state).await;
         }
+    }
+
+    /// An account whose DID document names no `#atproto_kem` key isn't
+    /// ready, and nothing is enqueued.
+    #[tokio::test]
+    async fn an_account_without_a_kem_key_enqueues_nothing() {
+        let (_serial, fixtures) = fixtures().await;
+        for f in fixtures {
+            enable_flag(&f.state).await;
+            seed_api_session(&f, Some(COVERING)).await;
+            seed_polyfill_repo(&f).await;
+            set_verdict(&f, "present").await;
+            serve_did_doc(&f, false, PDS).await;
+
+            assert!(check(&f.state, &f.session).await.unwrap().is_empty());
+            assert!(jobs_for(&f).await.is_empty(), "{}", backend(&f));
+            disable_flag(&f.state).await;
+        }
+    }
+
+    /// A key published with another PDS named isn't ready for this one.
+    #[tokio::test]
+    async fn a_kem_key_on_another_pds_enqueues_nothing() {
+        let (_serial, fixtures) = fixtures().await;
+        for f in fixtures {
+            enable_flag(&f.state).await;
+            seed_api_session(&f, Some(COVERING)).await;
+            seed_polyfill_repo(&f).await;
+            set_verdict(&f, "present").await;
+            serve_did_doc(&f, true, "https://other-pds.example").await;
+
+            assert!(check(&f.state, &f.session).await.unwrap().is_empty());
+            assert!(jobs_for(&f).await.is_empty(), "{}", backend(&f));
+            disable_flag(&f.state).await;
+        }
+    }
+
+    /// A DID document that can't be read enqueues nothing, and is no error.
+    #[tokio::test]
+    async fn an_unreadable_did_document_enqueues_nothing() {
+        let (_serial, fixtures) = fixtures().await;
+        for f in fixtures {
+            enable_flag(&f.state).await;
+            seed_api_session(&f, Some(COVERING)).await;
+            seed_polyfill_repo(&f).await;
+            set_verdict(&f, "present").await;
+            f.plc.reset().await;
+
+            assert!(check(&f.state, &f.session).await.unwrap().is_empty());
+            assert!(jobs_for(&f).await.is_empty(), "{}", backend(&f));
+            disable_flag(&f.state).await;
+        }
+    }
+
+    #[test]
+    fn a_warning_is_given_at_most_once_per_interval() {
+        let slot = std::sync::Mutex::new(None);
+        assert!(warn_slot(&slot));
+        assert!(!warn_slot(&slot));
     }
 
     #[test]

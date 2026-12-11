@@ -202,6 +202,15 @@ test.describe("Linked Repos", () => {
     ).toBeVisible();
     await expect(createLinkButton).toBeDisabled();
 
+    // A space scope is checked against the server's grammar.
+    await prefix.fill("space");
+    await value.fill("org.atgrp.members?authority=*&action=write");
+    await expect(dialog.getByText("invalid space action: write")).toBeVisible();
+    await expect(createLinkButton).toBeDisabled();
+    await value.fill("org.atgrp.members?authority=*&action=read");
+    await expect(dialog.getByText(/unknown scope prefix/)).toHaveCount(0);
+    await expect(createLinkButton).toBeEnabled();
+
     // transition:generic is allowed, but warned about — the grant is long-lived
     // and its scopes can't be narrowed later.
     await prefix.fill("transition");

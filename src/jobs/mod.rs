@@ -5,6 +5,8 @@ pub(crate) mod db;
 pub mod held;
 pub(crate) mod logs;
 pub mod native;
+pub mod progress;
+pub mod schedule;
 pub mod worker;
 
 use regex::Regex;
@@ -21,8 +23,11 @@ pub struct Job {
     pub result: Option<serde_json::Value>,
     pub error: Option<String>,
     pub created_by: String,
+    #[serde(serialize_with = "crate::db::serialize_timestamp_opt")]
     pub started_at: Option<String>,
+    #[serde(serialize_with = "crate::db::serialize_timestamp_opt")]
     pub completed_at: Option<String>,
+    #[serde(serialize_with = "crate::db::serialize_timestamp")]
     pub created_at: String,
     pub inherit_auth: bool,
     pub api_client_id: Option<String>,
@@ -30,6 +35,20 @@ pub struct Job {
     /// How many runs of this job have started, one that lost its worker
     /// included.
     pub attempt: i64,
+    /// How many times a failed run has been retried under the job's retry
+    /// policy. `error` holds the last failure.
+    #[serde(default)]
+    pub retries: i64,
+    /// How many retries its policy allows; 0 when it has none.
+    #[serde(default)]
+    pub max_retries: i64,
+    /// Not claimed before this time (epoch milliseconds): a delayed run, or
+    /// a retry waiting out its backoff.
+    #[serde(default)]
+    pub not_before: Option<i64>,
+    /// The schedule that enqueued it, if one did.
+    #[serde(default)]
+    pub schedule_id: Option<String>,
 }
 
 static JOB_TYPE_RE: LazyLock<Regex> =

@@ -110,6 +110,142 @@ pub fn forwarded_method(nsid: &str) -> Option<String> {
     }
 }
 
+/// What a space method does, for routing a space this instance has handed (or
+/// is handing) to another PDS. See [`decide`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum MethodClass {
+    /// A write to the caller's own repo in the space.
+    Write,
+    /// Minting a token for the caller to take to the space's host.
+    TokenMint,
+    /// A read of HappyView's own index (`dev.happyview.space.*`).
+    IndexRead,
+    /// A read of a repo, as its repo host.
+    RepoRead,
+    /// What the space's host serves: credentials, the writer set,
+    /// notification registrations.
+    Host,
+    /// A repo host reporting a write, or an authority's notice.
+    Notify,
+    /// The member list, which this instance keeps whoever hosts the space.
+    Members,
+    /// Managing the space as its host: its policy, deletion, writers,
+    /// export and import.
+    Manage,
+}
+
+/// The class of a space method, or `None` for one that names no space or
+/// isn't routed by host state (listing spaces, creating one, invites).
+pub(crate) fn classify(nsid: &str) -> Option<MethodClass> {
+    use MethodClass::*;
+    let (ns, name) = nsid.rsplit_once('.')?;
+    let class = match (ns, name) {
+        (_, "createRecord" | "putRecord" | "deleteRecord" | "applyWrites" | "clearRecords") => {
+            Write
+        }
+        ("com.atproto.space", "getDelegationToken") | ("dev.happyview.space", "getMemberGrant") => {
+            TokenMint
+        }
+        ("dev.happyview.space", "getRecord" | "listRecords" | "getBlob") => IndexRead,
+        (
+            "com.atproto.space",
+            "getRecord" | "listRecords" | "getBlob" | "listBlobs" | "getLatestCommit"
+            | "getRepoState" | "getRepo" | "listRepoOps",
+        ) => RepoRead,
+        (
+            "com.atproto.space",
+            "authorizeSpaceSync" | "getSpaceCredential" | "listWriters" | "listRepos"
+            | "registerNotify" | "unregisterNotify",
+        ) => Host,
+        (
+            "com.atproto.space",
+            "notifyRepoUpdate"
+            | "notifyWrite"
+            | "notifySpaceDeleted"
+            | "notifyCredentialRevoked"
+            | "notifyCredentialsRevoked",
+        ) => Notify,
+        (
+            "com.atproto.memberspace" | "com.atproto.simplespace" | "dev.happyview.space",
+            "putMembers" | "removeMembers" | "listMembers" | "putMember" | "removeMember"
+            | "addMember",
+        ) => Members,
+        (
+            "com.atproto.space" | "com.atproto.simplespace" | "dev.happyview.space",
+            "getSpace" | "updateSpace" | "deleteSpace" | "removeWriter" | "exportSpaceMeta",
+        ) => Manage,
+        // `importSpaceMeta` and `importRepo` carry a STAR archive, not a JSON
+        // body naming the space, and aren't served here: they're left to
+        // their handler.
+        _ => return None,
+    };
+    Some(class)
+}
+
+/// What to do with a call for a space this instance has handed, or is
+/// handing, to another PDS.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum Decision {
+    /// To its handler, which serves it as before.
+    Serve,
+    /// To the caller's own PDS (a DPoP caller only; anyone else is refused).
+    ForwardOrRefuse,
+    /// 503 with Retry-After: the space is moving, so try again.
+    TryLater,
+    /// Refused: the space is hosted elsewhere now.
+    Moved,
+}
+
+/// The routing table for a space that isn't hosted here as always.
+///
+/// While `handing_off`, this instance is still the host: reads, credentials
+/// and the writer set are served, and only writes, policy changes and
+/// notifications wait. Once `delegated`, it serves only its own index and
+/// the member list; writes and token minting go to the caller's own PDS, and
+/// everything a host does is refused as moved, never sent to a PDS that
+/// isn't the space's host.
+pub(crate) fn decide(class: MethodClass, hosting: crate::spaces::authority::Hosting) -> Decision {
+    use crate::spaces::authority::Hosting::*;
+    use Decision::*;
+    use MethodClass::*;
+    match (hosting, class) {
+        (Hosted, _) => Serve,
+        (_, Write) => ForwardOrRefuse,
+        (_, IndexRead | Members) => Serve,
+        (HandingOff, TokenMint | RepoRead | Host) => Serve,
+        (HandingOff, Notify | Manage) => TryLater,
+        (Delegated, TokenMint | RepoRead) => ForwardOrRefuse,
+        (Delegated, Notify) => TryLater,
+        (Delegated, Host | Manage) => Moved,
+    }
+}
+
+/// How this instance hosts the space `space` names, when it is on a DID this
+/// instance created. `None` for anything else.
+async fn hosting_of(
+    state: &AppState,
+    space: &str,
+) -> Result<Option<crate::spaces::authority::Hosting>, AppError> {
+    let Ok(uri) = SpaceUri::parse(space) else {
+        return Ok(None);
+    };
+    crate::spaces::authority::hosting(&state.db, state.db_backend, &uri.did).await
+}
+
+fn try_later() -> Response {
+    let mut response = AppError::XrpcError {
+        status: StatusCode::SERVICE_UNAVAILABLE,
+        code: "SpaceMoving",
+        message: "this space is moving to another host; try again shortly".into(),
+    }
+    .into_response();
+    response.headers_mut().insert(
+        axum::http::header::RETRY_AFTER,
+        axum::http::HeaderValue::from_static("60"),
+    );
+    response
+}
+
 /// The `space` a query names.
 fn space_from_query(query: &str) -> Option<String> {
     url::form_urlencoded::parse(query.as_bytes())
@@ -214,11 +350,16 @@ async fn forward_unhosted_inner(
     let Some(nsid) = request.uri().path().strip_prefix("/xrpc/") else {
         return Ok(next.run(request).await);
     };
-    let Some(method) = forwarded_method(nsid) else {
+    let nsid = nsid.to_string();
+    let class = classify(&nsid);
+    let method = forwarded_method(&nsid);
+    if class.is_none() && method.is_none() {
         return Ok(next.run(request).await);
-    };
-    // Only a DPoP caller is forwarded, so nothing else is read here.
-    if !is_dpop_header(request.headers()) {
+    }
+    let dpop = is_dpop_header(request.headers());
+    // Without a class, only a DPoP caller is forwarded, so nothing else is
+    // read here.
+    if class.is_none() && !dpop {
         return Ok(next.run(request).await);
     }
 
@@ -242,12 +383,42 @@ async fn forward_unhosted_inner(
     let Some(space) = space else {
         return Ok(next.run(pass_on(parts, bytes)).await);
     };
-    if hosts(state, &space).await? {
+    // A write forwarded for a space handed to another PDS: once it lands,
+    // the writer's repo is synced here, as the new host's notice of it never
+    // reaches this instance.
+    let mut sync_after = false;
+    // A space on a DID this instance created, and has handed or is handing
+    // to another PDS, is routed by the table in `decide`.
+    if let Some(class) = class
+        && let Some(hosting) = hosting_of(state, &space).await?
+        && hosting != crate::spaces::authority::Hosting::Hosted
+    {
+        match decide(class, hosting) {
+            Decision::Serve => return Ok(next.run(pass_on(parts, bytes)).await),
+            Decision::TryLater => return Ok(try_later()),
+            Decision::Moved => {
+                return Ok(crate::spaces::authority::space_delegated().into_response());
+            }
+            Decision::ForwardOrRefuse => {
+                if !dpop || method.is_none() {
+                    return Ok(match hosting {
+                        crate::spaces::authority::Hosting::HandingOff => try_later(),
+                        _ => crate::spaces::authority::space_delegated().into_response(),
+                    });
+                }
+                sync_after = class == MethodClass::Write
+                    && hosting == crate::spaces::authority::Hosting::Delegated;
+            }
+        }
+    } else if !dpop || method.is_none() || hosts(state, &space).await? {
         return Ok(next.run(pass_on(parts, bytes)).await);
     }
+    let Some(method) = method else {
+        return Ok(next.run(pass_on(parts, bytes)).await);
+    };
 
-    // Only now is the caller authenticated: the handler that would otherwise
-    // do it isn't run, so a DPoP proof is checked once.
+    // The caller as the rate-limit middleware resolved it: the handler that
+    // would otherwise do it isn't run, and a DPoP proof is checked once.
     let claims = XrpcClaims::from_request_parts(&mut parts, state).await?;
     let Some(identity) = claims.identity else {
         return Ok(not_hosted(format!(
@@ -299,14 +470,37 @@ async fn forward_unhosted_inner(
             }
         }
     };
-    match send(crate::spaces::UriForm::AtSpace).await {
+    let answer = match send(crate::spaces::UriForm::AtSpace).await {
         Err(AppError::PdsError(status, body))
             if status == StatusCode::BAD_REQUEST && refuses_the_form(&body) =>
         {
             send(crate::spaces::UriForm::Legacy).await
         }
         other => other,
+    };
+    if sync_after
+        && answer.as_ref().is_ok_and(|r| r.status().is_success())
+        && let Ok(uri) = SpaceUri::parse(&space)
+    {
+        let state = state.clone();
+        tokio::spawn(async move {
+            let Ok(Some(space)) = crate::spaces::db::get_space_by_address(
+                &state.db,
+                state.db_backend,
+                &uri.did,
+                &uri.type_nsid,
+                &uri.skey,
+            )
+            .await
+            else {
+                return;
+            };
+            if let Err(e) = crate::spaces::native_sync::sync_repo(&state, &space, &caller).await {
+                tracing::warn!(space = %space.id, repo = %caller, error = %e, "couldn't sync a forwarded write");
+            }
+        });
     }
+    answer
 }
 
 /// Whether a PDS's 400 refuses the space URI's form, as

@@ -1,0 +1,817 @@
+//! Reading spaces this instance doesn't host, as the signed-in caller.
+//!
+//! A space can live on any PDS or space host. To read one as a member, this
+//! instance acts as an application for the caller:
+//!
+//! 1. It asks the caller's own PDS for a delegation token for the space,
+//!    with the caller's session (`com.atproto.space.getDelegationToken`).
+//! 2. It trades the token at the space's host for a space credential bound
+//!    to a fresh key of its own, attesting as this instance's OAuth client
+//!    (`com.atproto.space.authorizeSpaceSync`, or `getSpaceCredential` on a
+//!    host from before it).
+//! 3. It reads a member's repo in the space from that member's PDS, with the
+//!    credential and a request signed with the bound key.
+//!
+//! A credential is cached for the caller and space it was issued for, and
+//! never used for anyone else. Records are never cached: each read asks the
+//! host again, so a member who loses access loses it at once.
+//!
+//! [`list_caller_spaces`] lists the spaces the caller belongs to, from their
+//! own PDS (`com.atproto.space.listSpaces`).
+
+use std::sync::{Arc, Mutex, OnceLock};
+use std::time::{Duration, Instant};
+
+use p256::ecdsa::SigningKey;
+use serde_json::Value;
+use zeroize::Zeroizing;
+
+use crate::AppState;
+use crate::error::AppError;
+use crate::plugin::caller::CallerSession;
+use crate::spaces::{SpaceUri, UriForm};
+
+/// What went wrong reading a remote space. Each variant is one envelope code
+/// a plugin can branch on.
+#[derive(Debug, thiserror::Error)]
+pub enum RemoteSpaceError {
+    /// The call needs the caller's session and the runner holds none.
+    #[error("{0}")]
+    NoSession(String),
+    /// The space, or the caller's PDS, refused the caller: not a member, or
+    /// the app's sign-in doesn't grant the space scope.
+    #[error("{0}")]
+    NotAuthorized(String),
+    #[error("{0}")]
+    NotFound(String),
+    #[error("{0}")]
+    BadInput(String),
+    /// A PDS or space host answered with an error this module doesn't map.
+    #[error("{0}")]
+    Upstream(String),
+    #[error("{0}")]
+    Other(String),
+}
+
+impl RemoteSpaceError {
+    pub fn code(&self) -> &'static str {
+        match self {
+            Self::NoSession(_) => "NO_SESSION",
+            Self::NotAuthorized(_) => "NOT_AUTHORIZED",
+            Self::NotFound(_) => "NOT_FOUND",
+            Self::BadInput(_) => "BAD_INPUT",
+            Self::Upstream(_) => "PDS_ERROR",
+            Self::Other(_) => "HOST_ERROR",
+        }
+    }
+}
+
+impl From<AppError> for RemoteSpaceError {
+    fn from(e: AppError) -> Self {
+        match e {
+            AppError::BadRequest(m) => Self::BadInput(m),
+            AppError::NotFound(m) => Self::NotFound(m),
+            AppError::Auth(m) | AppError::Forbidden(m) => Self::NotAuthorized(m),
+            other => Self::Other(other.to_string()),
+        }
+    }
+}
+
+/// A space credential and the key it is bound to.
+struct Credential {
+    token: Zeroizing<String>,
+    key: SigningKey,
+    /// The form the space was named in when the credential was issued. A
+    /// read names the space the same way, since a host matches the two.
+    form: UriForm,
+    /// When to stop using it: a little before the host's expiry.
+    use_until: Instant,
+}
+
+/// How long before a credential's expiry it stops being used.
+const EXPIRY_MARGIN: Duration = Duration::from_secs(60);
+/// The longest a credential is kept, whatever the host says, so a revoked
+/// one is dropped soon even by a host that doesn't send revocations here.
+const MAX_CREDENTIAL_AGE: Duration = Duration::from_secs(5 * 60);
+/// How many credentials are kept at once.
+const CACHE_CAPACITY: usize = 1024;
+
+/// Keyed by the caller's DID and the space, in its legacy form, so one
+/// caller's credential can never serve another's read.
+type CacheKey = (String, String);
+
+type Cache = std::collections::HashMap<CacheKey, Arc<Credential>>;
+
+fn cache() -> &'static Mutex<Cache> {
+    static CACHE: OnceLock<Mutex<Cache>> = OnceLock::new();
+    CACHE.get_or_init(|| Mutex::new(Cache::new()))
+}
+
+fn cached(key: &CacheKey) -> Option<Arc<Credential>> {
+    let mut cache = cache().lock().unwrap_or_else(|e| e.into_inner());
+    match cache.get(key) {
+        Some(credential) if credential.use_until > Instant::now() => Some(credential.clone()),
+        Some(_) => {
+            cache.remove(key);
+            None
+        }
+        None => None,
+    }
+}
+
+/// Keep `credential`. A full cache first drops what has expired, and starts
+/// over if that frees nothing: a dropped credential only costs an exchange.
+fn remember(key: CacheKey, credential: Arc<Credential>) {
+    let mut cache = cache().lock().unwrap_or_else(|e| e.into_inner());
+    if cache.len() >= CACHE_CAPACITY {
+        let now = Instant::now();
+        cache.retain(|_, kept| kept.use_until > now);
+        if cache.len() >= CACHE_CAPACITY {
+            cache.clear();
+        }
+    }
+    cache.insert(key, credential);
+}
+
+/// Drop the caller's credential for a space, after a host refused it.
+fn forget(key: &CacheKey) {
+    cache()
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .remove(key);
+}
+
+/// The query string for `params`, values percent-encoded.
+fn query_string(params: &[(&str, String)]) -> String {
+    params
+        .iter()
+        .map(|(k, v)| format!("{k}={}", urlencoding::encode(v)))
+        .collect::<Vec<_>>()
+        .join("&")
+}
+
+/// Map a PDS or host refusal to an error a plugin can act on.
+fn refusal(what: &str, status: reqwest::StatusCode, body: &str) -> RemoteSpaceError {
+    let error_name = serde_json::from_str::<Value>(body)
+        .ok()
+        .and_then(|v| v.get("error").and_then(Value::as_str).map(str::to_string))
+        .unwrap_or_default();
+    let message = format!("{what}: {status} {body}");
+    match (status.as_u16(), error_name.as_str()) {
+        (401 | 403, _)
+        | (_, "AuthRequired" | "InvalidToken" | "ExpiredToken" | "InsufficientScope") => {
+            RemoteSpaceError::NotAuthorized(message)
+        }
+        (_, "SpaceNotFound" | "RecordNotFound" | "RepoNotFound" | "NotFound") | (404, _) => {
+            RemoteSpaceError::NotFound(message)
+        }
+        _ => RemoteSpaceError::Upstream(message),
+    }
+}
+
+/// Whether a refusal was of the space URI's form rather than of the space.
+fn refuses_form(message: &str) -> bool {
+    crate::spaces::pds_support::refuses_space_uri_form(&AppError::BadRequest(message.to_string()))
+}
+
+/// Whether a host answered as one that doesn't serve `method` at all.
+fn unimplemented(status: reqwest::StatusCode, body: &str) -> bool {
+    status == reqwest::StatusCode::NOT_IMPLEMENTED
+        || body.contains("MethodNotImplemented")
+        || (status == reqwest::StatusCode::NOT_FOUND && !body.contains("NotFound\""))
+}
+
+fn require_session(caller: Option<&CallerSession>) -> Result<&CallerSession, RemoteSpaceError> {
+    caller.ok_or_else(|| {
+        RemoteSpaceError::NoSession(
+            "reading a space as the caller needs their session; this script context has none"
+                .into(),
+        )
+    })
+}
+
+/// GET `method` on the caller's own PDS with their session, answering the
+/// JSON body.
+async fn caller_pds_get(
+    caller: &CallerSession,
+    method: &str,
+    params: &[(&str, String)],
+) -> Result<Value, RemoteSpaceError> {
+    let response = caller
+        .pds_auth
+        .get_with_headers(
+            &caller.app_state,
+            &caller.did,
+            method,
+            &query_string(params),
+            &[],
+        )
+        .await
+        .map_err(|e| match e {
+            AppError::Auth(m) => RemoteSpaceError::NotAuthorized(m),
+            other => RemoteSpaceError::Upstream(format!("{method}: {other}")),
+        })?;
+    let status = response.status();
+    let body = response
+        .text()
+        .await
+        .map_err(|e| RemoteSpaceError::Upstream(format!("{method}: {e}")))?;
+    if !status.is_success() {
+        return Err(refusal(method, status, &body));
+    }
+    serde_json::from_str(&body)
+        .map_err(|e| RemoteSpaceError::Upstream(format!("{method} answered with bad JSON: {e}")))
+}
+
+/// The spaces the caller belongs to, as their own PDS lists them.
+///
+/// `space_type` filters by the space's type NSID. It goes out as `spaceType`
+/// and, to a PDS from before that name, as `type`.
+pub async fn list_caller_spaces(
+    caller: Option<&CallerSession>,
+    space_type: Option<&str>,
+    space_did: Option<&str>,
+    limit: Option<u32>,
+    cursor: Option<&str>,
+) -> Result<Value, RemoteSpaceError> {
+    let caller = require_session(caller)?;
+    let mut params: Vec<(&str, String)> = Vec::new();
+    if let Some(did) = space_did {
+        params.push(("spaceDid", did.to_string()));
+    }
+    if let Some(limit) = limit {
+        params.push(("limit", limit.clamp(1, 100).to_string()));
+    }
+    if let Some(cursor) = cursor {
+        params.push(("cursor", cursor.to_string()));
+    }
+    let Some(space_type) = space_type else {
+        return caller_pds_get(caller, "com.atproto.space.listSpaces", &params).await;
+    };
+    let mut current = params.clone();
+    current.push(("spaceType", space_type.to_string()));
+    match caller_pds_get(caller, "com.atproto.space.listSpaces", &current).await {
+        Err(RemoteSpaceError::Upstream(message)) if message.contains("spaceType") => {
+            let mut earlier = params;
+            earlier.push(("type", space_type.to_string()));
+            caller_pds_get(caller, "com.atproto.space.listSpaces", &earlier).await
+        }
+        other => other,
+    }
+}
+
+/// The base URL of `did`'s PDS, which hosts its repo and, for a space
+/// authority, its spaces.
+async fn pds_of(state: &AppState, did: &str) -> Result<String, RemoteSpaceError> {
+    crate::profile::resolve_pds_endpoint(&state.http, &state.config.plc_url, did)
+        .await
+        .map(|url| url.trim_end_matches('/').to_string())
+        .map_err(|e| RemoteSpaceError::NotFound(format!("can't resolve {did}'s PDS: {e}")))
+}
+
+/// A credential for `space` as `caller`, from the cache or a new exchange.
+async fn credential(
+    caller: &CallerSession,
+    space: &SpaceUri,
+) -> Result<(CacheKey, Arc<Credential>), RemoteSpaceError> {
+    let key = (caller.did.clone(), space.space_uri());
+    if let Some(credential) = cached(&key) {
+        return Ok((key, credential));
+    }
+    let credential = Arc::new(exchange(caller, space).await?);
+    remember(key.clone(), credential.clone());
+    Ok((key, credential))
+}
+
+/// Trade a delegation token from the caller's PDS for a space credential at
+/// the space's host.
+async fn exchange(
+    caller: &CallerSession,
+    space: &SpaceUri,
+) -> Result<Credential, RemoteSpaceError> {
+    let state = &caller.app_state;
+    // The `at:space/` form since Nov 24; a PDS from before it refuses that
+    // form by name, and is asked again in the earlier one.
+    let mut form = UriForm::AtSpace;
+    let answer = match caller_pds_get(
+        caller,
+        "com.atproto.space.getDelegationToken",
+        &[("space", space.to_form(form))],
+    )
+    .await
+    {
+        Err(RemoteSpaceError::Upstream(message)) if refuses_form(&message) => {
+            form = UriForm::Legacy;
+            caller_pds_get(
+                caller,
+                "com.atproto.space.getDelegationToken",
+                &[("space", space.to_form(form))],
+            )
+            .await?
+        }
+        other => other?,
+    };
+    let named = space.to_form(form);
+    let token = answer
+        .get("token")
+        .or_else(|| answer.get("delegationToken"))
+        .and_then(Value::as_str)
+        .ok_or_else(|| {
+            RemoteSpaceError::Upstream("getDelegationToken answered with no token".into())
+        })?
+        .to_string();
+
+    let host = pds_of(state, &space.did).await?;
+    let host_aud = format!("{}#atproto_pds", space.did);
+    let attestation = crate::spaces::handoff::syncer::client_attestation(state, &host_aud)
+        .await
+        .map_err(|e| RemoteSpaceError::Other(format!("no client attestation: {e}")))?;
+    let bound = crate::spaces::authority::random_key()?;
+    let bound_did = crate::spaces::http_signature::did_key(bound.verifying_key());
+    let body = serde_json::json!({
+        "space": named,
+        "credentialKey": bound_did,
+        "delegationToken": token,
+        "clientAttestation": attestation,
+    });
+
+    // `authorizeSpaceSync` since the Dec 1 GA text; `getSpaceCredential`
+    // before it, which takes the same body.
+    let mut answered = None;
+    'methods: for method in [
+        "com.atproto.space.authorizeSpaceSync",
+        "com.atproto.space.getSpaceCredential",
+    ] {
+        let mut body = body.clone();
+        loop {
+            let response = state
+                .http
+                .post(format!("{host}/xrpc/{method}"))
+                .json(&body)
+                .send()
+                .await
+                .map_err(|e| RemoteSpaceError::Upstream(format!("{method}: {e}")))?;
+            let status = response.status();
+            let text = response.text().await.unwrap_or_default();
+            if status.is_success() {
+                answered = Some(text);
+                break 'methods;
+            }
+            // A host that can't check this instance's attestation, such as
+            // one that can't reach its client metadata, may still take the
+            // caller's delegation token alone.
+            if text.contains("InvalidClientAttestation")
+                && body
+                    .as_object_mut()
+                    .and_then(|b| b.remove("clientAttestation"))
+                    .is_some()
+            {
+                continue;
+            }
+            if unimplemented(status, &text) {
+                continue 'methods;
+            }
+            return Err(refusal(method, status, &text));
+        }
+    }
+    let answer: Value = answered
+        .as_deref()
+        .map(serde_json::from_str)
+        .transpose()
+        .map_err(|e| RemoteSpaceError::Upstream(format!("space credential: bad JSON: {e}")))?
+        .ok_or_else(|| {
+            RemoteSpaceError::Upstream(format!("{host} serves no space credential exchange"))
+        })?;
+    let credential = answer
+        .get("credential")
+        .and_then(Value::as_str)
+        .ok_or_else(|| RemoteSpaceError::Upstream("the space host gave no credential".into()))?;
+    let host_expiry = answer
+        .get("expiresAt")
+        .and_then(Value::as_str)
+        .and_then(|at| chrono::DateTime::parse_from_rfc3339(at).ok())
+        .and_then(|at| {
+            (at.with_timezone(&chrono::Utc) - chrono::Utc::now())
+                .to_std()
+                .ok()
+        })
+        .map(|left| left.saturating_sub(EXPIRY_MARGIN));
+    let lifetime = host_expiry.map_or(MAX_CREDENTIAL_AGE, |left| left.min(MAX_CREDENTIAL_AGE));
+    Ok(Credential {
+        token: Zeroizing::new(credential.to_string()),
+        key: bound,
+        form,
+        use_until: Instant::now() + lifetime,
+    })
+}
+
+/// GET a space read on `repo`'s PDS with the caller's credential for the
+/// space. A refused credential is dropped and exchanged once more, since the
+/// host may have revoked it.
+async fn space_get(
+    caller: &CallerSession,
+    space: &SpaceUri,
+    repo: &str,
+    method: &str,
+    extra: &[(&str, String)],
+) -> Result<Value, RemoteSpaceError> {
+    let state = &caller.app_state;
+    let pds = pds_of(state, repo).await?;
+    let url = format!("{pds}/xrpc/{method}");
+
+    for attempt in 0..2 {
+        let (key, credential) = credential(caller, space).await?;
+        let mut params: Vec<(&str, String)> = vec![
+            ("space", space.to_form(credential.form)),
+            ("repo", repo.to_string()),
+        ];
+        params.extend(extra.iter().cloned());
+        let authorization = format!("Atproto-Space-Credential {}", credential.token.as_str());
+        let headers = crate::spaces::http_signature::sign(&credential.key, &authorization, repo);
+        let response = state
+            .http
+            .get(&url)
+            .query(&params)
+            .headers(headers)
+            .send()
+            .await
+            .map_err(|e| RemoteSpaceError::Upstream(format!("{method}: {e}")))?;
+        let status = response.status();
+        let body = response.text().await.unwrap_or_default();
+        if status.is_success() {
+            return serde_json::from_str(&body).map_err(|e| {
+                RemoteSpaceError::Upstream(format!("{method} answered with bad JSON: {e}"))
+            });
+        }
+        let error = refusal(method, status, &body);
+        if attempt == 0 && matches!(error, RemoteSpaceError::NotAuthorized(_)) {
+            forget(&key);
+            continue;
+        }
+        return Err(error);
+    }
+    unreachable!("the loop returns on its second attempt")
+}
+
+fn parse_space(space: &str) -> Result<SpaceUri, RemoteSpaceError> {
+    let parsed = SpaceUri::parse(space).map_err(|e| RemoteSpaceError::BadInput(e.to_string()))?;
+    if !parsed.is_space_uri() {
+        return Err(RemoteSpaceError::BadInput(format!(
+            "{space} names a record, not a space"
+        )));
+    }
+    if !parsed.did.starts_with("did:") {
+        return Err(RemoteSpaceError::BadInput(format!(
+            "{space} must name its authority by DID"
+        )));
+    }
+    Ok(parsed)
+}
+
+/// One record from `repo`'s copy of `space`, as the caller. `None` when the
+/// space holds no such record.
+pub async fn get_record(
+    caller: Option<&CallerSession>,
+    space: &str,
+    repo: &str,
+    collection: &str,
+    rkey: &str,
+) -> Result<Option<Value>, RemoteSpaceError> {
+    let caller = require_session(caller)?;
+    let space = parse_space(space)?;
+    let answer = space_get(
+        caller,
+        &space,
+        repo,
+        "com.atproto.space.getRecord",
+        &[
+            ("collection", collection.to_string()),
+            ("rkey", rkey.to_string()),
+        ],
+    )
+    .await;
+    match answer {
+        Ok(value) => Ok(Some(value)),
+        Err(RemoteSpaceError::NotFound(message)) if message.contains("RecordNotFound") => Ok(None),
+        Err(e) => Err(e),
+    }
+}
+
+/// A page of `repo`'s records in one collection of `space`, as the caller.
+pub async fn list_records(
+    caller: Option<&CallerSession>,
+    space: &str,
+    repo: &str,
+    collection: &str,
+    limit: Option<u32>,
+    cursor: Option<&str>,
+) -> Result<Value, RemoteSpaceError> {
+    let caller = require_session(caller)?;
+    let space = parse_space(space)?;
+    let mut extra = vec![("collection", collection.to_string())];
+    if let Some(limit) = limit {
+        extra.push(("limit", limit.clamp(1, 100).to_string()));
+    }
+    if let Some(cursor) = cursor {
+        extra.push(("cursor", cursor.to_string()));
+    }
+    space_get(
+        caller,
+        &space,
+        repo,
+        "com.atproto.space.listRecords",
+        &extra,
+    )
+    .await
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_refusal_maps_to_the_code_a_plugin_can_act_on() {
+        let forbidden = refusal("m", reqwest::StatusCode::FORBIDDEN, "{}");
+        assert_eq!(forbidden.code(), "NOT_AUTHORIZED");
+        let scope = refusal(
+            "m",
+            reqwest::StatusCode::BAD_REQUEST,
+            r#"{"error":"InsufficientScope"}"#,
+        );
+        assert_eq!(scope.code(), "NOT_AUTHORIZED");
+        let missing = refusal(
+            "m",
+            reqwest::StatusCode::BAD_REQUEST,
+            r#"{"error":"SpaceNotFound"}"#,
+        );
+        assert_eq!(missing.code(), "NOT_FOUND");
+        let other = refusal(
+            "m",
+            reqwest::StatusCode::BAD_REQUEST,
+            r#"{"error":"InvalidRequest"}"#,
+        );
+        assert_eq!(other.code(), "PDS_ERROR");
+    }
+
+    #[test]
+    fn only_a_host_that_lacks_the_method_is_unimplemented() {
+        assert!(unimplemented(reqwest::StatusCode::NOT_IMPLEMENTED, "{}"));
+        assert!(unimplemented(
+            reqwest::StatusCode::BAD_REQUEST,
+            r#"{"error":"MethodNotImplemented"}"#
+        ));
+        assert!(!unimplemented(
+            reqwest::StatusCode::NOT_FOUND,
+            r#"{"error":"SpaceNotFound"}"#
+        ));
+        assert!(!unimplemented(
+            reqwest::StatusCode::BAD_REQUEST,
+            r#"{"error":"InvalidDelegationToken"}"#
+        ));
+    }
+
+    #[test]
+    fn a_space_must_be_a_space_named_by_did() {
+        assert!(parse_space("at://did:plc:group/space/org.atgrp.members/self").is_ok());
+        assert!(parse_space("at:space/did:plc:group/org.atgrp.members/self").is_ok());
+        assert_eq!(
+            parse_space("at://did:plc:group/space/org.atgrp.members/self/did:plc:u/c/r")
+                .unwrap_err()
+                .code(),
+            "BAD_INPUT"
+        );
+        assert_eq!(parse_space("not a space").unwrap_err().code(), "BAD_INPUT");
+    }
+
+    #[test]
+    fn a_credential_is_never_served_past_its_time_or_to_another_caller() {
+        let space = "at://did:plc:cachetest/space/org.atgrp.members/self".to_string();
+        let alice = ("did:plc:alice-cache".to_string(), space.clone());
+        let bob = ("did:plc:bob-cache".to_string(), space.clone());
+        let live = Arc::new(Credential {
+            token: Zeroizing::new("t".into()),
+            key: crate::spaces::authority::random_key().unwrap(),
+            form: UriForm::AtSpace,
+            use_until: Instant::now() + Duration::from_secs(60),
+        });
+        remember(alice.clone(), live);
+        assert!(cached(&alice).is_some());
+        assert!(cached(&bob).is_none());
+
+        let stale = Arc::new(Credential {
+            token: Zeroizing::new("t".into()),
+            key: crate::spaces::authority::random_key().unwrap(),
+            form: UriForm::AtSpace,
+            use_until: Instant::now() - Duration::from_secs(1),
+        });
+        remember(alice.clone(), stale);
+        assert!(cached(&alice).is_none());
+        forget(&alice);
+    }
+
+    /// An OAuth session for `did` whose PDS is the returned mock server, as
+    /// `plugin::host::caller`'s tests build one.
+    async fn caller_on_mock_pds(did: &str) -> (CallerSession, wiremock::MockServer) {
+        use atrium_common::store::Store;
+        use serde_json::json;
+        let mut state = crate::test_support::test_state_with_pool(
+            crate::test_support::migrated_memory_pool().await,
+        );
+        state.config.public_url = "https://hv.example".into();
+        crate::oauth::client_keys::ensure_instance_key(
+            &state.db,
+            state.db_backend,
+            state.config.keyring().as_ref(),
+        )
+        .await
+        .unwrap();
+        let pds = wiremock::MockServer::start().await;
+        let pds_url = pds.uri();
+        wiremock::Mock::given(wiremock::matchers::method("GET"))
+            .and(wiremock::matchers::path(
+                "/.well-known/oauth-authorization-server",
+            ))
+            .respond_with(wiremock::ResponseTemplate::new(200).set_body_json(json!({
+                "issuer": pds_url,
+                "authorization_endpoint": format!("{pds_url}/authorize"),
+                "token_endpoint": format!("{pds_url}/token"),
+                "scopes_supported": ["atproto"],
+                "response_types_supported": ["code"],
+            })))
+            .mount(&pds)
+            .await;
+        let dpop_key = crate::oauth::client_keys::generate_client_key("test")
+            .unwrap()
+            .private_jwk;
+        let session: atrium_oauth::store::session::Session = serde_json::from_value(json!({
+            "dpop_key": dpop_key,
+            "token_set": {
+                "iss": pds_url, "sub": did, "aud": pds_url, "scope": null,
+                "refresh_token": null, "access_token": "caller-access-token",
+                "token_type": "DPoP", "expires_at": null,
+            },
+        }))
+        .unwrap();
+        let store = crate::auth::oauth_store::DbSessionStore::new_with_table(
+            state.db.clone(),
+            state.db_backend,
+            crate::linked_repos::client::LINKED_SESSIONS_TABLE,
+            state.config.keyring(),
+        );
+        let did_value = atrium_api::types::string::Did::new(did.to_string()).unwrap();
+        Store::set(&store, did_value.clone(), session)
+            .await
+            .unwrap();
+        let session = state.linked_repos_client.restore(&did_value).await.unwrap();
+        let caller = CallerSession {
+            did: did.to_string(),
+            delegate_did: None,
+            claims: Arc::new(crate::auth::Claims::internal(did.to_string())),
+            pds_auth: Arc::new(crate::repo::PdsAuth::OAuth(Arc::new(session))),
+            delegate_pds_auth: None,
+            read_only: false,
+            app_state: state,
+        };
+        (caller, pds)
+    }
+
+    /// The whole path: a delegation token from the caller's PDS, a credential
+    /// from a host that predates `authorizeSpaceSync`, and two reads on the
+    /// group's PDS signed with it, which share one exchange.
+    #[tokio::test]
+    async fn a_member_reads_a_remote_space_as_themselves() {
+        use serde_json::json;
+        use wiremock::matchers::{header, method, path, query_param};
+        use wiremock::{Mock, MockServer, ResponseTemplate};
+
+        let member = "did:plc:remotemember";
+        let group = "did:plc:remotegroup";
+        let (mut caller, member_pds) = caller_on_mock_pds(member).await;
+        let host = MockServer::start().await;
+        let plc = MockServer::start().await;
+        caller.app_state.config.plc_url = plc.uri();
+        Mock::given(method("GET"))
+            .and(path(format!("/{group}")))
+            .respond_with(ResponseTemplate::new(200).set_body_json(json!({
+                "id": group,
+                "service": [{
+                    "id": "#atproto_pds",
+                    "type": "AtprotoPersonalDataServer",
+                    "serviceEndpoint": host.uri(),
+                }],
+            })))
+            .mount(&plc)
+            .await;
+
+        Mock::given(method("GET"))
+            .and(path("/xrpc/com.atproto.space.getDelegationToken"))
+            .and(query_param(
+                "space",
+                format!("at:space/{group}/org.atgrp.members/self"),
+            ))
+            .respond_with(ResponseTemplate::new(200).set_body_json(json!({ "token": "dt" })))
+            .expect(1)
+            .mount(&member_pds)
+            .await;
+        Mock::given(method("POST"))
+            .and(path("/xrpc/com.atproto.space.authorizeSpaceSync"))
+            .respond_with(ResponseTemplate::new(501).set_body_json(json!({
+                "error": "MethodNotImplemented",
+            })))
+            .expect(1)
+            .mount(&host)
+            .await;
+        Mock::given(method("POST"))
+            .and(path("/xrpc/com.atproto.space.getSpaceCredential"))
+            .respond_with(ResponseTemplate::new(200).set_body_json(json!({ "credential": "cred" })))
+            .expect(1)
+            .mount(&host)
+            .await;
+        Mock::given(method("GET"))
+            .and(path("/xrpc/com.atproto.space.getRecord"))
+            .and(header("authorization", "Atproto-Space-Credential cred"))
+            .and(query_param("repo", group))
+            .and(query_param("rkey", member))
+            .respond_with(ResponseTemplate::new(200).set_body_json(json!({
+                "uri": "x", "value": { "roles": ["member"] },
+            })))
+            .expect(1)
+            .mount(&host)
+            .await;
+        Mock::given(method("GET"))
+            .and(path("/xrpc/com.atproto.space.getRecord"))
+            .and(query_param("rkey", "did:plc:nobody"))
+            .respond_with(ResponseTemplate::new(400).set_body_json(json!({
+                "error": "RecordNotFound",
+            })))
+            .expect(1)
+            .mount(&host)
+            .await;
+
+        let space = format!("at://{group}/space/org.atgrp.members/self");
+        let found = get_record(Some(&caller), &space, group, "org.atgrp.membership", member)
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(found["value"]["roles"][0], "member");
+        let missing = get_record(
+            Some(&caller),
+            &space,
+            group,
+            "org.atgrp.membership",
+            "did:plc:nobody",
+        )
+        .await
+        .unwrap();
+        assert!(missing.is_none());
+        forget(&(
+            member.to_string(),
+            SpaceUri::parse(&space).unwrap().space_uri(),
+        ));
+    }
+
+    /// With no session there's nothing to read as.
+    #[tokio::test]
+    async fn no_session_reads_nothing() {
+        let err = list_caller_spaces(None, None, None, None, None)
+            .await
+            .unwrap_err();
+        assert_eq!(err.code(), "NO_SESSION");
+        let err = get_record(
+            None,
+            "at://did:plc:g/space/org.atgrp.members/self",
+            "did:plc:g",
+            "c",
+            "r",
+        )
+        .await
+        .unwrap_err();
+        assert_eq!(err.code(), "NO_SESSION");
+    }
+
+    /// `spaceType` goes out under its current name, and the caller's PDS
+    /// answer comes back as sent.
+    #[tokio::test]
+    async fn the_callers_spaces_come_from_their_own_pds() {
+        use serde_json::json;
+        use wiremock::matchers::{method, path, query_param};
+        use wiremock::{Mock, ResponseTemplate};
+        let (caller, pds) = caller_on_mock_pds("did:plc:lister").await;
+        Mock::given(method("GET"))
+            .and(path("/xrpc/com.atproto.space.listSpaces"))
+            .and(query_param("spaceType", "org.atgrp.members"))
+            .respond_with(ResponseTemplate::new(200).set_body_json(json!({
+                "spaces": [{ "space": "at:space/did:plc:g/org.atgrp.members/self" }],
+            })))
+            .expect(1)
+            .mount(&pds)
+            .await;
+        let listed = list_caller_spaces(Some(&caller), Some("org.atgrp.members"), None, None, None)
+            .await
+            .unwrap();
+        assert_eq!(
+            listed["spaces"][0]["space"],
+            "at:space/did:plc:g/org.atgrp.members/self"
+        );
+    }
+}

@@ -1,8 +1,9 @@
 use axum::Json;
-use axum::extract::{Path, State};
+use axum::extract::{Path, Query, State};
 use axum::http::StatusCode;
 use hex;
 use rand::Rng;
+use serde::Deserialize;
 use sha2::{Digest, Sha256};
 use uuid::Uuid;
 
@@ -12,6 +13,7 @@ use crate::error::AppError;
 use crate::event_log::{EventLog, Severity, log_event};
 
 use super::auth::UserAuth;
+use super::list_params::{self, Dir, Listed};
 use super::permissions::Permission;
 use super::types::{ApiKeySummary, CreateApiKeyBody, CreateApiKeyResponse};
 
@@ -22,6 +24,8 @@ pub(super) async fn create_api_key(
     Json(body): Json<CreateApiKeyBody>,
 ) -> Result<(StatusCode, Json<CreateApiKeyResponse>), AppError> {
     auth.require(Permission::ApiKeysCreate).await?;
+    // A key belongs to a user, and outlives the request that made it.
+    let owner = auth.require_user_row()?.to_string();
 
     // Validate requested permissions are a subset of the user's permissions
     if !auth.is_super {
@@ -62,7 +66,7 @@ pub(super) async fn create_api_key(
 
     crate::db::query(&insert_sql)
         .bind(&id)
-        .bind(&auth.user_id)
+        .bind(&owner)
         .bind(&body.name)
         .bind(&hash)
         .bind(&key_prefix)
@@ -97,15 +101,39 @@ pub(super) async fn create_api_key(
     ))
 }
 
+/// `GET /admin/api-keys`'s filters, search, sort and page. See
+/// [`super::list_params`] for the parameters every list shares.
+#[derive(Deserialize)]
+pub(super) struct ListApiKeysQuery {
+    /// Matched against the name and key prefix.
+    q: Option<String>,
+    /// `true` for revoked keys only, `false` for live ones only.
+    revoked: Option<bool>,
+    /// Only keys holding this permission, such as `lexicons:read`.
+    permission: Option<String>,
+    /// `name`, `created_at` or `last_used_at`. Left out, newest first, as
+    /// before, or by name when `dir` is given.
+    sort: Option<String>,
+    dir: Option<Dir>,
+    limit: Option<i64>,
+    cursor: Option<String>,
+}
+
+const API_KEY_SORTS: &[&str] = &["name", "created_at", "last_used_at"];
+const MAX_API_KEY_PAGE: i64 = 500;
+
 /// GET /admin/api-keys — list API keys for the authenticated admin.
 pub(super) async fn list_api_keys(
     State(state): State<AppState>,
     auth: UserAuth,
-) -> Result<Json<Vec<ApiKeySummary>>, AppError> {
+    Query(query): Query<ListApiKeysQuery>,
+) -> Result<Json<Listed<ApiKeySummary>>, AppError> {
     auth.require(Permission::ApiKeysRead).await?;
+    let sort =
+        list_params::sort_key(query.sort.as_deref(), API_KEY_SORTS)?.or(query.dir.map(|_| "name"));
 
     let select_sql = adapt_sql(
-        "SELECT k.id, k.name, k.key_prefix, k.permissions, k.created_at, k.last_used_at, k.revoked_at FROM happyview_api_keys k JOIN happyview_users u ON u.id = k.user_id WHERE u.did = ? ORDER BY k.created_at DESC",
+        "SELECT k.id, k.name, k.key_prefix, k.permissions, k.created_at, k.last_used_at, k.revoked_at FROM happyview_api_keys k JOIN happyview_users u ON u.id = k.user_id WHERE u.did = ? ORDER BY k.created_at DESC, k.id DESC",
         state.db_backend,
     );
 
@@ -124,7 +152,7 @@ pub(super) async fn list_api_keys(
         .await
         .map_err(|e| AppError::Internal(format!("failed to list api keys: {e}")))?;
 
-    let keys: Vec<ApiKeySummary> = rows
+    let mut keys: Vec<ApiKeySummary> = rows
         .into_iter()
         .map(
             |(id, name, key_prefix, permissions_json, created_at, last_used_at, revoked_at)| {
@@ -143,7 +171,41 @@ pub(super) async fn list_api_keys(
         )
         .collect();
 
-    Ok(Json(keys))
+    let q = list_params::normalized_q(query.q.as_deref());
+    keys.retain(|k| {
+        list_params::matches_q(&q, [Some(k.name.as_str()), Some(k.key_prefix.as_str())])
+            && query
+                .revoked
+                .is_none_or(|revoked| k.revoked_at.is_some() == revoked)
+            && query
+                .permission
+                .as_deref()
+                .is_none_or(|p| k.permissions.iter().any(|held| held == p))
+    });
+    if let Some(sort) = sort {
+        let dir = query.dir.unwrap_or(Dir::Asc);
+        keys.sort_by(|a, b| {
+            let by = match sort {
+                "created_at" => list_params::compare_present(
+                    &list_params::time(Some(&a.created_at)),
+                    &list_params::time(Some(&b.created_at)),
+                    dir,
+                ),
+                "last_used_at" => list_params::compare_present(
+                    &list_params::time(a.last_used_at.as_deref()),
+                    &list_params::time(b.last_used_at.as_deref()),
+                    dir,
+                ),
+                _ => dir.apply(a.name.to_lowercase().cmp(&b.name.to_lowercase())),
+            };
+            by.then_with(|| a.id.cmp(&b.id))
+        });
+    }
+
+    let paged = query.limit.is_some() || query.cursor.is_some();
+    let (keys, cursor) =
+        list_params::page(keys, query.limit, query.cursor.as_deref(), MAX_API_KEY_PAGE)?;
+    Ok(Json(Listed::new("api_keys", keys, paged, cursor)))
 }
 
 /// DELETE /admin/api-keys/:id — revoke an API key (soft delete).

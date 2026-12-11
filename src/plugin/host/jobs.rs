@@ -4,6 +4,7 @@
 //! than silently enqueueing a job with nothing to act as.
 
 use crate::AppState;
+use crate::jobs::db::{JobOptions, RetryPolicy};
 use crate::plugin::caller::CallerSession;
 use crate::repo::PdsAuth;
 
@@ -45,7 +46,9 @@ pub async fn create(
     let caller_did = caller_did.ok_or(JobsError::NoCaller)?;
 
     let (api_client_id, dpop_key_id) = if spec.auth {
+        // A query's session is read-only, and a job holding it could write.
         session
+            .filter(|s| !s.read_only)
             .and_then(|s| match s.pds_auth.as_ref() {
                 PdsAuth::Dpop {
                     api_client_id,
@@ -61,7 +64,9 @@ pub async fn create(
         (None, None)
     };
 
-    crate::jobs::db::create_job(
+    let options = options(&spec, chrono::Utc::now().timestamp_millis())?;
+
+    crate::jobs::db::create_job_with(
         state,
         &spec.job_type,
         &spec.input,
@@ -69,9 +74,33 @@ pub async fn create(
         spec.auth,
         api_client_id.as_deref(),
         dpop_key_id.as_deref(),
+        options,
     )
     .await
     .map_err(|e| JobsError::Database(e.to_string()))
+}
+
+/// The longest a new job may be delayed.
+pub const MAX_DELAY_MS: i64 = 30 * 24 * 60 * 60 * 1000;
+
+/// When and how the job runs, from the spec's delay and retry fields.
+fn options(spec: &JobCreate, now_ms: i64) -> Result<JobOptions<'static>, JobsError> {
+    let not_before_ms = match spec.delay_ms {
+        None | Some(0) => None,
+        Some(delay) if (1..=MAX_DELAY_MS).contains(&delay) => Some(now_ms + delay),
+        Some(_) => {
+            return Err(JobsError::Invalid(format!(
+                "delay_ms must be between 0 and {MAX_DELAY_MS}"
+            )));
+        }
+    };
+    let retry = RetryPolicy::new(spec.max_retries.unwrap_or(0), spec.backoff_ms)
+        .map_err(JobsError::Invalid)?;
+    Ok(JobOptions {
+        not_before_ms,
+        retry,
+        schedule_id: None,
+    })
 }
 
 /// Drops the session fields (`inherit_auth`, `api_client_id`, `dpop_key_id`)
@@ -155,6 +184,7 @@ mod tests {
             }),
             app_state: state.clone(),
             delegate_pds_auth: None,
+            read_only: false,
         }
     }
 
@@ -176,6 +206,117 @@ mod tests {
             job_type: job_type.into(),
             input: serde_json::json!({}),
             auth,
+            delay_ms: None,
+            max_retries: None,
+            backoff_ms: None,
+        }
+    }
+
+    async fn schedule_row(state: &AppState, id: &str) -> (Option<i64>, i64, Option<i64>) {
+        crate::db::query_as(
+            "SELECT not_before, max_retries, backoff_ms FROM happyview_jobs WHERE id = ?",
+        )
+        .bind(id)
+        .fetch_one(&state.db)
+        .await
+        .expect("job row should exist")
+    }
+
+    #[tokio::test]
+    async fn create_without_options_runs_at_once_with_no_retries() {
+        let state = seeded_state().await;
+        let id = create(
+            &state,
+            Some("did:plc:caller"),
+            None,
+            spec("test.plain", false),
+        )
+        .await
+        .expect("create should succeed");
+        assert_eq!(schedule_row(&state, &id).await, (None, 0, None));
+    }
+
+    #[tokio::test]
+    async fn create_with_a_delay_and_retries_saves_them_on_the_job() {
+        let state = seeded_state().await;
+        let before = chrono::Utc::now().timestamp_millis();
+        let id = create(
+            &state,
+            Some("did:plc:caller"),
+            None,
+            JobCreate {
+                delay_ms: Some(60_000),
+                max_retries: Some(3),
+                backoff_ms: Some(5_000),
+                ..spec("test.delayed", false)
+            },
+        )
+        .await
+        .expect("create should succeed");
+        let after = chrono::Utc::now().timestamp_millis();
+
+        let (not_before, max_retries, backoff_ms) = schedule_row(&state, &id).await;
+        let not_before = not_before.expect("a delayed job has a not_before");
+        assert!((before + 60_000..=after + 60_000).contains(&not_before));
+        assert_eq!(max_retries, 3);
+        assert_eq!(backoff_ms, Some(5_000));
+    }
+
+    #[test]
+    fn retries_without_a_backoff_take_the_default() {
+        let options = options(
+            &JobCreate {
+                max_retries: Some(2),
+                ..spec("test.retry", false)
+            },
+            0,
+        )
+        .unwrap();
+        let retry = options.retry.expect("two retries is a policy");
+        assert_eq!(retry.max_retries, 2);
+        assert_eq!(retry.backoff_ms, crate::jobs::db::DEFAULT_BACKOFF_MS);
+    }
+
+    #[test]
+    fn a_zero_delay_runs_at_once() {
+        let options = options(
+            &JobCreate {
+                delay_ms: Some(0),
+                ..spec("test.now", false)
+            },
+            1_000,
+        )
+        .unwrap();
+        assert_eq!(options.not_before_ms, None);
+    }
+
+    #[test]
+    fn out_of_range_options_are_invalid() {
+        for bad in [
+            JobCreate {
+                delay_ms: Some(-1),
+                ..spec("test.bad", false)
+            },
+            JobCreate {
+                delay_ms: Some(MAX_DELAY_MS + 1),
+                ..spec("test.bad", false)
+            },
+            JobCreate {
+                max_retries: Some(crate::jobs::db::MAX_RETRIES + 1),
+                ..spec("test.bad", false)
+            },
+            JobCreate {
+                max_retries: Some(-1),
+                ..spec("test.bad", false)
+            },
+            JobCreate {
+                max_retries: Some(1),
+                backoff_ms: Some(999),
+                ..spec("test.bad", false)
+            },
+        ] {
+            let err = options(&bad, 0).expect_err("out of range");
+            assert_eq!(err.code(), "BAD_INPUT", "{bad:?}");
         }
     }
 
@@ -197,6 +338,35 @@ mod tests {
         assert_eq!(inherit_auth, 0);
         assert!(api_client_id.is_none());
         assert!(dpop_key_id.is_none());
+    }
+
+    /// A query's session is read-only, so a job it queues can't inherit it
+    /// and write later. Without `auth` the job is queued as before.
+    #[tokio::test]
+    async fn a_read_only_session_queues_no_auth_job() {
+        let state = seeded_state().await;
+        let session = CallerSession {
+            read_only: true,
+            ..dpop_session(&state, "did:plc:caller")
+        };
+
+        let err = create(
+            &state,
+            Some("did:plc:caller"),
+            Some(&session),
+            spec("test.query-auth", true),
+        )
+        .await
+        .unwrap_err();
+        assert_eq!(err.code(), "NO_SESSION");
+        create(
+            &state,
+            Some("did:plc:caller"),
+            Some(&session),
+            spec("test.query-no-auth", false),
+        )
+        .await
+        .expect("a job without auth needs no session");
     }
 
     #[tokio::test]
@@ -369,6 +539,7 @@ mod tests {
             pds_auth: Arc::new(PdsAuth::OAuth(Arc::new(session))),
             app_state: state.clone(),
             delegate_pds_auth: None,
+            read_only: false,
         };
 
         let err = create(

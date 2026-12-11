@@ -27,6 +27,10 @@ pub fn router(state: AppState) -> Router {
                 ))
                 .layer(axum::middleware::from_fn_with_state(
                     state.clone(),
+                    crate::xrpc::space_rate_limit,
+                ))
+                .layer(axum::middleware::from_fn_with_state(
+                    state.clone(),
                     crate::feature_middleware::require_spaces,
                 )),
         )
@@ -41,10 +45,15 @@ pub fn router(state: AppState) -> Router {
                 ))
                 .layer(axum::middleware::from_fn_with_state(
                     state.clone(),
+                    crate::xrpc::space_rate_limit,
+                ))
+                .layer(axum::middleware::from_fn_with_state(
+                    state.clone(),
                     crate::feature_middleware::require_spaces,
                 )),
         )
         .nest("/auth", crate::auth::routes::routes())
+        .nest("/owner", crate::spaces::owner_key::routes())
         .route(
             "/auth/linked-repo/start",
             get(crate::linked_repos::flow::start_handler),
@@ -58,6 +67,10 @@ pub fn router(state: AppState) -> Router {
         // https://atproto.com/specs/oauth#types-of-clients
         .route("/oauth-client-metadata.json", get(client_metadata))
         .route("/.well-known/did.json", get(well_known_did_json))
+        .route(
+            "/.well-known/happyview-probe/{nonce}",
+            get(crate::did_web_probe::answer),
+        )
         .nest("/api/setup", crate::setup::routes())
         .route("/xrpc/app.bsky.actor.getProfile", get(get_profile))
         .route(
@@ -168,7 +181,19 @@ pub fn router(state: AppState) -> Router {
             state.clone(),
             crate::telemetry_middleware::count_http_bytes,
         ))
+        .layer(axum::middleware::from_fn(nosniff))
         .with_state(state)
+}
+
+/// The outermost layer, so every response carries `nosniff`, preflights and
+/// caught panics included. A route that sets the header itself keeps its own.
+async fn nosniff(req: axum::extract::Request, next: axum::middleware::Next) -> Response {
+    let mut response = next.run(req).await;
+    response
+        .headers_mut()
+        .entry(header::X_CONTENT_TYPE_OPTIONS)
+        .or_insert(axum::http::HeaderValue::from_static("nosniff"));
+    response
 }
 
 /// A handler that panics answers as an internal error does: a logged detail and
@@ -479,7 +504,7 @@ fn apply_jwks_uri(metadata: &mut serde_json::Value, domain_url: &str) {
     );
 }
 
-fn extract_public_key_multibase(
+pub(crate) fn extract_public_key_multibase(
     identity: &crate::service_identity::ServiceIdentity,
     state: &AppState,
 ) -> Result<String, AppError> {
@@ -513,6 +538,39 @@ fn extract_public_key_multibase(
     Ok(encoded)
 }
 
+/// The did:web document for `host`, as `/.well-known/did.json` serves it.
+pub(crate) async fn did_web_document(
+    state: &AppState,
+    identity: &crate::service_identity::ServiceIdentity,
+    host: &str,
+) -> Result<serde_json::Value, AppError> {
+    let entries = crate::service_entries::list_entries(&state.db, state.db_backend).await?;
+    let entry_pairs: Vec<(String, String)> = entries
+        .iter()
+        .map(|e| (e.fragment_id.clone(), e.service_type.clone()))
+        .collect();
+
+    let extra_vms = crate::verification_methods::list_methods(&state.db, state.db_backend)
+        .await?
+        .into_iter()
+        .map(|m| (m.fragment_id, m.key_type, m.public_key_multibase))
+        .collect::<Vec<_>>();
+
+    let service_endpoint = format!("https://{host}");
+
+    let signing_key_multibase = extract_public_key_multibase(identity, state)?;
+
+    crate::service_identity::generate_did_document(
+        identity,
+        host,
+        &signing_key_multibase,
+        &entry_pairs,
+        &service_endpoint,
+        &extra_vms,
+    )
+    .ok_or_else(|| AppError::NotFound("DID document not available".into()))
+}
+
 async fn well_known_did_json(
     State(state): State<AppState>,
     headers: axum::http::HeaderMap,
@@ -532,32 +590,24 @@ async fn well_known_did_json(
         .and_then(|v| v.to_str().ok())
         .ok_or_else(|| AppError::BadRequest("missing Host header".into()))?;
 
-    let entries = crate::service_entries::list_entries(&state.db, state.db_backend).await?;
-    let entry_pairs: Vec<(String, String)> = entries
-        .iter()
-        .map(|e| (e.fragment_id.clone(), e.service_type.clone()))
-        .collect();
+    // A did:web on a chosen domain is served there only; one that follows
+    // the request's domain is served on each.
+    if let Some(chosen) = identity
+        .did
+        .as_deref()
+        .and_then(crate::admin::identity_setup::host_of_did_web)
+        && !chosen.eq_ignore_ascii_case(
+            host.strip_suffix(":443")
+                .or_else(|| host.strip_suffix(":80"))
+                .unwrap_or(host),
+        )
+    {
+        return Err(AppError::NotFound(
+            "DID document not served on this domain".into(),
+        ));
+    }
 
-    let extra_vms = crate::verification_methods::list_methods(&state.db, state.db_backend)
-        .await?
-        .into_iter()
-        .map(|m| (m.fragment_id, m.key_type, m.public_key_multibase))
-        .collect::<Vec<_>>();
-
-    let service_endpoint = format!("https://{host}");
-
-    let signing_key_multibase = extract_public_key_multibase(&identity, &state)?;
-
-    let doc = crate::service_identity::generate_did_document(
-        &identity,
-        host,
-        &signing_key_multibase,
-        &entry_pairs,
-        &service_endpoint,
-        &extra_vms,
-    )
-    .ok_or_else(|| AppError::NotFound("DID document not available".into()))?;
-
+    let doc = did_web_document(&state, &identity, host).await?;
     Ok(Json(doc))
 }
 
@@ -726,5 +776,62 @@ mod panic_tests {
             .unwrap()
             .to_bytes();
         assert!(!String::from_utf8_lossy(&body).contains("internal detail"));
+    }
+}
+
+#[cfg(test)]
+mod nosniff_tests {
+    use super::*;
+    use tower::ServiceExt;
+
+    async fn get_from(app: Router, uri: &str) -> Response {
+        app.oneshot(
+            axum::http::Request::get(uri)
+                .body(axum::body::Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap()
+    }
+
+    #[tokio::test]
+    async fn refusals_and_misses_carry_nosniff() {
+        async fn refused(
+            axum::extract::Query(_): axum::extract::Query<std::collections::HashMap<String, u32>>,
+        ) -> &'static str {
+            "ok"
+        }
+        let app = Router::new()
+            .route("/q", get(refused))
+            .layer(axum::middleware::from_fn(nosniff));
+
+        let response = get_from(app.clone(), "/q?n=%3Cb%3E").await;
+        assert_eq!(response.status(), axum::http::StatusCode::BAD_REQUEST);
+        assert_eq!(
+            response.headers()[header::X_CONTENT_TYPE_OPTIONS],
+            "nosniff"
+        );
+
+        let missing = get_from(app, "/nowhere").await;
+        assert_eq!(missing.status(), axum::http::StatusCode::NOT_FOUND);
+        assert_eq!(missing.headers()[header::X_CONTENT_TYPE_OPTIONS], "nosniff");
+    }
+
+    #[tokio::test]
+    async fn a_route_that_sets_the_header_keeps_its_own() {
+        let app = Router::new()
+            .route(
+                "/",
+                get(|| async { ([(header::X_CONTENT_TYPE_OPTIONS, "nosniff")], "ok") }),
+            )
+            .layer(axum::middleware::from_fn(nosniff));
+
+        let response = get_from(app, "/").await;
+        let values: Vec<_> = response
+            .headers()
+            .get_all(header::X_CONTENT_TYPE_OPTIONS)
+            .iter()
+            .collect();
+        assert_eq!(values, ["nosniff"]);
     }
 }

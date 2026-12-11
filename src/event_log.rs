@@ -41,6 +41,18 @@ pub const PROTECTED_EVENT_TYPES: &[&str] = &[
     "space_inspector.disabled",
     "event_logs.purged",
     "event_logs.retention_changed",
+    "auth.reauthenticated",
+    crate::spaces::identity::EVENT_OPERATION,
+    crate::spaces::identity::EVENT_EXPORT,
+    crate::spaces::identity::EVENT_SETTLED,
+    crate::admin::space_identity::EVENT_SETTING,
+    crate::spaces::handoff::control::EVENT_STARTED,
+    crate::spaces::handoff::control::EVENT_STEP,
+    crate::spaces::handoff::control::EVENT_CANCELLED,
+    crate::spaces::handoff::control::EVENT_UNDELEGATED,
+    crate::spaces::handoff::control::EVENT_COMPLETED,
+    crate::spaces::handoff::EVENT_SWITCHED,
+    crate::spaces::owner_key::EVENT_ADDED,
 ];
 
 /// Setting key for how long protected events are kept before retention

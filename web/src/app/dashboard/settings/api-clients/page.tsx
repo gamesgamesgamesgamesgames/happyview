@@ -120,10 +120,7 @@ function initialClientForm(
     redirectUris: parseRedirectUris(source?.redirect_uris ?? []),
     allowedOrigins: parseAllowedOrigins(source?.allowed_origins ?? null),
     scopes: parseScopes(source?.scopes ?? ""),
-    rateLimitEnabled: source
-      ? source.rate_limit_capacity != null &&
-        source.rate_limit_refill_rate != null
-      : true,
+    rateLimitMode: source ? rateLimitModeOf(source) : ("default" as const),
     rateLimitCapacity: String(
       source?.rate_limit_capacity ?? config.default_rate_limit_capacity,
     ),
@@ -133,6 +130,120 @@ function initialClientForm(
     // No default: whoever registers the client says whose app it is.
     ownApp: (source ? !source.require_space_consent : null) as boolean | null,
   };
+}
+
+/** How a client is rate limited: the instance default, its own, or not at all. */
+type RateLimitMode = "default" | "custom" | "off";
+
+function rateLimitModeOf(client: ApiClientSummary): RateLimitMode {
+  return client.rate_limit_mode;
+}
+
+/**
+ * The rate limit fields an API client create or update sends. "No limit"
+ * leaves the stored values alone, so switching back to Custom finds them.
+ */
+function rateLimitPayload(
+  mode: RateLimitMode,
+  capacity: string,
+  refillRate: string,
+) {
+  if (mode === "off") return { rate_limit_enabled: false };
+  const custom = mode === "custom";
+  return {
+    rate_limit_enabled: true,
+    rate_limit_capacity: custom ? Number(capacity) : null,
+    rate_limit_refill_rate: custom ? Number(refillRate) : null,
+  };
+}
+
+function RateLimitFields({
+  idPrefix,
+  mode,
+  onModeChange,
+  capacity,
+  onCapacityChange,
+  refillRate,
+  onRefillRateChange,
+}: {
+  idPrefix: string;
+  mode: RateLimitMode;
+  onModeChange: (mode: RateLimitMode) => void;
+  capacity: string;
+  onCapacityChange: (value: string) => void;
+  refillRate: string;
+  onRefillRateChange: (value: string) => void;
+}) {
+  const config = useConfig();
+  const options: { value: RateLimitMode; label: string }[] = [
+    {
+      value: "default",
+      label: `Instance default (${config.default_rate_limit_capacity} tokens, ${config.default_rate_limit_refill_rate} per second)`,
+    },
+    { value: "custom", label: "Custom" },
+    { value: "off", label: "No limit" },
+  ];
+  return (
+    <fieldset className="flex flex-col gap-3 rounded-lg border p-4">
+      <legend className="text-sm font-medium px-1">Rate Limiting</legend>
+      <p className="text-muted-foreground text-xs">
+        Each client gets a token bucket. Requests consume tokens and the bucket
+        refills over time. When the bucket is empty, requests are rejected until
+        tokens replenish.
+      </p>
+      <RadioGroup
+        value={mode}
+        onValueChange={(v) => onModeChange(v as RateLimitMode)}
+        className="flex flex-col gap-2"
+      >
+        {options.map((option) => (
+          <div key={option.value} className="flex items-center gap-3">
+            <RadioGroupItem
+              value={option.value}
+              id={`${idPrefix}-rl-${option.value}`}
+            />
+            <Label
+              htmlFor={`${idPrefix}-rl-${option.value}`}
+              className="cursor-pointer"
+            >
+              {option.label}
+            </Label>
+          </div>
+        ))}
+      </RadioGroup>
+      {mode === "custom" && (
+        <div className="grid grid-cols-2 gap-4">
+          <div className="flex flex-col gap-2">
+            <Label htmlFor={`${idPrefix}-rl-capacity`}>Bucket Size</Label>
+            <Input
+              id={`${idPrefix}-rl-capacity`}
+              type="number"
+              min={1}
+              value={capacity}
+              onChange={(e) => onCapacityChange(e.target.value)}
+            />
+            <p className="text-muted-foreground text-xs">
+              Maximum number of tokens. This is the burst limit.
+            </p>
+          </div>
+          <div className="flex flex-col gap-2">
+            <Label htmlFor={`${idPrefix}-rl-refill`}>Refill Rate</Label>
+            <Input
+              id={`${idPrefix}-rl-refill`}
+              type="number"
+              min={0.01}
+              step="any"
+              value={refillRate}
+              onChange={(e) => onRefillRateChange(e.target.value)}
+            />
+            <p className="text-muted-foreground text-xs">
+              Tokens added per second.
+            </p>
+          </div>
+        </div>
+      )}
+    </fieldset>
+  );
 }
 
 /**
@@ -440,8 +551,8 @@ function CreateApiClientDialog({
   const [redirectUris, setRedirectUris] = useState(initial.redirectUris);
   const [allowedOrigins, setAllowedOrigins] = useState(initial.allowedOrigins);
   const [scopes, setScopes] = useState(initial.scopes);
-  const [rateLimitEnabled, setRateLimitEnabled] = useState(
-    initial.rateLimitEnabled,
+  const [rateLimitMode, setRateLimitMode] = useState<RateLimitMode>(
+    initial.rateLimitMode,
   );
   const [rateLimitCapacity, setRateLimitCapacity] = useState(
     initial.rateLimitCapacity,
@@ -466,7 +577,7 @@ function CreateApiClientDialog({
     setRedirectUris(next.redirectUris);
     setAllowedOrigins(next.allowedOrigins);
     setScopes(next.scopes);
-    setRateLimitEnabled(next.rateLimitEnabled);
+    setRateLimitMode(next.rateLimitMode);
     setRateLimitCapacity(next.rateLimitCapacity);
     setRateLimitRefillRate(next.rateLimitRefillRate);
     setOwnApp(next.ownApp);
@@ -494,7 +605,10 @@ function CreateApiClientDialog({
       setError("Name, Client ID URL, and Client URI are required.");
       return;
     }
-    if (rateLimitEnabled && (!rateLimitCapacity || !rateLimitRefillRate)) {
+    if (
+      rateLimitMode === "custom" &&
+      (!rateLimitCapacity || !rateLimitRefillRate)
+    ) {
       setError("Rate limit capacity and refill rate are required.");
       return;
     }
@@ -517,12 +631,11 @@ function CreateApiClientDialog({
           clientType === "public" && filteredOrigins.length > 0
             ? filteredOrigins
             : undefined,
-        rate_limit_capacity: rateLimitEnabled
-          ? Number(rateLimitCapacity)
-          : null,
-        rate_limit_refill_rate: rateLimitEnabled
-          ? Number(rateLimitRefillRate)
-          : null,
+        ...rateLimitPayload(
+          rateLimitMode,
+          rateLimitCapacity,
+          rateLimitRefillRate,
+        ),
         require_space_consent: !ownApp,
       });
       setCreated(result);
@@ -799,57 +912,15 @@ function CreateApiClientDialog({
               )}
             </fieldset>
             <OwnAppChoice ownApp={ownApp} onChange={setOwnApp} />
-            <fieldset className="flex flex-col gap-3 rounded-lg border p-4">
-              <legend className="text-sm font-medium px-1">
-                Rate Limiting
-              </legend>
-              <div className="flex items-center gap-3">
-                <Switch
-                  id="rl-enabled"
-                  checked={rateLimitEnabled}
-                  onCheckedChange={setRateLimitEnabled}
-                />
-                <Label htmlFor="rl-enabled" className="cursor-pointer">
-                  Enabled
-                </Label>
-              </div>
-              <p className="text-muted-foreground text-xs">
-                Each client gets a token bucket. Requests consume tokens and the
-                bucket refills over time. When the bucket is empty, requests are
-                rejected until tokens replenish.
-              </p>
-              <div className="grid grid-cols-2 gap-4">
-                <div className="flex flex-col gap-2">
-                  <Label htmlFor="rl-capacity">Bucket Size</Label>
-                  <Input
-                    id="rl-capacity"
-                    type="number"
-                    min={1}
-                    value={rateLimitCapacity}
-                    onChange={(e) => setRateLimitCapacity(e.target.value)}
-                    disabled={!rateLimitEnabled}
-                  />
-                  <p className="text-muted-foreground text-xs">
-                    Maximum number of tokens. This is the burst limit.
-                  </p>
-                </div>
-                <div className="flex flex-col gap-2">
-                  <Label htmlFor="rl-refill">Refill Rate</Label>
-                  <Input
-                    id="rl-refill"
-                    type="number"
-                    min={0.01}
-                    step="any"
-                    value={rateLimitRefillRate}
-                    onChange={(e) => setRateLimitRefillRate(e.target.value)}
-                    disabled={!rateLimitEnabled}
-                  />
-                  <p className="text-muted-foreground text-xs">
-                    Tokens added per second.
-                  </p>
-                </div>
-              </div>
-            </fieldset>
+            <RateLimitFields
+              idPrefix="create"
+              mode={rateLimitMode}
+              onModeChange={setRateLimitMode}
+              capacity={rateLimitCapacity}
+              onCapacityChange={setRateLimitCapacity}
+              refillRate={rateLimitRefillRate}
+              onRefillRateChange={setRateLimitRefillRate}
+            />
           </div>
         )}
 
@@ -889,8 +960,8 @@ function EditApiClientDialog({
   const [scopes, setScopes] = useState<string[]>(parseScopes(client.scopes));
   const [isActive, setIsActive] = useState(client.is_active);
   const [ownApp, setOwnApp] = useState(!client.require_space_consent);
-  const [rateLimitEnabled, setRateLimitEnabled] = useState(
-    client.rate_limit_capacity != null && client.rate_limit_refill_rate != null,
+  const [rateLimitMode, setRateLimitMode] = useState<RateLimitMode>(
+    rateLimitModeOf(client),
   );
   const [rateLimitCapacity, setRateLimitCapacity] = useState(
     String(client.rate_limit_capacity ?? config.default_rate_limit_capacity),
@@ -913,10 +984,7 @@ function EditApiClientDialog({
       setScopes(parseScopes(client.scopes));
       setIsActive(client.is_active);
       setOwnApp(!client.require_space_consent);
-      setRateLimitEnabled(
-        client.rate_limit_capacity != null &&
-          client.rate_limit_refill_rate != null,
-      );
+      setRateLimitMode(rateLimitModeOf(client));
       setRateLimitCapacity(
         String(
           client.rate_limit_capacity ?? config.default_rate_limit_capacity,
@@ -934,7 +1002,10 @@ function EditApiClientDialog({
 
   async function handleSave() {
     setError(null);
-    if (rateLimitEnabled && (!rateLimitCapacity || !rateLimitRefillRate)) {
+    if (
+      rateLimitMode === "custom" &&
+      (!rateLimitCapacity || !rateLimitRefillRate)
+    ) {
       setError("Rate limit capacity and refill rate are required.");
       return;
     }
@@ -959,12 +1030,11 @@ function EditApiClientDialog({
             : undefined,
         is_active: isActive,
         require_space_consent: !ownApp,
-        rate_limit_capacity: rateLimitEnabled
-          ? Number(rateLimitCapacity)
-          : null,
-        rate_limit_refill_rate: rateLimitEnabled
-          ? Number(rateLimitRefillRate)
-          : null,
+        ...rateLimitPayload(
+          rateLimitMode,
+          rateLimitCapacity,
+          rateLimitRefillRate,
+        ),
       });
       toast.success("API client updated");
       setOpen(false);
@@ -1082,55 +1152,15 @@ function EditApiClientDialog({
             onChange={setOwnApp}
             warnOnRequire={!client.require_space_consent}
           />
-          <fieldset className="flex flex-col gap-3 rounded-lg border p-4">
-            <legend className="text-sm font-medium px-1">Rate Limiting</legend>
-            <div className="flex items-center gap-3">
-              <Switch
-                id="edit-rl-enabled"
-                checked={rateLimitEnabled}
-                onCheckedChange={setRateLimitEnabled}
-              />
-              <Label htmlFor="edit-rl-enabled" className="cursor-pointer">
-                Enabled
-              </Label>
-            </div>
-            <p className="text-muted-foreground text-xs">
-              Each client gets a token bucket. Requests consume tokens and the
-              bucket refills over time. When the bucket is empty, requests are
-              rejected until tokens replenish.
-            </p>
-            <div className="grid grid-cols-2 gap-4">
-              <div className="flex flex-col gap-2">
-                <Label htmlFor="edit-rl-capacity">Bucket Size</Label>
-                <Input
-                  id="edit-rl-capacity"
-                  type="number"
-                  min={1}
-                  value={rateLimitCapacity}
-                  onChange={(e) => setRateLimitCapacity(e.target.value)}
-                  disabled={!rateLimitEnabled}
-                />
-                <p className="text-muted-foreground text-xs">
-                  Maximum number of tokens. This is the burst limit.
-                </p>
-              </div>
-              <div className="flex flex-col gap-2">
-                <Label htmlFor="edit-rl-refill">Refill Rate</Label>
-                <Input
-                  id="edit-rl-refill"
-                  type="number"
-                  min={0.01}
-                  step="any"
-                  value={rateLimitRefillRate}
-                  onChange={(e) => setRateLimitRefillRate(e.target.value)}
-                  disabled={!rateLimitEnabled}
-                />
-                <p className="text-muted-foreground text-xs">
-                  Tokens added per second.
-                </p>
-              </div>
-            </div>
-          </fieldset>
+          <RateLimitFields
+            idPrefix="edit"
+            mode={rateLimitMode}
+            onModeChange={setRateLimitMode}
+            capacity={rateLimitCapacity}
+            onCapacityChange={setRateLimitCapacity}
+            refillRate={rateLimitRefillRate}
+            onRefillRateChange={setRateLimitRefillRate}
+          />
         </div>
         <SheetFooter className="border-t flex-row justify-end gap-2">
           <SheetClose asChild>

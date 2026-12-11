@@ -33,6 +33,8 @@ pub enum Trigger<'a> {
     },
     /// A test file, which reports to the test runner rather than to a trigger.
     Test,
+    /// An operator's implementation of a plugin's hook.
+    Hook,
 }
 
 impl<'a> Trigger<'a> {
@@ -45,6 +47,7 @@ impl<'a> Trigger<'a> {
             Self::XrpcProcedure => ScriptKind::XrpcProcedure,
             Self::Job { .. } => ScriptKind::Job,
             Self::Test => ScriptKind::Test,
+            Self::Hook => ScriptKind::Hook,
         }
     }
 
@@ -73,6 +76,7 @@ impl<'a> Trigger<'a> {
             }
             (TriggerKind::XrpcQuery, None) => Some(Self::XrpcQuery),
             (TriggerKind::XrpcProcedure, None) => Some(Self::XrpcProcedure),
+            (TriggerKind::Hook, None) => Some(Self::Hook),
         }
     }
 }
@@ -190,7 +194,8 @@ pub async fn build_input(state: &AppState, inv: &Invocation<'_>) -> ScriptExecut
                 ScriptKind::XrpcQuery
                 | ScriptKind::XrpcProcedure
                 | ScriptKind::RecordEvent
-                | ScriptKind::Label => Some(state.script_limits.instruction_limit()),
+                | ScriptKind::Label
+                | ScriptKind::Hook => Some(state.script_limits.instruction_limit()),
             },
             memory_bytes: DEFAULT_SCRIPT_MEMORY_BYTES as u64,
         },

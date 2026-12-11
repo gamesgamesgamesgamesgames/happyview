@@ -9,7 +9,7 @@ use crate::error::AppError;
 
 use super::Job;
 
-const JOB_COLUMNS: &str = "id, job_type, status, input, progress, result, error, created_by, started_at, completed_at, created_at, CAST(inherit_auth AS INTEGER), api_client_id, dpop_key_id, CAST(attempt AS BIGINT)";
+const JOB_COLUMNS: &str = "id, job_type, status, input, progress, result, error, created_by, started_at, completed_at, created_at, CAST(inherit_auth AS INTEGER) AS inherit_auth, api_client_id, dpop_key_id, CAST(attempt AS BIGINT) AS attempt, CAST(retries AS BIGINT) AS retries, CAST(max_retries AS BIGINT) AS max_retries, not_before, schedule_id";
 
 /// How long a claim holds a job without being renewed. A worker renews it
 /// every [`RENEW_EVERY`] for as long as the job runs, so only a worker that
@@ -43,60 +43,166 @@ fn lease_until() -> i64 {
     now_millis() + LEASE.as_millis() as i64
 }
 
-type JobRow = (
-    String,
-    String,
-    String,
-    String,
-    String,
-    Option<String>,
-    Option<String>,
-    String,
-    Option<String>,
-    Option<String>,
-    String,
-    i64,
-    Option<String>,
-    Option<String>,
-    i64,
-);
+/// A row of [`JOB_COLUMNS`]. A struct rather than a tuple: sqlx reads tuples
+/// of at most 16 columns.
+#[derive(sqlx::FromRow)]
+struct JobRow {
+    id: String,
+    job_type: String,
+    status: String,
+    input: String,
+    progress: String,
+    result: Option<String>,
+    error: Option<String>,
+    created_by: String,
+    started_at: Option<String>,
+    completed_at: Option<String>,
+    created_at: String,
+    inherit_auth: i64,
+    api_client_id: Option<String>,
+    dpop_key_id: Option<String>,
+    attempt: i64,
+    retries: i64,
+    max_retries: i64,
+    not_before: Option<i64>,
+    schedule_id: Option<String>,
+}
 
-fn row_to_job(
-    (
-        id,
-        job_type,
-        status,
-        input,
-        progress,
-        result,
-        error,
-        created_by,
-        started_at,
-        completed_at,
-        created_at,
-        inherit_auth,
-        api_client_id,
-        dpop_key_id,
-        attempt,
-    ): JobRow,
-) -> Job {
+fn row_to_job(row: JobRow) -> Job {
     Job {
-        id,
-        job_type,
-        status,
-        input: serde_json::from_str(&input).unwrap_or(Value::Null),
-        progress: serde_json::from_str(&progress).unwrap_or(Value::Null),
-        result: result.and_then(|r| serde_json::from_str(&r).ok()),
-        error,
-        created_by,
-        started_at,
-        completed_at,
-        created_at,
-        inherit_auth: inherit_auth != 0,
-        api_client_id,
-        dpop_key_id,
-        attempt,
+        id: row.id,
+        job_type: row.job_type,
+        status: row.status,
+        input: serde_json::from_str(&row.input).unwrap_or(Value::Null),
+        progress: serde_json::from_str(&row.progress).unwrap_or(Value::Null),
+        result: row.result.and_then(|r| serde_json::from_str(&r).ok()),
+        error: row.error,
+        created_by: row.created_by,
+        started_at: row.started_at,
+        completed_at: row.completed_at,
+        created_at: row.created_at,
+        inherit_auth: row.inherit_auth != 0,
+        api_client_id: row.api_client_id,
+        dpop_key_id: row.dpop_key_id,
+        attempt: row.attempt,
+        retries: row.retries,
+        max_retries: row.max_retries,
+        not_before: row.not_before,
+        schedule_id: row.schedule_id,
     }
+}
+
+/// How a job is retried when a run fails: up to `max_retries` more runs, the
+/// first [`backoff_ms`](Self::backoff_ms) after the failure and each later
+/// one twice as long after its failure as the last, capped at
+/// [`MAX_BACKOFF_MS`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct RetryPolicy {
+    pub max_retries: i64,
+    pub backoff_ms: i64,
+}
+
+/// The most retries a job may ask for.
+pub const MAX_RETRIES: i64 = 25;
+/// The first retry's delay when a policy names none.
+pub const DEFAULT_BACKOFF_MS: i64 = 30_000;
+/// The longest any one retry waits.
+pub const MAX_BACKOFF_MS: i64 = 6 * 60 * 60 * 1000;
+
+impl RetryPolicy {
+    /// A policy for `max_retries` retries starting at `backoff_ms`, or
+    /// `None` for no retries. Refuses negative or out-of-range values.
+    pub fn new(max_retries: i64, backoff_ms: Option<i64>) -> Result<Option<Self>, String> {
+        if !(0..=MAX_RETRIES).contains(&max_retries) {
+            return Err(format!("max_retries must be between 0 and {MAX_RETRIES}"));
+        }
+        let backoff_ms = backoff_ms.unwrap_or(DEFAULT_BACKOFF_MS);
+        if !(1_000..=MAX_BACKOFF_MS).contains(&backoff_ms) {
+            return Err(format!(
+                "backoff_ms must be between 1000 and {MAX_BACKOFF_MS}"
+            ));
+        }
+        Ok((max_retries > 0).then_some(Self {
+            max_retries,
+            backoff_ms,
+        }))
+    }
+
+    /// How long to wait before retry number `retry` (1 for the first).
+    pub fn delay_ms(backoff_ms: i64, retry: i64) -> i64 {
+        let doublings = (retry - 1).clamp(0, 30) as u32;
+        backoff_ms
+            .saturating_mul(1_i64 << doublings)
+            .min(MAX_BACKOFF_MS)
+    }
+}
+
+/// When and how a new job runs, beyond what every job has.
+#[derive(Debug, Clone, Copy, Default)]
+pub struct JobOptions<'a> {
+    /// Not claimed before this time (epoch milliseconds).
+    pub not_before_ms: Option<i64>,
+    pub retry: Option<RetryPolicy>,
+    /// The schedule that enqueued it.
+    pub schedule_id: Option<&'a str>,
+}
+
+/// [`create_job_once`] with [`JobOptions`]. The options are written in the
+/// same insert, so a run that's due at once can't be claimed without them.
+pub async fn create_job_once_with(
+    state: &AppState,
+    job_type: &str,
+    dedupe_key: &str,
+    input: &Value,
+    created_by: &str,
+    options: JobOptions<'_>,
+) -> Result<CreatedOnce, AppError> {
+    let input_str = serde_json::to_string(input)
+        .map_err(|e| AppError::Internal(format!("failed to serialize job input: {e}")))?;
+    let insert = adapt_sql(
+        "INSERT INTO happyview_jobs (id, job_type, status, input, created_by, created_at, inherit_auth, dedupe_key, not_before, max_retries, backoff_ms, schedule_id) \
+         VALUES (?, ?, 'pending', ?, ?, ?, ?, ?, ?, ?, ?, ?) ON CONFLICT DO NOTHING",
+        state.db_backend,
+    );
+    let active = adapt_sql(
+        "SELECT id FROM happyview_jobs WHERE job_type = ? AND dedupe_key = ? \
+         AND status IN ('pending', 'running', 'pausing', 'paused', 'cancelling')",
+        state.db_backend,
+    );
+    for _ in 0..3 {
+        let id = Uuid::new_v4().to_string();
+        let inserted = crate::db::query(&insert)
+            .bind(&id)
+            .bind(job_type)
+            .bind(&input_str)
+            .bind(created_by)
+            .bind(now_rfc3339())
+            .bind(false)
+            .bind(dedupe_key)
+            .bind(options.not_before_ms)
+            .bind(options.retry.map_or(0, |r| r.max_retries))
+            .bind(options.retry.map(|r| r.backoff_ms))
+            .bind(options.schedule_id)
+            .execute(&state.db)
+            .await
+            .map_err(|e| AppError::Internal(format!("failed to create job: {e}")))?
+            .rows_affected();
+        if inserted == 1 {
+            return Ok(CreatedOnce::Created(id));
+        }
+        let existing: Option<(String,)> = crate::db::query_as(&active)
+            .bind(job_type)
+            .bind(dedupe_key)
+            .fetch_optional(&state.db)
+            .await
+            .map_err(|e| AppError::Internal(format!("failed to read active job: {e}")))?;
+        if let Some((id,)) = existing {
+            return Ok(CreatedOnce::AlreadyActive(id));
+        }
+    }
+    Err(AppError::Internal(format!(
+        "could not create or find an active {job_type} job for {dedupe_key}"
+    )))
 }
 
 pub async fn create_job(
@@ -107,6 +213,31 @@ pub async fn create_job(
     inherit_auth: bool,
     api_client_id: Option<&str>,
     dpop_key_id: Option<&str>,
+) -> Result<String, AppError> {
+    create_job_with(
+        state,
+        job_type,
+        input,
+        created_by,
+        inherit_auth,
+        api_client_id,
+        dpop_key_id,
+        JobOptions::default(),
+    )
+    .await
+}
+
+/// [`create_job`], delayed or with a retry policy: see [`JobOptions`].
+#[allow(clippy::too_many_arguments)]
+pub async fn create_job_with(
+    state: &AppState,
+    job_type: &str,
+    input: &Value,
+    created_by: &str,
+    inherit_auth: bool,
+    api_client_id: Option<&str>,
+    dpop_key_id: Option<&str>,
+    options: JobOptions<'_>,
 ) -> Result<String, AppError> {
     // A job that inherits auth runs with its creator's stored session. A
     // management ticket authenticates a user without one of their own, so
@@ -127,7 +258,7 @@ pub async fn create_job(
         .map_err(|e| AppError::Internal(format!("failed to serialize job input: {e}")))?;
 
     let sql = adapt_sql(
-        "INSERT INTO happyview_jobs (id, job_type, status, input, created_by, created_at, inherit_auth, api_client_id, dpop_key_id) VALUES (?, ?, 'pending', ?, ?, ?, ?, ?, ?)",
+        "INSERT INTO happyview_jobs (id, job_type, status, input, created_by, created_at, inherit_auth, api_client_id, dpop_key_id, not_before, max_retries, backoff_ms, schedule_id) VALUES (?, ?, 'pending', ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
         state.db_backend,
     );
     crate::db::query(&sql)
@@ -139,6 +270,10 @@ pub async fn create_job(
         .bind(inherit_auth)
         .bind(api_client_id)
         .bind(dpop_key_id)
+        .bind(options.not_before_ms)
+        .bind(options.retry.map_or(0, |r| r.max_retries))
+        .bind(options.retry.map(|r| r.backoff_ms))
+        .bind(options.schedule_id)
         .execute(&state.db)
         .await
         .map_err(|e| AppError::Internal(format!("failed to create job: {e}")))?;
@@ -269,41 +404,116 @@ pub async fn list_jobs_any(
     Ok(rows.into_iter().map(row_to_job).collect())
 }
 
-pub async fn list_jobs(
+/// Separates a job's `created_at` from its id in a `list_jobs` cursor: a
+/// character neither one contains. The cursor as a whole still needs
+/// URL-encoding, since a timestamp's `+00:00` offset has a `+` in it.
+const CURSOR_SEPARATOR: char = '~';
+
+/// A `list_jobs` cursor: the last job's `created_at` and id. A cursor with no
+/// id is the timestamp-only form older versions issued, still accepted.
+pub fn parse_jobs_cursor(cursor: &str) -> (&str, Option<&str>) {
+    match cursor.split_once(CURSOR_SEPARATOR) {
+        Some((created_at, id)) => (created_at, Some(id)),
+        None => (cursor, None),
+    }
+}
+
+/// Jobs newest first, optionally of one status: [`list_jobs_filtered`]
+/// with nothing else asked.
+#[cfg(test)]
+async fn list_jobs(
     state: &AppState,
     status_filter: Option<&str>,
     limit: i64,
     cursor: Option<&str>,
 ) -> Result<(Vec<Job>, Option<String>), AppError> {
-    let sql = if status_filter.is_some() {
-        let base = if cursor.is_some() {
-            format!(
-                "SELECT {JOB_COLUMNS} FROM happyview_jobs WHERE status = ? AND created_at < ? ORDER BY created_at DESC LIMIT ?"
-            )
-        } else {
-            format!(
-                "SELECT {JOB_COLUMNS} FROM happyview_jobs WHERE status = ? ORDER BY created_at DESC LIMIT ?"
-            )
-        };
-        adapt_sql(&base, state.db_backend)
+    let filter = JobListFilter {
+        status: status_filter,
+        ..Default::default()
+    };
+    list_jobs_filtered(state, &filter, limit, cursor).await
+}
+
+/// What an admin listing of jobs narrows to.
+#[derive(Clone, Copy, Debug, Default)]
+pub struct JobListFilter<'a> {
+    pub status: Option<&'a str>,
+    pub job_type: Option<&'a str>,
+    /// Matched, ignoring case, against the id, the job type and the error.
+    pub q: Option<&'a str>,
+    /// Oldest first, instead of newest.
+    pub oldest_first: bool,
+}
+
+/// `q` as a `LIKE` pattern with its own `%`, `_` and `\` taken literally.
+fn like_pattern(q: &str) -> String {
+    let escaped = q
+        .replace('\\', "\\\\")
+        .replace('%', "\\%")
+        .replace('_', "\\_");
+    format!("%{escaped}%")
+}
+
+/// Jobs newest first (or oldest, by `filter`), a page at a time, narrowed by
+/// `filter`. The cursor names the last job a page returned by
+/// `(created_at, id)`, so jobs created in the same instant are neither
+/// skipped nor repeated across a page boundary.
+pub async fn list_jobs_filtered(
+    state: &AppState,
+    filter: &JobListFilter<'_>,
+    limit: i64,
+    cursor: Option<&str>,
+) -> Result<(Vec<Job>, Option<String>), AppError> {
+    let cursor = cursor.map(parse_jobs_cursor);
+    let (beyond, dir) = if filter.oldest_first {
+        (">", "ASC")
     } else {
-        let base = if cursor.is_some() {
-            format!(
-                "SELECT {JOB_COLUMNS} FROM happyview_jobs WHERE created_at < ? ORDER BY created_at DESC LIMIT ?"
-            )
-        } else {
-            format!("SELECT {JOB_COLUMNS} FROM happyview_jobs ORDER BY created_at DESC LIMIT ?")
-        };
-        adapt_sql(&base, state.db_backend)
+        ("<", "DESC")
     };
 
-    let mut query = crate::db::query_as::<JobRow>(&sql);
+    let mut sql = format!("SELECT {JOB_COLUMNS} FROM happyview_jobs WHERE 1 = 1");
+    if filter.status.is_some() {
+        sql.push_str(" AND status = ?");
+    }
+    if filter.job_type.is_some() {
+        sql.push_str(" AND job_type = ?");
+    }
+    if filter.q.is_some() {
+        sql.push_str(
+            " AND (LOWER(id) LIKE LOWER(?) ESCAPE '\\' OR LOWER(job_type) LIKE LOWER(?) ESCAPE '\\' \
+             OR LOWER(COALESCE(error, '')) LIKE LOWER(?) ESCAPE '\\')",
+        );
+    }
+    match cursor {
+        Some((_, Some(_))) => sql.push_str(&format!(
+            " AND (created_at {beyond} ? OR (created_at = ? AND id {beyond} ?))"
+        )),
+        Some((_, None)) => sql.push_str(&format!(" AND created_at {beyond} ?")),
+        None => {}
+    }
+    sql.push_str(&format!(" ORDER BY created_at {dir}, id {dir} LIMIT ?"));
+    let sql = adapt_sql(&sql, state.db_backend);
 
-    if let Some(status) = status_filter {
+    let mut query = crate::db::query_as::<JobRow>(&sql);
+    if let Some(status) = filter.status {
         query = query.bind(status);
     }
-    if let Some(cursor) = cursor {
-        query = query.bind(cursor);
+    if let Some(job_type) = filter.job_type {
+        query = query.bind(job_type);
+    }
+    if let Some(q) = filter.q {
+        let pattern = like_pattern(q);
+        query = query
+            .bind(pattern.clone())
+            .bind(pattern.clone())
+            .bind(pattern);
+    }
+    match cursor {
+        Some((created_at, Some(id))) => {
+            query = query.bind(created_at).bind(created_at).bind(id);
+        }
+        Some((created_at, None)) => query = query.bind(created_at),
+        None => {}
     }
     query = query.bind(limit + 1);
 
@@ -320,12 +530,17 @@ pub async fn list_jobs(
         .collect();
 
     let next_cursor = if has_more {
-        jobs.last().map(|j| j.created_at.clone())
+        jobs.last().map(|j| jobs_cursor(&j.created_at, &j.id))
     } else {
         None
     };
 
     Ok((jobs, next_cursor))
+}
+
+/// The cursor naming a job at `created_at` with `id`.
+pub fn jobs_cursor(created_at: &str, id: &str) -> String {
+    format!("{created_at}{CURSOR_SEPARATOR}{id}")
 }
 
 /// Store a running job's progress, while its run still holds the job's
@@ -346,19 +561,27 @@ pub async fn update_progress(state: &AppState, id: &str, progress: &Value) -> Re
     let sql = adapt_sql(
         "UPDATE happyview_jobs SET progress = ? \
           WHERE id = ? AND claimed_by = ? AND attempt = ? \
-            AND status IN ('running', 'cancelling', 'pausing')",
+            AND status IN ('running', 'cancelling', 'pausing') \
+          RETURNING job_type",
         state.db_backend,
     );
-    let written = crate::db::query(&sql)
+    let written: Option<(String,)> = crate::db::query_as(&sql)
         .bind(&progress_str)
         .bind(id)
         .bind(&held.lease.owner)
         .bind(held.lease.attempt)
-        .execute(&state.db)
+        .fetch_optional(&state.db)
         .await
         .map_err(|e| AppError::Internal(format!("failed to update job progress: {e}")))?;
-    if written.rows_affected() == 0 {
-        held.mark_lost();
+    match written {
+        None => held.mark_lost(),
+        // What the job list's rate and ETA are reckoned from, read the way
+        // the job's summary reads its progress.
+        Some((job_type,)) => {
+            if let Some((processed, total)) = super::progress::counts(&job_type, progress) {
+                state.metrics.native_job_progress(id, processed, total);
+            }
+        }
     }
     Ok(())
 }
@@ -592,6 +815,39 @@ pub enum Finish<'a> {
         not_before_ms: i64,
         progress: &'a Value,
     },
+    /// A failed run of a job with retries left: back to pending, not to be
+    /// claimed before `not_before_ms`, with `error` kept and its `retries`
+    /// counted.
+    RetryAfterFailure {
+        not_before_ms: i64,
+        error: &'a str,
+    },
+}
+
+/// When failed job `id` should run again under its retry policy, or `None`
+/// when it has no retries left (or none at all).
+pub async fn next_retry_at(state: &AppState, id: &str, now_ms: i64) -> Option<i64> {
+    let sql = adapt_sql(
+        "SELECT CAST(retries AS BIGINT), CAST(max_retries AS BIGINT), backoff_ms FROM happyview_jobs WHERE id = ?",
+        state.db_backend,
+    );
+    let row: Option<(i64, i64, Option<i64>)> = match crate::db::query_as(&sql)
+        .bind(id)
+        .fetch_optional(&state.db)
+        .await
+    {
+        Ok(row) => row,
+        Err(e) => {
+            tracing::warn!(job_id = %id, error = %e, "failed to read a job's retry policy; failing it");
+            return None;
+        }
+    };
+    let (retries, max_retries, backoff_ms) = row?;
+    if retries >= max_retries {
+        return None;
+    }
+    let delay = RetryPolicy::delay_ms(backoff_ms.unwrap_or(DEFAULT_BACKOFF_MS), retries + 1);
+    Some(now_ms + delay)
 }
 
 /// Record how job `id` ended and release its lease, only while `lease` is
@@ -629,11 +885,21 @@ pub async fn finish(
             "status = 'pending', not_before = ?, progress = ?, claimed_by = NULL",
             vec![Bind::Int(not_before_ms), Bind::Text(to_json(progress)?)],
         ),
+        Finish::RetryAfterFailure {
+            not_before_ms,
+            error,
+        } => (
+            "status = 'pending', not_before = ?, error = ?, retries = retries + 1, claimed_by = NULL",
+            vec![Bind::Int(not_before_ms), Bind::Text(error.to_string())],
+        ),
     };
     // A deferral lands only on a job still running: a pause or cancel asked
     // since the run last looked is left for recovery to settle as asked,
     // rather than overwritten with pending.
-    let still = if matches!(finish, Finish::RetryAt { .. }) {
+    let still = if matches!(
+        finish,
+        Finish::RetryAt { .. } | Finish::RetryAfterFailure { .. }
+    ) {
         "status = 'running'"
     } else {
         "status IN ('running', 'cancelling', 'pausing')"
@@ -716,6 +982,7 @@ mod lease_tests {
             ticket_jti: "ticket".into(),
             issuer: "https://issuer.example".into(),
             htu_origin: "https://instance.example".into(),
+            role: None,
         };
         let input = serde_json::json!({});
         let job = |inherit| {
@@ -969,6 +1236,50 @@ mod lease_tests {
     }
 
     use super::super::held::{Held, run_under};
+
+    /// Progress a run writes feeds the job's rate and ETA, counted the way
+    /// its summary counts it, and the job stays out of the backfill view.
+    #[tokio::test]
+    async fn a_reconciles_progress_feeds_its_eta_by_accounts() {
+        let dbs = Databases::open().await;
+        for (a, _) in dbs.instances() {
+            a.metrics.set_enabled(true);
+            let id = create_job(
+                &a,
+                "happyview.reconcile-collection",
+                &serde_json::json!({}),
+                "did:plc:lease",
+                false,
+                None,
+                None,
+            )
+            .await
+            .unwrap();
+            let first = hold_job(&a, &id, "a").await.unwrap().unwrap();
+            let held = Held::new(&id, lease("a", &first));
+            run_under(held, async {
+                // As a reconcile writes it: `deleted` counts records, and the
+                // job counts accounts.
+                for done in [2, 5] {
+                    update_progress(
+                        &a,
+                        &id,
+                        &serde_json::json!({ "dids_done": done, "dids_total": 8, "missing": 0, "deleted": 400 }),
+                    )
+                    .await
+                    .unwrap();
+                    tokio::time::sleep(std::time::Duration::from_millis(1_100)).await;
+                }
+            })
+            .await;
+            let stats = a.metrics.job_stats(&id).expect("the job's stats");
+            let eta = stats.eta_s.expect("an ETA");
+            // Three accounts left at a few a second; counted by `deleted`
+            // there would be none left.
+            assert!(eta > 0.0 && eta < 60.0, "eta {eta}");
+            assert!(a.metrics.live_jobs().iter().all(|j| j.job_id != id));
+        }
+    }
 
     /// A stale run's progress lands nowhere, and the loss stops it.
     #[tokio::test]
@@ -1423,5 +1734,102 @@ mod lease_tests {
         assert_eq!(done.status, "completed");
         assert_eq!(done.result, Some(result));
         assert!(done.completed_at.is_some());
+    }
+}
+
+#[cfg(test)]
+mod list_tests {
+    use super::*;
+    use crate::test_support::{pre_upgrade_pools, test_state_with_pool_on};
+
+    async fn insert_job(state: &AppState, id: &str, created_at: &str) {
+        crate::db::query(&adapt_sql(
+            "INSERT INTO happyview_jobs (id, job_type, status, input, created_by, created_at) \
+             VALUES (?, 'test.page', 'pending', '{}', 'did:plc:pager', ?)",
+            state.db_backend,
+        ))
+        .bind(id)
+        .bind(created_at)
+        .execute(&state.db)
+        .await
+        .unwrap();
+    }
+
+    async fn every_page(state: &AppState, status: Option<&str>) -> Vec<String> {
+        let mut seen = Vec::new();
+        let mut cursor: Option<String> = None;
+        loop {
+            let (jobs, next) = list_jobs(state, status, 2, cursor.as_deref())
+                .await
+                .unwrap();
+            seen.extend(jobs.into_iter().map(|j| j.id));
+            match next {
+                Some(next) => cursor = Some(next),
+                None => return seen,
+            }
+        }
+    }
+
+    /// Jobs created in the same instant straddle page boundaries without
+    /// being skipped or repeated, with or without a status filter.
+    #[tokio::test]
+    async fn paging_returns_every_job_that_shares_a_created_at() {
+        // Own scratch databases: the listing reads every job in the table.
+        let dbs = pre_upgrade_pools().await;
+        for db in &dbs {
+            let state = test_state_with_pool_on(db.pool.clone(), db.backend);
+            let same = "2026-12-01T12:00:00+00:00";
+            for id in ["job-a", "job-b", "job-c", "job-d", "job-e"] {
+                insert_job(&state, id, same).await;
+            }
+            insert_job(&state, "job-new", "2026-12-01T12:00:01+00:00").await;
+            insert_job(&state, "job-old", "2026-12-01T11:59:59+00:00").await;
+
+            let want = [
+                "job-new", "job-e", "job-d", "job-c", "job-b", "job-a", "job-old",
+            ];
+            assert_eq!(every_page(&state, None).await, want, "{:?}", db.backend);
+            assert_eq!(
+                every_page(&state, Some("pending")).await,
+                want,
+                "{:?}",
+                db.backend
+            );
+        }
+        for db in dbs {
+            db.finish().await;
+        }
+    }
+
+    /// A timestamp-only cursor, the form older versions issued, still pages
+    /// from before that instant.
+    #[tokio::test]
+    async fn a_timestamp_only_cursor_is_still_accepted() {
+        let dbs = pre_upgrade_pools().await;
+        for db in &dbs {
+            let state = test_state_with_pool_on(db.pool.clone(), db.backend);
+            insert_job(&state, "job-new", "2026-12-01T12:00:01+00:00").await;
+            insert_job(&state, "job-old", "2026-12-01T11:59:59+00:00").await;
+
+            let (jobs, next) = list_jobs(&state, None, 10, Some("2026-12-01T12:00:01+00:00"))
+                .await
+                .unwrap();
+            let ids: Vec<_> = jobs.into_iter().map(|j| j.id).collect();
+            assert_eq!(ids, ["job-old"], "{:?}", db.backend);
+            assert!(next.is_none(), "{:?}", db.backend);
+        }
+        for db in dbs {
+            db.finish().await;
+        }
+    }
+}
+
+/// Lowercase `text` the way this backend's `LOWER` does: every letter on
+/// Postgres, ASCII letters only on SQLite. Matches made in memory use it so
+/// they agree with the ones made in SQL.
+pub fn fold_like_the_database(text: &str, backend: crate::db::DatabaseBackend) -> String {
+    match backend {
+        crate::db::DatabaseBackend::Sqlite => text.to_ascii_lowercase(),
+        crate::db::DatabaseBackend::Postgres => text.to_lowercase(),
     }
 }

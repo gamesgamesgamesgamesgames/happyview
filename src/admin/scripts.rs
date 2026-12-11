@@ -52,7 +52,9 @@ pub(super) struct ScriptResponse {
     pub description: Option<String>,
     pub outbound_xrpcs: Option<Vec<String>>,
     /// `None` for a project script, which has no row.
+    #[serde(serialize_with = "crate::db::serialize_timestamp_opt")]
     pub created_at: Option<String>,
+    #[serde(serialize_with = "crate::db::serialize_timestamp_opt")]
     pub updated_at: Option<String>,
     /// The layer answering for this trigger.
     pub layer: crate::catalog::Layer,
@@ -247,6 +249,38 @@ pub(super) async fn languages(
     let mut languages: Vec<String> = installed_languages(&state).await.into_iter().collect();
     languages.sort();
     Ok(Json(languages))
+}
+
+/// `GET /admin/scripts/derelict-hooks` - scripts on plugin hooks nothing installed reaches:
+/// their plugin isn't installed, or doesn't declare the hook (it was renamed
+/// or removed in an update). Sorted by trigger id. Like `languages`, the path
+/// can't shadow a script, because no trigger id lacks a colon.
+pub(super) async fn derelict_hooks(
+    State(state): State<AppState>,
+    auth: UserAuth,
+) -> Result<Json<Vec<crate::plugin::hooks::DerelictHook>>, AppError> {
+    auth.require(Permission::ScriptsRead).await?;
+    let scripts = state
+        .scripts
+        .list(None)
+        .await
+        .map_err(|e| AppError::Internal(e.to_string()))?;
+    let plugins = state.plugin_registry.list().await;
+    let found = crate::plugin::hooks::derelict(
+        scripts.iter().map(|s| {
+            (
+                s.id.as_str(),
+                s.path.as_ref().map(|p| crate::catalog::path_string(p)),
+            )
+        }),
+        |plugin_id| {
+            plugins
+                .iter()
+                .find(|p| p.info.id == plugin_id)
+                .map(|p| p.hooks().iter().map(|h| h.name.clone()).collect())
+        },
+    );
+    Ok(Json(found))
 }
 
 /// One interpreter module of the deployed project: a file under `src/` that

@@ -55,32 +55,96 @@ pub(super) async fn update(
 
     let mode = IdentityMode::parse(&body.mode)
         .ok_or_else(|| AppError::BadRequest(format!("invalid identity mode: {}", body.mode)))?;
+    super::identity_setup::require_mode_allowed(&state, &mode).await?;
 
     // Keys aren't returned by GET, so a caller changing something else can't
     // send them back. An update within a mode keeps the ones it omits; a
     // change of mode leaves the old mode's keys behind.
-    let (signing_key_enc, rotation_key_enc) =
-        match get_identity(&state.db, state.db_backend).await? {
-            Some(current) if current.mode.as_str() == mode.as_str() => (
-                body.signing_key_enc.or(current.signing_key_enc),
-                match body.rotation_key_enc {
-                    Some(key) => Some(key),
-                    None => stored_rotation_key(&state).await?,
-                },
-            ),
-            _ => (body.signing_key_enc, body.rotation_key_enc),
-        };
+    let current = get_identity(&state.db, state.db_backend).await?;
+    // A did:web's DID names one of its domains, checked as choosing it
+    // would be. The one a did:web already has stands, and is kept when the
+    // request leaves it out.
+    let current_web_did = current
+        .as_ref()
+        .filter(|c| c.mode == IdentityMode::DidWeb)
+        .and_then(|c| c.did.clone());
+    let did = match (&mode, body.did.as_deref()) {
+        (IdentityMode::DidWeb, Some(did)) if current_web_did.as_deref() == Some(did) => {
+            Some(did.to_string())
+        }
+        (IdentityMode::DidWeb, Some(did)) => {
+            let host = super::identity_setup::host_of_did_web(did).ok_or_else(|| {
+                AppError::BadRequest("a did:web identity's did must be a did:web".into())
+            })?;
+            let checked = super::identity_setup::requested_did_web(&state, Some(&host))
+                .await?
+                .unwrap_or_default();
+            if checked != did {
+                return Err(AppError::BadRequest(format!(
+                    "{did} doesn't name {host} as a did:web does"
+                )));
+            }
+            Some(checked)
+        }
+        (IdentityMode::DidWeb, None) => match current_web_did {
+            Some(did) => Some(did),
+            None => super::identity_setup::requested_did_web(&state, None).await?,
+        },
+        (_, did) => did.map(str::to_string),
+    };
 
-    upsert_identity(
-        &state.db,
-        state.db_backend,
-        &mode,
-        body.did.as_deref(),
-        signing_key_enc.as_deref(),
-        rotation_key_enc.as_deref(),
-        body.attached_account_did.as_deref(),
-    )
-    .await?;
+    // An update within a mode doesn't start setup over: a finished setup
+    // stays finished, so nothing is offered again that only setup offers.
+    let stays_complete = current
+        .as_ref()
+        .is_some_and(|c| c.setup_complete && c.mode.as_str() == mode.as_str());
+    let (signing_key_enc, rotation_key_enc) = match current {
+        Some(current) if current.mode.as_str() == mode.as_str() => (
+            body.signing_key_enc.or(current.signing_key_enc),
+            match body.rotation_key_enc {
+                Some(key) => Some(key),
+                None => stored_rotation_key(&state).await?,
+            },
+        ),
+        _ => (body.signing_key_enc, body.rotation_key_enc),
+    };
+
+    if let Some(did) = body.attached_account_did.as_deref()
+        && atrium_api::types::string::Did::new(did.to_string()).is_err()
+    {
+        return Err(AppError::BadRequest(
+            "attached_account_did must be a DID".into(),
+        ));
+    }
+    if stays_complete {
+        // Within a finished setup's mode: one statement that leaves the
+        // mode and the finished setup as they are, so setup never reads as
+        // unfinished in between.
+        crate::db::query(&crate::db::adapt_sql(
+            "UPDATE happyview_service_identity SET did = ?, signing_key_enc = ?, \
+             rotation_key_enc = ?, attached_account_did = ?, updated_at = ? WHERE id = 1",
+            state.db_backend,
+        ))
+        .bind(did.as_deref())
+        .bind(signing_key_enc.as_deref())
+        .bind(rotation_key_enc.as_deref())
+        .bind(body.attached_account_did.as_deref())
+        .bind(crate::db::now_rfc3339())
+        .execute(&state.db)
+        .await
+        .map_err(|e| AppError::Internal(format!("failed to update the identity: {e}")))?;
+    } else {
+        upsert_identity(
+            &state.db,
+            state.db_backend,
+            &mode,
+            did.as_deref(),
+            signing_key_enc.as_deref(),
+            rotation_key_enc.as_deref(),
+            body.attached_account_did.as_deref(),
+        )
+        .await?;
+    }
 
     log_event(
         &state.db,
@@ -89,7 +153,7 @@ pub(super) async fn update(
             severity: Severity::Info,
             actor_did: Some(auth.did.clone()),
             subject: None,
-            detail: serde_json::json!({ "mode": body.mode }),
+            detail: serde_json::json!({ "mode": body.mode, "did": did }),
         },
         state.db_backend,
     )

@@ -139,6 +139,7 @@ impl TestApp {
             database_backend: backend,
             sqlite_journal_size_limit: happyview::db::DEFAULT_JOURNAL_SIZE_LIMIT,
             space_blob_max_bytes: happyview::spaces::blob_store::DEFAULT_MAX_BYTES,
+            space_handoff_mailbox: None,
             public_url: "http://127.0.0.1:0".into(),
             user_agent: String::new(),
             session_secret: "test-session-secret-0123456789abcdef".into(),
@@ -152,14 +153,19 @@ impl TestApp {
             // Space writes need this to decrypt the `#atproto_space` signing key.
             token_encryption_key: Some(db::TEST_ENCRYPTION_KEY),
             token_encryption_key_previous: None,
-            default_rate_limit_capacity: 100,
+            // Far past what any test sends from one caller, so only a test that
+            // sets its own limits meets one.
+            default_rate_limit_capacity: 1_000_000,
             default_rate_limit_refill_rate: 2.0,
+            trusted_proxies: Vec::new(),
             telemetry_collector_url: String::new(),
             telemetry_managed_by: None,
             plugin_cache_dir: None,
             platform_api_key_hash: None,
             caller_assertions: None,
             management_tickets: None,
+            did_web_host: None,
+            management_return_origins: Vec::new(),
             job_worker_concurrency: 1,
             superadmin_did: None,
             project_root: None,
@@ -918,6 +924,24 @@ impl TestApp {
             .unwrap();
         let resp = self.router.clone().oneshot(req).await.unwrap();
         Self::response_json(resp).await
+    }
+
+    /// GET `path` as the admin user, returning the status code and the
+    /// response body as JSON, or as a JSON string when it is plain text (an
+    /// extractor's refusal).
+    pub async fn get_json_status(&self, path: &str) -> (u16, Value) {
+        let cookie = self.admin_cookie();
+        let req = Request::builder()
+            .uri(path)
+            .header(cookie.0, cookie.1)
+            .body(Body::empty())
+            .unwrap();
+        let resp = self.router.clone().oneshot(req).await.unwrap();
+        let status = resp.status().as_u16();
+        let bytes = resp.into_body().collect().await.unwrap().to_bytes();
+        let body = serde_json::from_slice(&bytes)
+            .unwrap_or_else(|_| Value::String(String::from_utf8_lossy(&bytes).into_owned()));
+        (status, body)
     }
 
     /// DELETE `path` as the admin user, returning the status code and the

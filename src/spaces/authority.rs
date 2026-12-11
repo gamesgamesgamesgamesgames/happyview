@@ -363,26 +363,104 @@ fn check_publishable(plc_url: &str, public_url: &str) -> Result<(), AppError> {
     }
 }
 
+/// Whether this instance hosts a space whose DID it created.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Hosting {
+    /// As always: this instance is the space's host.
+    Hosted,
+    /// The space is moving to another PDS. This instance is still its host,
+    /// and still signs as its DID, but takes no writes.
+    HandingOff,
+    /// The space's DID names another PDS, which hosts it. This instance is
+    /// only its managing app: it signs nothing as the space's DID.
+    Delegated,
+}
+
+impl Hosting {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Hosted => "hosted",
+            Self::HandingOff => "handing_off",
+            Self::Delegated => "delegated",
+        }
+    }
+
+    pub fn parse(value: &str) -> Self {
+        match value {
+            "handing_off" => Self::HandingOff,
+            "delegated" => Self::Delegated,
+            _ => Self::Hosted,
+        }
+    }
+}
+
+/// The error for anything that would act as the host or authority of a space
+/// this instance has handed to another PDS.
+pub fn space_delegated() -> AppError {
+    AppError::XrpcError {
+        status: axum::http::StatusCode::BAD_REQUEST,
+        code: "SpaceMoved",
+        message: "this space is now hosted by another PDS; resolve its DID to find it".into(),
+    }
+}
+
+/// How this instance hosts the space DID `did`, or `None` when `did` isn't a
+/// space DID it created and published.
+pub(crate) async fn hosting(
+    pool: &sqlx::AnyPool,
+    backend: DatabaseBackend,
+    did: &str,
+) -> Result<Option<Hosting>, AppError> {
+    let row: Option<(String,)> = crate::db::query_as(&adapt_sql(
+        "SELECT hosting FROM happyview_space_authorities WHERE did = ? AND plc_state IN ('published', 'local')",
+        backend,
+    ))
+    .bind(did)
+    .fetch_optional(pool)
+    .await
+    .map_err(|e| AppError::Internal(format!("failed to look up a space DID: {e}")))?;
+    Ok(row.map(|(h,)| Hosting::parse(&h)))
+}
+
+/// How this instance hosts `space`. A space not on a DID this instance
+/// created (one anchored on its creator's DID, or the instance's) is hosted
+/// here as always.
+pub async fn space_hosting(
+    pool: &sqlx::AnyPool,
+    backend: DatabaseBackend,
+    space: &crate::spaces::types::Space,
+) -> Result<Hosting, AppError> {
+    Ok(hosting(pool, backend, &space.authority_did)
+        .await?
+        .unwrap_or(Hosting::Hosted))
+}
+
 /// The `#atproto` signing key of a space DID this instance holds, or `None`
 /// when `did` is not one: a space created before space DIDs existed, anchored
 /// on the instance's DID or its creator's.
+///
+/// A space handed to another PDS is refused with [`space_delegated`], never
+/// answered `None`: a caller must not fall back to another key for it.
 pub(crate) async fn signing_key(
     pool: &sqlx::AnyPool,
     backend: DatabaseBackend,
     keyring: &Keyring,
     did: &str,
 ) -> Result<Option<SigningKey>, AppError> {
-    let row: Option<(Vec<u8>,)> = crate::db::query_as(&adapt_sql(
-        "SELECT signing_key_enc FROM happyview_space_authorities WHERE did = ? AND plc_state IN ('published', 'local')",
+    let row: Option<(Vec<u8>, String)> = crate::db::query_as(&adapt_sql(
+        "SELECT signing_key_enc, hosting FROM happyview_space_authorities WHERE did = ? AND plc_state IN ('published', 'local')",
         backend,
     ))
     .bind(did)
     .fetch_optional(pool)
     .await
     .map_err(|e| AppError::Internal(format!("failed to look up a space's signing key: {e}")))?;
-    let Some((sealed,)) = row else {
+    let Some((sealed, hosting)) = row else {
         return Ok(None);
     };
+    if Hosting::parse(&hosting) == Hosting::Delegated {
+        return Err(space_delegated());
+    }
     let bytes = keyring
         .decrypt(&sealed)
         .map_err(|e| AppError::Internal(format!("failed to unseal a space's signing key: {e}")))?;
@@ -393,24 +471,29 @@ pub(crate) async fn signing_key(
 
 /// The `#atproto_kem` private key of a space DID this instance holds, or
 /// `None` when `did` is not one. A repo host MACs the commits and records of
-/// that DID's repo with it.
+/// that DID's repo with it. Refused with [`space_delegated`] for a space handed
+/// to another PDS.
 pub(crate) async fn kem_key(
     pool: &sqlx::AnyPool,
     backend: DatabaseBackend,
     keyring: Option<&Keyring>,
     did: &str,
 ) -> Result<Option<p256::SecretKey>, AppError> {
-    let row: Option<(Vec<u8>,)> = crate::db::query_as(&adapt_sql(
-        "SELECT kem_key_enc FROM happyview_space_authorities WHERE did = ? AND plc_state IN ('published', 'local')",
+    let row: Option<(Vec<u8>, String)> = crate::db::query_as(&adapt_sql(
+        "SELECT kem_key_enc, hosting FROM happyview_space_authorities WHERE did = ? AND plc_state IN ('published', 'local')",
         backend,
     ))
     .bind(did)
     .fetch_optional(pool)
     .await
     .map_err(|e| AppError::Internal(format!("failed to look up a space's KEM key: {e}")))?;
-    let Some((sealed,)) = row else {
+    let Some((sealed, hosting)) = row else {
         return Ok(None);
     };
+    // The other PDS holds the DID's KEM key now.
+    if Hosting::parse(&hosting) == Hosting::Delegated {
+        return Err(space_delegated());
+    }
     let keyring = keyring.ok_or_else(|| {
         AppError::Internal("TOKEN_ENCRYPTION_KEY is required to unseal a space's KEM key".into())
     })?;
@@ -531,6 +614,83 @@ mod tests {
         assert!(
             matches!(err, crate::error::AppError::Conflict(_)),
             "{err:?}"
+        );
+    }
+
+    #[tokio::test]
+    async fn a_delegated_space_dids_keys_are_refused_not_missing() {
+        let state = crate::test_support::test_state_with_pool(
+            crate::test_support::migrated_memory_pool().await,
+        );
+        let keyring = state.config.keyring().unwrap();
+        let (did, _) = super::prepare(&state, &keyring, "did:plc:c", "com.example.chat", "g", None)
+            .await
+            .unwrap();
+        crate::db::query("UPDATE happyview_space_authorities SET plc_state = 'published'")
+            .execute(&state.db)
+            .await
+            .unwrap();
+        for hosting in ["hosted", "handing_off"] {
+            crate::db::query("UPDATE happyview_space_authorities SET hosting = ?")
+                .bind(hosting)
+                .execute(&state.db)
+                .await
+                .unwrap();
+            assert!(
+                super::signing_key(&state.db, state.db_backend, &keyring, &did)
+                    .await
+                    .unwrap()
+                    .is_some(),
+                "{hosting}"
+            );
+            assert!(
+                super::kem_key(&state.db, state.db_backend, Some(&keyring), &did)
+                    .await
+                    .unwrap()
+                    .is_some(),
+                "{hosting}"
+            );
+        }
+        crate::db::query("UPDATE happyview_space_authorities SET hosting = 'delegated'")
+            .execute(&state.db)
+            .await
+            .unwrap();
+        let is_moved = |e: crate::error::AppError| matches!(e, crate::error::AppError::XrpcError { code, .. } if code == "SpaceMoved");
+        assert!(is_moved(
+            super::signing_key(&state.db, state.db_backend, &keyring, &did)
+                .await
+                .unwrap_err()
+        ));
+        assert!(is_moved(
+            super::kem_key(&state.db, state.db_backend, Some(&keyring), &did)
+                .await
+                .unwrap_err()
+        ));
+        // Still a DID this instance created, for routing to recognise.
+        assert!(
+            super::holds(&state.db, state.db_backend, &did)
+                .await
+                .unwrap()
+        );
+        assert_eq!(
+            super::hosting(&state.db, state.db_backend, &did)
+                .await
+                .unwrap(),
+            Some(super::Hosting::Delegated)
+        );
+        // mint_service_auth propagates the refusal; it never falls back.
+        assert!(
+            super::mint_service_auth_or_instance(
+                &state.db,
+                state.db_backend,
+                &keyring,
+                "https://hv.example",
+                &did,
+                "did:web:x",
+                "com.example.m"
+            )
+            .await
+            .is_err()
         );
     }
 

@@ -14,15 +14,34 @@ use crate::error::AppError;
 use crate::event_log::{EventLog, Severity, log_event};
 
 use super::auth::UserAuth;
+use super::list_params::{self, Dir, Listed};
 use super::permissions::Permission;
 use super::types::{
     ApiClientSummary, CreateApiClientBody, CreateApiClientResponse, UpdateApiClientBody,
 };
 
+/// `GET /admin/api-clients`'s filters, search, sort and page. See
+/// [`super::list_params`] for the parameters every list shares.
 #[derive(Deserialize)]
 pub(super) struct ListApiClientsQuery {
     pub(super) parent_id: Option<String>,
+    /// Matched against the name, client key, client ID URL, client URI and
+    /// owner DID.
+    q: Option<String>,
+    /// `public` or `confidential`.
+    client_type: Option<String>,
+    /// `true` for clients that can sign in, `false` for deactivated ones.
+    active: Option<bool>,
+    /// `name`, `client_type`, `created_at` or `updated_at`. Left out, newest
+    /// first, as before, or by name when `dir` is given.
+    sort: Option<String>,
+    dir: Option<Dir>,
+    limit: Option<i64>,
+    cursor: Option<String>,
 }
+
+const API_CLIENT_SORTS: &[&str] = &["name", "client_type", "created_at", "updated_at"];
+const MAX_API_CLIENT_PAGE: i64 = 500;
 
 /// POST /admin/api-clients — create a new API client.
 pub(super) async fn create_api_client(
@@ -31,6 +50,8 @@ pub(super) async fn create_api_client(
     Json(body): Json<CreateApiClientBody>,
 ) -> Result<(StatusCode, Json<CreateApiClientResponse>), AppError> {
     auth.require(Permission::ApiClientsCreate).await?;
+    // Role tickets don't create lasting credentials.
+    auth.require_user_row()?;
 
     if body.client_type != "confidential" && body.client_type != "public" {
         return Err(AppError::BadRequest(
@@ -69,7 +90,7 @@ pub(super) async fn create_api_client(
         .map(|origins| serde_json::to_string(origins).unwrap_or_else(|_| "[]".to_string()));
 
     let insert_sql = adapt_sql(
-        "INSERT INTO happyview_api_clients (id, client_key, name, client_id_url, client_uri, redirect_uris, scopes, rate_limit_capacity, rate_limit_refill_rate, client_type, allowed_origins, require_space_consent, is_active, created_by, created_at, updated_at) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 1, ?, ?, ?)",
+        "INSERT INTO happyview_api_clients (id, client_key, name, client_id_url, client_uri, redirect_uris, scopes, rate_limit_enabled, rate_limit_capacity, rate_limit_refill_rate, client_type, allowed_origins, require_space_consent, is_active, created_by, created_at, updated_at) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 1, ?, ?, ?)",
         state.db_backend,
     );
 
@@ -81,6 +102,7 @@ pub(super) async fn create_api_client(
         .bind(&body.client_uri)
         .bind(&redirect_uris_json)
         .bind(&body.scopes)
+        .bind(i32::from(body.rate_limit_enabled))
         .bind(body.rate_limit_capacity)
         .bind(body.rate_limit_refill_rate)
         .bind(&body.client_type)
@@ -137,8 +159,9 @@ pub(super) async fn create_api_client(
     )
     .await?;
 
-    state.rate_limiter.register_client_limit(
+    state.rate_limiter.apply_client_limit(
         client_key.clone(),
+        body.rate_limit_enabled,
         body.rate_limit_capacity,
         body.rate_limit_refill_rate,
         state.config.default_rate_limit_capacity,
@@ -180,13 +203,20 @@ pub(super) async fn list_api_clients(
     State(state): State<AppState>,
     auth: UserAuth,
     Query(query): Query<ListApiClientsQuery>,
-) -> Result<Json<Vec<ApiClientSummary>>, AppError> {
+) -> Result<Json<Listed<ApiClientSummary>>, AppError> {
     auth.require(Permission::ApiClientsView).await?;
+    let sort = list_params::sort_key(query.sort.as_deref(), API_CLIENT_SORTS)?
+        .or(query.dir.map(|_| "name"));
+    list_params::one_of(
+        "client_type",
+        query.client_type.as_deref(),
+        &["public", "confidential"],
+    )?;
 
     let (select_sql, parent_filter) = if let Some(ref parent_id) = query.parent_id {
         (
             adapt_sql(
-                "SELECT id, client_key, name, client_id_url, client_uri, redirect_uris, scopes, client_type, allowed_origins, rate_limit_capacity, rate_limit_refill_rate, is_active, created_by, created_at, updated_at, parent_client_id, owner_did, require_space_consent FROM happyview_api_clients WHERE parent_client_id = ? ORDER BY created_at DESC",
+                "SELECT id, client_key, name, client_id_url, client_uri, redirect_uris, scopes, client_type, allowed_origins, rate_limit_enabled, rate_limit_capacity, rate_limit_refill_rate, is_active, created_by, created_at, updated_at, parent_client_id, owner_did, require_space_consent FROM happyview_api_clients WHERE parent_client_id = ? ORDER BY created_at DESC, id DESC",
                 state.db_backend,
             ),
             Some(parent_id.clone()),
@@ -194,7 +224,7 @@ pub(super) async fn list_api_clients(
     } else {
         (
             adapt_sql(
-                "SELECT id, client_key, name, client_id_url, client_uri, redirect_uris, scopes, client_type, allowed_origins, rate_limit_capacity, rate_limit_refill_rate, is_active, created_by, created_at, updated_at, parent_client_id, owner_did, require_space_consent FROM happyview_api_clients ORDER BY created_at DESC",
+                "SELECT id, client_key, name, client_id_url, client_uri, redirect_uris, scopes, client_type, allowed_origins, rate_limit_enabled, rate_limit_capacity, rate_limit_refill_rate, is_active, created_by, created_at, updated_at, parent_client_id, owner_did, require_space_consent FROM happyview_api_clients ORDER BY created_at DESC, id DESC",
                 state.db_backend,
             ),
             None,
@@ -213,7 +243,7 @@ pub(super) async fn list_api_clients(
         .await
         .map_err(|e| AppError::Internal(format!("failed to list api clients: {e}")))?;
 
-    let clients: Vec<ApiClientSummary> = rows
+    let mut clients: Vec<ApiClientSummary> = rows
         .into_iter()
         .map(|row| {
             let redirect_uris_json: String = row.get("redirect_uris");
@@ -234,6 +264,12 @@ pub(super) async fn list_api_clients(
                 scopes: row.get("scopes"),
                 client_type: row.get("client_type"),
                 allowed_origins,
+                rate_limit_enabled: row.get::<i32, _>("rate_limit_enabled") != 0,
+                rate_limit_mode: rate_limit_mode(
+                    row.get::<i32, _>("rate_limit_enabled") != 0,
+                    row.get("rate_limit_capacity"),
+                    row.get("rate_limit_refill_rate"),
+                ),
                 rate_limit_capacity: row.get("rate_limit_capacity"),
                 rate_limit_refill_rate: row.get("rate_limit_refill_rate"),
                 is_active: is_active != 0,
@@ -247,7 +283,49 @@ pub(super) async fn list_api_clients(
         })
         .collect();
 
-    Ok(Json(clients))
+    let q = list_params::normalized_q(query.q.as_deref());
+    clients.retain(|c| {
+        list_params::matches_q(
+            &q,
+            [
+                Some(c.name.as_str()),
+                Some(c.client_key.as_str()),
+                Some(c.client_id_url.as_str()),
+                Some(c.client_uri.as_str()),
+                c.owner_did.as_deref(),
+            ],
+        ) && query
+            .client_type
+            .as_deref()
+            .is_none_or(|t| c.client_type == t)
+            && query.active.is_none_or(|active| c.is_active == active)
+    });
+    if let Some(sort) = sort {
+        let dir = query.dir.unwrap_or(Dir::Asc);
+        let at = |t: &str| list_params::time(Some(t));
+        clients.sort_by(|a, b| {
+            let by = match sort {
+                "client_type" => dir.apply(a.client_type.cmp(&b.client_type)),
+                "created_at" => {
+                    list_params::compare_present(&at(&a.created_at), &at(&b.created_at), dir)
+                }
+                "updated_at" => {
+                    list_params::compare_present(&at(&a.updated_at), &at(&b.updated_at), dir)
+                }
+                _ => dir.apply(a.name.to_lowercase().cmp(&b.name.to_lowercase())),
+            };
+            by.then_with(|| a.id.cmp(&b.id))
+        });
+    }
+
+    let paged = query.limit.is_some() || query.cursor.is_some();
+    let (clients, cursor) = list_params::page(
+        clients,
+        query.limit,
+        query.cursor.as_deref(),
+        MAX_API_CLIENT_PAGE,
+    )?;
+    Ok(Json(Listed::new("api_clients", clients, paged, cursor)))
 }
 
 /// GET /admin/api-clients/:id — get a single API client.
@@ -259,7 +337,7 @@ pub(super) async fn get_api_client(
     auth.require(Permission::ApiClientsView).await?;
 
     let select_sql = adapt_sql(
-        "SELECT id, client_key, name, client_id_url, client_uri, redirect_uris, scopes, client_type, allowed_origins, rate_limit_capacity, rate_limit_refill_rate, is_active, created_by, created_at, updated_at, parent_client_id, owner_did, require_space_consent FROM happyview_api_clients WHERE id = ?",
+        "SELECT id, client_key, name, client_id_url, client_uri, redirect_uris, scopes, client_type, allowed_origins, rate_limit_enabled, rate_limit_capacity, rate_limit_refill_rate, is_active, created_by, created_at, updated_at, parent_client_id, owner_did, require_space_consent FROM happyview_api_clients WHERE id = ?",
         state.db_backend,
     );
 
@@ -291,6 +369,12 @@ pub(super) async fn get_api_client(
         scopes: row.get("scopes"),
         client_type: row.get("client_type"),
         allowed_origins,
+        rate_limit_enabled: row.get::<i32, _>("rate_limit_enabled") != 0,
+        rate_limit_mode: rate_limit_mode(
+            row.get::<i32, _>("rate_limit_enabled") != 0,
+            row.get("rate_limit_capacity"),
+            row.get("rate_limit_refill_rate"),
+        ),
         rate_limit_capacity: row.get("rate_limit_capacity"),
         rate_limit_refill_rate: row.get("rate_limit_refill_rate"),
         is_active: is_active != 0,
@@ -301,6 +385,16 @@ pub(super) async fn get_api_client(
         owner_did: row.get("owner_did"),
         require_space_consent: row.get::<i32, _>("require_space_consent") != 0,
     }))
+}
+
+/// A client's rate limit as the admin API names it. The limiter reads the
+/// same three cases (see `RateLimiter::apply_client_limit`).
+fn rate_limit_mode(enabled: bool, capacity: Option<i32>, refill_rate: Option<f64>) -> &'static str {
+    match (enabled, capacity, refill_rate) {
+        (false, _, _) => "off",
+        (true, Some(_), Some(_)) => "custom",
+        (true, _, _) => "default",
+    }
 }
 
 /// PUT /admin/api-clients/:id — update an API client.
@@ -315,7 +409,7 @@ pub(super) async fn update_api_client(
 
     // Read current values
     let select_sql = adapt_sql(
-        "SELECT client_key, name, client_id_url, client_uri, redirect_uris, scopes, allowed_origins, rate_limit_capacity, rate_limit_refill_rate, is_active, require_space_consent FROM happyview_api_clients WHERE id = ?",
+        "SELECT client_key, name, client_id_url, client_uri, redirect_uris, scopes, allowed_origins, rate_limit_enabled, rate_limit_capacity, rate_limit_refill_rate, is_active, require_space_consent FROM happyview_api_clients WHERE id = ?",
         state.db_backend,
     );
 
@@ -327,6 +421,7 @@ pub(super) async fn update_api_client(
         String,
         String,
         Option<String>,
+        i32,
         Option<i32>,
         Option<f64>,
         i32,
@@ -346,6 +441,7 @@ pub(super) async fn update_api_client(
         cur_redirect_uris,
         cur_scopes,
         cur_allowed_origins,
+        cur_rate_limit_enabled,
         cur_capacity,
         cur_refill,
         cur_active,
@@ -369,6 +465,10 @@ pub(super) async fn update_api_client(
         Some(None) => None,
         None => cur_allowed_origins,
     };
+    let rate_limit_enabled = body
+        .rate_limit_enabled
+        .map(i32::from)
+        .unwrap_or(cur_rate_limit_enabled);
     let capacity = body.rate_limit_capacity.unwrap_or(cur_capacity);
     let refill_rate = body.rate_limit_refill_rate.unwrap_or(cur_refill);
     let is_active = body
@@ -401,7 +501,7 @@ pub(super) async fn update_api_client(
     let now = now_rfc3339();
 
     let update_sql = adapt_sql(
-        "UPDATE happyview_api_clients SET name = ?, client_uri = ?, redirect_uris = ?, scopes = ?, allowed_origins = ?, rate_limit_capacity = ?, rate_limit_refill_rate = ?, is_active = ?, require_space_consent = ?, updated_at = ? WHERE id = ?",
+        "UPDATE happyview_api_clients SET name = ?, client_uri = ?, redirect_uris = ?, scopes = ?, allowed_origins = ?, rate_limit_enabled = ?, rate_limit_capacity = ?, rate_limit_refill_rate = ?, is_active = ?, require_space_consent = ?, updated_at = ? WHERE id = ?",
         state.db_backend,
     );
 
@@ -411,6 +511,7 @@ pub(super) async fn update_api_client(
         .bind(&redirect_uris_json)
         .bind(&scopes)
         .bind(&allowed_origins_json)
+        .bind(rate_limit_enabled)
         .bind(capacity)
         .bind(refill_rate)
         .bind(is_active)
@@ -459,8 +560,9 @@ pub(super) async fn update_api_client(
             &client_uri,
         )
         .await?;
-        state.rate_limiter.register_client_limit(
+        state.rate_limiter.apply_client_limit(
             client_key,
+            rate_limit_enabled != 0,
             capacity,
             refill_rate,
             state.config.default_rate_limit_capacity,
@@ -528,6 +630,8 @@ pub(super) async fn provision_auth_key(
     Path(id): Path<String>,
 ) -> Result<Json<serde_json::Value>, AppError> {
     auth.require(Permission::ApiClientsEdit).await?;
+    // Role tickets don't create lasting credentials.
+    auth.require_user_row()?;
     crate::auth::cli_client::refuse_change(&id)?;
 
     let existing = crate::oauth::client_keys::load_keys(
@@ -610,8 +714,8 @@ pub(super) async fn list_auth_keys(
             serde_json::json!({
                 "kid": k.kid,
                 "status": k.status.as_str(),
-                "created_at": k.created_at,
-                "activates_at": k.activates_at,
+                "created_at": crate::db::rfc3339_timestamp(&k.created_at),
+                "activates_at": k.activates_at.as_deref().map(crate::db::rfc3339_timestamp),
                 "session_count": session_count,
             })
         })
@@ -764,6 +868,8 @@ pub(super) async fn rotate_auth_key(
     body: Option<Json<RotateKeyBody>>,
 ) -> Result<Json<serde_json::Value>, AppError> {
     auth.require(Permission::ApiClientsEdit).await?;
+    // Role tickets don't create lasting credentials.
+    auth.require_user_row()?;
     crate::auth::cli_client::refuse_change(&id)?;
     let body = body.map(|Json(b)| b).unwrap_or_default();
 
@@ -885,8 +991,8 @@ pub(super) async fn list_instance_keys(
             serde_json::json!({
                 "kid": k.kid,
                 "status": k.status.as_str(),
-                "created_at": k.created_at,
-                "activates_at": k.activates_at,
+                "created_at": crate::db::rfc3339_timestamp(&k.created_at),
+                "activates_at": k.activates_at.as_deref().map(crate::db::rfc3339_timestamp),
                 "session_count": session_count,
             })
         })
@@ -1096,6 +1202,8 @@ pub(super) async fn delete_api_client(
 
 #[cfg(test)]
 mod tests {
+    use super::*;
+
     #[test]
     fn test_client_key_prefix() {
         let mut random_bytes = [0u8; 16];
@@ -1103,5 +1211,13 @@ mod tests {
         let key = format!("hvc_{}", hex::encode(random_bytes));
         assert!(key.starts_with("hvc_"));
         assert_eq!(key.len(), 4 + 32); // "hvc_" + 32 hex chars
+    }
+
+    #[test]
+    fn rate_limit_mode_names_the_three_states() {
+        assert_eq!(rate_limit_mode(false, Some(5), Some(1.0)), "off");
+        assert_eq!(rate_limit_mode(true, Some(5), Some(1.0)), "custom");
+        assert_eq!(rate_limit_mode(true, None, None), "default");
+        assert_eq!(rate_limit_mode(true, Some(5), None), "default");
     }
 }

@@ -1031,6 +1031,63 @@ async fn assert_stable_database_boots(
     pool.close().await;
 }
 
+/// A database beta migrated while two of its migrations shared version
+/// 20261201100000 ran `space_delegations` there. It boots on this branch,
+/// which carries that file at 20261201100050 and runs the other one at
+/// 20261201100000.
+fn delegations_at_the_shared_version() -> std::path::PathBuf {
+    let out = std::env::temp_dir().join(format!("hv-shared-{}", uuid::Uuid::new_v4()));
+    for backend in ["sqlite", "postgres"] {
+        let dest = out.join(backend);
+        std::fs::create_dir_all(&dest).expect("mkdir");
+        for entry in std::fs::read_dir(format!("migrations/{backend}")).expect("read") {
+            let name = entry
+                .expect("entry")
+                .file_name()
+                .to_string_lossy()
+                .into_owned();
+            if !name.ends_with(".sql") {
+                continue;
+            }
+            let version = &name[..14];
+            if name == "20261201100050_space_delegations.sql" {
+                std::fs::copy(
+                    format!("migrations/{backend}/{name}"),
+                    dest.join("20261201100000_space_delegations.sql"),
+                )
+                .expect("copy");
+            } else if version < "20261201100000" {
+                std::fs::copy(format!("migrations/{backend}/{name}"), dest.join(&name))
+                    .expect("copy");
+            }
+        }
+    }
+    out
+}
+
+#[tokio::test]
+async fn sqlite_database_with_delegations_at_the_shared_version_boots() {
+    happyview::db::install_drivers();
+    let dir = delegations_at_the_shared_version();
+    let path = std::env::temp_dir().join(format!("hv-shared-{}.db", uuid::Uuid::new_v4()));
+    let url = format!("sqlite://{}?mode=rwc", path.display());
+    assert_stable_database_boots(&url, &dir, happyview::db::DatabaseBackend::Sqlite).await;
+    let _ = std::fs::remove_file(&path);
+}
+
+#[tokio::test]
+#[serial_test::serial]
+async fn postgres_database_with_delegations_at_the_shared_version_boots() {
+    let dir = delegations_at_the_shared_version();
+    let ran = with_scratch_postgres("hv_shared", |url| async move {
+        assert_stable_database_boots(&url, &dir, happyview::db::DatabaseBackend::Postgres).await;
+    })
+    .await;
+    if ran.is_none() {
+        eprintln!("skipped (TEST_DATABASE_URL is not Postgres)");
+    }
+}
+
 #[tokio::test]
 async fn sqlite_databases_from_stable_branches_boot() {
     happyview::db::install_drivers();

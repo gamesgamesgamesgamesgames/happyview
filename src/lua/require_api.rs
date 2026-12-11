@@ -25,7 +25,9 @@ const LOADED_KEY: &str = "happyview.require.loaded";
 ///
 /// `caller` is the credentials of the user running the script, when the runner
 /// holds any. It is what a library's caller-acting imports use, and what a
-/// library reads as `has_pds_auth` — the two cannot disagree.
+/// library reads as `has_pds_auth` — the two cannot disagree. A query's
+/// session is read-only, so it carries `has_pds_auth` false: the flag
+/// promises a write would work.
 pub async fn register_require(
     lua: &Lua,
     state: &AppState,
@@ -36,7 +38,7 @@ pub async fn register_require(
     let index = executor.library_index().await;
     let ctx = LibraryCallContext {
         caller_did: identity.caller_did.clone(),
-        has_pds_auth: caller.is_some(),
+        has_pds_auth: caller.as_ref().is_some_and(|c| !c.read_only),
         db_backend: None,
     };
     install(

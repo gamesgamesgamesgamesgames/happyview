@@ -72,24 +72,65 @@ pub async fn with_change_reason<F: std::future::Future>(reason: Option<String>, 
     }
 }
 
+/// Read a timestamp as the database holds it, or `None` when it isn't one.
+///
+/// HappyView writes RFC 3339 (`now_rfc3339`), but not every stored value is:
+/// a SQLite `datetime('now')` default is `2025-03-16 12:34:56`, with no zone,
+/// and a Postgres column converted from `TIMESTAMPTZ` holds
+/// `2025-03-16 12:34:56.123456+00`. A value with no zone is UTC, which is
+/// what both databases' clocks give.
+pub fn read_timestamp(s: &str) -> Option<DateTime<Utc>> {
+    if let Ok(dt) = DateTime::parse_from_rfc3339(s) {
+        return Some(dt.with_timezone(&Utc));
+    }
+    for format in ["%Y-%m-%d %H:%M:%S%.f%#z", "%Y-%m-%dT%H:%M:%S%.f%#z"] {
+        if let Ok(dt) = DateTime::parse_from_str(s, format) {
+            return Some(dt.with_timezone(&Utc));
+        }
+    }
+    for format in ["%Y-%m-%d %H:%M:%S%.f", "%Y-%m-%dT%H:%M:%S%.f"] {
+        if let Ok(naive) = chrono::NaiveDateTime::parse_from_str(s, format) {
+            return Some(naive.and_utc());
+        }
+    }
+    None
+}
+
 /// Parse a database timestamp string to DateTime<Utc>.
 /// Handles RFC 3339 (our app writes), Postgres timestamptz format, and SQLite datetime() format.
 pub fn parse_dt(s: &str) -> DateTime<Utc> {
-    // Try RFC 3339 first (most common - what our app writes)
-    if let Ok(dt) = DateTime::parse_from_rfc3339(s) {
-        return dt.with_timezone(&Utc);
+    read_timestamp(s).unwrap_or_else(|| {
+        tracing::warn!("Failed to parse datetime string: {s}");
+        DateTime::UNIX_EPOCH
+    })
+}
+
+/// A stored timestamp as an RFC 3339 instant in UTC, written with `Z`, for
+/// an API response, whatever form the database holds it in (see
+/// [`read_timestamp`]). Fractional seconds are kept. Anything that isn't a
+/// timestamp is returned unchanged.
+pub fn rfc3339_timestamp(s: &str) -> String {
+    match read_timestamp(s) {
+        Some(dt) => dt.to_rfc3339_opts(chrono::SecondsFormat::AutoSi, true),
+        None => s.to_string(),
     }
-    // Try SQLite datetime() format: "2025-03-16 12:34:56"
-    if let Ok(naive) = chrono::NaiveDateTime::parse_from_str(s, "%Y-%m-%d %H:%M:%S") {
-        return naive.and_utc();
+}
+
+/// `#[serde(serialize_with = ...)]` for a stored timestamp field: writes it
+/// through [`rfc3339_timestamp`], so no response carries a zoneless time.
+pub fn serialize_timestamp<S: serde::Serializer>(value: &str, s: S) -> Result<S::Ok, S::Error> {
+    s.serialize_str(&rfc3339_timestamp(value))
+}
+
+/// [`serialize_timestamp`] for an optional timestamp field.
+pub fn serialize_timestamp_opt<S: serde::Serializer>(
+    value: &Option<String>,
+    s: S,
+) -> Result<S::Ok, S::Error> {
+    match value {
+        Some(v) => s.serialize_some(&rfc3339_timestamp(v)),
+        None => s.serialize_none(),
     }
-    // Try Postgres-style with timezone offset: "2025-03-16 12:34:56.123456+00"
-    if let Ok(naive) = chrono::NaiveDateTime::parse_from_str(s, "%Y-%m-%d %H:%M:%S%.f") {
-        return naive.and_utc();
-    }
-    // Fallback
-    tracing::warn!("Failed to parse datetime string: {s}");
-    DateTime::UNIX_EPOCH
 }
 
 /// Encode a pagination cursor from a timestamp and URI.
@@ -712,6 +753,28 @@ mod tests {
         }
     }
 
+    /// No two migration files share a version. The migrator records each one
+    /// by version, so a second file at the same version fails every fresh
+    /// database's first boot on the unique constraint. Two branches that pick
+    /// one version are reconciled through `migrations/renumbered.tsv`.
+    #[test]
+    fn every_migration_has_a_version_of_its_own() {
+        for (dir, migrator) in [
+            ("migrations/sqlite", &super::SQLITE_MIGRATIONS),
+            ("migrations/postgres", &super::POSTGRES_MIGRATIONS),
+        ] {
+            let mut seen = std::collections::HashMap::new();
+            for m in migrator.iter() {
+                if let Some(other) = seen.insert(m.version, m.description.to_string()) {
+                    panic!(
+                        "{dir}: version {} is used by both '{other}' and '{}'",
+                        m.version, m.description
+                    );
+                }
+            }
+        }
+    }
+
     const CAST_ON_READ: &[&str] = &[
         "service_identity.setup_complete",
         "happyview_jobs.inherit_auth",
@@ -1279,6 +1342,41 @@ mod tests {
         let dt = parse_dt("2025-03-16 12:34:56");
         assert_eq!(dt.year(), 2025);
         assert_eq!(dt.month(), 3);
+    }
+
+    /// Every format a stored timestamp comes in leaves as RFC 3339 in UTC
+    /// with `Z`, and a non-timestamp is untouched.
+    #[test]
+    fn rfc3339_timestamp_gives_every_stored_format_a_zone() {
+        for (stored, want) in [
+            ("2025-03-16T12:34:56.5+00:00", "2025-03-16T12:34:56.500Z"),
+            ("2025-03-16T07:34:56-05:00", "2025-03-16T12:34:56Z"),
+            ("2025-03-16T12:34:56Z", "2025-03-16T12:34:56Z"),
+            (
+                "2025-03-16T12:34:56.123456789+00:00",
+                "2025-03-16T12:34:56.123456789Z",
+            ),
+            // SQLite datetime('now') and CURRENT_TIMESTAMP.
+            ("2025-03-16 12:34:56", "2025-03-16T12:34:56Z"),
+            // A Postgres TIMESTAMPTZ converted to TEXT.
+            (
+                "2025-03-16 12:34:56.123456+00",
+                "2025-03-16T12:34:56.123456Z",
+            ),
+            ("2025-03-16 18:04:56+05:30", "2025-03-16T12:34:56Z"),
+            ("2025-03-16T12:34:56", "2025-03-16T12:34:56Z"),
+            ("not a time", "not a time"),
+            ("", ""),
+        ] {
+            let got = rfc3339_timestamp(stored);
+            assert_eq!(got, want, "{stored}");
+        }
+    }
+
+    #[test]
+    fn parse_dt_postgres_text_format() {
+        let dt = parse_dt("2025-03-16 12:34:56.123456+00");
+        assert_eq!(dt.to_rfc3339(), "2025-03-16T12:34:56.123456+00:00");
     }
 
     // -----------------------------------------------------------------------

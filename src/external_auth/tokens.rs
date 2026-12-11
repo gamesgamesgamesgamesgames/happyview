@@ -200,8 +200,12 @@ pub async fn get_account_id(
 pub struct LinkedAccountSummary {
     pub plugin_id: String,
     pub account_id: String,
+    #[serde(serialize_with = "crate::db::serialize_timestamp")]
     pub created_at: String,
+    #[serde(serialize_with = "crate::db::serialize_timestamp")]
     pub updated_at: String,
+    /// As the plugin or the refresh wrote it, unchanged, so it matches the
+    /// `expires_at` a refresh returns.
     pub expires_at: Option<String>,
 }
 

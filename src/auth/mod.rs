@@ -5,6 +5,7 @@ pub mod cli_client;
 pub mod client_registry;
 pub mod middleware;
 pub mod oauth_store;
+pub mod reauth;
 pub mod routes;
 pub mod service_auth;
 pub mod state_gc;

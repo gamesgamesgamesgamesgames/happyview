@@ -2,6 +2,7 @@ use crate::AppState;
 use crate::auth::COOKIE_NAME;
 use crate::db::{adapt_sql, now_rfc3339};
 use crate::error::AppError;
+use crate::event_log::{EventLog, Severity, log_event};
 use atrium_oauth::{AuthorizeOptions, KnownScope, Scope};
 use axum::{
     Json, Router,
@@ -26,6 +27,13 @@ pub struct LoginQuery {
     redirect_uri: Option<String>,
     scope: Option<String>,
     client_id: Option<String>,
+    /// Sign in again to confirm a sensitive action: the PDS is asked to
+    /// prompt for a fresh login, and the callback mints a reauth token.
+    #[serde(default)]
+    reauth: bool,
+    /// The one action a reauth sign-in confirms, such as
+    /// `rotation-keys:<space id>`.
+    reauth_for: Option<String>,
 }
 
 /// Whether the account's stored session still works: it is pinned to a key
@@ -183,6 +191,56 @@ async fn login(
         ));
     }
 
+    // An attach step's sign-in is started only by the admin API.
+    if query
+        .redirect_uri
+        .as_deref()
+        .is_some_and(|uri| uri.starts_with(crate::admin::identity_setup::ATTACH_REDIRECT_PREFIX))
+    {
+        return Err(AppError::BadRequest(
+            "this sign-in can only be started from the identity settings".into(),
+        ));
+    }
+
+    // A creator's own-key sign-in is started only by its own page's
+    // `start`, which runs the authorization itself; never from here.
+    if query
+        .reauth_for
+        .as_deref()
+        .is_some_and(crate::spaces::owner_key::is_action)
+    {
+        return Err(AppError::BadRequest(
+            "this sign-in can only be started from the space's identity page".into(),
+        ));
+    }
+
+    // A reauth sign-in returns only to this instance's own dashboard. Checked
+    // before anything reaches the network.
+
+    if query.reauth {
+        let own: Vec<String> = std::iter::once(state.config.public_url.clone())
+            .chain(domain.as_ref().map(|d| d.0.url.clone()))
+            .collect();
+        if !crate::auth::reauth::redirect_allowed(
+            query.redirect_uri.as_deref().unwrap_or(""),
+            &own,
+            state.config.base_path.as_deref(),
+        ) {
+            return Err(AppError::BadRequest(
+                "a reauth sign-in must return to this instance's dashboard".into(),
+            ));
+        }
+        if !query
+            .reauth_for
+            .as_deref()
+            .is_some_and(crate::auth::reauth::valid_action)
+        {
+            return Err(AppError::BadRequest(
+                "a reauth sign-in must name the action it confirms, as reauth_for".into(),
+            ));
+        }
+    }
+
     tracing::debug!(handle = %query.handle, redirect_uri = ?query.redirect_uri, scope = ?query.scope, "login request");
 
     // Use scopes from the query param if provided, otherwise fall back to the
@@ -203,6 +261,7 @@ async fn login(
     // carrying `space:` scopes, which fails the whole login. So unsupported
     // scopes are removed before the request is built.
     let scopes = drop_space_scopes_if_unsupported(&state, &query.handle, scopes).await;
+    let scopes = login_scopes(scopes, query.reauth);
 
     tracing::debug!(scopes = ?scopes, client_id = ?query.client_id, "resolved oauth scopes");
 
@@ -229,6 +288,16 @@ async fn login(
 
     let options = AuthorizeOptions {
         scopes,
+        prompt: query
+            .reauth
+            .then_some(atrium_oauth::AuthorizeOptionPrompt::Login),
+        // Carried in the sign-in's own state, which has no expiry of its own:
+        // the callback knows a reauth for what it is even if the redirect row
+        // has lapsed.
+        state: query
+            .reauth
+            .then(|| query.reauth_for.as_deref().map(reauth_state))
+            .flatten(),
         ..Default::default()
     };
 
@@ -252,32 +321,243 @@ async fn login(
     // Store the redirect URI in the database, keyed by the OAuth state parameter.
     // This avoids third-party cookie issues when Pentaract (cross-origin) calls this endpoint.
     // Store redirect URI and client_id for the callback to use
-    if query.redirect_uri.is_some() || effective_client_id.is_some() || authorize_kid.is_some() {
+    if query.redirect_uri.is_some()
+        || effective_client_id.is_some()
+        || authorize_kid.is_some()
+        || query.reauth
+    {
         let redirect_uri = query.redirect_uri.as_deref().unwrap_or("");
         tracing::debug!(oauth_state = ?oauth_state, redirect_uri = %redirect_uri, client_id = ?effective_client_id, "storing redirect for state");
 
-        if let Some(oauth_state) = oauth_state {
-            let now = now_rfc3339();
-            let expires_at = (chrono::Utc::now() + chrono::Duration::minutes(10)).to_rfc3339();
-            let sql = adapt_sql(
-                "INSERT INTO happyview_auth_login_redirects (state, redirect_uri, client_id, kid, created_at, expires_at) VALUES (?, ?, ?, ?, ?, ?)",
-                state.db_backend,
-            );
-            let _ = crate::db::query(&sql)
-                .bind(&oauth_state)
-                .bind(redirect_uri)
-                .bind(effective_client_id.as_deref())
-                .bind(authorize_kid.as_deref())
-                .bind(&now)
-                .bind(&expires_at)
-                .execute(&state.db)
-                .await;
-        } else {
-            tracing::warn!("no state key captured from OAuth authorize — redirect will be lost");
+        let stored = match oauth_state {
+            Some(oauth_state) => store_login_redirect(
+                &state,
+                &oauth_state,
+                redirect_uri,
+                effective_client_id.as_deref(),
+                authorize_kid.as_deref(),
+                query
+                    .reauth
+                    .then_some(query.reauth_for.as_deref())
+                    .flatten(),
+            )
+            .await
+            .map_err(|e| format!("failed to store the sign-in's redirect: {e}")),
+            None => Err("no state key captured from OAuth authorize".to_string()),
+        };
+        // A reauth sign-in that loses its record would finish as an
+        // ordinary one, and the action it was started for would never be
+        // confirmed, so it fails here instead. An ordinary sign-in only
+        // loses its redirect, as before.
+        if let Err(e) = stored {
+            if query.reauth {
+                return Err(AppError::Internal(e));
+            }
+            tracing::warn!(error = %e, "the redirect will be lost");
         }
     }
 
     Ok((jar, Json(serde_json::json!({ "url": url }))))
+}
+
+/// Start `identifier`'s sign-in as the attached account, for the admin API's
+/// attach step `attach`: the scopes the attached account works with, its
+/// session stored when it finishes, and the callback handing the browser to
+/// [`crate::admin::identity_setup::finish_attach`].
+pub(crate) async fn start_attach_sign_in(
+    state: &AppState,
+    identifier: &str,
+    attach: &str,
+) -> Result<String, AppError> {
+    let client_id = state.config.instance_client_id_url();
+    let (oauth_client, authorize_kid) = state.oauth.get_or_default_with_kid(Some(&client_id));
+    let _authorize_guard = state.oauth_state_store.authorize_lock.lock().await;
+    let options = AuthorizeOptions {
+        scopes: parse_scope_string(&crate::admin::identity_setup::attached_account_scope()),
+        prompt: Some(atrium_oauth::AuthorizeOptionPrompt::Login),
+        state: Some(format!(
+            "{}{attach}",
+            crate::admin::identity_setup::ATTACH_REDIRECT_PREFIX
+        )),
+        ..Default::default()
+    };
+    let url = crate::auth::atrium_panic::catch(oauth_client.authorize(identifier, options))
+        .await
+        .map_err(|panic| {
+            tracing::warn!(panic = %panic, "OAuth authorize panicked");
+            AppError::BadGateway(crate::auth::atrium_panic::NO_PAR_ENDPOINT.into())
+        })?
+        .map_err(|e| {
+            AppError::BadRequest(format!("couldn't start a sign-in for that account: {e}"))
+        })?;
+    let oauth_state = state
+        .oauth_state_store
+        .take_last_state_key()
+        .ok_or_else(|| AppError::Internal("no state key captured from OAuth authorize".into()))?;
+    drop(_authorize_guard);
+    store_login_redirect(
+        state,
+        &oauth_state,
+        &format!(
+            "{}{attach}",
+            crate::admin::identity_setup::ATTACH_REDIRECT_PREFIX
+        ),
+        Some(&client_id),
+        authorize_kid.as_deref(),
+        None,
+    )
+    .await
+    .map_err(|e| AppError::Internal(format!("failed to store the sign-in: {e}")))?;
+    Ok(url)
+}
+
+/// Start the sign-in a space's creator confirms adding their own key with:
+/// this instance's own OAuth client, plain `atproto`, a fresh login asked
+/// for, and `action` carried in the OAuth state. Answers the URL to send the
+/// browser to.
+pub(crate) async fn start_owner_sign_in(
+    state: &AppState,
+    handle: &str,
+    action: &str,
+) -> Result<String, AppError> {
+    let client_id = state.config.instance_client_id_url();
+    let (oauth_client, authorize_kid) = state.oauth.get_or_default_with_kid(Some(&client_id));
+    let _authorize_guard = state.oauth_state_store.authorize_lock.lock().await;
+    let options = AuthorizeOptions {
+        scopes: vec![Scope::Known(KnownScope::Atproto)],
+        prompt: Some(atrium_oauth::AuthorizeOptionPrompt::Login),
+        state: Some(reauth_state(action)),
+        ..Default::default()
+    };
+    let url = crate::auth::atrium_panic::catch(oauth_client.authorize(handle, options))
+        .await
+        .map_err(|panic| {
+            tracing::warn!(panic = %panic, "OAuth authorize panicked");
+            AppError::BadGateway(crate::auth::atrium_panic::NO_PAR_ENDPOINT.into())
+        })?
+        .map_err(|e| {
+            AppError::BadRequest(format!("couldn't start a sign-in for that handle: {e}"))
+        })?;
+    let oauth_state = state
+        .oauth_state_store
+        .take_last_state_key()
+        .ok_or_else(|| AppError::Internal("no state key captured from OAuth authorize".into()))?;
+    drop(_authorize_guard);
+    store_login_redirect(
+        state,
+        &oauth_state,
+        "",
+        Some(&client_id),
+        authorize_kid.as_deref(),
+        Some(action),
+    )
+    .await
+    .map_err(|e| AppError::Internal(format!("failed to store the sign-in: {e}")))?;
+    Ok(url)
+}
+
+/// What a sign-in leaves of the account's stored session once its exchange
+/// is done. A reauth sign-in stored nothing, so it has nothing to keep or
+/// re-pin. Otherwise a kept wider session must still be usable (one pinned
+/// to a key no longer held can't be resumed, so the new session is stored
+/// after all), and a session that was replaced is re-pinned to the key the
+/// exchange used.
+async fn settle_signed_in_session(
+    state: &AppState,
+    did: &str,
+    kept_wider: Option<String>,
+    reauthenticating: bool,
+    exchange_kid: Option<&str>,
+) {
+    if reauthenticating {
+        return;
+    }
+    let kept_wider = match kept_wider {
+        Some(new_json) if !kept_session_usable(state, did).await => {
+            let store = crate::auth::oauth_store::DbSessionStore::new(
+                state.db.clone(),
+                state.db_backend,
+                state.config.keyring(),
+            );
+            if let Err(e) = store.set_json(did, &new_json).await {
+                tracing::error!(did, error = %e, "failed to store the new session");
+            }
+            false
+        }
+        kept => kept.is_some(),
+    };
+    if !kept_wider
+        && let Err(e) = crate::auth::oauth_store::repin_signing_kid(
+            &state.db,
+            state.db_backend,
+            "happyview_oauth_sessions",
+            "did",
+            did,
+            exchange_kid,
+        )
+        .await
+    {
+        tracing::error!(
+            did,
+            error = %e,
+            "failed to re-pin OAuth session signing_kid after re-authorization"
+        );
+    }
+}
+
+/// The prefix a reauth sign-in's OAuth `state` carries its action under.
+const REAUTH_STATE_PREFIX: &str = "happyview-reauth:";
+
+fn reauth_state(action: &str) -> String {
+    format!("{REAUTH_STATE_PREFIX}{action}")
+}
+
+/// The action a sign-in's OAuth `state` says it re-authenticates for.
+fn reauth_from_state(app_state: Option<&str>) -> Option<String> {
+    app_state
+        .and_then(|s| s.strip_prefix(REAUTH_STATE_PREFIX))
+        .filter(|a| crate::auth::reauth::valid_action(a))
+        .map(str::to_owned)
+}
+
+/// The scopes a sign-in asks for. A reauth sign-in only proves the user is
+/// present, and its session is never stored, so it asks for nothing more
+/// than `atproto`.
+fn login_scopes(requested: Vec<Scope>, reauth: bool) -> Vec<Scope> {
+    if reauth {
+        vec![Scope::Known(KnownScope::Atproto)]
+    } else {
+        requested
+    }
+}
+
+/// Record where the sign-in started under `oauth_state` returns to, and, for
+/// a reauth sign-in, the action it confirms.
+async fn store_login_redirect(
+    state: &AppState,
+    oauth_state: &str,
+    redirect_uri: &str,
+    client_id: Option<&str>,
+    kid: Option<&str>,
+    reauth_for: Option<&str>,
+) -> Result<(), sqlx::Error> {
+    let now = now_rfc3339();
+    let expires_at = (chrono::Utc::now() + chrono::Duration::minutes(10)).to_rfc3339();
+    crate::db::query(&adapt_sql(
+        "INSERT INTO happyview_auth_login_redirects (state, redirect_uri, client_id, kid, reauth, reauth_for, created_at, expires_at) VALUES (?, ?, ?, ?, ?, ?, ?, ?)",
+        state.db_backend,
+    ))
+    .bind(oauth_state)
+    .bind(redirect_uri)
+    .bind(client_id)
+    .bind(kid)
+    .bind(i64::from(reauth_for.is_some()))
+    .bind(reauth_for)
+    .bind(&now)
+    .bind(&expires_at)
+    .execute(&state.db)
+    .await
+    .map(|_| ())
 }
 
 async fn callback(
@@ -320,13 +600,17 @@ async fn callback(
     }
 
     // Look up the redirect URI and client_id from the database before the OAuth library consumes the state
-    let (redirect_url, client_id, authorize_kid) = if let Some(oauth_state) = &query.state {
+    let (redirect_url, client_id, authorize_kid, reauth_for) = if let Some(oauth_state) =
+        &query.state
+    {
         let sql = adapt_sql(
-            "SELECT redirect_uri, client_id, kid FROM happyview_auth_login_redirects WHERE state = ? AND expires_at > ?",
+            "SELECT redirect_uri, client_id, kid, reauth_for FROM happyview_auth_login_redirects WHERE state = ? AND expires_at > ?",
             state.db_backend,
         );
         let now = now_rfc3339();
-        let row: Option<(String, Option<String>, Option<String>)> = crate::db::query_as(&sql)
+        // redirect_uri, client_id, kid, reauth_for
+        type RedirectRow = (String, Option<String>, Option<String>, Option<String>);
+        let row: Option<RedirectRow> = crate::db::query_as(&sql)
             .bind(oauth_state)
             .bind(&now)
             .fetch_optional(&state.db)
@@ -347,15 +631,15 @@ async fn callback(
 
         tracing::debug!(found_redirect = ?row, "redirect lookup result");
         match row {
-            Some((uri, cid, kid)) => {
+            Some((uri, cid, kid, reauth_for)) => {
                 let uri = if uri.is_empty() { None } else { Some(uri) };
-                (uri, cid, kid)
+                (uri, cid, kid, reauth_for)
             }
-            None => (None, None, None),
+            None => (None, None, None, None),
         }
     } else {
         tracing::debug!("no state in callback query");
-        (None, None, None)
+        (None, None, None, None)
     };
 
     // Use the same OAuth client that was used for authorize, and the same
@@ -374,18 +658,78 @@ async fn callback(
         })
         .unwrap_or_else(|| state.oauth.get_or_default_with_kid(client_id.as_deref()));
 
+    // Whether this sign-in re-authenticates, and for what, comes from its
+    // OAuth state, which atrium consumes in the exchange below: a lapsed
+    // redirect row must not turn a reauth into an ordinary sign-in.
+    let oauth_app_state = match &query.state {
+        Some(key) => {
+            use atrium_common::store::Store;
+            state
+                .oauth_state_store
+                .get(key)
+                .await
+                .ok()
+                .flatten()
+                .and_then(|s| s.app_state)
+        }
+        None => None,
+    };
+    let reauth_for = reauth_from_state(oauth_app_state.as_deref()).or(reauth_for);
+    // An attach step's sign-in, by its OAuth state: that outlives the
+    // redirect row, so a slow sign-in is still handed back as one.
+    let attach_from_state = oauth_app_state
+        .as_deref()
+        .and_then(|s| s.strip_prefix(crate::admin::identity_setup::ATTACH_REDIRECT_PREFIX))
+        .map(str::to_string);
+
+    // A space creator's own-key sign-in is checked against the browser that
+    // started it before its code is exchanged.
+    if let Some(action) = reauth_for.as_deref()
+        && crate::spaces::owner_key::is_action(action)
+        && let Err(e) = crate::spaces::owner_key::check_binding(&state, &jar, action).await
+    {
+        return Ok(crate::spaces::owner_key::no_store(e.into_response()));
+    }
+
     let params = atrium_oauth::CallbackParams {
         code: query.code,
         state: query.state,
         iss: query.iss,
     };
 
-    // A sign-in that grants fewer space scopes than the stored session keeps
-    // that session (`keep_wider_session`), and with it the key it is pinned to.
-    let (exchanged, kept_wider) = crate::auth::oauth_store::keep_wider_session(
-        crate::auth::atrium_panic::catch(oauth_client.callback(params)),
-    )
-    .await;
+    // A reauth sign-in stores no session at all: the account's stored one,
+    // and the key it is pinned to, stay as they were. Otherwise a sign-in
+    // that grants fewer space scopes than the stored session keeps that
+    // session (`keep_wider_session`), and with it the key it is pinned to.
+    let reauthenticating = reauth_for.is_some();
+    let (exchanged, kept_wider) = if reauthenticating {
+        let exchange = async {
+            let out = crate::auth::atrium_panic::catch(oauth_client.callback(params)).await;
+            // Its tokens aren't needed past this point, so they're revoked
+            // at the PDS, best effort. This runs inside the scope, where the
+            // session atrium reads and deletes is the reauth's own, never the
+            // stored one.
+            if let Ok(Ok((session, _))) = &out {
+                use atrium_api::agent::SessionManager;
+                if let Some(sub) = session.did().await {
+                    match crate::auth::atrium_panic::catch(oauth_client.revoke(&sub)).await {
+                        Ok(Ok(())) => {}
+                        _ => tracing::debug!("could not revoke a reauth sign-in's tokens"),
+                    }
+                }
+            }
+            out
+        };
+        (
+            crate::auth::oauth_store::without_storing_session(exchange).await,
+            None,
+        )
+    } else {
+        crate::auth::oauth_store::keep_wider_session(crate::auth::atrium_panic::catch(
+            oauth_client.callback(params),
+        ))
+        .await
+    };
     let (session, _app_state) = exchanged
         .map_err(|panic| {
             tracing::warn!(panic = %panic, "OAuth token exchange failed");
@@ -399,38 +743,40 @@ async fn callback(
         .await
         .ok_or_else(|| AppError::Internal("no DID in OAuth session".into()))?;
 
-    // The kept session must still be usable: one pinned to a key no longer
-    // held can't be resumed, so the new sign-in's session is stored after all.
-    let kept_wider = match kept_wider {
-        Some(new_json) if !kept_session_usable(&state, did.as_ref()).await => {
-            let store = crate::auth::oauth_store::DbSessionStore::new(
-                state.db.clone(),
-                state.db_backend,
-                state.config.keyring(),
-            );
-            if let Err(e) = store.set_json(did.as_ref(), &new_json).await {
-                tracing::error!(did = %did.as_ref(), error = %e, "failed to store the new session");
-            }
-            false
-        }
-        kept => kept.is_some(),
-    };
+    settle_signed_in_session(
+        &state,
+        did.as_ref(),
+        kept_wider,
+        reauthenticating,
+        exchange_kid.as_deref(),
+    )
+    .await;
 
-    if !kept_wider
-        && let Err(e) = crate::auth::oauth_store::repin_signing_kid(
-            &state.db,
-            state.db_backend,
-            "happyview_oauth_sessions",
-            "did",
-            did.as_ref(),
-            exchange_kid.as_deref(),
-        )
-        .await
+    // A space creator's own-key sign-in: no users-table check and no
+    // dashboard session. Its page takes it from here.
+    if let Some(action) = reauth_for.as_deref()
+        && crate::spaces::owner_key::is_action(action)
     {
-        tracing::error!(
-            did = %did.as_ref(),
-            error = %e,
-            "failed to re-pin OAuth session signing_kid after re-authorization"
+        return Ok(
+            match crate::spaces::owner_key::finish_sign_in(&state, jar, action, did.as_ref()).await
+            {
+                Ok(response) => response,
+                Err(e) => crate::spaces::owner_key::no_store(e.into_response()),
+            },
+        );
+    }
+
+    // An attached account's sign-in started through the admin API: its
+    // session is stored above, and the browser goes back to the dashboard
+    // that started it, with no HappyView session of its own.
+    if let Some(attach) = attach_from_state.or_else(|| {
+        redirect_url
+            .as_deref()
+            .and_then(|uri| uri.strip_prefix(crate::admin::identity_setup::ATTACH_REDIRECT_PREFIX))
+            .map(str::to_string)
+    }) {
+        return Ok(
+            crate::admin::identity_setup::finish_attach(&state, &attach, did.as_ref()).await,
         );
     }
 
@@ -492,6 +838,11 @@ async fn callback(
         }
     }
 
+    // Signing in as the attached account to verify it: note who is doing so,
+    // from the session this request still carries, so the confirm step
+    // returns to that user. Only a user who may manage settings is noted.
+    let jar = crate::setup::note_attach_signer(&state, jar, did.as_ref()).await;
+
     // Look up the client_key for the API client so we can store it in the session cookie
     // for per-client rate limiting.
     let client_key = if let Some(ref cid) = client_id {
@@ -517,6 +868,31 @@ async fn callback(
         .unwrap_or_else(|| "/dashboard/".into());
     let redirect_url = redirect_url.unwrap_or(default_redirect);
     tracing::debug!(redirect_url = %redirect_url, "redirecting after callback");
+    // Minted only now, once the account is known to be a user of this
+    // instance. It goes back in a cookie for the admin API alone, never in
+    // the redirect, and is never logged.
+    let reauth_cookie = if let Some(action) = reauth_for.as_deref() {
+        let token = crate::auth::reauth::mint(&state, did.as_ref(), action).await?;
+        log_event(
+            &state.db,
+            EventLog {
+                event_type: "auth.reauthenticated".into(),
+                severity: Severity::Info,
+                actor_did: Some(did.as_ref().to_string()),
+                subject: None,
+                detail: serde_json::json!({ "for": action }),
+            },
+            state.db_backend,
+        )
+        .await;
+        Some(crate::auth::reauth::cookie(
+            token,
+            &state.config.public_url,
+            state.config.base_path.as_deref(),
+        ))
+    } else {
+        None
+    };
 
     // Set the session cookie. Encode did and optional client_key separated by
     // newline.
@@ -537,6 +913,10 @@ async fn callback(
         jar.add(session_cookie).remove(removal)
     } else {
         jar.add(session_cookie)
+    };
+    let jar = match reauth_cookie {
+        Some(cookie) => jar.add(cookie),
+        None => jar,
     };
 
     Ok((jar, Redirect::to(&redirect_url)).into_response())
@@ -662,6 +1042,8 @@ async fn logout(
         String::new(),
         &state.config.public_url,
     ));
+    // A note left by an attached account's sign-in goes with the session.
+    let jar = crate::setup::clear_attach_signer(jar);
     Ok(jar)
 }
 
@@ -836,6 +1218,88 @@ mod space_scope_gate_tests {
             "repo:com.example.post".into()
         )));
         assert!(!is_space_scope(&Scope::Known(KnownScope::Atproto)));
+    }
+
+    #[test]
+    fn a_reauth_sign_in_asks_only_for_atproto() {
+        let requested = vec![
+            Scope::Known(KnownScope::Atproto),
+            Scope::Unknown("repo:*".into()),
+        ];
+        assert_eq!(
+            super::login_scopes(requested.clone(), true),
+            vec![Scope::Known(KnownScope::Atproto)]
+        );
+        assert_eq!(super::login_scopes(requested.clone(), false), requested);
+    }
+
+    #[test]
+    fn a_reauth_is_known_from_the_sign_ins_own_state() {
+        let state = super::reauth_state("export:space-1");
+        assert_eq!(
+            super::reauth_from_state(Some(&state)).as_deref(),
+            Some("export:space-1")
+        );
+        assert_eq!(super::reauth_from_state(None), None);
+        assert_eq!(super::reauth_from_state(Some("something-else")), None);
+        assert_eq!(
+            super::reauth_from_state(Some(&super::reauth_state("not an action"))),
+            None
+        );
+    }
+
+    #[tokio::test]
+    async fn a_reauth_sign_in_leaves_the_sessions_pin_alone() {
+        let state = crate::test_support::test_state_with_pool(
+            crate::test_support::migrated_memory_pool().await,
+        );
+        crate::db::query(
+            "INSERT INTO happyview_oauth_sessions (did, session_data, encrypted, signing_kid, updated_at) \
+             VALUES ('did:plc:admin', '{}', 0, 'kid-old', '2026-12-01T00:00:00+00:00')",
+        )
+        .execute(&state.db)
+        .await
+        .unwrap();
+        let kid = || async {
+            let (kid,): (Option<String>,) = crate::db::query_as(
+                "SELECT signing_kid FROM happyview_oauth_sessions WHERE did = 'did:plc:admin'",
+            )
+            .fetch_one(&state.db)
+            .await
+            .unwrap();
+            kid
+        };
+
+        super::settle_signed_in_session(&state, "did:plc:admin", None, true, Some("kid-new")).await;
+        assert_eq!(kid().await.as_deref(), Some("kid-old"));
+
+        // An ordinary sign-in that replaced the session re-pins it.
+        super::settle_signed_in_session(&state, "did:plc:admin", None, false, Some("kid-new"))
+            .await;
+        assert_eq!(kid().await.as_deref(), Some("kid-new"));
+    }
+
+    #[tokio::test]
+    async fn a_failure_to_store_a_sign_ins_redirect_is_reported() {
+        let state = crate::test_support::test_state_with_pool(
+            crate::test_support::migrated_memory_pool().await,
+        );
+        super::store_login_redirect(&state, "s1", "/dashboard/", None, None, Some("export:x"))
+            .await
+            .unwrap();
+        let (reauth, reauth_for): (i64, Option<String>) = crate::db::query_as(
+            "SELECT reauth, reauth_for FROM happyview_auth_login_redirects WHERE state = 's1'",
+        )
+        .fetch_one(&state.db)
+        .await
+        .unwrap();
+        assert_eq!((reauth, reauth_for.as_deref()), (1, Some("export:x")));
+        // The same state twice can't be stored, and says so.
+        assert!(
+            super::store_login_redirect(&state, "s1", "/dashboard/", None, None, Some("export:x"))
+                .await
+                .is_err()
+        );
     }
 
     #[tokio::test]

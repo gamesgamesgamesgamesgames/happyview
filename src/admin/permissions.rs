@@ -117,6 +117,8 @@ pub enum Permission {
     SpacesManageCredentials,
     #[serde(rename = "spaces:inspect")]
     SpacesInspect,
+    #[serde(rename = "spaces:manage-identity")]
+    SpacesManageIdentity,
 
     #[serde(rename = "scripts:read")]
     ScriptsRead,
@@ -190,6 +192,7 @@ impl Permission {
             Self::SpacesManageRecords => "spaces:manage-records",
             Self::SpacesManageCredentials => "spaces:manage-credentials",
             Self::SpacesInspect => "spaces:inspect",
+            Self::SpacesManageIdentity => "spaces:manage-identity",
             Self::ScriptsRead => "scripts:read",
             Self::ScriptsManage => "scripts:manage",
             Self::JobsRead => "jobs:read",
@@ -474,6 +477,12 @@ impl Permission {
                 description: "Request time-limited access to read records and blobs in private spaces",
                 category: "Spaces",
             },
+            Self::SpacesManageIdentity => PermissionInfo {
+                key: "spaces:manage-identity",
+                name: "Manage Space Identities",
+                description: "Add rotation keys to a space's DID and sign PLC operations for it, where the operator allows",
+                category: "Spaces",
+            },
             Self::ScriptsRead => PermissionInfo {
                 key: "scripts:read",
                 name: "View Scripts",
@@ -579,6 +588,7 @@ impl Permission {
             Self::SpacesManageRecords,
             Self::SpacesManageCredentials,
             Self::SpacesInspect,
+            Self::SpacesManageIdentity,
             Self::ScriptsRead,
             Self::ScriptsManage,
             Self::JobsRead,
@@ -643,6 +653,7 @@ pub fn catalog() -> Vec<PermissionInfo> {
         SpacesManageRecords,
         SpacesManageCredentials,
         SpacesInspect,
+        SpacesManageIdentity,
         JobsRead,
         JobsCreate,
         JobsManage,
@@ -775,9 +786,160 @@ impl Template {
     }
 }
 
+/// The permissions a v2 management ticket's role gives its request
+/// (`auth::ticket`). Fixed here, not stored: the instance keeps no user for a
+/// role ticket.
+///
+/// No role includes [`ROLE_EXCLUDED`]. Role tickets don't manage instance
+/// users, and don't create lasting credentials: membership is managed in the
+/// group, so access from a role ends with the role. That rules out user
+/// management, API keys, API clients and their secrets and keys, and
+/// `spaces:inspect`, whose grant is recorded against one user.
+/// The permissions no role ticket gets. See [`TicketRole::permissions`].
+///
+/// [`TicketRole::permissions`]: crate::auth::ticket::TicketRole::permissions
+pub const ROLE_EXCLUDED: [Permission; 7] = [
+    Permission::UsersCreate,
+    Permission::UsersUpdate,
+    Permission::UsersDelete,
+    Permission::ApiKeysCreate,
+    Permission::ApiClientsCreate,
+    Permission::ApiClientsEdit,
+    Permission::SpacesInspect,
+];
+
+impl crate::auth::ticket::TicketRole {
+    pub fn permissions(&self) -> HashSet<Permission> {
+        use crate::auth::ticket::TicketRole;
+        let mut perms = match self {
+            // Everything, short of being the super user, which a role ticket
+            // never is.
+            TicketRole::Admin => Permission::all(),
+            TicketRole::Deployer => {
+                let mut perms = TicketRole::Member.permissions();
+                perms.extend([
+                    Permission::LexiconsCreate,
+                    Permission::LexiconsRead,
+                    Permission::LexiconsDelete,
+                    Permission::LexiconsPublish,
+                    Permission::ScriptsRead,
+                    Permission::ScriptsManage,
+                    Permission::ScriptVariablesCreate,
+                    Permission::ScriptVariablesRead,
+                    Permission::ScriptVariablesDelete,
+                    Permission::RecordsRead,
+                    Permission::BackfillCreate,
+                    Permission::BackfillRead,
+                    Permission::LabelersCreate,
+                    Permission::LabelersRead,
+                    Permission::LabelersDelete,
+                    Permission::PluginsRead,
+                    Permission::PluginsCreate,
+                    Permission::PluginsDelete,
+                ]);
+                perms
+            }
+            // Every permission that only reads.
+            TicketRole::Member => Permission::all()
+                .into_iter()
+                .filter(|p| p.as_str().ends_with(":read") || *p == Permission::ApiClientsView)
+                .collect(),
+        };
+        for p in ROLE_EXCLUDED {
+            perms.remove(&p);
+        }
+        perms
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    use crate::auth::ticket::TicketRole;
+
+    #[test]
+    fn a_member_role_only_reads() {
+        let member = TicketRole::Member.permissions();
+        assert!(member.contains(&Permission::LexiconsRead));
+        assert!(member.contains(&Permission::ScriptsRead));
+        assert!(member.contains(&Permission::StatsRead));
+        for p in &member {
+            assert!(
+                p.as_str().ends_with(":read") || *p == Permission::ApiClientsView,
+                "member holds {}",
+                p.as_str()
+            );
+        }
+        // Every read, so a member sees what the dashboard shows.
+        for p in Permission::all() {
+            if p.as_str().ends_with(":read") {
+                assert!(member.contains(&p), "member lacks {}", p.as_str());
+            }
+        }
+    }
+
+    #[test]
+    fn a_deployer_role_edits_the_project_but_not_its_people() {
+        let deployer = TicketRole::Deployer.permissions();
+        for p in [
+            Permission::LexiconsCreate,
+            Permission::LexiconsDelete,
+            Permission::LexiconsPublish,
+            Permission::ScriptsManage,
+            Permission::ScriptVariablesCreate,
+            Permission::ScriptVariablesDelete,
+            Permission::RecordsRead,
+            Permission::BackfillCreate,
+            Permission::LabelersCreate,
+            Permission::LabelersDelete,
+            Permission::PluginsCreate,
+            Permission::PluginsDelete,
+        ] {
+            assert!(deployer.contains(&p), "deployer lacks {}", p.as_str());
+        }
+        for p in [
+            Permission::UsersCreate,
+            Permission::UsersUpdate,
+            Permission::UsersDelete,
+            Permission::ApiKeysDelete,
+            Permission::RecordsDelete,
+            Permission::RecordsDeleteCollection,
+            Permission::EventsPurge,
+            Permission::SpacesManageIdentity,
+            Permission::ProjectDeploy,
+            Permission::SettingsManage,
+            Permission::ApiClientsCreate,
+            Permission::ApiClientsEdit,
+        ] {
+            assert!(!deployer.contains(&p), "deployer holds {}", p.as_str());
+        }
+        assert!(TicketRole::Member.permissions().is_subset(&deployer));
+    }
+
+    #[test]
+    fn an_admin_role_holds_everything_a_role_can() {
+        let admin = TicketRole::Admin.permissions();
+        let expected: HashSet<Permission> = Permission::all()
+            .into_iter()
+            .filter(|p| !ROLE_EXCLUDED.contains(p))
+            .collect();
+        assert_eq!(admin, expected);
+        assert!(TicketRole::Deployer.permissions().is_subset(&admin));
+    }
+
+    #[test]
+    fn no_role_manages_users_or_holds_a_user_bound_permission() {
+        for role in [TicketRole::Admin, TicketRole::Deployer, TicketRole::Member] {
+            for p in ROLE_EXCLUDED {
+                assert!(
+                    !role.permissions().contains(&p),
+                    "{role:?} holds {}",
+                    p.as_str()
+                );
+            }
+        }
+    }
 
     #[test]
     fn catalog_covers_all_permissions() {
@@ -926,6 +1088,20 @@ mod tests {
             assert!(
                 !template.permissions().contains(&Permission::SpacesInspect),
                 "reading private space contents is granted deliberately, not by template"
+            );
+        }
+    }
+
+    #[test]
+    fn managing_space_identities_is_opt_in() {
+        assert!(is_valid("spaces:manage-identity"));
+        assert!(Permission::all().contains(&Permission::SpacesManageIdentity));
+        for template in [Template::Viewer, Template::Maintainer, Template::Manager] {
+            assert!(
+                !template
+                    .permissions()
+                    .contains(&Permission::SpacesManageIdentity),
+                "signing for a space's DID is granted deliberately, not by template"
             );
         }
     }

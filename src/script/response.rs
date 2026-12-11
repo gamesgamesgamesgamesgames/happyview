@@ -86,11 +86,17 @@ impl ScriptResponse {
             ScriptResponse::Failure(value) => {
                 (StatusCode::BAD_REQUEST, axum::Json(value)).into_response()
             }
+            // The type is often the uploader's, from a stored blob: served from
+            // this origin, it is never rendered as a page or run as script.
             ScriptResponse::Bytes {
                 bytes,
                 content_type,
                 ..
-            } => ([(CONTENT_TYPE, content_type)], bytes).into_response(),
+            } => {
+                let mut response = ([(CONTENT_TYPE, content_type)], bytes).into_response();
+                crate::repo::guard_relayed_body(response.headers_mut());
+                response
+            }
         }
     }
 }
@@ -262,6 +268,38 @@ pub async fn resolve(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// A plugin module keeps the wasm type, which
+    /// `WebAssembly.instantiateStreaming` checks, and is still never rendered.
+    #[test]
+    fn a_wasm_byte_answer_keeps_its_type() {
+        let response = ScriptResponse::Bytes {
+            bytes: b"\0asm\x01\0\0\0".to_vec(),
+            content_type: "application/wasm".into(),
+            cid: None,
+        }
+        .into_response();
+        let h = response.headers();
+        assert_eq!(h["content-type"], "application/wasm");
+        assert_eq!(h["x-content-type-options"], "nosniff");
+        assert_eq!(h["content-security-policy"], "default-src 'none'; sandbox");
+        assert_eq!(h["content-disposition"], "attachment");
+    }
+
+    #[test]
+    fn a_byte_answer_of_a_page_type_is_served_as_opaque_bytes() {
+        let response = ScriptResponse::Bytes {
+            bytes: b"<script>alert(1)</script>".to_vec(),
+            content_type: "text/html".into(),
+            cid: None,
+        }
+        .into_response();
+        let h = response.headers();
+        assert_eq!(h["content-type"], "application/octet-stream");
+        assert_eq!(h["x-content-type-options"], "nosniff");
+        assert_eq!(h["content-security-policy"], "default-src 'none'; sandbox");
+        assert_eq!(h["content-disposition"], "attachment");
+    }
     use crate::test_support::migrated_memory_pool;
 
     const METHOD: &str = "at.example.getThing";

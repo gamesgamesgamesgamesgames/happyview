@@ -320,6 +320,39 @@ async fn cancel_completed_job_returns_409() {
     assert_eq!(resp.status(), StatusCode::CONFLICT);
 }
 
+/// A space hand-off is stopped through its own cancel, never as a job: the
+/// job routes refuse to cancel or pause it, and leave it as it was.
+#[tokio::test]
+#[serial]
+async fn a_space_hand_off_cant_be_cancelled_or_paused_as_a_job() {
+    common::require_db!();
+    let app = TestApp::new().await;
+
+    let id = seed_job(&app, "happyview.handoff-space-did", "running").await;
+    for action in ["cancel", "pause"] {
+        let resp = app
+            .router
+            .clone()
+            .oneshot(admin_post(
+                &format!("/admin/jobs/{id}/{action}"),
+                app.admin_cookie(),
+                &json!({}),
+            ))
+            .await
+            .unwrap();
+        assert_eq!(resp.status(), StatusCode::CONFLICT, "{action}");
+        let body = json_body(resp).await;
+        assert!(body.to_string().contains("/handoff/"), "{action}: {body}");
+    }
+    let resp = app
+        .router
+        .clone()
+        .oneshot(admin_get(&format!("/admin/jobs/{id}"), app.admin_cookie()))
+        .await
+        .unwrap();
+    assert_eq!(json_body(resp).await["status"], "running");
+}
+
 // ---------------------------------------------------------------------------
 // Pause job
 // ---------------------------------------------------------------------------
@@ -1271,6 +1304,10 @@ async fn native_delete_collection_stops_on_cancelling_without_failing() {
         api_client_id: None,
         dpop_key_id: None,
         attempt: 1,
+        retries: 0,
+        max_retries: 0,
+        not_before: None,
+        schedule_id: None,
     };
 
     let outcome = happyview::jobs::native::delete_collection::run(&app.state, &job).await;
@@ -1323,6 +1360,10 @@ async fn native_delete_collection_stops_on_pausing_without_failing() {
         api_client_id: None,
         dpop_key_id: None,
         attempt: 1,
+        retries: 0,
+        max_retries: 0,
+        not_before: None,
+        schedule_id: None,
     };
 
     let outcome = happyview::jobs::native::delete_collection::run(&app.state, &job).await;

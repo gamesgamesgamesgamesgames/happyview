@@ -86,6 +86,8 @@ ipld-core = { version = "0.4", features = ["serde"] }
 k256 = { version = "0.14", features = ["ecdsa"] }
 libsqlite3-sys = { version = "0.39", default-features = false }
 multibase = "0.9"
+zeroize = "1"
+time = "0.3"
 p256 = { version = "0.14", features = ["pkcs8", "ecdsa", "ecdh"] }
 uuid = { version = "1", features = ["v4"] }
 rand = "0.10"
@@ -128,7 +130,7 @@ webpki-roots = "1.0"
 zstd = "0.14.3"
 # Wasmtime's defaults less `cache`, which pulls a zstd with open advisories and
 # which nothing uses: compiled modules are cached by `WasmRuntime::module_for`.
-wasmtime = { version = ">=50.0.3, <51", default-features = false, features = [
+wasmtime = { version = ">=50.0.4, <51", default-features = false, features = [
     "anyhow",
     "async",
     "backtrace",
@@ -154,7 +156,7 @@ wasmtime = { version = ">=50.0.3, <51", default-features = false, features = [
     "compile-time-builtins",
     "wit-parser",
 ] }
-wasmtime-wasi = { version = ">=50.0.3, <51", default-features = false, features = ["p1"] }
+wasmtime-wasi = { version = ">=50.0.4, <51", default-features = false, features = ["p1"] }
 regex = "1.12.3"
 unicode-segmentation = "1.12"
 semver = "1.0"
@@ -173,6 +175,7 @@ mime_guess = "2"
 rust-embed = { version = "8", optional = true }
 sfv = "0.15"
 notify = "8.2"
+croner = "2"
 
 [features]
 # The native Lua runtime under `src/lua/`, kept to be compared against the

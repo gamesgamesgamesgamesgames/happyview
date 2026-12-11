@@ -266,7 +266,7 @@ impl PluginCapability {
             WasiRandom => "Read secure random numbers.",
             WasiStdio => "Write to this instance's plugin log.",
             ScriptHost => {
-                "Log, report progress, check for a stop request, wait, and load the project's own modules on behalf of the script run it is inside; the host supplies the run's identity, job and files."
+                "Log, report progress, check for a stop request, wait, load the project's own modules, and refresh or invalidate cached queries on behalf of the script run it is inside; the host supplies the run's identity, job and files."
             }
             ScriptTest => {
                 "Fire this project's triggers, mock its libraries and record results, only while the test command runs one of its test files."
@@ -484,6 +484,18 @@ const IMPORT_REQUIREMENTS: &[Requirement] = &[
         any_of: &[PluginCapability::JobsReadAny],
     },
     Requirement {
+        import: "host_caller_spaces_list",
+        any_of: &[PluginCapability::SpacesRead],
+    },
+    Requirement {
+        import: "host_caller_space_get_record",
+        any_of: &[PluginCapability::SpacesRead],
+    },
+    Requirement {
+        import: "host_caller_space_list_records",
+        any_of: &[PluginCapability::SpacesRead],
+    },
+    Requirement {
         import: "host_spaces_info",
         any_of: &[PluginCapability::SpacesRead],
     },
@@ -557,6 +569,14 @@ const IMPORT_REQUIREMENTS: &[Requirement] = &[
     },
     Requirement {
         import: "host_job_wait",
+        any_of: &[PluginCapability::ScriptHost],
+    },
+    Requirement {
+        import: "host_cache_refresh",
+        any_of: &[PluginCapability::ScriptHost],
+    },
+    Requirement {
+        import: "host_cache_invalidate",
         any_of: &[PluginCapability::ScriptHost],
     },
     Requirement {
@@ -649,6 +669,8 @@ const FREE_IMPORTS: &[&str] = &[
     "host_log",
     "host_lexicon_get",
     "host_allowed_hosts",
+    "host_settings_get",
+    "host_hook_call",
     "host_script_panic",
 ];
 
@@ -876,6 +898,9 @@ mod tests {
             "host_jobs_get",
             "host_jobs_get_any",
             "host_jobs_list_any",
+            "host_caller_spaces_list",
+            "host_caller_space_get_record",
+            "host_caller_space_list_records",
             "host_spaces_info",
             "host_spaces_query",
             "host_spaces_members",
@@ -892,10 +917,14 @@ mod tests {
             "host_spaces_delete",
             "host_spaces_create_invite",
             "host_allowed_hosts",
+            "host_settings_get",
+            "host_hook_call",
             "host_script_log",
             "host_job_progress",
             "host_job_should_stop",
             "host_job_wait",
+            "host_cache_refresh",
+            "host_cache_invalidate",
             "host_caller_assertion",
             "host_script_panic",
             "host_module_resolve",
@@ -1002,6 +1031,23 @@ mod tests {
     fn allowed_hosts_is_free() {
         assert!(is_free_import("host_allowed_hosts"));
         let reqs = analyze_imports(&module_importing(&["host_allowed_hosts"])).unwrap();
+        assert!(reqs.is_empty());
+    }
+
+    /// A plugin calls its own hooks with no capability declared: the scripts
+    /// are the operator's, and run with no session.
+    #[test]
+    fn hooks_are_free() {
+        assert!(is_free_import("host_hook_call"));
+        let reqs = analyze_imports(&module_importing(&["host_hook_call"])).unwrap();
+        assert!(reqs.is_empty());
+    }
+
+    /// A plugin reads its own settings with no capability declared.
+    #[test]
+    fn settings_are_free() {
+        assert!(is_free_import("host_settings_get"));
+        let reqs = analyze_imports(&module_importing(&["host_settings_get"])).unwrap();
         assert!(reqs.is_empty());
     }
 
@@ -1245,6 +1291,9 @@ mod tests {
             "host_spaces_query",
             "host_spaces_members",
             "host_spaces_access",
+            "host_caller_spaces_list",
+            "host_caller_space_get_record",
+            "host_caller_space_list_records",
         ] {
             let req = requirement_for_import(import).expect(import);
             assert_eq!(req.any_of, &[PluginCapability::SpacesRead], "{import}");
@@ -1395,7 +1444,7 @@ mod tests {
         assert!(reqs.is_empty());
     }
 
-    /// The five `env` imports only an interpreter reaches share one Low
+    /// The `env` imports only an interpreter reaches share one Low
     /// capability: each acts on the run it is inside, and the host supplies
     /// the identity and the job id.
     #[test]
@@ -1406,6 +1455,8 @@ mod tests {
             "host_job_should_stop",
             "host_job_wait",
             "host_module_resolve",
+            "host_cache_refresh",
+            "host_cache_invalidate",
         ] {
             let req = requirement_for_import(import).expect(import);
             assert_eq!(req.any_of, &[PluginCapability::ScriptHost], "{import}");

@@ -44,6 +44,10 @@ const ENV_FALLBACKS: &[(&str, &str)] = &[
     (crate::metrics::ENABLED_KEY, "SCRIPT_METRICS_ENABLED"),
     ("script_wall_clock_seconds", "SCRIPT_WALL_CLOCK_SECONDS"),
     (
+        crate::spaces::managing_app::FRAGMENT_SETTING,
+        "SPACES_MANAGING_APP_FRAGMENT",
+    ),
+    (
         "space_access_log_retention_days",
         "SPACE_ACCESS_LOG_RETENTION_DAYS",
     ),
@@ -52,6 +56,18 @@ const ENV_FALLBACKS: &[(&str, &str)] = &[
         "SPACE_INSPECTOR_MAX_GRANT_MINUTES",
     ),
     ("verbose_event_logging", "VERBOSE_EVENT_LOGGING"),
+    (
+        super::space_identity::ROTATION_KEYS_SETTING,
+        "SPACE_HANDOFF_ROTATION_KEYS",
+    ),
+    (
+        super::space_identity::PLC_OPERATIONS_SETTING,
+        "SPACE_HANDOFF_PLC_OPERATIONS",
+    ),
+    (
+        super::space_identity::KEY_EXPORT_SETTING,
+        "SPACE_HANDOFF_KEY_EXPORT",
+    ),
 ];
 
 /// Keys the settings routes neither show nor change. Each is owned by code that
@@ -130,7 +146,7 @@ pub fn check_platform_locks() -> Result<(), String> {
     Ok(())
 }
 
-fn refuse_if_locked(key: &str) -> Result<(), AppError> {
+pub(super) fn refuse_if_locked(key: &str) -> Result<(), AppError> {
     if platform_locked(key) {
         return Err(AppError::Conflict(format!(
             "'{key}' is set by the hosting platform and can't be changed here"
@@ -251,6 +267,18 @@ fn audited_setting_events(
                 _ => Vec::new(),
             }
         }
+        // The inspector has its own events, above.
+        FeatureFlag::SPACES_ENABLED | FeatureFlag::SPACES_PDS_MIGRATION => {
+            let on = |v: &Option<String>| {
+                v.as_deref()
+                    .is_some_and(|v| v.trim().eq_ignore_ascii_case("true"))
+            };
+            match (on(before), on(after)) {
+                (false, true) => vec![event(key, "feature_flag.enabled", serde_json::json!({}))],
+                (true, false) => vec![event(key, "feature_flag.disabled", serde_json::json!({}))],
+                _ => Vec::new(),
+            }
+        }
         GENERAL_RETENTION_SETTING | SPACE_ACCESS_RETENTION_SETTING => {
             // Effective values, as the retention sweep reads them: the protected
             // retention depends on the general one, so a change to either can
@@ -315,14 +343,14 @@ async fn read_setting_in(
 }
 
 /// What [`write_audited`] does to a setting's row.
-enum SettingWrite<'a> {
+pub(super) enum SettingWrite<'a> {
     Put(&'a str),
     Delete,
 }
 
 /// Write a setting change and its audit events together, so an audited setting
 /// never changes without its protected record. Returns the rows affected.
-async fn write_audited(
+pub(super) async fn write_audited(
     db: &AnyPool,
     backend: DatabaseBackend,
     actor_did: &str,
@@ -495,6 +523,11 @@ pub(super) async fn upsert(
     auth.require(Permission::SettingsManage).await?;
     refuse_if_reserved(&key)?;
     refuse_if_locked(&key)?;
+    if super::space_identity::SETTINGS.contains(&key.as_str()) {
+        return Err(AppError::BadRequest(format!(
+            "'{key}' changes only through /admin/spaces/identity-settings"
+        )));
+    }
     if key.starts_with("telemetry.") {
         super::telemetry::refuse_if_managed(&state)?;
     }
@@ -542,6 +575,11 @@ pub(super) async fn delete(
     auth.require(Permission::SettingsManage).await?;
     refuse_if_reserved(&key)?;
     refuse_if_locked(&key)?;
+    if super::space_identity::SETTINGS.contains(&key.as_str()) {
+        return Err(AppError::BadRequest(format!(
+            "'{key}' changes only through /admin/spaces/identity-settings"
+        )));
+    }
     if key.starts_with("telemetry.") {
         super::telemetry::refuse_if_managed(&state)?;
     }
@@ -765,9 +803,15 @@ pub(crate) async fn serve_logo(
             let bytes = base64::engine::general_purpose::STANDARD
                 .decode(encoded)
                 .map_err(|e| AppError::Internal(format!("failed to decode logo: {e}")))?;
+            // An image an admin uploaded, served from this origin: never
+            // sniffed, and an SVG's script never runs. It keeps its type, so
+            // the dashboard can show it.
             Ok(axum::response::Response::builder()
                 .header("content-type", content_type)
                 .header("cache-control", "public, max-age=3600")
+                .header("x-content-type-options", "nosniff")
+                .header("content-security-policy", "default-src 'none'; sandbox")
+                .header("content-disposition", "attachment")
                 .body(axum::body::Body::from(bytes))
                 .unwrap())
         }
