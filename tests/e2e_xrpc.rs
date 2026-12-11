@@ -372,6 +372,7 @@ fn one_anonymous_token(app: &TestApp) {
         "anonymous".into(),
         Some(1),
         Some(0.000_1),
+        happyview::rate_limit::BudgetScope::Client,
         100,
         2.0,
     );
@@ -389,6 +390,83 @@ async fn list_games_status(app: &TestApp) -> StatusCode {
         .await
         .unwrap()
         .status()
+}
+
+/// A signed-in user's query through `client_key`, from its session cookie.
+async fn list_games_as(app: &TestApp, did: &str, client_key: &str) -> StatusCode {
+    let (name, value) = happyview::testkit::app::session_cookie_header(
+        &format!("{did}\n{client_key}"),
+        &app.state.cookie_key,
+    );
+    app.router
+        .clone()
+        .oneshot(
+            Request::builder()
+                .uri("/xrpc/games.gamesgamesgamesgames.listGames?limit=2")
+                .header(name, value)
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap()
+        .status()
+}
+
+/// A client with a budget of one call, refilled too slowly to matter, for
+/// the whole client or for each of its users.
+async fn client_with_one_call(app: &TestApp, scope: happyview::rate_limit::BudgetScope) -> String {
+    let (client_key, _, _) = app.create_api_client("public", None).await;
+    app.state.rate_limiter.register_client_identity(
+        client_key.clone(),
+        happyview::rate_limit::ClientIdentity {
+            secrets: Vec::new(),
+            client_uri: "https://test.example.com".into(),
+        },
+    );
+    app.state.rate_limiter.register_client_limit(
+        client_key.clone(),
+        Some(1),
+        Some(0.000_1),
+        scope,
+        100,
+        2.0,
+    );
+    client_key
+}
+
+#[tokio::test]
+#[serial]
+async fn a_per_user_clients_users_each_have_a_budget() {
+    common::require_db!();
+    let app = TestApp::new().await;
+    upload_list_games(&app, json!({})).await;
+    let client_key = client_with_one_call(&app, happyview::rate_limit::BudgetScope::User).await;
+
+    let alice = list_games_as(&app, "did:plc:alice", &client_key).await;
+    assert_ne!(alice, StatusCode::TOO_MANY_REQUESTS);
+    assert_eq!(
+        list_games_as(&app, "did:plc:alice", &client_key).await,
+        StatusCode::TOO_MANY_REQUESTS
+    );
+    assert_eq!(list_games_as(&app, "did:plc:bob", &client_key).await, alice);
+}
+
+#[tokio::test]
+#[serial]
+async fn a_clients_users_share_its_budget_by_default() {
+    common::require_db!();
+    let app = TestApp::new().await;
+    upload_list_games(&app, json!({})).await;
+    let client_key = client_with_one_call(&app, happyview::rate_limit::BudgetScope::Client).await;
+
+    assert_ne!(
+        list_games_as(&app, "did:plc:alice", &client_key).await,
+        StatusCode::TOO_MANY_REQUESTS
+    );
+    assert_eq!(
+        list_games_as(&app, "did:plc:bob", &client_key).await,
+        StatusCode::TOO_MANY_REQUESTS
+    );
 }
 
 #[tokio::test]

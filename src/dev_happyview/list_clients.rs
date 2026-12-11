@@ -21,7 +21,11 @@ pub async fn list_api_clients(
         let cost = state
             .rate_limiter
             .default_cost_for_type(client_key, "query");
-        Some(state.rate_limiter.check(client_key, cost))
+        Some(
+            state
+                .rate_limiter
+                .check_as(client_key, Some(claims.did()), cost),
+        )
     } else {
         None
     };

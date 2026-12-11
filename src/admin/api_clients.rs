@@ -12,6 +12,7 @@ use crate::AppState;
 use crate::db::{adapt_sql, now_rfc3339};
 use crate::error::AppError;
 use crate::event_log::{EventLog, Severity, log_event};
+use crate::rate_limit::BudgetScope;
 
 use super::auth::UserAuth;
 use super::list_params::{self, Dir, Listed};
@@ -90,7 +91,7 @@ pub(super) async fn create_api_client(
         .map(|origins| serde_json::to_string(origins).unwrap_or_else(|_| "[]".to_string()));
 
     let insert_sql = adapt_sql(
-        "INSERT INTO happyview_api_clients (id, client_key, name, client_id_url, client_uri, redirect_uris, scopes, rate_limit_enabled, rate_limit_capacity, rate_limit_refill_rate, client_type, allowed_origins, require_space_consent, is_active, created_by, created_at, updated_at) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 1, ?, ?, ?)",
+        "INSERT INTO happyview_api_clients (id, client_key, name, client_id_url, client_uri, redirect_uris, scopes, rate_limit_enabled, rate_limit_capacity, rate_limit_refill_rate, rate_limit_scope, client_type, allowed_origins, require_space_consent, is_active, created_by, created_at, updated_at) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 1, ?, ?, ?)",
         state.db_backend,
     );
 
@@ -105,6 +106,7 @@ pub(super) async fn create_api_client(
         .bind(i32::from(body.rate_limit_enabled))
         .bind(body.rate_limit_capacity)
         .bind(body.rate_limit_refill_rate)
+        .bind(body.rate_limit_scope.as_str())
         .bind(&body.client_type)
         .bind(&allowed_origins_json)
         .bind(i32::from(body.require_space_consent))
@@ -164,6 +166,7 @@ pub(super) async fn create_api_client(
         body.rate_limit_enabled,
         body.rate_limit_capacity,
         body.rate_limit_refill_rate,
+        body.rate_limit_scope,
         state.config.default_rate_limit_capacity,
         state.config.default_rate_limit_refill_rate,
     );
@@ -216,7 +219,7 @@ pub(super) async fn list_api_clients(
     let (select_sql, parent_filter) = if let Some(ref parent_id) = query.parent_id {
         (
             adapt_sql(
-                "SELECT id, client_key, name, client_id_url, client_uri, redirect_uris, scopes, client_type, allowed_origins, rate_limit_enabled, rate_limit_capacity, rate_limit_refill_rate, is_active, created_by, created_at, updated_at, parent_client_id, owner_did, require_space_consent FROM happyview_api_clients WHERE parent_client_id = ? ORDER BY created_at DESC, id DESC",
+                "SELECT id, client_key, name, client_id_url, client_uri, redirect_uris, scopes, client_type, allowed_origins, rate_limit_enabled, rate_limit_capacity, rate_limit_refill_rate, rate_limit_scope, is_active, created_by, created_at, updated_at, parent_client_id, owner_did, require_space_consent FROM happyview_api_clients WHERE parent_client_id = ? ORDER BY created_at DESC, id DESC",
                 state.db_backend,
             ),
             Some(parent_id.clone()),
@@ -224,7 +227,7 @@ pub(super) async fn list_api_clients(
     } else {
         (
             adapt_sql(
-                "SELECT id, client_key, name, client_id_url, client_uri, redirect_uris, scopes, client_type, allowed_origins, rate_limit_enabled, rate_limit_capacity, rate_limit_refill_rate, is_active, created_by, created_at, updated_at, parent_client_id, owner_did, require_space_consent FROM happyview_api_clients ORDER BY created_at DESC, id DESC",
+                "SELECT id, client_key, name, client_id_url, client_uri, redirect_uris, scopes, client_type, allowed_origins, rate_limit_enabled, rate_limit_capacity, rate_limit_refill_rate, rate_limit_scope, is_active, created_by, created_at, updated_at, parent_client_id, owner_did, require_space_consent FROM happyview_api_clients ORDER BY created_at DESC, id DESC",
                 state.db_backend,
             ),
             None,
@@ -272,6 +275,7 @@ pub(super) async fn list_api_clients(
                 ),
                 rate_limit_capacity: row.get("rate_limit_capacity"),
                 rate_limit_refill_rate: row.get("rate_limit_refill_rate"),
+                rate_limit_scope: BudgetScope::from_column(row.get("rate_limit_scope")),
                 is_active: is_active != 0,
                 created_by: row.get("created_by"),
                 created_at: row.get("created_at"),
@@ -337,7 +341,7 @@ pub(super) async fn get_api_client(
     auth.require(Permission::ApiClientsView).await?;
 
     let select_sql = adapt_sql(
-        "SELECT id, client_key, name, client_id_url, client_uri, redirect_uris, scopes, client_type, allowed_origins, rate_limit_enabled, rate_limit_capacity, rate_limit_refill_rate, is_active, created_by, created_at, updated_at, parent_client_id, owner_did, require_space_consent FROM happyview_api_clients WHERE id = ?",
+        "SELECT id, client_key, name, client_id_url, client_uri, redirect_uris, scopes, client_type, allowed_origins, rate_limit_enabled, rate_limit_capacity, rate_limit_refill_rate, rate_limit_scope, is_active, created_by, created_at, updated_at, parent_client_id, owner_did, require_space_consent FROM happyview_api_clients WHERE id = ?",
         state.db_backend,
     );
 
@@ -377,6 +381,7 @@ pub(super) async fn get_api_client(
         ),
         rate_limit_capacity: row.get("rate_limit_capacity"),
         rate_limit_refill_rate: row.get("rate_limit_refill_rate"),
+        rate_limit_scope: BudgetScope::from_column(row.get("rate_limit_scope")),
         is_active: is_active != 0,
         created_by: row.get("created_by"),
         created_at: row.get("created_at"),
@@ -409,7 +414,7 @@ pub(super) async fn update_api_client(
 
     // Read current values
     let select_sql = adapt_sql(
-        "SELECT client_key, name, client_id_url, client_uri, redirect_uris, scopes, allowed_origins, rate_limit_enabled, rate_limit_capacity, rate_limit_refill_rate, is_active, require_space_consent FROM happyview_api_clients WHERE id = ?",
+        "SELECT client_key, name, client_id_url, client_uri, redirect_uris, scopes, allowed_origins, rate_limit_enabled, rate_limit_capacity, rate_limit_refill_rate, rate_limit_scope, is_active, require_space_consent FROM happyview_api_clients WHERE id = ?",
         state.db_backend,
     );
 
@@ -424,6 +429,7 @@ pub(super) async fn update_api_client(
         i32,
         Option<i32>,
         Option<f64>,
+        String,
         i32,
         i32,
     );
@@ -444,6 +450,7 @@ pub(super) async fn update_api_client(
         cur_rate_limit_enabled,
         cur_capacity,
         cur_refill,
+        cur_scope,
         cur_active,
         cur_require_space_consent,
     )) = row
@@ -471,6 +478,9 @@ pub(super) async fn update_api_client(
         .unwrap_or(cur_rate_limit_enabled);
     let capacity = body.rate_limit_capacity.unwrap_or(cur_capacity);
     let refill_rate = body.rate_limit_refill_rate.unwrap_or(cur_refill);
+    let scope = body
+        .rate_limit_scope
+        .unwrap_or_else(|| BudgetScope::from_column(&cur_scope));
     let is_active = body
         .is_active
         .map(|a| if a { 1i32 } else { 0i32 })
@@ -501,7 +511,7 @@ pub(super) async fn update_api_client(
     let now = now_rfc3339();
 
     let update_sql = adapt_sql(
-        "UPDATE happyview_api_clients SET name = ?, client_uri = ?, redirect_uris = ?, scopes = ?, allowed_origins = ?, rate_limit_enabled = ?, rate_limit_capacity = ?, rate_limit_refill_rate = ?, is_active = ?, require_space_consent = ?, updated_at = ? WHERE id = ?",
+        "UPDATE happyview_api_clients SET name = ?, client_uri = ?, redirect_uris = ?, scopes = ?, allowed_origins = ?, rate_limit_enabled = ?, rate_limit_capacity = ?, rate_limit_refill_rate = ?, rate_limit_scope = ?, is_active = ?, require_space_consent = ?, updated_at = ? WHERE id = ?",
         state.db_backend,
     );
 
@@ -514,6 +524,7 @@ pub(super) async fn update_api_client(
         .bind(rate_limit_enabled)
         .bind(capacity)
         .bind(refill_rate)
+        .bind(scope.as_str())
         .bind(is_active)
         .bind(require_space_consent)
         .bind(&now)
@@ -565,6 +576,7 @@ pub(super) async fn update_api_client(
             rate_limit_enabled != 0,
             capacity,
             refill_rate,
+            scope,
             state.config.default_rate_limit_capacity,
             state.config.default_rate_limit_refill_rate,
         );
