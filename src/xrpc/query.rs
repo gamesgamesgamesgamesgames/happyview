@@ -35,9 +35,9 @@ pub(crate) async fn run_query(
         return super::within_request_time(
             state,
             method,
-            crate::lua::execute_query_script(
+            Box::pin(crate::lua::execute_query_script(
                 state, method, params, lexicon, &resolved, claims, None,
-            ),
+            )),
         )
         .await;
     }

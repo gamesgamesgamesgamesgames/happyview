@@ -662,11 +662,16 @@ fn method_kind(parts: &Parts) -> &'static str {
 
 /// `run`, a query or procedure's script run, unless it outlasts the
 /// operator's request time for one, host imports included; then a timeout.
-async fn within_request_time(
+/// Boxed, because a script run's future is large and every XRPC call's
+/// future would otherwise carry it.
+async fn within_request_time<F>(
     state: &AppState,
     method: &str,
-    run: impl std::future::Future<Output = Result<Response, AppError>>,
-) -> Result<Response, AppError> {
+    run: std::pin::Pin<Box<F>>,
+) -> Result<Response, AppError>
+where
+    F: std::future::Future<Output = Result<Response, AppError>>,
+{
     let limit = state.script_limits.request_time();
     tokio::time::timeout(limit, run).await.unwrap_or_else(|_| {
         tracing::warn!(
@@ -1255,7 +1260,7 @@ mod tests {
             ))
         };
         let started = std::time::Instant::now();
-        let err = within_request_time(&state, "com.example.slow", slow)
+        let err = within_request_time(&state, "com.example.slow", Box::pin(slow))
             .await
             .unwrap_err();
         assert!(started.elapsed() < std::time::Duration::from_secs(3));

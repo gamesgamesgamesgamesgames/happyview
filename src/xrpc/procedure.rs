@@ -140,7 +140,7 @@ pub(crate) async fn handle_procedure(
         return super::within_request_time(
             state,
             method,
-            crate::lua::execute_procedure_script(
+            Box::pin(crate::lua::execute_procedure_script(
                 state,
                 method,
                 claims,
@@ -150,7 +150,7 @@ pub(crate) async fn handle_procedure(
                 &resolved,
                 None,
                 delegate_did.as_deref(),
-            ),
+            )),
         )
         .await;
     }
