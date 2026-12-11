@@ -177,6 +177,8 @@ pub fn validate_caller_budgets(key: &str, value: &str) -> Result<(), String> {
 #[derive(Default)]
 pub struct CallerBudgetsSetting {
     per_caller: std::sync::atomic::AtomicBool,
+    /// The unacceptable value last reported, so a refresh reports it once.
+    rejected: std::sync::Mutex<Option<String>>,
 }
 
 impl CallerBudgetsSetting {
@@ -213,22 +215,34 @@ impl CallerBudgetsSetting {
         );
     }
 
+    /// Record the unacceptable value this refresh read, if any, and answer it
+    /// when it differs from the one last reported.
+    fn newly_rejected(&self, rejected: Option<String>) -> Option<String> {
+        let mut last = self.rejected.lock().unwrap_or_else(|e| e.into_inner());
+        if *last == rejected {
+            return None;
+        }
+        last.clone_from(&rejected);
+        rejected
+    }
+
     /// Re-read the setting. An unacceptable value can only come from the
     /// environment or a hand-edited row; it is reported and budgets stay
     /// shared. A database that cannot be read leaves the setting as it is.
     pub async fn refresh(&self, pool: &sqlx::AnyPool, backend: crate::db::DatabaseBackend) {
         match crate::admin::settings::try_get_setting(pool, CALLER_BUDGETS_KEY, backend).await {
-            Ok(raw) => self.set(match raw {
-                None => CallerBudgets::Shared,
-                Some(raw) => CallerBudgets::parse(&raw).unwrap_or_else(|| {
+            Ok(raw) => {
+                let budgets = raw.as_deref().and_then(CallerBudgets::parse);
+                let rejected = raw.filter(|_| budgets.is_none());
+                if let Some(value) = self.newly_rejected(rejected) {
                     tracing::error!(
                         key = CALLER_BUDGETS_KEY,
-                        value = %raw,
+                        value = %value,
                         "not \"per_caller\" or \"shared\"; using \"shared\""
                     );
-                    CallerBudgets::Shared
-                }),
-            }),
+                }
+                self.set(budgets.unwrap_or_default());
+            }
             Err(e) => tracing::warn!(
                 error = %e,
                 "could not read {CALLER_BUDGETS_KEY}; keeping the current value"
@@ -1107,5 +1121,19 @@ mod tests {
             .unwrap();
         setting.refresh(&pool, backend).await;
         assert_eq!(setting.chosen(), CallerBudgets::Shared);
+    }
+
+    #[test]
+    fn an_unacceptable_value_is_reported_once_per_change() {
+        let setting = CallerBudgetsSetting::default();
+        let bogus = || Some("bogus".to_string());
+        assert_eq!(setting.newly_rejected(bogus()), bogus());
+        assert_eq!(setting.newly_rejected(bogus()), None);
+        assert_eq!(
+            setting.newly_rejected(Some("other".into())),
+            Some("other".into())
+        );
+        assert_eq!(setting.newly_rejected(None), None);
+        assert_eq!(setting.newly_rejected(bogus()), bogus());
     }
 }
