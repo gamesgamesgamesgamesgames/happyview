@@ -90,6 +90,12 @@ pub async fn create_backfill(
         ));
     }
 
+    if let Some(col) = &body.collection
+        && !state.host.tracked_collections().borrow().contains(col)
+    {
+        return Err(AdminError::BadRequest(crate::backfill::not_indexed(col)));
+    }
+
     let requested = body.source.is_some().then_some(source);
     let job_id = start_backfill_with(&state, body.collection, dids, &admin.did, requested).await?;
 

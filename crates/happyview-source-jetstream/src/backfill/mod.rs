@@ -702,6 +702,12 @@ pub(crate) async fn run_backfill_job(state: JobState, job_id: String) {
     run_backfill_job_with(state, job_id, window).await;
 }
 
+pub fn not_indexed(collection: &str) -> String {
+    format!(
+        "no indexed record lexicon for collection '{collection}': add its record lexicon, or turn on Indexed for it, then start the backfill again"
+    )
+}
+
 pub async fn run_backfill_job_with(state: JobState, job_id: String, window: i64) {
     let backend = state.db_backend;
 
@@ -751,7 +757,7 @@ pub async fn run_backfill_job_with(state: JobState, job_id: String, window: i64)
     let collections: Vec<String> = if let Some(ref col) = collection {
         let lexicon_exists: bool = state.host.tracked_collections().borrow().contains(col);
         if !lexicon_exists {
-            let error = format!("no indexed record lexicon for collection '{col}'");
+            let error = not_indexed(col);
             fail_job(&state, &job_id, &error).await;
             return;
         }
