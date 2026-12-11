@@ -34,7 +34,7 @@ pub struct CallerSession {
     pub app_state: AppState,
     /// The PDS refusals this run's calls got, kept beside the error text the
     /// script sees so the executor never has to trust that text.
-    pub(crate) refusals: PdsRefusals,
+    pub(crate) refusals: Arc<PdsRefusals>,
 }
 
 /// A PDS's 4xx answer to one of the script's calls, as the host received it.
