@@ -1344,16 +1344,17 @@ pub async fn load_api_clients(
         i32,
         Option<i32>,
         Option<f64>,
+        String,
         Option<String>,
     );
     let client_rows: Vec<ClientRow> = crate::db::query_as(
-        "SELECT id, client_key, client_uri, rate_limit_enabled, rate_limit_capacity, rate_limit_refill_rate, parent_client_id FROM happyview_api_clients WHERE is_active = 1",
+        "SELECT id, client_key, client_uri, rate_limit_enabled, rate_limit_capacity, rate_limit_refill_rate, rate_limit_scope, parent_client_id FROM happyview_api_clients WHERE is_active = 1",
     )
     .fetch_all(db_pool)
     .await
     .unwrap_or_default();
 
-    for (client_id, client_key, client_uri, rate_limit_enabled, capacity, refill_rate, _) in
+    for (client_id, client_key, client_uri, rate_limit_enabled, capacity, refill_rate, scope, _) in
         &client_rows
     {
         if let Err(e) = crate::oauth::client_secrets::register_identity(
@@ -1380,6 +1381,7 @@ pub async fn load_api_clients(
             *rate_limit_enabled != 0,
             *capacity,
             *refill_rate,
+            crate::rate_limit::BudgetScope::from_column(scope),
             config.default_rate_limit_capacity,
             config.default_rate_limit_refill_rate,
         );

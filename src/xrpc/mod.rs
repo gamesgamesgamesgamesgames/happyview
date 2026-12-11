@@ -561,7 +561,7 @@ pub(crate) async fn space_rate_limit(
                     retry_after,
                     limit,
                     reset,
-                } = spend_space_budget(&state, &address_key, kind)
+                } = spend_space_budget(&state, &address_key, None, kind)
                 {
                     return Err(over_budget(
                         &method,
@@ -603,7 +603,7 @@ pub(crate) async fn space_rate_limit(
             retry_after,
             limit,
             reset,
-        } = spend_space_budget(&state, &address_key, method_kind(&parts))
+        } = spend_space_budget(&state, &address_key, None, method_kind(&parts))
     {
         return Err(over_budget(
             &method,
@@ -613,7 +613,8 @@ pub(crate) async fn space_rate_limit(
             reset,
         ));
     }
-    let check = spend_space_budget(&state, &rate_key, method_kind(&parts));
+    let user = claims.identity.as_ref().map(|c| c.did());
+    let check = spend_space_budget(&state, &rate_key, user, method_kind(&parts));
     if let CheckResult::Limited {
         retry_after,
         limit,
@@ -677,17 +678,18 @@ fn method_kind(parts: &Parts) -> &'static str {
     }
 }
 
-/// Spend one call of `kind` from `key`'s budget: its registered one, or one
-/// sized by the instance's defaults. With no address to key on, which only
-/// an in-process call lacks, the shared anonymous budget applies only if an
-/// operator set one.
-fn spend_space_budget(state: &AppState, key: &str, kind: &str) -> CheckResult {
+/// Spend one call of `kind` that `user` makes from `key`'s budget: its
+/// registered one, or one sized by the instance's defaults. With no address
+/// to key on, which only an in-process call lacks, the shared anonymous
+/// budget applies only if an operator set one.
+fn spend_space_budget(state: &AppState, key: &str, user: Option<&str>, kind: &str) -> CheckResult {
     let cost = state.rate_limiter.default_cost_for_type(key, kind);
     if key == ANONYMOUS_CLIENT_KEY {
         return state.rate_limiter.check(key, cost);
     }
     state.rate_limiter.check_or_default(
         key,
+        user,
         cost,
         state.config.default_rate_limit_capacity,
         state.config.default_rate_limit_refill_rate,
@@ -789,7 +791,9 @@ pub async fn xrpc_get(
     let check = if lexicon.as_ref().is_some_and(|l| !l.rate_limited) {
         CheckResult::Disabled
     } else {
-        state.rate_limiter.check(&rate_key, cost)
+        state
+            .rate_limiter
+            .check_as(&rate_key, claims.as_ref().map(|c| c.did()), cost)
     };
 
     match check {
@@ -996,7 +1000,9 @@ pub async fn xrpc_post(
     let check = if lexicon.as_ref().is_some_and(|l| !l.rate_limited) {
         CheckResult::Disabled
     } else {
-        state.rate_limiter.check(&rate_key, cost)
+        state
+            .rate_limiter
+            .check_as(&rate_key, claims.as_ref().map(|c| c.did()), cost)
     };
 
     match check {
@@ -1471,6 +1477,7 @@ mod tests {
             crate::rate_limit::RateLimitConfig {
                 capacity,
                 refill_rate: 0.000_001,
+                scope: crate::rate_limit::BudgetScope::Client,
                 default_query_cost: 1,
                 default_procedure_cost: 1,
                 default_proxy_cost: 1,

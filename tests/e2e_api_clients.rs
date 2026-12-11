@@ -10,6 +10,7 @@ use sha2::Digest;
 use tower::ServiceExt;
 
 use common::app::TestApp;
+use happyview::rate_limit::BudgetScope;
 
 // ---------------------------------------------------------------------------
 // Helpers
@@ -1429,4 +1430,94 @@ async fn require_space_consent_defaults_off_and_can_be_set() {
             .all(|c| c["require_space_consent"] == true),
         "{listed}"
     );
+}
+
+/// A client's budget is the whole client's unless created or changed to be
+/// each user's, and the scope is applied to its limit at once.
+#[tokio::test]
+#[serial]
+async fn a_clients_rate_budget_can_be_per_user() {
+    common::require_db!();
+    let app = TestApp::new().await;
+    let created = json_body(
+        app.router
+            .clone()
+            .oneshot(admin_post(
+                "/admin/api-clients",
+                app.admin_cookie(),
+                &sample_api_client_body(),
+            ))
+            .await
+            .unwrap(),
+    )
+    .await;
+    let id = created["id"].as_str().unwrap().to_string();
+    let client_key = created["client_key"].as_str().unwrap().to_string();
+    let scope = |app: &TestApp| {
+        app.state
+            .rate_limiter
+            .get_client_config(&client_key)
+            .map(|c| c.scope)
+    };
+    let get = || {
+        app.router.clone().oneshot(admin_get(
+            &format!("/admin/api-clients/{id}"),
+            app.admin_cookie(),
+        ))
+    };
+
+    let got = json_body(get().await.unwrap()).await;
+    assert_eq!(got["rate_limit_scope"], "client", "{got}");
+    assert_eq!(scope(&app), Some(BudgetScope::Client));
+
+    let resp = app
+        .router
+        .clone()
+        .oneshot(admin_put(
+            &format!("/admin/api-clients/{id}"),
+            app.admin_cookie(),
+            &json!({ "rate_limit_scope": "user" }),
+        ))
+        .await
+        .unwrap();
+    assert_eq!(resp.status(), StatusCode::NO_CONTENT);
+    let got = json_body(get().await.unwrap()).await;
+    assert_eq!(got["rate_limit_scope"], "user", "{got}");
+    assert_eq!(got["rate_limit_mode"], "default", "{got}");
+    assert_eq!(scope(&app), Some(BudgetScope::User));
+
+    let mut per_user = sample_api_client_body();
+    per_user["client_id_url"] = json!("https://per-user.example.com/oauth-client-metadata.json");
+    per_user["rate_limit_scope"] = json!("user");
+    let resp = app
+        .router
+        .clone()
+        .oneshot(admin_post(
+            "/admin/api-clients",
+            app.admin_cookie(),
+            &per_user,
+        ))
+        .await
+        .unwrap();
+    assert_eq!(resp.status(), StatusCode::CREATED);
+    let created = json_body(resp).await;
+    let key = created["client_key"].as_str().unwrap();
+    assert_eq!(
+        app.state
+            .rate_limiter
+            .get_client_config(key)
+            .map(|c| c.scope),
+        Some(BudgetScope::User)
+    );
+
+    let mut bad = sample_api_client_body();
+    bad["client_id_url"] = json!("https://bad.example.com/oauth-client-metadata.json");
+    bad["rate_limit_scope"] = json!("everyone");
+    let resp = app
+        .router
+        .clone()
+        .oneshot(admin_post("/admin/api-clients", app.admin_cookie(), &bad))
+        .await
+        .unwrap();
+    assert!(resp.status().is_client_error(), "{}", resp.status());
 }

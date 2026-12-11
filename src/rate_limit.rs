@@ -24,9 +24,39 @@ pub struct RateLimitDefaults {
     pub proxy_cost: u32,
 }
 
+/// Who an API client's rate budget is for.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum BudgetScope {
+    /// One budget for every call made through the client.
+    #[default]
+    Client,
+    /// A budget of the client's size for each signed-in user calling through
+    /// it. Calls with no user spend the client's.
+    User,
+}
+
+impl BudgetScope {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Client => "client",
+            Self::User => "user",
+        }
+    }
+
+    /// The scope stored in `rate_limit_scope`.
+    pub fn from_column(value: &str) -> Self {
+        match value {
+            "user" => Self::User,
+            _ => Self::Client,
+        }
+    }
+}
+
 pub struct RateLimitConfig {
     pub capacity: u32,
     pub refill_rate: f64,
+    pub scope: BudgetScope,
     pub default_query_cost: u32,
     pub default_procedure_cost: u32,
     pub default_proxy_cost: u32,
@@ -115,21 +145,33 @@ impl RateLimiter {
         self.spend(key, cost, capacity, refill_rate)
     }
 
-    /// [`check`](Self::check), for a key that has no registered limit of its
-    /// own taking `capacity` and `refill_rate`: a budget created on first
-    /// use, per caller, rather than none.
+    /// [`check`](Self::check), for a call `user` makes through `key`: from
+    /// the user's own budget when the client's scope is
+    /// [`BudgetScope::User`], and the client's otherwise.
+    pub fn check_as(&self, key: &str, user: Option<&str>, cost: u32) -> CheckResult {
+        let (capacity, refill_rate, scope) = match self.client_configs.get(key) {
+            Some(cfg) => (cfg.capacity, cfg.refill_rate, cfg.scope),
+            None => return CheckResult::Disabled,
+        };
+        self.spend(&bucket_key(key, scope, user), cost, capacity, refill_rate)
+    }
+
+    /// [`check_as`](Self::check_as), for a key that has no registered limit
+    /// of its own taking `capacity` and `refill_rate`: a budget created on
+    /// first use, per caller, rather than none.
     pub fn check_or_default(
         &self,
         key: &str,
+        user: Option<&str>,
         cost: u32,
         capacity: u32,
         refill_rate: f64,
     ) -> CheckResult {
         match self.client_configs.get(key) {
             Some(cfg) => {
-                let (capacity, refill_rate) = (cfg.capacity, cfg.refill_rate);
+                let (capacity, refill_rate, scope) = (cfg.capacity, cfg.refill_rate, cfg.scope);
                 drop(cfg);
-                self.spend(key, cost, capacity, refill_rate)
+                self.spend(&bucket_key(key, scope, user), cost, capacity, refill_rate)
             }
             None => self.spend(key, cost, capacity, refill_rate),
         }
@@ -216,20 +258,26 @@ impl RateLimiter {
     /// Apply an API client's stored rate limit: no bucket at all when its
     /// limit is turned off (`enabled` false), so nothing limits it, and
     /// otherwise the bucket [`Self::register_client_limit`] gives it.
+    #[allow(clippy::too_many_arguments)]
     pub fn apply_client_limit(
         &self,
         client_key: String,
         enabled: bool,
         capacity: Option<i32>,
         refill_rate: Option<f64>,
+        scope: BudgetScope,
         instance_capacity: u32,
         instance_refill_rate: f64,
     ) {
+        if !enabled || scope == BudgetScope::Client {
+            self.remove_user_buckets(&client_key);
+        }
         if enabled {
             self.register_client_limit(
                 client_key,
                 capacity,
                 refill_rate,
+                scope,
                 instance_capacity,
                 instance_refill_rate,
             );
@@ -237,6 +285,11 @@ impl RateLimiter {
             self.remove_client_config(&client_key);
             self.buckets.remove(&client_key);
         }
+    }
+
+    fn remove_user_buckets(&self, client_key: &str) {
+        let prefix = format!("{client_key}{USER_BUCKET_SEPARATOR}");
+        self.buckets.retain(|key, _| !key.starts_with(&prefix));
     }
 
     /// Give `client_key` its bucket: the client's own capacity and refill rate
@@ -247,6 +300,7 @@ impl RateLimiter {
         client_key: String,
         capacity: Option<i32>,
         refill_rate: Option<f64>,
+        scope: BudgetScope,
         instance_capacity: u32,
         instance_refill_rate: f64,
     ) {
@@ -259,6 +313,7 @@ impl RateLimiter {
             RateLimitConfig {
                 capacity,
                 refill_rate,
+                scope,
                 default_query_cost: self.defaults.query_cost,
                 default_procedure_cost: self.defaults.procedure_cost,
                 default_proxy_cost: self.defaults.proxy_cost,
@@ -272,6 +327,7 @@ impl RateLimiter {
             .map(|cfg| RateLimitConfig {
                 capacity: cfg.capacity,
                 refill_rate: cfg.refill_rate,
+                scope: cfg.scope,
                 default_query_cost: cfg.default_query_cost,
                 default_procedure_cost: cfg.default_procedure_cost,
                 default_proxy_cost: cfg.default_proxy_cost,
@@ -353,6 +409,21 @@ impl RateLimiter {
             self.buckets
                 .retain(|_, bucket| now.duration_since(bucket.last_access) < stale_threshold);
         }
+    }
+}
+
+const USER_BUCKET_SEPARATOR: char = '#';
+
+/// The bucket a call through client `key` spends from: its user's own under a
+/// [`BudgetScope::User`] client, and the client's otherwise.
+fn bucket_key<'a>(
+    key: &'a str,
+    scope: BudgetScope,
+    user: Option<&str>,
+) -> std::borrow::Cow<'a, str> {
+    match (scope, user) {
+        (BudgetScope::User, Some(did)) => format!("{key}{USER_BUCKET_SEPARATOR}{did}").into(),
+        _ => key.into(),
     }
 }
 
@@ -473,6 +544,7 @@ mod tests {
         RateLimitConfig {
             capacity,
             refill_rate,
+            scope: BudgetScope::Client,
             default_query_cost: 1,
             default_procedure_cost: 1,
             default_proxy_cost: 1,
@@ -538,7 +610,7 @@ mod tests {
             ("hvc_capacity", Some(7), None, (100, 2.0)),
             ("hvc_refill", None, Some(0.5), (100, 2.0)),
         ] {
-            rl.register_client_limit(key.into(), capacity, refill, 100, 2.0);
+            rl.register_client_limit(key.into(), capacity, refill, BudgetScope::Client, 100, 2.0);
             let cfg = rl.get_client_config(key).expect(key);
             assert_eq!((cfg.capacity, cfg.refill_rate), expected, "{key}");
         }
@@ -550,12 +622,28 @@ mod tests {
     #[test]
     fn a_client_with_its_limit_off_is_never_limited() {
         let rl = RateLimiter::new(defaults());
-        rl.apply_client_limit("hvc_off".into(), false, None, None, 100, 2.0);
+        rl.apply_client_limit(
+            "hvc_off".into(),
+            false,
+            None,
+            None,
+            BudgetScope::Client,
+            100,
+            2.0,
+        );
         for _ in 0..250 {
             assert!(matches!(rl.check("hvc_off", 1), CheckResult::Disabled));
         }
 
-        rl.apply_client_limit("hvc_was_on".into(), true, Some(1), Some(0.001), 100, 2.0);
+        rl.apply_client_limit(
+            "hvc_was_on".into(),
+            true,
+            Some(1),
+            Some(0.001),
+            BudgetScope::Client,
+            100,
+            2.0,
+        );
         assert!(matches!(
             rl.check("hvc_was_on", 1),
             CheckResult::Allowed { .. }
@@ -564,7 +652,15 @@ mod tests {
             rl.check("hvc_was_on", 1),
             CheckResult::Limited { .. }
         ));
-        rl.apply_client_limit("hvc_was_on".into(), false, Some(1), Some(0.001), 100, 2.0);
+        rl.apply_client_limit(
+            "hvc_was_on".into(),
+            false,
+            Some(1),
+            Some(0.001),
+            BudgetScope::Client,
+            100,
+            2.0,
+        );
         assert!(matches!(rl.check("hvc_was_on", 1), CheckResult::Disabled));
     }
 
@@ -609,6 +705,7 @@ mod tests {
             RateLimitConfig {
                 capacity: 100,
                 refill_rate: 1.0,
+                scope: BudgetScope::Client,
                 default_query_cost: 7,
                 default_procedure_cost: 8,
                 default_proxy_cost: 9,
@@ -617,5 +714,127 @@ mod tests {
         assert_eq!(rl.default_cost_for_type("hvc_a", "query"), 7);
         assert_eq!(rl.default_cost_for_type("hvc_a", "procedure"), 8);
         assert_eq!(rl.default_cost_for_type("hvc_a", "proxy"), 9);
+    }
+
+    fn per_user(rl: &RateLimiter, key: &str, capacity: i32) {
+        rl.apply_client_limit(
+            key.into(),
+            true,
+            Some(capacity),
+            Some(0.001),
+            BudgetScope::User,
+            100,
+            2.0,
+        );
+    }
+
+    #[test]
+    fn a_per_user_client_gives_each_user_a_budget_of_its_own() {
+        let rl = RateLimiter::new(defaults());
+        per_user(&rl, "hvc_app", 2);
+
+        for _ in 0..2 {
+            assert!(matches!(
+                rl.check_as("hvc_app", Some("did:plc:alice"), 1),
+                CheckResult::Allowed { limit: 2, .. }
+            ));
+        }
+        assert!(matches!(
+            rl.check_as("hvc_app", Some("did:plc:alice"), 1),
+            CheckResult::Limited { .. }
+        ));
+        assert!(matches!(
+            rl.check_as("hvc_app", Some("did:plc:bob"), 1),
+            CheckResult::Allowed { .. }
+        ));
+        assert!(matches!(
+            rl.check_as("hvc_app", None, 1),
+            CheckResult::Allowed { .. }
+        ));
+    }
+
+    #[test]
+    fn calls_with_no_user_share_a_per_user_clients_budget() {
+        let rl = RateLimiter::new(defaults());
+        per_user(&rl, "hvc_app", 1);
+
+        assert!(matches!(
+            rl.check_as("hvc_app", None, 1),
+            CheckResult::Allowed { .. }
+        ));
+        assert!(matches!(
+            rl.check_as("hvc_app", None, 1),
+            CheckResult::Limited { .. }
+        ));
+    }
+
+    #[test]
+    fn a_client_scoped_client_shares_one_budget_between_users() {
+        let rl = RateLimiter::new(defaults());
+        rl.register_client_config("hvc_app".into(), cfg(1, 0.001));
+
+        assert!(matches!(
+            rl.check_as("hvc_app", Some("did:plc:alice"), 1),
+            CheckResult::Allowed { .. }
+        ));
+        assert!(matches!(
+            rl.check_as("hvc_app", Some("did:plc:bob"), 1),
+            CheckResult::Limited { .. }
+        ));
+    }
+
+    #[test]
+    fn moving_a_client_back_to_one_budget_drops_its_users_budgets() {
+        let rl = RateLimiter::new(defaults());
+        per_user(&rl, "hvc_app", 1);
+        per_user(&rl, "hvc_other", 1);
+        rl.check_as("hvc_app", Some("did:plc:alice"), 1);
+        rl.check_as("hvc_other", Some("did:plc:alice"), 1);
+
+        rl.apply_client_limit(
+            "hvc_app".into(),
+            true,
+            Some(1),
+            Some(0.001),
+            BudgetScope::Client,
+            100,
+            2.0,
+        );
+        assert!(!rl.has_bucket("hvc_app#did:plc:alice"));
+        assert!(rl.has_bucket("hvc_other#did:plc:alice"));
+    }
+
+    #[test]
+    fn a_per_user_client_on_the_instance_default_gives_each_user_the_default() {
+        let rl = RateLimiter::new(defaults());
+        rl.apply_client_limit(
+            "hvc_app".into(),
+            true,
+            None,
+            None,
+            BudgetScope::User,
+            1,
+            0.001,
+        );
+        assert!(matches!(
+            rl.check_or_default("hvc_app", Some("did:plc:alice"), 1, 50, 1.0),
+            CheckResult::Allowed { limit: 1, .. }
+        ));
+        assert!(matches!(
+            rl.check_or_default("hvc_app", Some("did:plc:alice"), 1, 50, 1.0),
+            CheckResult::Limited { .. }
+        ));
+        assert!(matches!(
+            rl.check_or_default("hvc_app", Some("did:plc:bob"), 1, 50, 1.0),
+            CheckResult::Allowed { limit: 1, .. }
+        ));
+    }
+
+    #[test]
+    fn a_stored_scope_reads_back() {
+        for scope in [BudgetScope::Client, BudgetScope::User] {
+            assert_eq!(BudgetScope::from_column(scope.as_str()), scope);
+        }
+        assert_eq!(BudgetScope::from_column("unknown"), BudgetScope::Client);
     }
 }
