@@ -12,6 +12,7 @@ use rand::Rng;
 use serde::Deserialize;
 
 use crate::admin::auth::UserAuth;
+use crate::admin::permissions::Permission;
 use crate::auth::COOKIE_NAME;
 use crate::auth::middleware::Claims;
 use crate::event_log::{EventLog, Severity, log_event};
@@ -37,6 +38,91 @@ async fn require_setup_incomplete(state: &AppState) -> Result<(), AppError> {
         return Err(AppError::Forbidden("setup is already complete".into()));
     }
     Ok(())
+}
+
+/// The signed cookie naming who began verifying the attached account: the
+/// user `attach-auth/confirm` returns the session to.
+pub const ATTACH_SIGNER_COOKIE: &str = "hv_attach_signer";
+
+/// How long the confirm step has, in seconds, after the attached account
+/// signs in. The note carries when it runs out, so the server holds to it
+/// whatever the browser keeps.
+const ATTACH_SIGNER_TTL_SECS: i64 = 15 * 60;
+
+/// What the note's value starts with. A signed value is only ever read as a
+/// note when it says it is one.
+const ATTACH_SIGNER_PREFIX: &str = "attach-signer:";
+
+/// The note's value: who to return to, for which attached account, until
+/// when.
+pub fn attach_signer_note(signer: &str, attached: &str, expires: i64) -> String {
+    format!("{ATTACH_SIGNER_PREFIX}{signer} {attached} {expires}")
+}
+
+/// The user a note returns to, when it is a note, for `attached`, and
+/// current at `now`.
+fn read_attach_signer_note(value: &str, attached: &str, now: i64) -> Option<String> {
+    let rest = value.strip_prefix(ATTACH_SIGNER_PREFIX)?;
+    let mut parts = rest.split(' ');
+    let (signer, for_account, expires) = (parts.next()?, parts.next()?, parts.next()?);
+    if parts.next().is_some() || signer.is_empty() || for_account != attached {
+        return None;
+    }
+    let expires: i64 = expires.parse().ok()?;
+    (expires > now).then(|| signer.to_string())
+}
+
+/// `jar` without the note.
+pub(crate) fn clear_attach_signer(jar: SignedCookieJar<Key>) -> SignedCookieJar<Key> {
+    let mut spent = Cookie::from(ATTACH_SIGNER_COOKIE);
+    spent.set_path("/");
+    jar.remove(spent)
+}
+
+/// At a sign-in that reaches the session step, of `did`: when it is the
+/// configured attached account and the request still carries the session of
+/// another user who holds `settings:manage`, note that user in
+/// [`ATTACH_SIGNER_COOKIE`]. Any other such sign-in clears an earlier note,
+/// so none outlives the flow it was for.
+pub(crate) async fn note_attach_signer(
+    state: &AppState,
+    jar: SignedCookieJar<Key>,
+    did: &str,
+) -> SignedCookieJar<Key> {
+    let attached = crate::db::query_as::<(i32,)>(&crate::db::adapt_sql(
+        "SELECT 1 FROM happyview_service_identity WHERE attached_account_did = ?",
+        state.db_backend,
+    ))
+    .bind(did)
+    .fetch_optional(&state.db)
+    .await
+    .ok()
+    .flatten()
+    .is_some();
+    let signer = jar
+        .get(COOKIE_NAME)
+        .map(|c| c.value().split('\n').next().unwrap_or_default().to_string())
+        .filter(|signer| !signer.is_empty() && signer != did);
+    let signer = match signer {
+        Some(signer) if attached => signer,
+        _ => return clear_attach_signer(jar),
+    };
+    match crate::admin::auth::user_holds(state, &signer, Permission::SettingsManage).await {
+        Ok(true) => {}
+        _ => return clear_attach_signer(jar),
+    }
+    let expires = chrono::Utc::now().timestamp() + ATTACH_SIGNER_TTL_SECS;
+    // Parsed, so Max-Age can be set without naming the cookie crate's own
+    // time type.
+    let Ok(cookie) = Cookie::parse(format!(
+        "{ATTACH_SIGNER_COOKIE}={}; Path=/; HttpOnly; SameSite=Lax; Max-Age={ATTACH_SIGNER_TTL_SECS}",
+        attach_signer_note(&signer, did, expires)
+    )) else {
+        return clear_attach_signer(jar);
+    };
+    let mut cookie = cookie.into_owned();
+    cookie.set_secure(state.config.public_url.starts_with("https://"));
+    jar.add(cookie)
 }
 
 pub fn routes() -> Router<AppState> {
@@ -72,10 +158,11 @@ struct PlcSubmitBody {
 }
 
 async fn set_identity(
-    _auth: UserAuth,
+    auth: UserAuth,
     State(state): State<AppState>,
     Json(body): Json<SetIdentityRequest>,
 ) -> Result<StatusCode, AppError> {
+    auth.require(Permission::SettingsManage).await?;
     require_setup_incomplete(&state).await?;
     let mode = IdentityMode::parse(&body.mode)
         .ok_or_else(|| AppError::BadRequest(format!("invalid identity mode: {}", body.mode)))?;
@@ -156,9 +243,10 @@ struct PlcRegisterResponse {
 /// 6. Submits the signed operation to the PLC directory
 /// 7. Updates the service_identity row with the new DID
 async fn plc_register(
-    _auth: UserAuth,
+    auth: UserAuth,
     State(state): State<AppState>,
 ) -> Result<Json<PlcRegisterResponse>, AppError> {
+    auth.require(Permission::SettingsManage).await?;
     require_setup_incomplete(&state).await?;
     let identity = service_identity::get_identity(&state.db, state.db_backend).await?;
     let identity = identity.ok_or_else(|| AppError::BadRequest("no identity configured".into()))?;
@@ -250,9 +338,10 @@ async fn plc_register(
 }
 
 async fn plc_request(
-    _auth: UserAuth,
+    auth: UserAuth,
     State(state): State<AppState>,
 ) -> Result<StatusCode, AppError> {
+    auth.require(Permission::SettingsManage).await?;
     require_setup_incomplete(&state).await?;
     let identity = service_identity::get_identity(&state.db, state.db_backend).await?;
     let identity = identity.ok_or_else(|| AppError::BadRequest("no identity configured".into()))?;
@@ -307,10 +396,11 @@ async fn plc_request(
 }
 
 async fn plc_submit(
-    _auth: UserAuth,
+    auth: UserAuth,
     State(state): State<AppState>,
     Json(body): Json<PlcSubmitBody>,
 ) -> Result<StatusCode, AppError> {
+    auth.require(Permission::SettingsManage).await?;
     require_setup_incomplete(&state).await?;
     let identity = service_identity::get_identity(&state.db, state.db_backend).await?;
     let identity = identity.ok_or_else(|| AppError::BadRequest("no identity configured".into()))?;
@@ -464,6 +554,9 @@ async fn plc_submit(
 
 #[derive(Debug, Deserialize)]
 struct AttachAuthConfirmBody {
+    /// Checked against the user noted at the attached account's sign-in
+    /// when sent; that user is who the session returns to either way.
+    #[serde(default)]
     original_did: String,
 }
 
@@ -474,7 +567,8 @@ struct AttachAuthConfirmBody {
 /// This endpoint:
 /// 1. Reads the current session (attached account DID) and verifies it matches
 ///    the `attached_account_did` stored in service_identity.
-/// 2. Restores the admin's cookie to `original_did`.
+/// 2. Restores the session of the user noted at the attached account's
+///    sign-in, who began verifying it. A body `original_did` must name them.
 ///
 /// The attached account's OAuth session remains stored in the database for
 /// use by the subsequent PLC request/submit flow.
@@ -483,6 +577,13 @@ async fn attach_auth_confirm(
     jar: SignedCookieJar<Key>,
     Json(body): Json<AttachAuthConfirmBody>,
 ) -> Result<(SignedCookieJar<Key>, StatusCode), AppError> {
+    // This sets a session cookie; refuse as the sign-in does when its
+    // signing key isn't secure.
+    if !state.config.session_secret_secure() {
+        return Err(AppError::ServerMisconfigured(
+            crate::auth::COOKIE_AUTH_DISABLED_MSG.into(),
+        ));
+    }
     // Verify the current session is for the attached account
     let current_cookie = jar
         .get(COOKIE_NAME)
@@ -510,24 +611,33 @@ async fn attach_auth_confirm(
         )));
     }
 
-    // Restore the admin's cookie
-    let original_did = body.original_did.trim().to_string();
-    if original_did.is_empty() || !original_did.starts_with("did:") {
-        return Err(AppError::BadRequest("invalid original_did".into()));
+    let asked = body.original_did.trim();
+    let now = chrono::Utc::now().timestamp();
+    let note = jar
+        .get(ATTACH_SIGNER_COOKIE)
+        .and_then(|c| read_attach_signer_note(c.value(), &attached_did, now));
+    let Some(signer) = note else {
+        // The operator verified their own account: the session is already
+        // theirs, and there is nothing to return to.
+        if asked.is_empty() || asked == attached_did {
+            return Ok((clear_attach_signer(jar), StatusCode::NO_CONTENT));
+        }
+        return Err(AppError::Forbidden(
+            "start verifying the attached account from the dashboard, signed in as a user who can manage settings".into(),
+        ));
+    };
+    // Restore the session of the user who began verifying the account, as
+    // noted at its sign-in.
+    if !asked.is_empty() && asked != signer {
+        return Err(AppError::Forbidden(
+            "original_did is not the user who began verifying the attached account".into(),
+        ));
     }
-
-    // Verify the original DID is a known admin user
-    let user_exists: Option<(i32,)> = crate::db::query_as(&crate::db::adapt_sql(
-        "SELECT 1 FROM happyview_users WHERE did = ?",
-        state.db_backend,
-    ))
-    .bind(&original_did)
-    .fetch_optional(&state.db)
-    .await
-    .map_err(|e| AppError::Internal(format!("user lookup failed: {e}")))?;
-
-    if user_exists.is_none() {
-        return Err(AppError::Auth("original_did is not a known user".into()));
+    if !crate::admin::auth::user_holds(&state, &signer, Permission::SettingsManage).await? {
+        return Err(AppError::Forbidden(
+            "the user who began verifying the attached account can no longer manage settings"
+                .into(),
+        ));
     }
 
     let secure = state.config.public_url.starts_with("https://");
@@ -536,21 +646,22 @@ async fn attach_auth_confirm(
     } else {
         axum_extra::extract::cookie::SameSite::Lax
     };
-    let mut session_cookie = Cookie::new(COOKIE_NAME, original_did);
+    let mut session_cookie = Cookie::new(COOKIE_NAME, signer);
     session_cookie.set_path("/");
     session_cookie.set_http_only(true);
     session_cookie.set_same_site(same_site);
     session_cookie.set_secure(secure);
 
-    let jar = jar.add(session_cookie);
+    let jar = clear_attach_signer(jar).add(session_cookie);
 
     Ok((jar, StatusCode::NO_CONTENT))
 }
 
 async fn export_rotation_key(
-    _auth: UserAuth,
+    auth: UserAuth,
     State(state): State<AppState>,
 ) -> Result<impl IntoResponse, AppError> {
+    auth.require(Permission::SettingsManage).await?;
     require_setup_incomplete(&state).await?;
     use base64::Engine;
 
@@ -601,7 +712,8 @@ async fn export_rotation_key(
     ))
 }
 
-async fn complete(_auth: UserAuth, State(state): State<AppState>) -> Result<StatusCode, AppError> {
+async fn complete(auth: UserAuth, State(state): State<AppState>) -> Result<StatusCode, AppError> {
+    auth.require(Permission::SettingsManage).await?;
     require_setup_incomplete(&state).await?;
     service_identity::mark_setup_complete(&state.db, state.db_backend).await?;
 
@@ -667,5 +779,98 @@ async fn resolve_identity(
             display_name: None,
             avatar: None,
         }])),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    async fn user(state: &AppState, did: &str, is_super: bool, permissions: &[&str]) {
+        let id = uuid::Uuid::new_v4().to_string();
+        crate::db::query(&crate::db::adapt_sql(
+            "INSERT INTO happyview_users (id, did, is_super, created_at) VALUES (?, ?, ?, ?)",
+            state.db_backend,
+        ))
+        .bind(&id)
+        .bind(did)
+        .bind(i32::from(is_super))
+        .bind(crate::db::now_rfc3339())
+        .execute(&state.db)
+        .await
+        .unwrap();
+        for permission in permissions {
+            crate::db::query(&crate::db::adapt_sql(
+                "INSERT INTO happyview_user_permissions (user_id, permission, granted_at) VALUES (?, ?, ?)",
+                state.db_backend,
+            ))
+            .bind(&id)
+            .bind(*permission)
+            .bind(crate::db::now_rfc3339())
+            .execute(&state.db)
+            .await
+            .unwrap();
+        }
+    }
+
+    fn jar_with_session(state: &AppState, did: &str) -> SignedCookieJar<Key> {
+        SignedCookieJar::new(state.cookie_key.clone())
+            .add(Cookie::new(COOKIE_NAME, did.to_string()))
+    }
+
+    /// Only the attached account's sign-in, over the session of someone who
+    /// may manage settings, notes who to return to; any other clears a note.
+    #[tokio::test]
+    async fn only_a_settings_manager_is_noted_at_the_attached_accounts_sign_in() {
+        let state = crate::test_support::test_state_with_pool(
+            crate::test_support::migrated_memory_pool().await,
+        );
+        let attached = "did:plc:attachednote".to_string();
+        service_identity::upsert_identity(
+            &state.db,
+            state.db_backend,
+            &IdentityMode::AttachAccount,
+            None,
+            None,
+            None,
+            Some(&attached),
+        )
+        .await
+        .unwrap();
+        let manager = "did:plc:manager".to_string();
+        let viewer = "did:plc:viewer".to_string();
+        let owner = "did:plc:owner".to_string();
+        user(&state, &manager, false, &["settings:manage"]).await;
+        user(&state, &viewer, false, &["lexicons:read"]).await;
+        user(&state, &owner, true, &[]).await;
+
+        let noted = |jar: &SignedCookieJar<Key>| {
+            jar.get(ATTACH_SIGNER_COOKIE).and_then(|c| {
+                read_attach_signer_note(c.value(), &attached, chrono::Utc::now().timestamp())
+            })
+        };
+        for (signer, expected) in [
+            (&manager, Some(manager.clone())),
+            (&owner, Some(owner.clone())),
+            (&viewer, None),
+        ] {
+            let jar = note_attach_signer(&state, jar_with_session(&state, signer), &attached).await;
+            assert_eq!(noted(&jar), expected, "{signer}");
+        }
+        let jar = note_attach_signer(&state, jar_with_session(&state, &manager), &viewer).await;
+        assert_eq!(noted(&jar), None);
+        let noted_jar = jar_with_session(&state, &manager).add(Cookie::new(
+            ATTACH_SIGNER_COOKIE,
+            attach_signer_note(&manager, &attached, chrono::Utc::now().timestamp() + 60),
+        ));
+        let jar = note_attach_signer(&state, noted_jar, &viewer).await;
+        assert!(jar.get(ATTACH_SIGNER_COOKIE).is_none());
+        let jar = note_attach_signer(
+            &state,
+            SignedCookieJar::new(state.cookie_key.clone()),
+            &attached,
+        )
+        .await;
+        assert_eq!(noted(&jar), None);
     }
 }
