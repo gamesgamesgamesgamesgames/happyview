@@ -210,37 +210,80 @@ async fn default_routing_is_authority() {
     assert_eq!(json_body(resp).await["routing"], "authority");
 }
 
-#[tokio::test]
-#[serial]
-async fn disabled_mode_clears_nsids() {
-    common::require_db!();
-    let app = TestApp::new().await;
-
+async fn put_proxy(app: &TestApp, body: Value) {
     let resp = app
         .router
         .clone()
         .oneshot(admin_put(
             "/admin/settings/xrpc-proxy",
             app.admin_cookie(),
-            &json!({
-                "mode": "disabled",
-                "nsids": ["com.example.*"]
-            }),
+            &body,
         ))
         .await
         .unwrap();
-
     assert_eq!(resp.status(), StatusCode::NO_CONTENT);
+}
 
+async fn get_proxy(app: &TestApp) -> Value {
     let resp = app
         .router
         .clone()
         .oneshot(admin_get("/admin/settings/xrpc-proxy", app.admin_cookie()))
         .await
         .unwrap();
+    json_body(resp).await
+}
 
-    let json = json_body(resp).await;
+#[tokio::test]
+#[serial]
+async fn open_and_disabled_keep_the_stored_patterns() {
+    common::require_db!();
+    let app = TestApp::new().await;
+    let patterns = json!(["com.example.*", "com.other.thing.getStuff"]);
+
+    put_proxy(&app, json!({ "mode": "allowlist", "nsids": patterns })).await;
+
+    put_proxy(&app, json!({ "mode": "open" })).await;
+    let json = get_proxy(&app).await;
+    assert_eq!(json["mode"], "open");
+    assert_eq!(json["nsids"], patterns);
+    assert!(
+        app.state
+            .proxy_config
+            .load()
+            .allows("com.unlisted.feed.get")
+    );
+
+    put_proxy(&app, json!({ "mode": "disabled", "nsids": patterns })).await;
+    let json = get_proxy(&app).await;
     assert_eq!(json["mode"], "disabled");
+    assert_eq!(json["nsids"], patterns);
+    assert!(!app.state.proxy_config.load().allows("com.example.feed.get"));
+
+    put_proxy(&app, json!({ "mode": "allowlist" })).await;
+    let json = get_proxy(&app).await;
+    assert_eq!(json["mode"], "allowlist");
+    assert_eq!(json["nsids"], patterns);
+    let config = app.state.proxy_config.load();
+    assert!(config.allows("com.example.feed.get"));
+    assert!(!config.allows("com.unlisted.feed.get"));
+}
+
+#[tokio::test]
+#[serial]
+async fn an_empty_list_clears_the_patterns() {
+    common::require_db!();
+    let app = TestApp::new().await;
+
+    put_proxy(
+        &app,
+        json!({ "mode": "blocklist", "nsids": ["com.blocked.feed.*"] }),
+    )
+    .await;
+    put_proxy(&app, json!({ "mode": "open", "nsids": [] })).await;
+
+    let json = get_proxy(&app).await;
+    assert_eq!(json["mode"], "open");
     assert_eq!(json["nsids"], json!([]));
 }
 
