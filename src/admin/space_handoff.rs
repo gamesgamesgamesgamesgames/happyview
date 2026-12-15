@@ -92,7 +92,7 @@ pub(super) async fn cancel(
     Path((id, handoff)): Path<(String, String)>,
     Json(body): Json<ConfirmBody>,
 ) -> Result<StatusCode, AppError> {
-    authorize_caller(&state, &auth, &headers, MIGRATE_SETTING).await?;
+    authorize_recovery(&auth, &headers).await?;
     let space = load_space(&state, &id).await?;
     confirm(&space, &body)?;
     control::check_cancel(&state, &space, &handoff).await?;
