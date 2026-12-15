@@ -1425,3 +1425,91 @@ async fn postgres_specific_space_host_entry_is_kept() {
         eprintln!("skipped (TEST_DATABASE_URL is not Postgres)");
     }
 }
+
+/// The last migration before hosting moved from the authority to the space.
+const PRE_SPACE_MOVES_CUTOFF: &str = "20261211000100";
+
+/// Each space takes the hosting its authority row held; a space with no
+/// authority row, on its creator's own DID, is hosted here.
+async fn assert_space_hosting_carries_over(pool: &AnyPool, migrations_dir: &str, blob: &str) {
+    let baseline_dir =
+        std::env::temp_dir().join(format!("hv-pre-space-moves-{}", uuid::Uuid::new_v4()));
+    stage_baseline_migrations(migrations_dir, &baseline_dir, PRE_SPACE_MOVES_CUTOFF);
+    Migrator::new(baseline_dir.as_path())
+        .await
+        .expect("load earlier migrations")
+        .run(pool)
+        .await
+        .expect("earlier migrations apply");
+    for (did, hosting) in [
+        ("did:plc:delegated", "delegated"),
+        ("did:plc:handingoff", "handing_off"),
+        ("did:plc:hosted", "hosted"),
+    ] {
+        happyview::db::query(&format!(
+            "INSERT INTO happyview_space_authorities (did, signing_key_enc, kem_key_enc, rotation_key_enc, genesis_op, plc_state, created_by, space_type, skey, created_at, updated_at, hosting) \
+             VALUES ('{did}', {blob}, {blob}, {blob}, '{{}}', 'published', 'did:plc:creator', 'com.example.forum', '{did}', '2026-12-01T00:00:00+00:00', '2026-12-01T00:00:00+00:00', '{hosting}')"
+        ))
+        .execute(pool)
+        .await
+        .expect("seed authority");
+    }
+    for (id, authority) in [
+        ("s-delegated", "did:plc:delegated"),
+        ("s-handingoff", "did:plc:handingoff"),
+        ("s-hosted", "did:plc:hosted"),
+        ("s-creator", "did:plc:creator"),
+    ] {
+        happyview::db::query(&format!(
+            "INSERT INTO happyview_spaces (id, did, authority_did, creator_did, type_nsid, skey, created_at, updated_at) \
+             VALUES ('{id}', '{authority}', '{authority}', 'did:plc:creator', 'com.example.forum', '{id}', '2026-12-01T00:00:00+00:00', '2026-12-01T00:00:00+00:00')"
+        ))
+        .execute(pool)
+        .await
+        .expect("seed space");
+    }
+    Migrator::new(Path::new(migrations_dir))
+        .await
+        .expect("load current migrations")
+        .run(pool)
+        .await
+        .expect("current migrations apply");
+    let rows: Vec<(String, String)> =
+        sqlx::query_as("SELECT id, hosting FROM happyview_spaces ORDER BY id")
+            .fetch_all(pool)
+            .await
+            .expect("read hosting");
+    assert_eq!(
+        rows,
+        vec![
+            ("s-creator".to_string(), "hosted".to_string()),
+            ("s-delegated".to_string(), "delegated".to_string()),
+            ("s-handingoff".to_string(), "handing_off".to_string()),
+            ("s-hosted".to_string(), "hosted".to_string()),
+        ]
+    );
+    let _ = std::fs::remove_dir_all(&baseline_dir);
+}
+
+#[tokio::test]
+async fn sqlite_space_hosting_carries_over() {
+    let (pool, tmp_db) = fresh_sqlite("hv-space-moves").await;
+    assert_space_hosting_carries_over(&pool, "migrations/sqlite", "X'00'").await;
+    pool.close().await;
+    let _ = std::fs::remove_file(&tmp_db);
+}
+
+#[tokio::test]
+#[serial_test::serial]
+async fn postgres_space_hosting_carries_over() {
+    let ran = with_scratch_postgres("hv_space_moves", |url| async move {
+        let pool = AnyPool::connect(&url).await.expect("connect");
+        assert_space_hosting_carries_over(&pool, "migrations/postgres", "decode('00', 'hex')")
+            .await;
+        pool.close().await;
+    })
+    .await;
+    if ran.is_none() {
+        eprintln!("skipped (TEST_DATABASE_URL is not Postgres)");
+    }
+}

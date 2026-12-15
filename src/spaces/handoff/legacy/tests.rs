@@ -584,6 +584,24 @@ async fn an_admin_finishes_a_held_move_keeping_the_records_stranded() {
             .unwrap();
     assert_eq!(row.host_mode.as_str(), "native");
     assert_eq!(row.rev.as_deref(), Some("3zzz"), "the PDS's repo, as it is");
+    // The first sync rebuilds the creator's index from the PDS's repo.
+    assert_eq!(row.sync_cursor, None);
+    assert_eq!(
+        row.lthash_state,
+        crate::spaces::lthash::LtHashState::new()
+            .as_bytes()
+            .to_vec()
+    );
+    drop(conn);
+    let left = crate::spaces::db::list_all_space_records(
+        &w.state.db,
+        w.state.db_backend,
+        &w.space.id,
+        CREATOR,
+    )
+    .await
+    .unwrap();
+    assert!(left.is_empty(), "kept only as stranded records");
 }
 
 /// Neither admin action applies to a move that isn't held.
@@ -1459,5 +1477,126 @@ async fn unreadable_recorded_writers_show_no_copy_ours() {
             .await
             .unwrap(),
         Some(false)
+    );
+}
+
+/// A hand-off whose kind can't be read is retried, never run as another
+/// kind of hand-off.
+#[tokio::test]
+async fn a_handoff_whose_kind_cant_be_read_is_retried() {
+    let w = world(Pds::default()).await;
+    let id = w.start().await.unwrap();
+    let mut job = w.job().await;
+    job.input = serde_json::json!({ "handoff_id": "no-such-handoff" });
+    let outcome = crate::spaces::handoff::job::run(&w.state, &job).await;
+    assert!(
+        matches!(outcome, NativeOutcome::RetryAt { .. }),
+        "{outcome:?}"
+    );
+    assert_eq!(
+        store::get(&w.state, &id).await.unwrap().unwrap().state,
+        store::ACTIVE
+    );
+}
+
+/// A move already ended leaves its space as it is: a stale give-up can't
+/// unfreeze a space a newer move has frozen.
+#[tokio::test]
+async fn ending_a_move_no_longer_under_way_changes_nothing() {
+    let w = world(Pds::default()).await;
+    let id = w.start().await.unwrap();
+    crate::spaces::publish::withdraw_and_freeze(&w.state, &w.space.id)
+        .await
+        .unwrap();
+    let stale = store::get(&w.state, &id).await.unwrap().unwrap();
+    let guard = crate::spaces::handoff::control::lock(&w.space.id).await;
+    cancel(&w.state, CREATOR, &w.space, guard).await.unwrap();
+    crate::spaces::publish::withdraw_and_freeze(&w.state, &w.space.id)
+        .await
+        .unwrap();
+    assert!(!unfreeze_failed(&w.state, &stale, "stale").await.unwrap());
+    assert_eq!(w.hosting().await, Hosting::HandingOff);
+    let ended = store::get(&w.state, &id).await.unwrap().unwrap();
+    assert_eq!(ended.state, store::CANCELLED);
+    assert_eq!(ended.error.as_deref(), Some("cancelled"));
+}
+
+async fn queue_removal(w: &World, did: &str) {
+    crate::db::query(
+        "INSERT INTO happyview_space_writer_revocations (space_id, did, created_at) VALUES (?, ?, ?)",
+    )
+    .bind(&w.space.id)
+    .bind(did)
+    .bind(crate::db::now_rfc3339())
+    .execute(&w.state.db)
+    .await
+    .unwrap();
+}
+
+async fn queued_removals(w: &World) -> i64 {
+    let (n,): (i64,) = crate::db::query_as(
+        "SELECT COUNT(*) FROM happyview_space_writer_revocations WHERE space_id = ?",
+    )
+    .bind(&w.space.id)
+    .fetch_one(&w.state.db)
+    .await
+    .unwrap();
+    n
+}
+
+/// After the move, a writer who loses access here is removed on the
+/// creator's PDS with the creator's app session; once that session lapses,
+/// the removal waits in the queue.
+#[tokio::test]
+async fn a_moved_spaces_writers_are_removed_with_the_creators_session() {
+    let w = world(Pds::default()).await;
+    let id = w.start().await.unwrap();
+    run(&w.state, &w.job().await, &id).await;
+    assert_eq!(w.hosting().await, Hosting::Delegated);
+
+    queue_removal(&w, "did:plc:leaver").await;
+    crate::spaces::handoff::writers::drain(&w.state).await;
+    assert_eq!(w.calls("com.atproto.space.removeWriter").await, 1);
+    assert_eq!(queued_removals(&w).await, 0);
+
+    FAKE_SESSIONS.remove(&(w.client(), KEY.to_string()));
+    queue_removal(&w, "did:plc:leaver2").await;
+    crate::spaces::handoff::writers::drain(&w.state).await;
+    assert_eq!(w.calls("com.atproto.space.removeWriter").await, 1);
+    assert_eq!(
+        queued_removals(&w).await,
+        1,
+        "kept for when the creator signs in again"
+    );
+}
+
+/// A moved space follows its creator: once their DID names another PDS,
+/// the background pass syncs from there.
+#[tokio::test]
+async fn a_moved_space_is_synced_from_where_the_creators_did_points_now() {
+    let w = world(Pds::default()).await;
+    let id = w.start().await.unwrap();
+    run(&w.state, &w.job().await, &id).await;
+    let handoff = store::get(&w.state, &id).await.unwrap().unwrap();
+
+    let elsewhere = MockServer::start().await;
+    Mock::given(wiremock::matchers::any())
+        .respond_with(ResponseTemplate::new(503))
+        .mount(&elsewhere)
+        .await;
+    Mock::given(method("GET"))
+        .and(path(format!("/{CREATOR}")))
+        .respond_with(ok(serde_json::json!({
+            "id": CREATOR,
+            "service": [{ "id": "#atproto_pds", "type": "AtprotoPersonalDataServer", "serviceEndpoint": elsewhere.uri() }],
+        })))
+        .with_priority(1)
+        .mount(&w._plc)
+        .await;
+
+    let _ = crate::spaces::handoff::syncer::poll(&w.state, &handoff, &w.space).await;
+    assert!(
+        !elsewhere.received_requests().await.unwrap().is_empty(),
+        "the creator's new PDS is asked"
     );
 }

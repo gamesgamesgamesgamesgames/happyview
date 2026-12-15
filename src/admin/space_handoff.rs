@@ -17,7 +17,9 @@ use crate::error::AppError;
 use crate::spaces::handoff::{control, store};
 
 use super::auth::UserAuth;
-use super::space_identity::{MIGRATE_SETTING, action, authorize_caller, load_space};
+use super::space_identity::{
+    MIGRATE_SETTING, action, authorize_caller, authorize_recovery, load_space,
+};
 
 /// POST /admin/spaces/{id}/handoff
 pub(super) async fn start(
@@ -173,7 +175,7 @@ async fn held_move(
     finish: bool,
 ) -> Result<StatusCode, AppError> {
     use crate::spaces::handoff::legacy;
-    authorize_caller(state, auth, headers, MIGRATE_SETTING).await?;
+    authorize_recovery(auth, headers).await?;
     let space = load_space(state, id).await?;
     confirm(&space, body)?;
     if finish {
@@ -218,7 +220,7 @@ pub(super) async fn release_move(
 ) -> Result<axum::response::Response, AppError> {
     use crate::spaces::handoff::legacy;
     use axum::response::IntoResponse;
-    authorize_caller(&state, &auth, &headers, MIGRATE_SETTING).await?;
+    authorize_recovery(&auth, &headers).await?;
     let space = load_space(&state, &id).await?;
     confirm(
         &space,
@@ -262,7 +264,7 @@ pub(super) async fn cancel_move(
     Json(body): Json<ConfirmBody>,
 ) -> Result<StatusCode, AppError> {
     use crate::spaces::handoff::legacy;
-    authorize_caller(&state, &auth, &headers, MIGRATE_SETTING).await?;
+    authorize_recovery(&auth, &headers).await?;
     let space = load_space(&state, &id).await?;
     confirm(&space, &body)?;
     legacy::check_cancel(&state, &space).await?;

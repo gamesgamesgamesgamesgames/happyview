@@ -52,6 +52,17 @@ pub fn router(state: AppState) -> Router {
                     crate::feature_middleware::require_spaces,
                 )),
         )
+        .merge(
+            crate::spaces::handoff::legacy::routes()
+                .layer(axum::middleware::from_fn_with_state(
+                    state.clone(),
+                    crate::xrpc::space_rate_limit,
+                ))
+                .layer(axum::middleware::from_fn_with_state(
+                    state.clone(),
+                    crate::feature_middleware::require_spaces,
+                )),
+        )
         .nest("/auth", crate::auth::routes::routes())
         .nest("/owner", crate::spaces::owner_key::routes())
         .route(
@@ -121,14 +132,6 @@ pub fn router(state: AppState) -> Router {
         .route(
             "/xrpc/dev.happyview.delegation.listDelegates",
             get(crate::delegation::list_delegates::list_delegates),
-        )
-        .route(
-            "/xrpc/dev.happyview.space.moveToMyPds",
-            post(crate::spaces::handoff::legacy::move_to_my_pds),
-        )
-        .route(
-            "/xrpc/dev.happyview.space.cancelMoveToMyPds",
-            post(crate::spaces::handoff::legacy::cancel_move_to_my_pds),
         )
         // Catch-all for dynamically registered lexicons
         .route("/xrpc/{method}", get(xrpc::xrpc_get).post(xrpc::xrpc_post))

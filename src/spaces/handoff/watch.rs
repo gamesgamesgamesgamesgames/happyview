@@ -45,9 +45,13 @@ pub async fn pass(state: &AppState) {
         };
         // A space on its creator's DID is the creator's to move; there is no
         // operation of ours to watch.
-        let ours = !store::user_move(state, &handoff.id)
-            .await
-            .is_ok_and(|m| m.kind == store::KIND_USER_AUTHORITY);
+        let ours = match store::is_user_move(state, &handoff.id).await {
+            Ok(user_move) => !user_move,
+            Err(e) => {
+                tracing::warn!(space = %space.id, error = %e, "couldn't read a hand-off's kind");
+                continue;
+            }
+        };
         if ours && let Err(e) = watch_did(state, &handoff, &space).await {
             tracing::warn!(space = %space.id, error = %e, "couldn't watch a handed-off space's DID");
         }

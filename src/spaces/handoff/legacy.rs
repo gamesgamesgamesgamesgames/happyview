@@ -196,6 +196,7 @@ impl AppSession {
             && status != reqwest::StatusCode::TOO_MANY_REQUESTS
             && status != reqwest::StatusCode::UNAUTHORIZED
         {
+            let body: String = body.chars().take(200).collect();
             return Err(stop(format!(
                 "the creator's PDS refused {method}: {status} {body}"
             )));
@@ -1059,6 +1060,28 @@ async fn switch(
                 .await
                 .map_err(|e| AppError::Internal(format!("failed to keep a stranded record: {e}")))?;
             }
+            // The index is rebuilt from the PDS's repo by the first sync.
+            crate::db::query(&crate::db::adapt_sql(
+                "DELETE FROM happyview_space_records WHERE space_id = ? AND author_did = ?",
+                state.db_backend,
+            ))
+            .bind(&space.id)
+            .bind(&space.did)
+            .execute(&mut *tx)
+            .await
+            .map_err(|e| {
+                AppError::Internal(format!("failed to clear the creator's records: {e}"))
+            })?;
+            crate::db::query(&crate::db::adapt_sql(
+                "UPDATE happyview_space_repo_state SET sync_cursor = NULL, lthash_state = ? WHERE space_id = ? AND author_did = ?",
+                state.db_backend,
+            ))
+            .bind(crate::spaces::lthash::LtHashState::new().as_bytes().to_vec())
+            .bind(&space.id)
+            .bind(&space.did)
+            .execute(&mut *tx)
+            .await
+            .map_err(|e| AppError::Internal(format!("failed to reset the creator's repo: {e}")))?;
         }
         crate::db::query(&crate::db::adapt_sql(
             "UPDATE happyview_space_repo_state SET host_mode = 'native', hash = ?, rev = COALESCE(?, rev), updated_at = ? WHERE space_id = ? AND author_did = ?",
@@ -1174,7 +1197,9 @@ async fn give_up(
             }
         }
     }
-    unfreeze_failed(state, handoff, message).await?;
+    if !unfreeze_failed(state, handoff, message).await? {
+        return Ok(());
+    }
     if let Some(space) = &space {
         crate::spaces::handoff::job::alert(
             state,
@@ -1218,16 +1243,36 @@ async fn hold_for_admin(
     held(why)
 }
 
-/// Host the space here again and end the move as failed, in one
-/// transaction; then publish what the space publishes again.
-async fn unfreeze_failed(
+/// End the move as `end` and host the space here again, in one transaction;
+/// then publish what the space publishes again. A move no longer under way
+/// is left as it is, and so is its space: whether it was ended is returned.
+async fn unfreeze(
     state: &AppState,
     handoff: &store::Handoff,
+    end: &str,
     message: &str,
-) -> Result<(), AppError> {
+) -> Result<bool, AppError> {
     let mut tx = crate::db::begin_write(&state.db, state.db_backend)
         .await
         .map_err(|e| AppError::Internal(format!("failed to start a transaction: {e}")))?;
+    let ended = crate::db::query(&crate::db::adapt_sql(
+        "UPDATE happyview_space_handoffs SET state = ?, error = ?, held_at = NULL, updated_at = ? WHERE id = ? AND state IN (?, ?)",
+        state.db_backend,
+    ))
+    .bind(end)
+    .bind(message)
+    .bind(crate::db::now_rfc3339())
+    .bind(&handoff.id)
+    .bind(store::ACTIVE)
+    .bind(store::CANCELLING)
+    .execute(&mut *tx)
+    .await
+    .map_err(|e| AppError::Internal(format!("failed to end a move: {e}")))?
+    .rows_affected()
+        > 0;
+    if !ended {
+        return Ok(false);
+    }
     crate::spaces::hosting::set(
         &mut *tx,
         state.db_backend,
@@ -1236,19 +1281,6 @@ async fn unfreeze_failed(
         &[Hosting::HandingOff, Hosting::Hosted],
     )
     .await?;
-    crate::db::query(&crate::db::adapt_sql(
-        "UPDATE happyview_space_handoffs SET state = ?, error = ?, held_at = NULL, updated_at = ? WHERE id = ? AND state IN (?, ?)",
-        state.db_backend,
-    ))
-    .bind(store::FAILED)
-    .bind(message)
-    .bind(crate::db::now_rfc3339())
-    .bind(&handoff.id)
-    .bind(store::ACTIVE)
-    .bind(store::CANCELLING)
-    .execute(&mut *tx)
-    .await
-    .map_err(|e| AppError::Internal(format!("failed to end a move: {e}")))?;
     tx.commit()
         .await
         .map_err(|e| AppError::Internal(format!("failed to end a move: {e}")))?;
@@ -1258,7 +1290,16 @@ async fn unfreeze_failed(
     {
         tracing::warn!(space = %handoff.space_id, error = %e, "couldn't publish a space again after its move stopped");
     }
-    Ok(())
+    Ok(true)
+}
+
+/// [`unfreeze`], ending the move as failed.
+async fn unfreeze_failed(
+    state: &AppState,
+    handoff: &store::Handoff,
+    message: &str,
+) -> Result<bool, AppError> {
+    unfreeze(state, handoff, store::FAILED, message).await
 }
 
 /// The job's run of a `user_authority` move.
@@ -1320,6 +1361,22 @@ pub async fn run(state: &AppState, _job: &Job, id: &str) -> NativeOutcome {
                 };
             }
             let _guard = crate::spaces::handoff::control::lock(&handoff.space_id).await;
+            // Read again under the lock: an admin or the creator may have
+            // ended the move since.
+            let handoff = match store::get(state, id).await {
+                Ok(Some(h)) if h.state == store::ACTIVE => h,
+                Ok(_) => {
+                    return NativeOutcome::Completed(
+                        serde_json::json!({ "step": step.as_str(), "cancelled": true }),
+                    );
+                }
+                Err(e) => {
+                    return NativeOutcome::RetryAt {
+                        not_before_ms: chrono::Utc::now().timestamp_millis() + RETRY_MS,
+                        result: serde_json::json!({ "step": step.as_str(), "error": e.to_string() }),
+                    };
+                }
+            };
             match give_up(state, &handoff, &message).await {
                 Ok(()) => NativeOutcome::Failed(message),
                 Err(e) if is_held(&e) => NativeOutcome::Completed(
@@ -1393,16 +1450,11 @@ pub async fn cancel(
     _guard: tokio::sync::OwnedMutexGuard<()>,
 ) -> Result<(), AppError> {
     let handoff = check_cancel(state, space).await?;
-    unfreeze_failed(state, &handoff, "cancelled").await?;
-    crate::db::query(&crate::db::adapt_sql(
-        "UPDATE happyview_space_handoffs SET state = ? WHERE id = ?",
-        state.db_backend,
-    ))
-    .bind(store::CANCELLED)
-    .bind(&handoff.id)
-    .execute(&state.db)
-    .await
-    .map_err(|e| AppError::Internal(format!("failed to cancel a move: {e}")))?;
+    if !unfreeze(state, &handoff, store::CANCELLED, "cancelled").await? {
+        return Err(AppError::Conflict(
+            "this space has no move under way".into(),
+        ));
+    }
     crate::spaces::handoff::control::audit(
         state,
         EVENT_CANCELLED,
@@ -1428,6 +1480,20 @@ pub async fn check_abandon(state: &AppState, space: &Space) -> Result<store::Han
 #[derive(serde::Deserialize)]
 pub struct MoveInput {
     space: String,
+}
+
+/// The creator's move routes, mounted beside the space routes and behind the
+/// same rate limit.
+pub fn routes() -> axum::Router<AppState> {
+    axum::Router::new()
+        .route(
+            &format!("/xrpc/{METHOD}"),
+            axum::routing::post(move_to_my_pds),
+        )
+        .route(
+            &format!("/xrpc/{CANCEL_METHOD}"),
+            axum::routing::post(cancel_move_to_my_pds),
+        )
 }
 
 /// `POST /xrpc/dev.happyview.space.moveToMyPds`: a space's creator, through
@@ -1709,12 +1775,17 @@ pub async fn release_now(
         ));
     };
     let handoff = check_release(state, space).await?;
-    unfreeze_failed(
+    if !unfreeze_failed(
         state,
         &handoff,
         "released by an admin once the space was gone from the creator's PDS",
     )
-    .await?;
+    .await?
+    {
+        return Err(AppError::Conflict(
+            "this space has no move under way".into(),
+        ));
+    }
     crate::spaces::handoff::control::audit(
         state,
         EVENT_RELEASED,

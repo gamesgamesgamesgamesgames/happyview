@@ -592,6 +592,19 @@ pub const KIND_SPACE_DID: &str = "space_did";
 pub const KIND_USER_AUTHORITY: &str = "user_authority";
 
 /// What a `user_authority` hand-off keeps beyond the common row.
+/// Whether hand-off `id` moves a space on its creator's own DID.
+pub async fn is_user_move(state: &AppState, id: &str) -> Result<bool, AppError> {
+    let (kind,): (String,) = crate::db::query_as(&adapt_sql(
+        "SELECT kind FROM happyview_space_handoffs WHERE id = ?",
+        state.db_backend,
+    ))
+    .bind(id)
+    .fetch_one(&state.db)
+    .await
+    .map_err(db_err("read a hand-off's kind"))?;
+    Ok(kind == KIND_USER_AUTHORITY)
+}
+
 #[derive(Debug, Clone)]
 pub struct UserMove {
     pub kind: String,

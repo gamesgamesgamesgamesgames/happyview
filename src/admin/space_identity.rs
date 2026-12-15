@@ -100,6 +100,16 @@ pub(super) async fn authorize_caller(
     headers: &HeaderMap,
     setting: &str,
 ) -> Result<(), AppError> {
+    authorize_recovery(auth, headers).await?;
+    require_mode(state, setting).await
+}
+
+/// [`authorize_caller`] without the setting, for routes that let an admin
+/// settle a move already under way even after its setting is turned off.
+pub(super) async fn authorize_recovery(
+    auth: &UserAuth,
+    headers: &HeaderMap,
+) -> Result<(), AppError> {
     auth.require(Permission::SpacesManageIdentity).await?;
     if auth.is_platform {
         return Err(AppError::Forbidden(
@@ -111,7 +121,7 @@ pub(super) async fn authorize_caller(
             "this action needs the dashboard session; an API key or token can't take it".into(),
         ));
     }
-    require_mode(state, setting).await
+    Ok(())
 }
 
 /// The action a reauth sign-in confirms for `kind` on `target`, as the
