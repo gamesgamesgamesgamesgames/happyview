@@ -13,6 +13,7 @@ pub mod forward;
 pub mod handoff;
 pub mod host_mac;
 pub mod host_mode;
+pub mod hosting;
 pub mod http_signature;
 pub mod identity;
 pub mod lifecycle;

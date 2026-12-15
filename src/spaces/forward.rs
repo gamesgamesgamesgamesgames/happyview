@@ -32,6 +32,7 @@ use axum::response::{IntoResponse, Response};
 use crate::AppState;
 use crate::auth::XrpcClaims;
 use crate::error::AppError;
+use crate::spaces::types::Space;
 use crate::spaces::{SpaceUri, db};
 
 /// The largest body buffered to read its `space` before forwarding: axum's
@@ -220,16 +221,41 @@ pub(crate) fn decide(class: MethodClass, hosting: crate::spaces::authority::Host
     }
 }
 
-/// How this instance hosts the space `space` names, when it is on a DID this
-/// instance created. `None` for anything else.
+/// The space `space` names, resolved as the space routes resolve it, and
+/// where it is hosted. `None` when it names no space here.
 async fn hosting_of(
     state: &AppState,
     space: &str,
-) -> Result<Option<crate::spaces::authority::Hosting>, AppError> {
+) -> Result<Option<(Space, crate::spaces::authority::Hosting)>, AppError> {
     let Ok(uri) = SpaceUri::parse(space) else {
         return Ok(None);
     };
-    crate::spaces::authority::hosting(&state.db, state.db_backend, &uri.did).await
+    let Some(space) =
+        crate::spaces::hosting::space_named(&state.db, state.db_backend, &uri).await?
+    else {
+        return Ok(None);
+    };
+    let hosting = crate::spaces::hosting::of(&state.db, state.db_backend, &space.id).await?;
+    Ok(Some((space, hosting)))
+}
+
+/// [`decide`], for `space`. A space on its creator's own DID moves onto that
+/// creator's PDS, which hosts it the moment the space is imported there: a
+/// write the table would forward to the caller's PDS would land on the new
+/// host mid-move, so while it hands off every write waits.
+pub(crate) fn decide_for(
+    space: &Space,
+    class: MethodClass,
+    hosting: crate::spaces::authority::Hosting,
+) -> Decision {
+    let on_creator_did = space.did == space.creator_did;
+    if on_creator_did
+        && class == MethodClass::Write
+        && hosting == crate::spaces::authority::Hosting::HandingOff
+    {
+        return Decision::TryLater;
+    }
+    decide(class, hosting)
 }
 
 fn try_later() -> Response {
@@ -390,10 +416,10 @@ async fn forward_unhosted_inner(
     // A space on a DID this instance created, and has handed or is handing
     // to another PDS, is routed by the table in `decide`.
     if let Some(class) = class
-        && let Some(hosting) = hosting_of(state, &space).await?
+        && let Some((named, hosting)) = hosting_of(state, &space).await?
         && hosting != crate::spaces::authority::Hosting::Hosted
     {
-        match decide(class, hosting) {
+        match decide_for(&named, class, hosting) {
             Decision::Serve => return Ok(next.run(pass_on(parts, bytes)).await),
             Decision::TryLater => return Ok(try_later()),
             Decision::Moved => {

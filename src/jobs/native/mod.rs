@@ -45,6 +45,7 @@ pub fn is_native(job_type: &str) -> bool {
 }
 
 /// What a native handler produced.
+#[derive(Debug)]
 pub enum NativeOutcome {
     Completed(serde_json::Value),
     Failed(String),

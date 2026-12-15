@@ -647,3 +647,91 @@ fn anything_but_admin_is_off() {
     assert_eq!(Mode::parse(Some("owner")), Mode::Off);
     assert_eq!(Mode::parse(Some(" admin ")), Mode::Admin);
 }
+
+/// A release that finds a copy, or may, answers 409 and leaves the reauth
+/// token for the next try; only a release that acts spends it.
+#[tokio::test]
+#[serial_test::serial(space_handoff_settings)]
+async fn a_release_that_finds_a_copy_keeps_the_token() {
+    use crate::spaces::handoff::{legacy, store};
+    let h = harness().await;
+    h.enable(MIGRATE_SETTING).await;
+    let pds = MockServer::start().await;
+    let client = format!("release-client-{}", h.space.id);
+    // A session that can't be used for this DID: only an anonymous check.
+    legacy::FAKE_SESSIONS.insert(
+        (client.clone(), "release-key".into()),
+        ("did:plc:someoneelse".into(), pds.uri(), String::new()),
+    );
+    let id = store::insert_user_move(
+        &h.state,
+        &store::NewUserMove {
+            space_id: &h.space.id,
+            did: &h.space.did,
+            target_pds: &pds.uri(),
+            target_did: "did:web:pds.example",
+            api_client_id: &client,
+            dpop_key_id: "release-key",
+        },
+    )
+    .await
+    .unwrap();
+    store::set_held(&h.state, &id, true, Some("held"))
+        .await
+        .unwrap();
+    let uri = format!("/admin/spaces/{}/move/release", h.space.id);
+    let cookies = h
+        .cookies(&h.manager, Some(&action("move-release", &h.space.id)))
+        .await;
+
+    // The space is still there.
+    let there = Mock::given(method("GET"))
+        .and(path("/xrpc/com.atproto.space.getSpace"))
+        .respond_with(
+            ResponseTemplate::new(200)
+                .set_body_json(serde_json::json!({ "policy": { "$type": "x" } })),
+        )
+        .mount_as_scoped(&pds)
+        .await;
+    let body = serde_json::json!({ "confirmDid": h.space.did, "confirmCopyRemoved": "checked" });
+    let (status, answer) = h
+        .call("POST", &uri, Some(&cookies), None, body.clone())
+        .await;
+    assert_eq!(status, StatusCode::CONFLICT, "{answer}");
+    assert_eq!(answer["error"], "CopyRemains");
+    assert!(answer["found"]["policy"].is_object(), "{answer}");
+    assert_eq!(h.tokens_left().await, 1, "a refusal leaves the token");
+    drop(there);
+
+    // Gone, but only an anonymous check could say so, and the admin named
+    // no check of their own.
+    Mock::given(method("GET"))
+        .and(path("/xrpc/com.atproto.space.getSpace"))
+        .respond_with(
+            ResponseTemplate::new(400)
+                .set_body_json(serde_json::json!({ "error": "SpaceNotFound" })),
+        )
+        .mount(&pds)
+        .await;
+    let (status, answer) = h
+        .call(
+            "POST",
+            &uri,
+            Some(&cookies),
+            None,
+            serde_json::json!({ "confirmDid": h.space.did }),
+        )
+        .await;
+    assert_eq!(status, StatusCode::CONFLICT, "{answer}");
+    assert_eq!(h.tokens_left().await, 1, "a refusal leaves the token");
+
+    // With the admin's check named, it releases, and spends the token.
+    let (status, answer) = h.call("POST", &uri, Some(&cookies), None, body).await;
+    assert_eq!(status, StatusCode::NO_CONTENT, "{answer}");
+    assert_eq!(h.tokens_left().await, 0);
+    assert_eq!(
+        store::get(&h.state, &id).await.unwrap().unwrap().state,
+        store::FAILED
+    );
+    legacy::FAKE_SESSIONS.remove(&(client, "release-key".to_string()));
+}

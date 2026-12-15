@@ -52,6 +52,17 @@ pub fn router(state: AppState) -> Router {
                     crate::feature_middleware::require_spaces,
                 )),
         )
+        .merge(
+            crate::spaces::handoff::legacy::routes()
+                .layer(axum::middleware::from_fn_with_state(
+                    state.clone(),
+                    crate::xrpc::space_rate_limit,
+                ))
+                .layer(axum::middleware::from_fn_with_state(
+                    state.clone(),
+                    crate::feature_middleware::require_spaces,
+                )),
+        )
         .nest("/auth", crate::auth::routes::routes())
         .nest("/owner", crate::spaces::owner_key::routes())
         .route(

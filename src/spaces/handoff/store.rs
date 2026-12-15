@@ -483,16 +483,15 @@ pub async fn stop_watching(state: &AppState, space_id: &str) -> Result<(), AppEr
 pub async fn switched(state: &AppState) -> Result<Vec<Handoff>, AppError> {
     let rows: Vec<Row> = crate::db::query_as(&adapt_sql(
         &format!(
-            "SELECT {} FROM happyview_space_handoffs h \
-             JOIN happyview_spaces s ON s.id = h.space_id \
-             JOIN happyview_space_authorities a ON a.did = s.authority_did \
-             WHERE h.switched_at IS NOT NULL AND h.state IN (?, ?) AND a.hosting = 'delegated' \
+            "SELECT {} FROM happyview_space_handoffs h {} \
+             AND h.switched_at IS NOT NULL AND h.state IN (?, ?) \
              ORDER BY h.created_at",
             COLUMNS
                 .split(", ")
                 .map(|c| format!("h.{c}"))
                 .collect::<Vec<_>>()
-                .join(", ")
+                .join(", "),
+            crate::spaces::hosting::DELEGATED_JOIN
         ),
         state.db_backend,
     ))
@@ -585,4 +584,180 @@ pub async fn submitted_operation(
     .await
     .map_err(db_err("read a submitted operation"))?;
     Ok(row.and_then(|(op,)| serde_json::from_str(&op).ok()))
+}
+
+/// A space on a did:plc this instance created, moved with its DID.
+pub const KIND_SPACE_DID: &str = "space_did";
+/// A space on its creator's own DID, moved onto that creator's PDS.
+pub const KIND_USER_AUTHORITY: &str = "user_authority";
+
+/// Whether hand-off `id` moves a space on its creator's own DID; `None`
+/// once the hand-off is gone, as it is when its space is deleted.
+pub async fn is_user_move(state: &AppState, id: &str) -> Result<Option<bool>, AppError> {
+    let row: Option<(String,)> = crate::db::query_as(&adapt_sql(
+        "SELECT kind FROM happyview_space_handoffs WHERE id = ?",
+        state.db_backend,
+    ))
+    .bind(id)
+    .fetch_optional(&state.db)
+    .await
+    .map_err(db_err("read a hand-off's kind"))?;
+    Ok(row.map(|(kind,)| kind == KIND_USER_AUTHORITY))
+}
+
+/// What a `user_authority` hand-off keeps beyond the common row.
+#[derive(Debug, Clone)]
+pub struct UserMove {
+    pub kind: String,
+    pub import_started_at: Option<String>,
+    pub imported_at: Option<String>,
+    pub held_at: Option<String>,
+    pub api_client_id: Option<String>,
+    pub dpop_key_id: Option<String>,
+    /// The writers the import named, once it was sent.
+    pub writers_sent: Option<std::collections::BTreeSet<String>>,
+    /// The recorded writers couldn't be read: no copy is shown to be ours.
+    pub writers_sent_unreadable: bool,
+}
+
+pub async fn user_move(state: &AppState, id: &str) -> Result<UserMove, AppError> {
+    type Row = (
+        String,
+        Option<String>,
+        Option<String>,
+        Option<String>,
+        Option<String>,
+        Option<String>,
+        Option<String>,
+    );
+    let (kind, import_started_at, imported_at, held_at, api_client_id, dpop_key_id, writers_sent): Row =
+        crate::db::query_as(&adapt_sql(
+            "SELECT kind, import_started_at, imported_at, held_at, api_client_id, dpop_key_id, writers_sent FROM happyview_space_handoffs WHERE id = ?",
+            state.db_backend,
+        ))
+        .bind(id)
+        .fetch_one(&state.db)
+        .await
+        .map_err(db_err("read a hand-off's kind"))?;
+    let sent = writers_sent.as_deref().and_then(|w| {
+        serde_json::from_str(w)
+            .inspect_err(|e| tracing::warn!(handoff = %id, error = %e, "a move's recorded writers are unreadable"))
+            .ok()
+    });
+    Ok(UserMove {
+        kind,
+        import_started_at,
+        imported_at,
+        held_at,
+        api_client_id,
+        dpop_key_id,
+        writers_sent_unreadable: writers_sent.is_some() && sent.is_none(),
+        writers_sent: sent,
+    })
+}
+
+/// What a `user_authority` hand-off starts with.
+pub struct NewUserMove<'a> {
+    pub space_id: &'a str,
+    pub did: &'a str,
+    pub target_pds: &'a str,
+    pub target_did: &'a str,
+    pub api_client_id: &'a str,
+    pub dpop_key_id: &'a str,
+}
+
+/// Insert an active `user_authority` hand-off. It holds no secrets of its
+/// own: the move runs with the creator's app session.
+pub async fn insert_user_move(state: &AppState, new: &NewUserMove<'_>) -> Result<String, AppError> {
+    let id = uuid::Uuid::new_v4().to_string();
+    let now = now_rfc3339();
+    crate::db::query(&adapt_sql(
+        "INSERT INTO happyview_space_handoffs (id, space_id, did, target_pds, target_did, handle, legacy_entries, password_enc, step, state, started_by, created_at, updated_at, kind, api_client_id, dpop_key_id) \
+         VALUES (?, ?, ?, ?, ?, '', 'drop', ?, ?, ?, ?, ?, ?, ?, ?, ?)",
+        state.db_backend,
+    ))
+    .bind(&id)
+    .bind(new.space_id)
+    .bind(new.did)
+    .bind(new.target_pds)
+    .bind(new.target_did)
+    .bind(Vec::<u8>::new())
+    .bind(Step::Start.as_str())
+    .bind(ACTIVE)
+    .bind(new.did)
+    .bind(&now)
+    .bind(&now)
+    .bind(KIND_USER_AUTHORITY)
+    .bind(new.api_client_id)
+    .bind(new.dpop_key_id)
+    .execute(&state.db)
+    .await
+    .map_err(|e| match e.as_database_error().map(|d| d.is_unique_violation()) {
+        Some(true) => AppError::Conflict("this space is already being moved".into()),
+        _ => AppError::Internal(format!("failed to record a move: {e}")),
+    })?;
+    Ok(id)
+}
+
+/// Record that the import is about to be sent (`started`) or has been
+/// answered.
+pub async fn mark_import(state: &AppState, id: &str, answered: bool) -> Result<(), AppError> {
+    let column = if answered {
+        "imported_at"
+    } else {
+        "import_started_at"
+    };
+    crate::db::query(&adapt_sql(
+        &format!("UPDATE happyview_space_handoffs SET {column} = COALESCE({column}, ?), updated_at = ? WHERE id = ?"),
+        state.db_backend,
+    ))
+    .bind(now_rfc3339())
+    .bind(now_rfc3339())
+    .bind(id)
+    .execute(&state.db)
+    .await
+    .map_err(db_err("record an import"))?;
+    Ok(())
+}
+
+/// Record the writers an import names, before it is sent.
+pub async fn set_writers_sent(
+    state: &AppState,
+    id: &str,
+    writers: &std::collections::BTreeSet<String>,
+) -> Result<(), AppError> {
+    let json = serde_json::to_string(writers)
+        .map_err(|e| AppError::Internal(format!("failed to record an import's writers: {e}")))?;
+    crate::db::query(&adapt_sql(
+        "UPDATE happyview_space_handoffs SET writers_sent = ?, updated_at = ? WHERE id = ?",
+        state.db_backend,
+    ))
+    .bind(json)
+    .bind(now_rfc3339())
+    .bind(id)
+    .execute(&state.db)
+    .await
+    .map_err(db_err("record an import's writers"))?;
+    Ok(())
+}
+
+/// Hold a move for an admin (`held`), or let it go on.
+pub async fn set_held(
+    state: &AppState,
+    id: &str,
+    held: bool,
+    why: Option<&str>,
+) -> Result<(), AppError> {
+    crate::db::query(&adapt_sql(
+        "UPDATE happyview_space_handoffs SET held_at = ?, error = COALESCE(?, error), updated_at = ? WHERE id = ?",
+        state.db_backend,
+    ))
+    .bind(held.then(now_rfc3339))
+    .bind(why)
+    .bind(now_rfc3339())
+    .bind(id)
+    .execute(&state.db)
+    .await
+    .map_err(db_err("hold a move"))?;
+    Ok(())
 }

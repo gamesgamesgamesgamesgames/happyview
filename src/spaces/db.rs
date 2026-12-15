@@ -119,6 +119,31 @@ pub async fn get_space_by_address(
     row.map(parse_space_row).transpose()
 }
 
+/// The newest space `creator_did` created with this type and key, on any
+/// DID.
+pub async fn get_space_by_creator_address(
+    executor: impl sqlx::Executor<'_, Database = sqlx::Any>,
+    backend: DatabaseBackend,
+    creator_did: &str,
+    type_nsid: &str,
+    skey: &str,
+) -> Result<Option<Space>, AppError> {
+    let sql = adapt_sql(
+        "SELECT id, did, authority_did, creator_did, type_nsid, skey, display_name, description, read_policy, write_policy, app_access, config, revision, created_at, updated_at FROM happyview_spaces WHERE creator_did = ? AND type_nsid = ? AND skey = ? ORDER BY created_at DESC LIMIT 1",
+        backend,
+    );
+
+    let row: Option<SpaceRow> = crate::db::query_as(&sql)
+        .bind(creator_did)
+        .bind(type_nsid)
+        .bind(skey)
+        .fetch_optional(executor)
+        .await
+        .map_err(|e| AppError::Internal(format!("failed to get space: {e}")))?;
+
+    row.map(parse_space_row).transpose()
+}
+
 pub async fn list_spaces_by_owner(
     pool: &sqlx::AnyPool,
     backend: DatabaseBackend,
@@ -1949,17 +1974,8 @@ pub(crate) async fn space_hosted_here(
     backend: DatabaseBackend,
     space_id: &str,
 ) -> Result<bool, AppError> {
-    let row: Option<(String,)> = crate::db::query_as(&adapt_sql(
-        "SELECT a.hosting FROM happyview_spaces s \
-         JOIN happyview_space_authorities a ON a.did = s.authority_did \
-         WHERE s.id = ?",
-        backend,
-    ))
-    .bind(space_id)
-    .fetch_optional(&mut *conn)
-    .await
-    .map_err(|e| AppError::Internal(format!("failed to look up a space's host: {e}")))?;
-    Ok(row.is_none_or(|(hosting,)| hosting == "hosted"))
+    Ok(crate::spaces::hosting::on(conn, backend, space_id).await?
+        == crate::spaces::hosting::Hosting::Hosted)
 }
 
 async fn insert_repo_state(

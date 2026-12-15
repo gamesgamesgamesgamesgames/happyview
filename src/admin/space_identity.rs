@@ -40,6 +40,7 @@ pub const SETTINGS: &[&str] = &[
     PLC_OPERATIONS_SETTING,
     KEY_EXPORT_SETTING,
     MIGRATE_SETTING,
+    crate::spaces::handoff::legacy::SETTING,
     crate::spaces::owner_key::SETTING,
 ];
 
@@ -99,6 +100,16 @@ pub(super) async fn authorize_caller(
     headers: &HeaderMap,
     setting: &str,
 ) -> Result<(), AppError> {
+    authorize_recovery(auth, headers).await?;
+    require_mode(state, setting).await
+}
+
+/// [`authorize_caller`] without the setting, for routes that let an admin
+/// settle a move already under way even after its setting is turned off.
+pub(super) async fn authorize_recovery(
+    auth: &UserAuth,
+    headers: &HeaderMap,
+) -> Result<(), AppError> {
     auth.require(Permission::SpacesManageIdentity).await?;
     if auth.is_platform {
         return Err(AppError::Forbidden(
@@ -110,7 +121,7 @@ pub(super) async fn authorize_caller(
             "this action needs the dashboard session; an API key or token can't take it".into(),
         ));
     }
-    require_mode(state, setting).await
+    Ok(())
 }
 
 /// The action a reauth sign-in confirms for `kind` on `target`, as the
@@ -311,10 +322,11 @@ pub(super) async fn put_setting(
     }
     super::settings::refuse_if_locked(&key)?;
     let value = body.value.trim();
-    // Creators' own-key setting is `off` or `on`; it never takes `admin`,
+    // Creators' own settings are `off` or `on`; they never take `admin`,
     // and the admin settings never take `on`.
-    let owner = key == crate::spaces::owner_key::SETTING;
-    let allowed: &[&str] = if owner {
+    let creators =
+        key == crate::spaces::handoff::legacy::SETTING || key == crate::spaces::owner_key::SETTING;
+    let allowed: &[&str] = if creators {
         &["off", "on"]
     } else {
         &["off", "admin"]
@@ -325,7 +337,7 @@ pub(super) async fn put_setting(
             allowed[0], allowed[1]
         )));
     }
-    let previous = if owner {
+    let previous = if creators {
         match super::settings::get_setting(&state.db, &key, state.db_backend)
             .await
             .as_deref()

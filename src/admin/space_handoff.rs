@@ -17,7 +17,9 @@ use crate::error::AppError;
 use crate::spaces::handoff::{control, store};
 
 use super::auth::UserAuth;
-use super::space_identity::{MIGRATE_SETTING, action, authorize_caller, load_space};
+use super::space_identity::{
+    MIGRATE_SETTING, action, authorize_caller, authorize_recovery, load_space,
+};
 
 /// POST /admin/spaces/{id}/handoff
 pub(super) async fn start(
@@ -90,7 +92,7 @@ pub(super) async fn cancel(
     Path((id, handoff)): Path<(String, String)>,
     Json(body): Json<ConfirmBody>,
 ) -> Result<StatusCode, AppError> {
-    authorize_caller(&state, &auth, &headers, MIGRATE_SETTING).await?;
+    authorize_recovery(&auth, &headers).await?;
     let space = load_space(&state, &id).await?;
     confirm(&space, &body)?;
     control::check_cancel(&state, &space, &handoff).await?;
@@ -131,5 +133,150 @@ pub(super) async fn undelegate(
     )
     .await?;
     control::undelegate_with(&state, &auth.did, &space, guard).await?;
+    Ok(StatusCode::NO_CONTENT)
+}
+
+/// POST /admin/spaces/{id}/move/finish: finish a move to the creator's PDS
+/// that is held over a repo already there, taking that repo as it is and
+/// keeping the creator's records here as stranded.
+pub(super) async fn finish_move(
+    State(state): State<AppState>,
+    State(key): State<Key>,
+    auth: UserAuth,
+    headers: HeaderMap,
+    Path(id): Path<String>,
+    Json(body): Json<ConfirmBody>,
+) -> Result<StatusCode, AppError> {
+    held_move(&state, &key, &auth, &headers, &id, &body, true).await
+}
+
+/// POST /admin/spaces/{id}/move/abandon: abandon a move to the creator's PDS
+/// that hasn't switched, held or not, deleting the copy it made there (once
+/// shown to be its own) and hosting the space here again.
+pub(super) async fn abandon_move(
+    State(state): State<AppState>,
+    State(key): State<Key>,
+    auth: UserAuth,
+    headers: HeaderMap,
+    Path(id): Path<String>,
+    Json(body): Json<ConfirmBody>,
+) -> Result<StatusCode, AppError> {
+    held_move(&state, &key, &auth, &headers, &id, &body, false).await
+}
+
+#[allow(clippy::too_many_arguments)]
+async fn held_move(
+    state: &AppState,
+    key: &Key,
+    auth: &UserAuth,
+    headers: &HeaderMap,
+    id: &str,
+    body: &ConfirmBody,
+    finish: bool,
+) -> Result<StatusCode, AppError> {
+    use crate::spaces::handoff::legacy;
+    authorize_recovery(auth, headers).await?;
+    let space = load_space(state, id).await?;
+    confirm(&space, body)?;
+    if finish {
+        legacy::check_held(state, &space).await?;
+    } else {
+        legacy::check_abandon(state, &space).await?;
+    }
+    let guard = control::try_lock(&space.id).await?;
+    let kind = if finish {
+        "move-finish"
+    } else {
+        "move-abandon"
+    };
+    crate::auth::reauth::consume(state, key, &auth.did, &action(kind, &space.id), headers).await?;
+    if finish {
+        legacy::finish_held(state, &auth.did, &space, guard).await?;
+    } else {
+        legacy::abandon_held(state, &auth.did, &space, guard).await?;
+    }
+    Ok(StatusCode::NO_CONTENT)
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub(super) struct ReleaseBody {
+    confirm_did: Option<String>,
+    /// What the admin checked to find no space at the move's address on
+    /// the creator's PDS, for when only an anonymous check can be made.
+    confirm_copy_removed: Option<String>,
+}
+
+/// POST /admin/spaces/{id}/move/release: host a held move's space here
+/// again, once the creator's PDS answers that no space is at its address.
+/// While one is, nothing changes and the answer shows what is there.
+pub(super) async fn release_move(
+    State(state): State<AppState>,
+    State(key): State<Key>,
+    auth: UserAuth,
+    headers: HeaderMap,
+    Path(id): Path<String>,
+    Json(body): Json<ReleaseBody>,
+) -> Result<axum::response::Response, AppError> {
+    use crate::spaces::handoff::legacy;
+    use axum::response::IntoResponse;
+    authorize_recovery(&auth, &headers).await?;
+    let space = load_space(&state, &id).await?;
+    confirm(
+        &space,
+        &ConfirmBody {
+            confirm_did: body.confirm_did.clone(),
+        },
+    )?;
+    legacy::check_release(&state, &space).await?;
+    // Held from the check through the release, so what was found stands.
+    let guard = control::try_lock(&space.id).await?;
+    let released =
+        legacy::what_remains(&state, &space, body.confirm_copy_removed.as_deref()).await?;
+    // Refused before the token is spent, which is left for the next try.
+    if let legacy::Release::CopyRemains(found) = released {
+        let mut body = found;
+        body["error"] = "CopyRemains".into();
+        body["message"] =
+            "a space is, or may be, still at this address on the creator's PDS".into();
+        return Ok((StatusCode::CONFLICT, Json(body)).into_response());
+    }
+    crate::auth::reauth::consume(
+        &state,
+        &key,
+        &auth.did,
+        &action("move-release", &space.id),
+        &headers,
+    )
+    .await?;
+    legacy::release_now(&state, &auth.did, &space, &released, &guard).await?;
+    Ok(StatusCode::NO_CONTENT.into_response())
+}
+
+/// POST /admin/spaces/{id}/move/cancel: cancel a move to the creator's PDS
+/// before its import is sent.
+pub(super) async fn cancel_move(
+    State(state): State<AppState>,
+    State(key): State<Key>,
+    auth: UserAuth,
+    headers: HeaderMap,
+    Path(id): Path<String>,
+    Json(body): Json<ConfirmBody>,
+) -> Result<StatusCode, AppError> {
+    use crate::spaces::handoff::legacy;
+    authorize_recovery(&auth, &headers).await?;
+    let space = load_space(&state, &id).await?;
+    confirm(&space, &body)?;
+    legacy::check_cancel(&state, &space).await?;
+    let guard = control::try_lock(&space.id).await?;
+    crate::auth::reauth::consume(
+        &state,
+        &key,
+        &auth.did,
+        &action("move-cancel", &space.id),
+        &headers,
+    )
+    .await?;
+    legacy::cancel(&state, &auth.did, &space, guard).await?;
     Ok(StatusCode::NO_CONTENT)
 }

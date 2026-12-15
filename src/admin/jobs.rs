@@ -280,7 +280,7 @@ pub async fn cancel_job(
 fn refuse_handoff(job: &jobs::Job) -> Result<(), AppError> {
     if job.job_type == crate::spaces::handoff::job::JOB_TYPE {
         return Err(AppError::Conflict(
-            "a space hand-off can't be cancelled or paused as a job; cancel it with POST /admin/spaces/{id}/handoff/{handoff}/cancel".into(),
+            "a space hand-off can't be cancelled or paused as a job; cancel it with POST /admin/spaces/{id}/handoff/{handoff}/cancel, or a move to the creator's PDS with POST /admin/spaces/{id}/move/cancel".into(),
         ));
     }
     Ok(())
