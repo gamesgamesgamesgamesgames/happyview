@@ -1488,6 +1488,27 @@ async fn assert_space_hosting_carries_over(pool: &AnyPool, migrations_dir: &str,
             ("s-hosted".to_string(), "hosted".to_string()),
         ]
     );
+    assert!(
+        sqlx::query("UPDATE happyview_spaces SET hosting = 'elsewhere' WHERE id = 's-hosted'")
+            .execute(pool)
+            .await
+            .is_err(),
+        "an unknown hosting state is refused"
+    );
+    happyview::db::query(&format!(
+        "INSERT INTO happyview_space_handoffs (id, space_id, did, target_pds, target_did, handle, legacy_entries, password_enc, step, state, started_by, created_at, updated_at) \
+         VALUES ('h1', 's-hosted', 'did:plc:hosted', 'https://pds.example', 'did:plc:hosted', 'h.example', 'drop', {blob}, 'start', 'active', 'did:plc:admin', '2026-12-01T00:00:00+00:00', '2026-12-01T00:00:00+00:00')"
+    ))
+    .execute(pool)
+    .await
+    .expect("a hand-off of the default kind");
+    assert!(
+        sqlx::query("UPDATE happyview_space_handoffs SET kind = 'sideways' WHERE id = 'h1'")
+            .execute(pool)
+            .await
+            .is_err(),
+        "an unknown hand-off kind is refused"
+    );
     let _ = std::fs::remove_dir_all(&baseline_dir);
 }
 
