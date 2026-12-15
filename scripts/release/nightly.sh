@@ -16,10 +16,10 @@
 #     is still a draft, its build failed: failed, with the command that
 #     rebuilds it.
 #   - ci-gate.sh for its head. `head` failed: failed. `head` running,
-#     cancelled or missing: waiting for tomorrow. Otherwise each part
-#     (server, each SDK package) that failed is reported as failed and each
-#     untested part as waiting, and a release run is started if any part
-#     changed and passed: the release run releases only those parts.
+#     cancelled or missing: waiting for tomorrow. Otherwise each part that
+#     failed is reported as failed and each untested part as waiting, and a
+#     release run is started if any part changed and passed: the release run
+#     releases only those parts.
 # A release run tests nothing, so starting one for a head with nothing to
 # release costs a minute or two.
 #
@@ -179,7 +179,7 @@ while [ ${#pending[@]} -gt 0 ]; do
                 if tag="$(git describe --tags --exact-match --match 'v[0-9]*' "$sha" 2>/dev/null)"; then
                     note "$b" released "$tag: $url"
                 else
-                    note "$b" passed "no server version; see the run for SDK packages: $url"
+                    note "$b" passed "no server version: $url"
                 fi ;;
             cancelled)
                 note "$b" "**failed**" "the release run was cancelled; a version it cut may be left a draft: $url" ;;

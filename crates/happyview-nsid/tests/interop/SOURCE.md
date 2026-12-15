@@ -6,5 +6,8 @@ Copied verbatim from `bluesky-social/atproto`, path
 Do not hand-edit. To refresh, re-download from upstream and run the test suite;
 a diff in behaviour is the signal this crate needs updating, not the corpus.
 
-The same two files are vendored in `packages/nsid/tests/interop/`. They must stay
-byte-identical — `packages/nsid` has a test that asserts it.
+The `@happyview/nsid` package in
+[happyproto/happyview-js](https://github.com/happyproto/happyview-js) vendors the
+same two files in `packages/nsid/tests/interop/`. They must stay byte-identical:
+that repo's `nsid corpus` workflow compares them every week, so refresh both
+copies together.

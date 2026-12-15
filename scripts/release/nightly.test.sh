@@ -11,18 +11,16 @@ fail() { echo "nightly.test: $*" >&2; exit 1; }
 
 # --- a repository -------------------------------------------------------------------
 #
-#   v1.0.0 (and every package's first tag)
+#   v1.0.0
 #     ├─ C1 server change ─ C2 docs ─ C3 docs        (beta, and the g-* branches)
-#     ├─ D docs only                                  (docsonly)
-#     └─ P1 oauth-client change ─ P2 docs             (p-* branches)
+#     └─ D docs only                                  (docsonly)
 export GIT_AUTHOR_NAME=t GIT_AUTHOR_EMAIL=t@example.com GIT_COMMITTER_NAME=t GIT_COMMITTER_EMAIL=t@example.com
 git init -q -b beta "$work/origin"
 (
     cd "$work/origin"
-    mkdir -p .github/workflows src docs packages/oauth-client
+    mkdir -p .github/workflows src docs
     echo "name: CI" > .github/workflows/ci.yml
     echo a > src/a
-    echo a > packages/oauth-client/a
     echo a > docs/a
     git add . && git commit -qm "old ci"
     git branch old                                   # ci.yml without the marker
@@ -39,27 +37,11 @@ jobs:
               - 'src/**'
               # a comment inside the list
               - 'Cargo.*'
-            oauth-client:
-              - 'packages/oauth-client/**'
-            oauth-client-browser:
-              - 'packages/oauth-client/**'
-              - 'packages/oauth-client-browser/**'
-            oauth-client-node:
-              - 'packages/oauth-client/**'
-              - 'packages/oauth-client-node/**'
-            lex-agent:
-              - 'packages/oauth-client/**'
-              - 'packages/lex-agent/**'
-            nsid:
-              - 'packages/nsid/**'
             moved-docs:
               - 'docs/**'
 YML
     git commit -qam "nightly ci"
     git tag v1.0.0
-    for p in oauth-client oauth-client-browser oauth-client-node lex-agent nsid; do
-        git tag "@happyview/$p-v1.0.0"
-    done
     git branch tagged                                # head released as v1.0.0
     for b in drafted drafted-busy relerr; do
         git checkout -q -b "$b" beta
@@ -72,9 +54,6 @@ YML
     echo c > docs/a && git commit -qam "C3: docs"
     git checkout -q -b docsonly v1.0.0
     echo d > docs/a && git commit -qam "D: docs only"
-    git checkout -q -b p-base v1.0.0
-    echo b > packages/oauth-client/a && git commit -qam "P1: oauth-client"
-    echo e > docs/a && git commit -qam "P2: docs"
     git checkout -q beta
     for b in g-head g-edge g-older g-older-red g-none g-running g-missing g-cancelled g-red \
              g-cancelled-pass g-cancelled-partial g-other-fail apierr \
@@ -82,18 +61,16 @@ YML
              green gcancel red pending busy; do
         git branch "$b" beta
     done
-    for b in p-untested p-ok; do git branch "$b" p-base; done
 )
 git clone -q "$work/origin" "$work/clone"
 rev() { git -C "$work/clone" rev-parse "$1"; }
 T="$(rev v1.0.0)"; C1="$(rev beta~2)"; C2="$(rev beta~1)"; C3="$(rev beta)"
-D="$(rev origin/docsonly)"; P1="$(rev origin/p-base~1)"; P2="$(rev origin/p-base)"
+D="$(rev origin/docsonly)"
 
 # --- recorded runs ----------------------------------------------------------------------
 mkdir -p "$work/runs" "$work/jobs" "$work/view" "$work/release" "$work/dispatch" "$work/bin"
 n=100
 SERVER_JOBS="unit-tests e2e-tests e2e-tests-sqlite lua-differential frontend playwright lint portability_(x86_64)"
-PACKAGE_JOBS="test-oauth-client test-oauth-client-browser test-oauth-client-node test-lex-agent test-nsid"
 # pushrun <branch> <sha> <status> <conclusion> <server jobs> [job=conclusion ...]; oldest first
 pushrun() {
     local b="$1" sha="$2" st="$3" c="$4" srv="$5" j
@@ -107,7 +84,6 @@ pushrun() {
         echo "success	changes"
         echo "${c:-}	coverage"
         for j in $SERVER_JOBS; do echo "$srv	${j//_/ }"; done
-        for j in $PACKAGE_JOBS; do echo "skipped	$j"; done
     } > "$work/jobs/$n"
     for j in "$@"; do                                # overrides, job=conclusion
         awk -F'\t' -v OFS='\t' -v n="${j%%=*}" -v c="${j#*=}" '$2 == n { $1 = c } { print }' \
@@ -135,11 +111,6 @@ pushrun g-cancelled-partial "$C3" completed success skipped
 pushrun g-other-fail "$C1" completed failure success coverage=failure
 pushrun g-other-fail "$C3" completed success skipped
 pushrun docsonly    "$D"  completed success skipped
-pushrun p-untested  "$P1" completed cancelled skipped test-oauth-client=cancelled
-pushrun p-untested  "$P2" completed success skipped
-pushrun p-ok        "$P1" completed success skipped test-oauth-client=success test-oauth-client-browser=success \
-    test-oauth-client-node=success test-lex-agent=success
-pushrun p-ok        "$P2" completed success skipped
 for b in green gcancel busy; do pushrun "$b" "$C3" completed success success; done
 pushrun red         "$C3" completed failure failure
 pushrun flaky       "$C3" completed success success; FLAKY_RUN=$n
@@ -228,7 +199,6 @@ expect() { # <branch> <part> <state> <why>
 }
 expect g-head head passed "the head's own run passed"
 expect g-head server passed "the head's own run tested the server"
-expect g-head oauth-client unchanged "nothing of oauth-client changed since its tag"
 expect g-edge server untested "a server change whose run was cancelled (found on page 2)"
 expect g-older server passed "tested at C1, no server change since"
 expect g-older-red server failed "the newest complete server test failed"
@@ -241,11 +211,6 @@ expect g-red head failed "head run failed"
 expect g-cancelled-pass server passed "a cancelled run whose server jobs all passed counts"
 expect g-cancelled-partial server untested "a cancelled run with a cancelled server job does not count, nor fail"
 expect g-other-fail server passed "a failure outside the server jobs does not fail the server"
-expect p-untested oauth-client untested "an oauth-client change whose tests were cancelled"
-expect p-untested oauth-client-browser untested "oauth-client-browser covers oauth-client's files"
-expect p-untested server unchanged "the server did not change"
-expect p-ok oauth-client passed "oauth-client tested green"
-expect p-ok nsid unchanged "nsid did not change"
 [ "$(gate g-running server)" = "" ] || fail "no part lines unless the head passed"
 if ( cd "$work/clone" && bash "$here/ci-gate.sh" apierr origin/apierr ) >/dev/null 2>"$work/err"; then
     fail "an API error must fail ci-gate.sh"
@@ -258,7 +223,7 @@ grep -q 'could not read the push runs of apierr.*try again later' "$work/err" ||
 : > "$work/gh.log"
 got="$(cd "$work/clone" && bash "$here/ci-gate.sh" flaky origin/flaky 2>/dev/null | cut -f1,2 | paste -sd' ' -)" \
     || fail "two failed reads, then a good one, must not fail ci-gate.sh"
-case " $got " in *" head	passed "*" server	passed "*) ;; *) fail "flaky: $got" ;; esac
+[ "$got" = "head	passed server	passed" ] || fail "flaky: $got"
 [ "$(grep -c 'branch=flaky' "$work/gh.log")" = 3 ] || fail "the run list read three times: $(cat "$work/gh.log")"
 [ "$(grep -c "check-suites/$((FLAKY_RUN + 1000))/check-runs" "$work/gh.log")" = 3 ] || fail "the jobs read three times: $(cat "$work/gh.log")"
 : > "$work/gh.log"
@@ -318,7 +283,7 @@ run() { # <branches> [dry run: true]
 dispatches() { grep -c 'dispatches' "$work/gh.log" || true; }
 says() { grep -q "$1" "$work/out" || fail "$2: $(cat "$work/out")"; }
 
-run "missing old tagged pending g-missing g-cancelled g-edge busy drafted-busy p-untested" \
+run "missing old tagged pending g-missing g-cancelled g-edge busy drafted-busy" \
     || fail "waiting branches must not fail the run: $(cat "$work/out")"
 says '^missing: skipped: no such branch' "missing branch"
 says '^old: skipped: its ci.yml predates' "an old ci.yml must be skipped"
@@ -329,7 +294,6 @@ says '^g-cancelled: waiting: .* is cancelled' "a cancelled push run"
 says '^g-edge: waiting: `server` changed after' "untested server code waits"
 says '^busy: running: .*https://runs/busy' "a release run already running"
 says '^drafted-busy: running: .*https://runs/drafted-busy' "a draft whose release run still runs is not failed"
-says '^p-untested: waiting: `oauth-client` changed' "untested package waits"
 grep -q '| `old` | skipped |' "$work/summary" || fail "summary row"
 [ "$(dispatches)" = 0 ] || fail "nothing above may be dispatched: nothing passed that changed"
 
