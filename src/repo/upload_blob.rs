@@ -23,7 +23,11 @@ pub async fn upload_blob(
         let cost = state
             .rate_limiter
             .default_cost_for_type(client_key, "procedure");
-        Some(state.rate_limiter.check(client_key, cost))
+        Some(
+            state
+                .rate_limiter
+                .check_as(client_key, Some(claims.did()), cost),
+        )
     } else {
         None
     };
@@ -34,7 +38,8 @@ pub async fn upload_blob(
         reset,
     }) = check
     {
-        return Err(AppError::RateLimited {
+        return Err(AppError::OverBudget {
+            budget: crate::rate_limit::RateBudget::Client,
             retry_after,
             limit,
             reset,

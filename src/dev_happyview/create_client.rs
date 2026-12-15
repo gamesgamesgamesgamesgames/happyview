@@ -29,7 +29,11 @@ pub async fn create_api_client(
         let cost = state
             .rate_limiter
             .default_cost_for_type(client_key, "procedure");
-        Some(state.rate_limiter.check(client_key, cost))
+        Some(
+            state
+                .rate_limiter
+                .check_as(client_key, Some(claims.did()), cost),
+        )
     } else {
         None
     };
@@ -40,7 +44,8 @@ pub async fn create_api_client(
         reset,
     }) = check
     {
-        return Err(AppError::RateLimited {
+        return Err(AppError::OverBudget {
+            budget: crate::rate_limit::RateBudget::Client,
             retry_after,
             limit,
             reset,
@@ -197,6 +202,7 @@ pub async fn create_api_client(
         crate::rate_limit::RateLimitConfig {
             capacity: state.config.default_rate_limit_capacity,
             refill_rate: state.config.default_rate_limit_refill_rate,
+            scope: crate::rate_limit::BudgetScope::Client,
             default_query_cost: defaults.query_cost,
             default_procedure_cost: defaults.procedure_cost,
             default_proxy_cost: defaults.proxy_cost,

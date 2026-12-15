@@ -182,6 +182,7 @@ export default function ScriptDetail() {
     labeler: "Label arrival",
     job: "Job runner",
     account: "Account event",
+    hook: "Plugin hook",
   };
 
   if (script?.module) {

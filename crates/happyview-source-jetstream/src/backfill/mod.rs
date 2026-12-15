@@ -695,11 +695,33 @@ pub(crate) fn executor_owned_note(collection: Option<&str>) -> String {
     }
 }
 
+pub(crate) fn account_backfill_refusal(
+    state: &JobState,
+    collection: Option<&str>,
+) -> Option<String> {
+    let covered: Vec<String> = match collection {
+        Some(col) => vec![col.to_string()],
+        None => state.host.tracked_collections().borrow().clone(),
+    };
+    let all_executed =
+        !covered.is_empty() && covered.iter().all(|c| state.compose.executor(c).is_some());
+    all_executed.then(|| match collection {
+        Some(col) => format!("{col} is backfilled as a whole, not per account"),
+        None => "every collection is backfilled as a whole, not per account".to_string(),
+    })
+}
+
 pub(crate) async fn run_backfill_job(state: JobState, job_id: String) {
     let window = parse_discovery_window(
         happyview_provider::vars::var("BACKFILL_DISCOVERY_WINDOW").as_deref(),
     );
     run_backfill_job_with(state, job_id, window).await;
+}
+
+pub fn not_indexed(collection: &str) -> String {
+    format!(
+        "no indexed record lexicon for collection '{collection}': add its record lexicon, or turn on Indexed for it, then start the backfill again"
+    )
 }
 
 pub async fn run_backfill_job_with(state: JobState, job_id: String, window: i64) {
@@ -751,7 +773,7 @@ pub async fn run_backfill_job_with(state: JobState, job_id: String, window: i64)
     let collections: Vec<String> = if let Some(ref col) = collection {
         let lexicon_exists: bool = state.host.tracked_collections().borrow().contains(col);
         if !lexicon_exists {
-            let error = format!("no indexed record lexicon for collection '{col}'");
+            let error = not_indexed(col);
             fail_job(&state, &job_id, &error).await;
             return;
         }

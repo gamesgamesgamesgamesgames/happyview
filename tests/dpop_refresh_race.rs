@@ -249,3 +249,164 @@ async fn concurrent_refresh_does_not_destroy_session() {
         "exactly one refresh should reach the token endpoint, saw {refreshes}"
     );
 }
+
+/// A request dropped while the token endpoint is answering still saves the
+/// new tokens: the old refresh token is spent once the server answers.
+#[tokio::test]
+#[serial]
+async fn a_refresh_outlives_the_request_that_started_it() {
+    common::require_db!();
+    let app = common::app::TestApp::new_with_encryption().await;
+    let (client_key, client_secret, client_id) = app.create_api_client("confidential", None).await;
+    let did = "did:plc:cancelsubject";
+
+    let auth_server = MockServer::start().await;
+    let pds = MockServer::start().await;
+    Mock::given(method("GET"))
+        .and(path("/.well-known/oauth-authorization-server"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(json!({
+            "issuer": auth_server.uri(),
+            "token_endpoint": format!("{}/oauth/token", auth_server.uri()),
+        })))
+        .mount(&auth_server)
+        .await;
+    Mock::given(method("POST"))
+        .and(path("/oauth/token"))
+        .respond_with(
+            ResponseTemplate::new(200)
+                .set_delay(Duration::from_millis(500))
+                .set_body_json(json!({
+                    "access_token": "rotated-access-token",
+                    "refresh_token": "rotated-refresh-token",
+                    "expires_in": 3600,
+                    "token_type": "DPoP",
+                })),
+        )
+        .up_to_n_times(1)
+        .mount(&auth_server)
+        .await;
+    Mock::given(method("POST"))
+        .and(path("/oauth/token"))
+        .respond_with(ResponseTemplate::new(400).set_body_json(json!({
+            "error": "invalid_grant",
+        })))
+        .mount(&auth_server)
+        .await;
+    Mock::given(method("GET"))
+        .and(path("/xrpc/com.example.cancel.get"))
+        .and(header("authorization", "DPoP rotated-access-token"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(json!({})))
+        .with_priority(1)
+        .mount(&pds)
+        .await;
+    Mock::given(method("GET"))
+        .and(path("/xrpc/com.example.cancel.get"))
+        .respond_with(
+            ResponseTemplate::new(401)
+                .insert_header("www-authenticate", "DPoP error=\"invalid_token\"")
+                .set_body_json(json!({"error": "invalid_token"})),
+        )
+        .mount(&pds)
+        .await;
+
+    let key_resp = app
+        .router
+        .clone()
+        .oneshot(post_json_with_headers(
+            "/oauth/dpop-keys",
+            &json!({}),
+            vec![
+                ("x-client-key", &client_key),
+                ("x-client-secret", &client_secret),
+            ],
+        ))
+        .await
+        .unwrap();
+    assert_eq!(key_resp.status(), StatusCode::CREATED);
+    let provision_id = response_json(key_resp).await["provision_id"]
+        .as_str()
+        .unwrap()
+        .to_string();
+    app.mock_session_verification(did, did).await;
+    app.mock_pds_names_issuer(did, &auth_server.uri()).await;
+    let session_resp = app
+        .router
+        .clone()
+        .oneshot(post_json_with_headers(
+            "/oauth/sessions",
+            &json!({
+                "provision_id": provision_id,
+                "did": did,
+                "access_token": "expired-access-token",
+                "refresh_token": "original-refresh-token",
+                "scopes": "atproto",
+                "issuer": auth_server.uri(),
+            }),
+            vec![
+                ("x-client-key", &client_key),
+                ("x-client-secret", &client_secret),
+            ],
+        ))
+        .await
+        .unwrap();
+    assert_eq!(session_resp.status(), StatusCode::CREATED);
+    happyview::db::query(&happyview::db::adapt_sql(
+        "UPDATE happyview_dpop_sessions SET pds_url = ? WHERE user_did = ?",
+        app.state.db_backend,
+    ))
+    .bind(pds.uri())
+    .bind(did)
+    .execute(&app.state.db)
+    .await
+    .unwrap();
+    let (dpop_key_id,): (String,) = happyview::db::query_as(&happyview::db::adapt_sql(
+        "SELECT dpop_key_id FROM happyview_dpop_sessions WHERE user_did = ?",
+        app.state.db_backend,
+    ))
+    .bind(did)
+    .fetch_one(&app.state.db)
+    .await
+    .unwrap();
+
+    let keyring = happyview::plugin::encryption::Keyring::from(
+        app.state.config.token_encryption_key.unwrap(),
+    );
+    let get = || {
+        happyview::oauth::pds_write::dpop_pds_get(
+            &app.state.http,
+            &app.state.db,
+            app.state.db_backend,
+            &keyring,
+            &app.state.oauth,
+            &app.state.config.plc_url,
+            &client_id,
+            did,
+            &dpop_key_id,
+            "com.example.cancel.get",
+            "",
+            &[],
+        )
+    };
+
+    // Dropped while the token endpoint is still answering.
+    assert!(
+        tokio::time::timeout(Duration::from_millis(200), get())
+            .await
+            .is_err()
+    );
+    tokio::time::sleep(Duration::from_millis(800)).await;
+
+    let status = get()
+        .await
+        .map(|r| r.status().as_u16())
+        .map_err(|e| e.to_string());
+    assert_eq!(status, Ok(200), "the next request uses the saved tokens");
+    let refreshes = auth_server
+        .received_requests()
+        .await
+        .unwrap()
+        .into_iter()
+        .filter(|r| r.url.path() == "/oauth/token")
+        .count();
+    assert_eq!(refreshes, 1);
+}

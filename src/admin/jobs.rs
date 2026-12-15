@@ -209,6 +209,10 @@ fn backfill_row(
         api_client_id: None,
         dpop_key_id: None,
         attempt: 1,
+        retries: 0,
+        max_retries: 0,
+        not_before: None,
+        schedule_id: None,
     };
     let stats = ["hooks", "hook_stats"]
         .iter()

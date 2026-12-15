@@ -10,6 +10,7 @@ use sha2::Digest;
 use tower::ServiceExt;
 
 use common::app::TestApp;
+use happyview::rate_limit::BudgetScope;
 
 // ---------------------------------------------------------------------------
 // Helpers
@@ -159,6 +160,89 @@ async fn create_api_client_registers_in_oauth_registry() {
         app.state.oauth.get(client_id_url).is_some(),
         "OAuth registry should contain the newly created client"
     );
+}
+
+#[tokio::test]
+#[serial]
+async fn a_key_only_client_has_no_oauth_client_and_cannot_sign_users_in() {
+    common::require_db!();
+    let app = TestApp::new().await;
+    let client_id_url = "https://testapp.example.com/oauth-client-metadata.json";
+
+    let mut body = sample_api_client_body();
+    body["redirect_uris"] = json!([]);
+    let resp = app
+        .router
+        .clone()
+        .oneshot(admin_post("/admin/api-clients", app.admin_cookie(), &body))
+        .await
+        .unwrap();
+    assert_eq!(resp.status(), StatusCode::CREATED);
+    assert!(app.state.oauth.get(client_id_url).is_none());
+
+    app.state
+        .oauth
+        .load_from_db(
+            &app.state.db,
+            app.state.db_backend,
+            &app.state.config.plc_url,
+            app.state.oauth_state_store.clone(),
+            app.state.db.clone(),
+        )
+        .await;
+    assert!(app.state.oauth.get(client_id_url).is_none());
+
+    let login = format!("/auth/login?handle=alice.test&client_id={client_id_url}");
+    let resp = app
+        .router
+        .clone()
+        .oneshot(Request::builder().uri(&login).body(Body::empty()).unwrap())
+        .await
+        .unwrap();
+    assert_eq!(resp.status(), StatusCode::BAD_REQUEST);
+    assert_eq!(
+        json_body(resp).await["error"],
+        happyview::auth::client_registry::KEY_ONLY_SIGN_IN
+    );
+}
+
+#[tokio::test]
+#[serial]
+async fn clearing_and_restoring_redirect_uris_unregisters_and_registers_the_oauth_client() {
+    common::require_db!();
+    let app = TestApp::new().await;
+    let client_id_url = "https://testapp.example.com/oauth-client-metadata.json";
+
+    let resp = app
+        .router
+        .clone()
+        .oneshot(admin_post(
+            "/admin/api-clients",
+            app.admin_cookie(),
+            &sample_api_client_body(),
+        ))
+        .await
+        .unwrap();
+    let id = json_body(resp).await["id"].as_str().unwrap().to_string();
+    assert!(app.state.oauth.get(client_id_url).is_some());
+
+    for (uris, registered) in [
+        (json!([]), false),
+        (json!(["https://testapp.example.com/callback"]), true),
+    ] {
+        let resp = app
+            .router
+            .clone()
+            .oneshot(admin_put(
+                &format!("/admin/api-clients/{id}"),
+                app.admin_cookie(),
+                &json!({ "redirect_uris": uris }),
+            ))
+            .await
+            .unwrap();
+        assert!(resp.status().is_success(), "{}", resp.status());
+        assert_eq!(app.state.oauth.get(client_id_url).is_some(), registered);
+    }
 }
 
 // ---------------------------------------------------------------------------
@@ -1429,4 +1513,94 @@ async fn require_space_consent_defaults_off_and_can_be_set() {
             .all(|c| c["require_space_consent"] == true),
         "{listed}"
     );
+}
+
+/// A client's budget is the whole client's unless created or changed to be
+/// each user's, and the scope is applied to its limit at once.
+#[tokio::test]
+#[serial]
+async fn a_clients_rate_budget_can_be_per_user() {
+    common::require_db!();
+    let app = TestApp::new().await;
+    let created = json_body(
+        app.router
+            .clone()
+            .oneshot(admin_post(
+                "/admin/api-clients",
+                app.admin_cookie(),
+                &sample_api_client_body(),
+            ))
+            .await
+            .unwrap(),
+    )
+    .await;
+    let id = created["id"].as_str().unwrap().to_string();
+    let client_key = created["client_key"].as_str().unwrap().to_string();
+    let scope = |app: &TestApp| {
+        app.state
+            .rate_limiter
+            .get_client_config(&client_key)
+            .map(|c| c.scope)
+    };
+    let get = || {
+        app.router.clone().oneshot(admin_get(
+            &format!("/admin/api-clients/{id}"),
+            app.admin_cookie(),
+        ))
+    };
+
+    let got = json_body(get().await.unwrap()).await;
+    assert_eq!(got["rate_limit_scope"], "client", "{got}");
+    assert_eq!(scope(&app), Some(BudgetScope::Client));
+
+    let resp = app
+        .router
+        .clone()
+        .oneshot(admin_put(
+            &format!("/admin/api-clients/{id}"),
+            app.admin_cookie(),
+            &json!({ "rate_limit_scope": "user" }),
+        ))
+        .await
+        .unwrap();
+    assert_eq!(resp.status(), StatusCode::NO_CONTENT);
+    let got = json_body(get().await.unwrap()).await;
+    assert_eq!(got["rate_limit_scope"], "user", "{got}");
+    assert_eq!(got["rate_limit_mode"], "default", "{got}");
+    assert_eq!(scope(&app), Some(BudgetScope::User));
+
+    let mut per_user = sample_api_client_body();
+    per_user["client_id_url"] = json!("https://per-user.example.com/oauth-client-metadata.json");
+    per_user["rate_limit_scope"] = json!("user");
+    let resp = app
+        .router
+        .clone()
+        .oneshot(admin_post(
+            "/admin/api-clients",
+            app.admin_cookie(),
+            &per_user,
+        ))
+        .await
+        .unwrap();
+    assert_eq!(resp.status(), StatusCode::CREATED);
+    let created = json_body(resp).await;
+    let key = created["client_key"].as_str().unwrap();
+    assert_eq!(
+        app.state
+            .rate_limiter
+            .get_client_config(key)
+            .map(|c| c.scope),
+        Some(BudgetScope::User)
+    );
+
+    let mut bad = sample_api_client_body();
+    bad["client_id_url"] = json!("https://bad.example.com/oauth-client-metadata.json");
+    bad["rate_limit_scope"] = json!("everyone");
+    let resp = app
+        .router
+        .clone()
+        .oneshot(admin_post("/admin/api-clients", app.admin_cookie(), &bad))
+        .await
+        .unwrap();
+    assert!(resp.status().is_client_error(), "{}", resp.status());
 }

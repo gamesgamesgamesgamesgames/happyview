@@ -354,8 +354,12 @@ pub async fn instance_did(
     }
 
     match identity.mode {
-        crate::service_identity::IdentityMode::DidWeb => did_web_for(public_url)
-            .ok_or_else(|| AppError::Internal("PUBLIC_URL is required to derive a did:web".into())),
+        crate::service_identity::IdentityMode::DidWeb => match identity.did {
+            Some(did) => Ok(did),
+            None => did_web_for(public_url).ok_or_else(|| {
+                AppError::Internal("PUBLIC_URL is required to derive a did:web".into())
+            }),
+        },
         _ => identity
             .did
             .ok_or_else(|| AppError::Internal("service identity has no DID".into())),

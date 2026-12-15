@@ -34,9 +34,11 @@ pub struct UserAuth {
     /// (`PLATFORM_API_KEY_HASH`). Never true for a user or a user's API key.
     pub is_platform: bool,
     /// Set when the request authenticated with a management ticket
-    /// (`auth::ticket`). Such a caller is an ordinary user of this instance
-    /// who never has `Claims`, so nothing reached through `UserAuth` can act
-    /// with a stored OAuth session on their behalf.
+    /// (`auth::ticket`). Such a caller never has `Claims`, so nothing reached
+    /// through `UserAuth` can act with a stored OAuth session on their
+    /// behalf. A v1 ticket's caller is an ordinary user of this instance; a
+    /// v2 ticket's caller has its role's permissions and no user row, so
+    /// `user_id` is empty.
     pub ticket: Option<TicketCaller>,
     pub permissions: HashSet<Permission>,
     pub db: sqlx::AnyPool,
@@ -46,6 +48,19 @@ pub struct UserAuth {
 impl UserAuth {
     pub fn has(&self, permission: Permission) -> bool {
         self.is_super || self.permissions.contains(&permission)
+    }
+
+    /// The caller's user row, for what has to be recorded against a user of
+    /// this instance (an API key's owner, an inspector grant) and for
+    /// managing users. Refused for a caller with none, a v2 management
+    /// ticket's role holder.
+    pub fn require_user_row(&self) -> Result<&str, AppError> {
+        if self.user_id.is_empty() {
+            return Err(AppError::Forbidden(
+                "this needs a user of this instance, and a role ticket's holder isn't one".into(),
+            ));
+        }
+        Ok(&self.user_id)
     }
 
     /// Reading domains: the platform principal, or anyone holding
@@ -301,12 +316,16 @@ pub struct TicketCaller {
     pub issuer: String,
     pub jkt: String,
     pub ticket_jti: String,
+    /// The v2 ticket's role; `None` for a v1 ticket.
+    pub role: Option<crate::auth::ticket::TicketRole>,
 }
 
 impl UserAuth {
     /// Authenticate a request presenting a management ticket. Never builds
-    /// `Claims`, and never bootstraps a first user: the ticket's DID must
-    /// already be a user here.
+    /// `Claims`, and never bootstraps a first user or stores one. A v1
+    /// ticket's DID must already be a user here, and gets that user's
+    /// permissions. A v2 ticket's DID gets its role's fixed permissions,
+    /// whether or not it is also a user: the issuer's role is what counts.
     async fn ticket_auth(parts: &Parts, state: &AppState) -> Result<Self, AppError> {
         use crate::auth::ticket::{Refusal, Verified};
 
@@ -333,6 +352,36 @@ impl UserAuth {
         };
 
         let backend = state.db_backend;
+        let caller = TicketCaller {
+            issuer: verified.issuer.clone(),
+            jkt: verified.jkt.clone(),
+            ticket_jti: verified.ticket_jti.clone(),
+            role: verified.role,
+        };
+
+        if let Some(role) = verified.role {
+            tracing::info!(
+                did = %verified.did,
+                issuer = %verified.issuer,
+                jkt = %verified.jkt,
+                ticket_jti = %verified.ticket_jti,
+                role = role.as_str(),
+                method = %parts.method,
+                path = uri.path(),
+                "admin request by management ticket"
+            );
+            return Ok(UserAuth {
+                did: verified.did,
+                user_id: String::new(),
+                is_super: false,
+                is_platform: false,
+                ticket: Some(caller),
+                permissions: role.permissions(),
+                db: state.db.clone(),
+                db_backend: backend,
+            });
+        }
+
         let found: Option<(String, i32)> = crate::db::query_as(&adapt_sql(
             "SELECT id, is_super FROM happyview_users WHERE did = ?",
             backend,
@@ -384,11 +433,7 @@ impl UserAuth {
             user_id,
             is_super,
             is_platform: false,
-            ticket: Some(TicketCaller {
-                issuer: verified.issuer,
-                jkt: verified.jkt,
-                ticket_jti: verified.ticket_jti,
-            }),
+            ticket: Some(caller),
             permissions,
             db: state.db.clone(),
             db_backend: backend,

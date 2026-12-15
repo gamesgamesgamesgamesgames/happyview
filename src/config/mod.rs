@@ -227,11 +227,15 @@ pub fn utf8_env(
 /// `TRUSTED_PROXIES`: comma-separated IPs or CIDR ranges. An entry that
 /// parses as neither is logged and left out.
 fn parse_trusted_proxies(value: Option<&str>) -> Vec<ipnet::IpNet> {
-    value
+    let entries: Vec<&str> = value
         .unwrap_or_default()
         .split(',')
         .map(str::trim)
         .filter(|v| !v.is_empty())
+        .collect();
+    let parsed: Vec<ipnet::IpNet> = entries
+        .iter()
+        .copied()
         .filter_map(|v| {
             v.parse::<ipnet::IpNet>()
                 .ok()
@@ -244,7 +248,11 @@ fn parse_trusted_proxies(value: Option<&str>) -> Vec<ipnet::IpNet> {
                     None
                 })
         })
-        .collect()
+        .collect();
+    if parsed.is_empty() && !entries.is_empty() {
+        tracing::warn!("TRUSTED_PROXIES has no usable entry, so no proxy is trusted");
+    }
+    parsed
 }
 
 #[derive(Clone, Debug)]
@@ -505,6 +513,7 @@ impl Config {
             token_encryption_key.as_ref(),
         )
         .unwrap_or_default();
+        let trusted_proxies = parse_trusted_proxies(var("TRUSTED_PROXIES").as_deref());
 
         Self {
             host: var("HOST").unwrap_or_else(|| "0.0.0.0".into()),
@@ -561,7 +570,7 @@ impl Config {
             default_rate_limit_refill_rate: var("DEFAULT_RATE_LIMIT_REFILL_RATE")
                 .and_then(|v| v.parse().ok())
                 .unwrap_or(2.0),
-            trusted_proxies: parse_trusted_proxies(var("TRUSTED_PROXIES").as_deref()),
+            trusted_proxies,
             platform_api_key_hash: match parse_platform_api_key_hash(
                 var("PLATFORM_API_KEY_HASH").as_deref(),
             ) {
@@ -679,6 +688,12 @@ impl Config {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_trusted_proxies_list_with_no_usable_entry_trusts_none() {
+        assert!(parse_trusted_proxies(Some("caddy")).is_empty());
+        assert_eq!(parse_trusted_proxies(Some("caddy, 10.0.0.1")).len(), 1);
+    }
     use serial_test::serial;
     use std::env;
 

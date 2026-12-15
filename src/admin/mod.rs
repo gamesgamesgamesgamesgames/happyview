@@ -12,6 +12,7 @@ mod events;
 mod feature_flags;
 mod identity;
 pub(crate) mod identity_setup;
+mod job_schedules;
 mod jobs;
 mod labelers;
 mod lexicon_publishing;
@@ -45,6 +46,7 @@ pub(crate) mod types;
 mod update_status;
 mod users;
 mod verification_methods;
+mod xrpc_caches;
 
 use axum::Router;
 use axum::routing::{delete, get, patch, post, put};
@@ -203,6 +205,36 @@ pub fn admin_routes(state: AppState) -> Router<AppState> {
         .route("/jobs/{id}/pause", post(jobs::pause_job))
         .route("/jobs/{id}/resume", post(jobs::resume_job))
         .route("/jobs/{id}/logs", get(jobs::list_job_logs))
+        .route("/job-schedules", get(job_schedules::list_schedules))
+        .route(
+            "/job-schedules/{id}",
+            get(job_schedules::get_schedule)
+                .put(job_schedules::put_schedule)
+                .delete(job_schedules::delete_schedule),
+        )
+        .route(
+            "/job-schedules/{id}/pause",
+            post(job_schedules::pause_schedule),
+        )
+        .route(
+            "/job-schedules/{id}/resume",
+            post(job_schedules::resume_schedule),
+        )
+        .route("/xrpc-caches", get(xrpc_caches::list_caches))
+        .route(
+            "/xrpc-caches/{nsid}",
+            get(xrpc_caches::get_cache)
+                .put(xrpc_caches::put_cache)
+                .delete(xrpc_caches::delete_cache),
+        )
+        .route(
+            "/xrpc-caches/{nsid}/refresh",
+            post(xrpc_caches::refresh_cache),
+        )
+        .route(
+            "/xrpc-caches/{nsid}/invalidate",
+            post(xrpc_caches::invalidate_cache),
+        )
         .route(
             "/linked-repos",
             get(linked_repos::list_linked_repos).post(linked_repos::create_linked_repo),
@@ -291,6 +323,7 @@ pub fn admin_routes(state: AppState) -> Router<AppState> {
         .route("/scripts", get(scripts::list).post(scripts::upsert))
         .route("/scripts/languages", get(scripts::languages))
         .route("/scripts/modules", get(scripts::modules))
+        .route("/scripts/derelict-hooks", get(scripts::derelict_hooks))
         .route(
             "/scripts/{id}",
             get(scripts::get)
@@ -307,6 +340,7 @@ pub fn admin_routes(state: AppState) -> Router<AppState> {
         .route("/feature-flags/{name}", put(feature_flags::set))
         .route("/settings", get(settings::list))
         .route("/settings/db-info", get(settings::db_info))
+        .route("/settings/caller-budgets", get(settings::caller_budgets))
         .route(
             "/settings/logo",
             put(settings::upload_logo).delete(settings::delete_logo),
@@ -340,6 +374,10 @@ pub fn admin_routes(state: AppState) -> Router<AppState> {
         .route(
             "/plugins/{id}/allowed-hosts",
             get(plugins::get_allowed_hosts).put(plugins::update_allowed_hosts),
+        )
+        .route(
+            "/plugins/{id}/settings",
+            get(plugins::get_settings).put(plugins::update_settings),
         )
         .route(
             "/api-clients",
@@ -413,6 +451,10 @@ pub fn admin_routes(state: AppState) -> Router<AppState> {
         )
         .route("/service-identity/setup", get(identity_setup::status))
         .route("/service-identity/mode", put(identity_setup::change_mode))
+        .route(
+            "/service-identity/setup/did-web/check",
+            post(identity_setup::check_host),
+        )
         .route(
             "/service-identity/setup/plc/register",
             post(identity_setup::plc_register),

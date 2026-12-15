@@ -17,12 +17,21 @@ import {
   checkPluginUpdate,
   getPluginAllowedHosts,
   getPluginSecrets,
+  getPluginSettings,
   getPlugins,
   removePlugin,
   updatePluginAllowedHosts,
   updatePluginSecrets,
+  updatePluginSettings,
   type PluginPreview,
+  type PluginSettingDefinition,
 } from "@/lib/api";
+import { PluginSettingsForm } from "@/components/plugin-settings-form";
+import {
+  draftFromStored,
+  valuesFromDraft,
+  type SettingDraft,
+} from "@/lib/plugin-settings";
 import type { CapabilityEntry, PluginSummary } from "@/types/plugins";
 import { reloadInstalledPlugin } from "@/lib/plugin-reload";
 import { visibleCapabilities } from "@/components/plugin-capabilities";
@@ -153,6 +162,10 @@ export default function InstalledPlugin() {
 
   const [secrets, setSecrets] = useState<Record<string, string>>({});
   const [hosts, setHosts] = useState<string[]>([]);
+  const [settingDefs, setSettingDefs] = useState<PluginSettingDefinition[]>([]);
+  const [settingDraft, setSettingDraft] = useState<
+    Record<string, SettingDraft>
+  >({});
   const [saving, setSaving] = useState(false);
   const [updateOpen, setUpdateOpen] = useState(false);
   const [channelOpen, setChannelOpen] = useState(false);
@@ -200,6 +213,10 @@ export default function InstalledPlugin() {
         } else {
           setHosts([]);
         }
+        const settings = await getPluginSettings(plugin.id);
+        if (cancelled) return;
+        setSettingDefs(settings.definitions);
+        setSettingDraft(draftFromStored(settings.definitions, settings.stored));
       } catch {
         // Configuration is a tab, not the page. Failing to read it should not
         // take the plugin's identity down with it.
@@ -282,6 +299,13 @@ export default function InstalledPlugin() {
         const answered = await updatePluginAllowedHosts(plugin.id, trimmed);
         setHosts([...answered.hosts, ""]);
       }
+      if (settingDefs.length > 0) {
+        const answered = await updatePluginSettings(
+          plugin.id,
+          valuesFromDraft(settingDefs, settingDraft),
+        );
+        setSettingDraft(draftFromStored(answered.definitions, answered.stored));
+      }
       await load();
     } catch (e) {
       setError(e instanceof Error ? e.message : String(e));
@@ -306,7 +330,9 @@ export default function InstalledPlugin() {
   const hasSettings =
     plugin !== null &&
     canChange &&
-    (plugin.required_secrets.length > 0 || managesHosts(plugin));
+    (plugin.required_secrets.length > 0 ||
+      managesHosts(plugin) ||
+      settingDefs.length > 0);
 
   return (
     <>
@@ -469,6 +495,15 @@ export default function InstalledPlugin() {
                         </p>
                       </div>
                     ) : null}
+
+                    <PluginSettingsForm
+                      definitions={settingDefs}
+                      draft={settingDraft}
+                      onChange={(key, value) =>
+                        setSettingDraft((prev) => ({ ...prev, [key]: value }))
+                      }
+                      disabled={saving}
+                    />
 
                     <div className="flex items-center gap-3">
                       <Button

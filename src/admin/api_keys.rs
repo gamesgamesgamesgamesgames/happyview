@@ -24,6 +24,8 @@ pub(super) async fn create_api_key(
     Json(body): Json<CreateApiKeyBody>,
 ) -> Result<(StatusCode, Json<CreateApiKeyResponse>), AppError> {
     auth.require(Permission::ApiKeysCreate).await?;
+    // A key belongs to a user, and outlives the request that made it.
+    let owner = auth.require_user_row()?.to_string();
 
     // Validate requested permissions are a subset of the user's permissions
     if !auth.is_super {
@@ -64,7 +66,7 @@ pub(super) async fn create_api_key(
 
     crate::db::query(&insert_sql)
         .bind(&id)
-        .bind(&auth.user_id)
+        .bind(&owner)
         .bind(&body.name)
         .bind(&hash)
         .bind(&key_prefix)

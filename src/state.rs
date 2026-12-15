@@ -96,6 +96,7 @@ pub fn state_with_pool_on(
         repo_update_senders: Arc::default(),
         signing_keys: Arc::default(),
         list_caches: Arc::default(),
+        xrpc_caches: Arc::default(),
         managing_app_issuers: Arc::default(),
         rate_limiter: crate::rate_limit::RateLimiter::new(crate::rate_limit::RateLimitDefaults {
             query_cost: 1,
@@ -149,6 +150,7 @@ pub fn state_with_pool_on(
         client_jwks: Vec::new(),
         telemetry_counters: Arc::new(crate::telemetry::counters::Counters::new()),
         script_limits: Arc::new(crate::lua::limits::ScriptLimits::default()),
+        caller_budgets: Arc::default(),
         limits: Arc::new(happyview_provider::FixedLimits::default()),
         metrics: Arc::new(crate::metrics::ScriptMetrics::new()),
         test: None,

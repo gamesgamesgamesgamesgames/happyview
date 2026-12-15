@@ -2098,7 +2098,7 @@ async fn a_job_for_an_unindexed_collection_fails_naming_why() {
     assert_eq!(status, "failed");
     assert_eq!(
         error.as_deref(),
-        Some(format!("no indexed record lexicon for collection '{POST}'").as_str())
+        Some(happyview_source_jetstream::backfill::not_indexed(POST).as_str())
     );
 }
 

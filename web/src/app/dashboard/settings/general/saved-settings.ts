@@ -14,10 +14,12 @@ export const SAVED_KEYS = [
   "event_log_retention_days",
   "feature.space_inspector_enabled",
   "script_instruction_limit",
+  "script_request_seconds",
   "script_wall_clock_seconds",
   "space_access_log_retention_days",
   "space_inspector_max_grant_minutes",
   "verbose_event_logging",
+  "xrpc_caller_budgets",
 ] as const;
 
 export type FieldKey = (typeof SAVED_KEYS)[number];

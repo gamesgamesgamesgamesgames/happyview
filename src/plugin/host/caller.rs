@@ -206,15 +206,19 @@ pub async fn create_record(
         &record,
         spec.validate,
     );
-    let result = post(caller, &repo, "com.atproto.repo.createRecord", &body).await?;
-    let reference = record_ref(&result)?;
-    let written = Written {
-        repo: &repo,
-        collection: &spec.collection,
-        rkey: spec.rkey.as_deref(),
-    };
-    mirror_write(caller, written, &reference, &record).await;
-    Ok(reference)
+    let caller = caller.clone();
+    to_completion(async move {
+        let result = post(&caller, &repo, "com.atproto.repo.createRecord", &body).await?;
+        let reference = record_ref(&result)?;
+        let written = Written {
+            repo: &repo,
+            collection: &spec.collection,
+            rkey: spec.rkey.as_deref(),
+        };
+        mirror_write(&caller, written, &reference, &record).await;
+        Ok(reference)
+    })
+    .await
 }
 
 pub async fn put_record(
@@ -237,15 +241,19 @@ pub async fn put_record(
         spec.swap_cid.as_deref(),
         spec.validate,
     );
-    let result = post(caller, &repo, "com.atproto.repo.putRecord", &body).await?;
-    let reference = record_ref(&result)?;
-    let written = Written {
-        repo: &repo,
-        collection: &collection,
-        rkey: Some(&rkey),
-    };
-    mirror_write(caller, written, &reference, &record).await;
-    Ok(reference)
+    let caller = caller.clone();
+    to_completion(async move {
+        let result = post(&caller, &repo, "com.atproto.repo.putRecord", &body).await?;
+        let reference = record_ref(&result)?;
+        let written = Written {
+            repo: &repo,
+            collection: &collection,
+            rkey: Some(&rkey),
+        };
+        mirror_write(&caller, written, &reference, &record).await;
+        Ok(reference)
+    })
+    .await
 }
 
 pub async fn delete_record(
@@ -256,12 +264,30 @@ pub async fn delete_record(
     check_writable_repo(&repo, &caller.did, caller.delegate_did.as_deref())
         .map_err(CallerError::WritableRepo)?;
     let body = delete_body(&repo, &collection, &rkey);
-    post(caller, &repo, "com.atproto.repo.deleteRecord", &body).await?;
-    let state = &caller.app_state;
-    if let Err(e) = super::mirror_network_delete(&state.records, &spec.uri).await {
-        tracing::warn!(uri = %spec.uri, "record deleted on the PDS but still in the index: {e}");
-    }
-    Ok(())
+    let caller = caller.clone();
+    to_completion(async move {
+        post(&caller, &repo, "com.atproto.repo.deleteRecord", &body).await?;
+        let state = &caller.app_state;
+        if let Err(e) = super::mirror_network_delete(&state.records, &spec.uri).await {
+            tracing::warn!(uri = %spec.uri, "record deleted on the PDS but still in the index: {e}");
+        }
+        Ok(())
+    })
+    .await
+}
+
+/// A write and its index mirror, run as a task of their own so that a
+/// script stopped partway (past its request time, or its client gone) can't
+/// leave a record the PDS accepted out of the index.
+async fn to_completion<T: Send + 'static>(
+    write: impl std::future::Future<Output = Result<T, CallerError>> + Send + 'static,
+) -> Result<T, CallerError> {
+    tokio::spawn(tracing::Instrument::instrument(
+        write,
+        tracing::Span::current(),
+    ))
+    .await
+    .map_err(|e| CallerError::Other(format!("record write task failed: {e}")))?
 }
 
 /// Where a write was sent: the repo and collection, and the record key when
@@ -492,6 +518,9 @@ pub async fn xrpc_procedure(
     caller: &CallerSession,
     spec: CallerXrpcProcedure,
 ) -> Result<Value, CallerError> {
+    // A procedure the call reaches would run with the caller's full session,
+    // so a query's read-only one can't start it.
+    caller.check_may_write().map_err(CallerError::NoSession)?;
     let mut params: HashMap<String, Value> = spec.params.into_iter().collect();
     let response = crate::xrpc::local::execute_local_procedure(
         &caller.app_state,
@@ -524,7 +553,10 @@ async fn check_against_lexicon(
     validate_required_fields(record, &schema).map_err(CallerError::Validation)
 }
 
+/// Every write to a PDS as the caller gets its credentials here, so a query's
+/// read-only session is refused in one place.
 fn auth_for<'a>(caller: &'a CallerSession, repo: &str) -> Result<&'a PdsAuth, CallerError> {
+    caller.check_may_write().map_err(CallerError::NoSession)?;
     caller.auth_for(repo).map_err(|did| {
         CallerError::NoSession(format!(
             "{did} has no session with this app, so nothing can sign a write to its \
@@ -873,7 +905,9 @@ mod tests {
                 )),
                 pds_auth: std::sync::Arc::new(crate::repo::test_pds_auth(&state).unwrap()),
                 app_state: state.clone(),
+                refusals: Default::default(),
                 delegate_pds_auth: None,
+                read_only: false,
             };
             let err = get_session(&caller, json!({})).await.unwrap_err();
             assert_eq!(err.code(), "NO_SESSION", "{err}");
@@ -936,7 +970,9 @@ mod tests {
                 session,
             ))),
             app_state: state,
+            refusals: Default::default(),
             delegate_pds_auth: None,
+            read_only: false,
         };
         (caller, pds)
     }
@@ -1116,7 +1152,9 @@ mod tests {
             claims: std::sync::Arc::new(Claims::internal("did:plc:alice".into())),
             pds_auth: std::sync::Arc::new(crate::repo::test_pds_auth(&state).unwrap()),
             app_state: state.clone(),
+            refusals: Default::default(),
             delegate_pds_auth: None,
+            read_only: false,
         };
         let reference = create_record(
             &caller,
@@ -1169,7 +1207,9 @@ mod tests {
             claims: std::sync::Arc::new(Claims::internal("did:plc:alice".into())),
             pds_auth: std::sync::Arc::new(crate::repo::test_pds_auth(&state).unwrap()),
             app_state: state.clone(),
+            refusals: Default::default(),
             delegate_pds_auth: None,
+            read_only: false,
         };
         let reference = create_record(
             &caller,
@@ -1195,5 +1235,58 @@ mod tests {
                 .await
                 .unwrap();
         assert_eq!(indexed_at, None);
+    }
+
+    /// A query's session reads as the caller but never writes: every write
+    /// is refused with `NO_SESSION` before anything reaches the PDS, and the
+    /// account read still goes through.
+    #[tokio::test]
+    async fn a_read_only_session_reads_but_never_writes() {
+        let did = "did:plc:querycaller";
+        let (mut caller, pds) = cookie_caller(did).await;
+        caller.read_only = true;
+        get_session_mock(json!({ "did": did, "handle": "query.test" }))
+            .expect(1)
+            .mount(&pds)
+            .await;
+        wiremock::Mock::given(wiremock::matchers::method("POST"))
+            .respond_with(wiremock::ResponseTemplate::new(500))
+            .expect(0)
+            .mount(&pds)
+            .await;
+
+        let account = get_session(&caller, json!({})).await.unwrap();
+        assert_eq!(account.handle.as_deref(), Some("query.test"));
+
+        let create: CallerRecordCreate =
+            serde_json::from_value(json!({ "collection": "app.test.rec", "record": {} })).unwrap();
+        let err = create_record(&caller, create).await.unwrap_err();
+        assert_eq!(err.code(), "NO_SESSION", "{err}");
+        let put: CallerRecordPut = serde_json::from_value(json!({
+            "uri": format!("at://{did}/app.test.rec/1"), "record": {},
+        }))
+        .unwrap();
+        assert_eq!(
+            put_record(&caller, put).await.unwrap_err().code(),
+            "NO_SESSION"
+        );
+        let delete: CallerRecordDelete =
+            serde_json::from_value(json!({ "uri": format!("at://{did}/app.test.rec/1") })).unwrap();
+        assert_eq!(
+            delete_record(&caller, delete).await.unwrap_err().code(),
+            "NO_SESSION"
+        );
+        let blob: CallerBlobUpload =
+            serde_json::from_value(json!({ "mime_type": "text/plain", "bytes": "hi" })).unwrap();
+        assert_eq!(
+            upload_blob(&caller, blob).await.unwrap_err().code(),
+            "NO_SESSION"
+        );
+        let procedure: CallerXrpcProcedure =
+            serde_json::from_value(json!({ "method": "app.test.doThing", "input": {} })).unwrap();
+        assert_eq!(
+            xrpc_procedure(&caller, procedure).await.unwrap_err().code(),
+            "NO_SESSION"
+        );
     }
 }

@@ -5,6 +5,7 @@ pub mod config;
 pub mod encryption;
 pub mod executor;
 pub mod graph;
+pub mod hooks;
 pub mod host;
 pub mod library;
 pub mod loader;
@@ -14,6 +15,7 @@ pub mod prepared;
 pub mod registry_source;
 mod runtime;
 pub mod secrets;
+pub mod settings;
 mod types;
 
 pub use executor::{ExecutionError, PluginExecutor, PluginInstance};

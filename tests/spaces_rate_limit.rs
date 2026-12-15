@@ -205,6 +205,7 @@ async fn an_api_client_spends_its_clients_budget() {
         client_key.clone(),
         Some(2),
         Some(0.000_1),
+        happyview::rate_limit::BudgetScope::Client,
         1,
         0.000_1,
     );
@@ -245,6 +246,7 @@ async fn the_credential_exchange_is_charged_once() {
         "anonymous".into(),
         Some(1),
         Some(0.000_1),
+        happyview::rate_limit::BudgetScope::Client,
         100,
         2.0,
     );
@@ -373,6 +375,7 @@ async fn an_anonymous_call_from_a_proven_client_spends_the_clients_budget() {
         client_key.clone(),
         Some(2),
         Some(0.000_1),
+        happyview::rate_limit::BudgetScope::Client,
         1,
         0.000_1,
     );

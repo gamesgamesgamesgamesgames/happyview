@@ -10,6 +10,7 @@ use crate::auth::Claims;
 use crate::error::{AppError, LUA_AUTH_ERROR_PREFIX, ScriptErrorType, file_of};
 use crate::event_log::{EventLog, Severity, log_event};
 use crate::lexicon::ParsedLexicon;
+use crate::plugin::caller::PdsRefusal;
 use crate::plugin::{ExecutionError, ScriptExecuteOutput, ScriptSpace};
 use crate::repo;
 use crate::script::{DispatchError, Invocation, ScriptOrigin, dispatch};
@@ -45,6 +46,30 @@ fn auth_error(texts: &[&str]) -> Option<AppError> {
         .iter()
         .find(|text| text.contains(LUA_AUTH_ERROR_PREFIX))
         .map(|text| AppError::Auth(auth_message_after_prefix(text)))
+}
+
+/// A PDS's 4xx refusal of the script's call keeps its status and its atproto
+/// `error` name, so a caller can tell "sign in again" from a broken script.
+/// Only a refusal the host recorded counts, and only while the script's error
+/// still carries the host's own text for it.
+fn pds_refusal_error(refusals: &[PdsRefusal], texts: &[&str]) -> Option<AppError> {
+    refusals.iter().find_map(|refusal| {
+        let own = format!(
+            "PDS_ERROR - PDS returned {}: {}",
+            refusal.status, refusal.body
+        );
+        if !texts.iter().any(|text| text.contains(&own)) {
+            return None;
+        }
+        let status = axum::http::StatusCode::from_u16(refusal.status).ok()?;
+        let body: Value = serde_json::from_str(&refusal.body).ok()?;
+        let name = body.get("error")?.as_str()?;
+        let mut relayed = serde_json::json!({ "error": name });
+        if let Some(message) = body.get("message").and_then(Value::as_str) {
+            relayed["message"] = message.into();
+        }
+        Some(AppError::PdsError(status, relayed.to_string().into()))
+    })
 }
 
 /// The 400 a record page cursor the caller sent and the store refused
@@ -104,6 +129,7 @@ fn script_error(
 fn returned_value(
     method: &str,
     outcome: Result<ScriptExecuteOutput, DispatchError>,
+    refusals: &[PdsRefusal],
 ) -> Result<Value, (String, AppError)> {
     match outcome {
         Ok(ScriptExecuteOutput::Returned { value, .. }) => Ok(value),
@@ -115,6 +141,7 @@ fn returned_value(
             chunk,
         }) => {
             let error = auth_error(&[&message, &raw])
+                .or_else(|| pds_refusal_error(refusals, &[&message, &raw]))
                 .or_else(|| invalid_cursor_error(&[&message, &raw]))
                 .or_else(|| storage_unavailable_error(&[&message, &raw]))
                 .unwrap_or_else(|| {
@@ -154,33 +181,14 @@ fn returned_value(
     }
 }
 
-/// Execute a procedure endpoint's script.
-#[allow(clippy::too_many_arguments)]
-pub async fn execute_procedure_script(
+/// The PDS credentials a script runs with for `claims`: the caller's own, when
+/// this instance holds any, and the delegated account's, when `delegate_did`
+/// names one with a session under the same API client.
+async fn caller_credentials(
     state: &AppState,
-    method: &str,
     claims: &Claims,
-    input: &Value,
-    params: &HashMap<String, Value>,
-    lexicon: &ParsedLexicon,
-    script: &ResolvedScript,
-    space_ctx: Option<&context::SpaceContext>,
     delegate_did: Option<&str>,
-) -> Result<Response, AppError> {
-    let start = Instant::now();
-    let backend = state.db_backend;
-    let span = tracing::info_span!(
-        "script.execute",
-        method = method,
-        script_type = "procedure",
-        caller_did = %claims.did(),
-    );
-    span.in_scope(|| tracing::info!("script execution started"));
-
-    // Capture script source and input for error logging before anything is consumed.
-    let script_source = script.body.clone();
-    let input_json = input.clone();
-
+) -> Result<(Option<repo::PdsAuth>, Option<Arc<repo::PdsAuth>>), AppError> {
     let mut delegate_pds_auth: Option<Arc<repo::PdsAuth>> = None;
     let pds_auth: Option<repo::PdsAuth> = if let Some(auth) = repo::test_pds_auth(state) {
         Some(auth)
@@ -189,32 +197,7 @@ pub async fn execute_procedure_script(
             .config
             .keyring()
             .ok_or_else(|| AppError::Internal("TOKEN_ENCRYPTION_KEY not configured".into()))?;
-        let api_client_id = match repo::get_dpop_client_id(state, client_key).await {
-            Ok(id) => id,
-            Err(e) => {
-                let error_message = format!("{e}");
-                log_event(
-                    &state.db,
-                    EventLog {
-                        event_type: "script.error".to_string(),
-                        severity: Severity::Error,
-                        actor_did: Some(claims.did().to_string()),
-                        subject: Some(method.to_string()),
-                        detail: serde_json::json!({
-                            "error": error_message,
-                            "script_source": script_source,
-                            "input": input_json,
-                            "caller_did": claims.did(),
-                            "method": method,
-                            "duration_ms": start.elapsed().as_millis() as u64,
-                        }),
-                    },
-                    backend,
-                )
-                .await;
-                return Err(e);
-            }
-        };
+        let api_client_id = repo::get_dpop_client_id(state, client_key).await?;
         let dpop_key_id = claims
             .dpop_key_id()
             .ok_or_else(|| AppError::Internal("DPoP key ID not available in claims".into()))?
@@ -226,7 +209,7 @@ pub async fn execute_procedure_script(
         if let Some(did) = delegate_did {
             match crate::oauth::sessions::get_dpop_session_for_user(
                 &state.db,
-                backend,
+                state.db_backend,
                 encryption_key,
                 &api_client_id,
                 did,
@@ -255,6 +238,63 @@ pub async fn execute_procedure_script(
             .ok()
             .map(|s| repo::PdsAuth::OAuth(Arc::new(s)))
     };
+    Ok((pds_auth, delegate_pds_auth))
+}
+
+/// Execute a procedure endpoint's script.
+#[allow(clippy::too_many_arguments)]
+pub async fn execute_procedure_script(
+    state: &AppState,
+    method: &str,
+    claims: &Claims,
+    input: &Value,
+    params: &HashMap<String, Value>,
+    lexicon: &ParsedLexicon,
+    script: &ResolvedScript,
+    space_ctx: Option<&context::SpaceContext>,
+    delegate_did: Option<&str>,
+) -> Result<Response, AppError> {
+    let start = Instant::now();
+    let backend = state.db_backend;
+    let span = tracing::info_span!(
+        "script.execute",
+        method = method,
+        script_type = "procedure",
+        caller_did = %claims.did(),
+    );
+    span.in_scope(|| tracing::info!("script execution started"));
+
+    // Capture script source and input for error logging before anything is consumed.
+    let script_source = script.body.clone();
+    let input_json = input.clone();
+
+    let (pds_auth, delegate_pds_auth) = match caller_credentials(state, claims, delegate_did).await
+    {
+        Ok(credentials) => credentials,
+        Err(e) => {
+            let error_message = format!("{e}");
+            log_event(
+                &state.db,
+                EventLog {
+                    event_type: "script.error".to_string(),
+                    severity: Severity::Error,
+                    actor_did: Some(claims.did().to_string()),
+                    subject: Some(method.to_string()),
+                    detail: serde_json::json!({
+                        "error": error_message,
+                        "script_source": script_source,
+                        "input": input_json,
+                        "caller_did": claims.did(),
+                        "method": method,
+                        "duration_ms": start.elapsed().as_millis() as u64,
+                    }),
+                },
+                backend,
+            )
+            .await;
+            return Err(e);
+        }
+    };
 
     let claims_arc = Arc::new(claims.clone());
     let caller_session = pds_auth.map(|pds_auth| {
@@ -264,7 +304,9 @@ pub async fn execute_procedure_script(
             claims: claims_arc.clone(),
             pds_auth: Arc::new(pds_auth),
             delegate_pds_auth: delegate_pds_auth.clone(),
+            read_only: false,
             app_state: state.clone(),
+            refusals: Default::default(),
         })
     });
     let has_pds_auth = caller_session.is_some();
@@ -287,11 +329,14 @@ pub async fn execute_procedure_script(
             space: space.as_ref(),
             origin: ScriptOrigin::of(script),
         },
-        caller_session,
+        caller_session.clone(),
     )
     .await;
+    let refusals = caller_session
+        .map(|session| session.refusals.take())
+        .unwrap_or_default();
 
-    let json_value = match returned_value(method, outcome) {
+    let json_value = match returned_value(method, outcome, &refusals) {
         Ok(value) => value,
         Err((raw, error)) => {
             tracing::error!(method, error = %raw, "script execution failed");
@@ -362,6 +407,44 @@ pub async fn execute_procedure_script(
     Ok(answer.into_response())
 }
 
+/// A signed-in caller's session for a query script, read-only. A library can
+/// then read as the caller, for example listing their spaces on their own PDS.
+///
+/// Only a caller who made this request gets one: an app's DPoP session, or a
+/// first-party sign-in to this instance. Claims an internal call built from a
+/// bare DID, or a service-auth token, never lend a stored session to a query.
+///
+/// A query that once ran with no session at all must not start failing over
+/// one, so a credentials lookup that fails leaves the query without a session
+/// and logs why.
+async fn query_session(
+    state: &AppState,
+    method: &str,
+    claims: &Claims,
+) -> Option<Arc<crate::plugin::caller::CallerSession>> {
+    let app_session = claims.client_key().is_some() && claims.dpop_key_id().is_some();
+    if !app_session && !claims.is_first_party() {
+        return None;
+    }
+    let pds_auth = match caller_credentials(state, claims, None).await {
+        Ok((pds_auth, _)) => pds_auth?,
+        Err(e) => {
+            tracing::warn!(method, error = %e, "query runs without the caller's session");
+            return None;
+        }
+    };
+    Some(Arc::new(crate::plugin::caller::CallerSession {
+        did: claims.did().to_string(),
+        delegate_did: None,
+        claims: Arc::new(claims.clone()),
+        pds_auth: Arc::new(pds_auth),
+        delegate_pds_auth: None,
+        read_only: true,
+        app_state: state.clone(),
+        refusals: Default::default(),
+    }))
+}
+
 /// Execute a query endpoint's script.
 #[allow(clippy::too_many_arguments)]
 pub async fn execute_query_script(
@@ -386,6 +469,10 @@ pub async fn execute_query_script(
     // author guessing which one a runner fills.
     let input_json = Value::Object(params.iter().map(|(k, v)| (k.clone(), v.clone())).collect());
     let space = space_ctx.map(ScriptSpace::from);
+    let caller_session = match claims {
+        Some(claims) => query_session(state, method, claims).await,
+        None => None,
+    };
 
     let outcome = dispatch(
         state,
@@ -396,6 +483,8 @@ pub async fn execute_query_script(
             source: &script.body,
             input: &input_json,
             caller_did: claims.map(|c| c.did()),
+            // A query's session reads only, and `has_pds_auth` promises a
+            // write would work.
             has_pds_auth: false,
             method: Some(method),
             collection: None,
@@ -404,11 +493,14 @@ pub async fn execute_query_script(
             space: space.as_ref(),
             origin: ScriptOrigin::of(script),
         },
-        None,
+        caller_session.clone(),
     )
     .await;
+    let refusals = caller_session
+        .map(|session| session.refusals.take())
+        .unwrap_or_default();
 
-    let json_value = match returned_value(method, outcome) {
+    let json_value = match returned_value(method, outcome, &refusals) {
         Ok(value) => value,
         Err((raw, error)) => {
             tracing::error!(method, error = %raw, "script execution failed");
@@ -516,6 +608,13 @@ mod tests {
             outbound_xrpcs: Vec::new(),
             snapshot: std::sync::Arc::new(crate::project::ProjectSnapshot::empty()),
         }
+    }
+
+    fn returned_value(
+        method: &str,
+        outcome: Result<ScriptExecuteOutput, DispatchError>,
+    ) -> Result<Value, (String, AppError)> {
+        super::returned_value(method, outcome, &[])
     }
 
     fn failed(kind: ScriptErrorKind, message: &str) -> Result<ScriptExecuteOutput, DispatchError> {
@@ -653,6 +752,73 @@ mod tests {
                 assert_eq!(message, crate::record_store::query::INVALID_CURSOR);
             }
             other => panic!("expected a 400, got {other:?}"),
+        }
+    }
+
+    const REFUSED: &str = r#"{"error":"InsufficientScope","message":"requires repo:x"}"#;
+
+    fn refused(status: u16, body: &str) -> PdsRefusal {
+        PdsRefusal {
+            status,
+            body: body.to_string(),
+        }
+    }
+
+    fn after_refusals(refusals: &[PdsRefusal], message: &str) -> AppError {
+        super::returned_value(
+            "com.example.probe",
+            failed(ScriptErrorKind::Runtime, message),
+            refusals,
+        )
+        .expect_err("a failed run has no value")
+        .1
+    }
+
+    #[test]
+    fn a_pds_refusal_keeps_its_status_and_error_name_but_not_the_trace() {
+        let message = format!(
+            "runtime error: caller.create_record: Plugin returned error: PDS_ERROR - PDS returned 403: {REFUSED}\nstack traceback:\n\t[C]: in ?"
+        );
+        match after_refusals(&[refused(403, REFUSED)], &message) {
+            AppError::PdsError(status, body) => {
+                assert_eq!(status, axum::http::StatusCode::FORBIDDEN);
+                let body: Value = serde_json::from_slice(&body).unwrap();
+                assert_eq!(
+                    body,
+                    serde_json::json!({ "error": "InsufficientScope", "message": "requires repo:x" })
+                );
+            }
+            other => panic!("expected the PDS's 403, got {other:?}"),
+        }
+    }
+
+    #[test]
+    fn a_pds_refusal_without_an_error_name_stays_a_script_error() {
+        let error = after_refusals(
+            &[refused(413, "BlobTooLarge")],
+            "runtime error: PDS_ERROR - PDS returned 413: BlobTooLarge",
+        );
+        assert!(matches!(error, AppError::ScriptError { .. }), "{error:?}");
+    }
+
+    /// A script that writes the refusal's text itself, or raises its own error
+    /// after catching one, is still answered as a script error.
+    #[test]
+    fn a_refusal_the_host_did_not_record_or_the_error_dropped_stays_a_script_error() {
+        let text = format!("runtime error: PDS_ERROR - PDS returned 403: {REFUSED}");
+        for (refusals, message) in [
+            (vec![], text.as_str()),
+            (
+                vec![refused(403, REFUSED)],
+                "runtime error: something else broke",
+            ),
+            (vec![refused(403, r#"{"error":"Other"}"#)], text.as_str()),
+        ] {
+            let error = after_refusals(&refusals, message);
+            assert!(
+                matches!(error, AppError::ScriptError { .. }),
+                "{message}: {error:?}"
+            );
         }
     }
 
@@ -974,5 +1140,52 @@ mod tests {
             "script runtime error in com.example.probe at line 7: boom"
         );
         assert!(matches!(error, AppError::ScriptError { file: None, .. }));
+    }
+
+    /// A signed-in caller's query runs with their session, marked read-only.
+    #[tokio::test]
+    async fn a_signed_in_query_gets_a_read_only_session() {
+        let mut state = test_state_with_pool(migrated_memory_pool().await);
+        state.test = Some(Arc::new(crate::testing::TestHarness::new("a.test.lua")));
+        let claims = Claims::for_test("did:plc:querycaller", Some("hvc_test"), Some("dpop_test"));
+
+        let session = query_session(&state, "com.example.probe", &claims)
+            .await
+            .expect("the caller's session");
+        assert!(session.read_only);
+        assert_eq!(session.did, "did:plc:querycaller");
+        assert!(session.check_may_write().is_err());
+    }
+
+    /// Claims an internal call built from a bare DID, as a library's nested
+    /// query does, and a service-auth token both get no session, even where
+    /// this instance holds one for that DID.
+    #[tokio::test]
+    async fn a_query_on_borrowed_claims_gets_no_session() {
+        let mut state = test_state_with_pool(migrated_memory_pool().await);
+        state.test = Some(Arc::new(crate::testing::TestHarness::new("a.test.lua")));
+        for claims in [
+            Claims::internal("did:plc:querycaller".into()),
+            Claims::service_auth_for_test("did:plc:querycaller".into(), None),
+        ] {
+            assert!(
+                query_session(&state, "com.example.probe", &claims)
+                    .await
+                    .is_none()
+            );
+        }
+    }
+
+    /// A caller this instance holds no session for still runs the query,
+    /// without one, as every query did before.
+    #[tokio::test]
+    async fn a_caller_with_no_session_queries_without_one() {
+        let state = test_state_with_pool(migrated_memory_pool().await);
+        let claims = Claims::for_test("did:plc:nosession", Some("hvc_unknown"), Some("dpop_test"));
+        assert!(
+            query_session(&state, "com.example.probe", &claims)
+                .await
+                .is_none()
+        );
     }
 }

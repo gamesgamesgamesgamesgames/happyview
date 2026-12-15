@@ -29,6 +29,11 @@ async fn state_with_http() -> happyview::AppState {
 /// writes `happyview_plugin_configs`, whose `plugin_id` is a foreign key into
 /// `happyview_plugins`, so a matching row is inserted for `sdk_http` too.
 async fn state_with_http_defined() -> happyview::AppState {
+    state_with_http_defined_settings(serde_json::json!([])).await
+}
+
+/// As `state_with_http_defined`, with the manifest declaring `settings`.
+async fn state_with_http_defined_settings(settings: serde_json::Value) -> happyview::AppState {
     let wasm_bytes = tokio::fs::read(
         "tests/fixtures/sdk_http/target/wasm32-unknown-unknown/release/sdk_http.wasm",
     )
@@ -39,6 +44,7 @@ async fn state_with_http_defined() -> happyview::AppState {
         "id": "sdk_http", "name": "SDK HTTP fixture", "version": "1.0.0", "api_version": "2",
         "plugin_type": "library", "namespace": "http",
         "capabilities": ["network:request:defined"], "allowed_hosts": [],
+        "settings": settings,
     }))
     .unwrap();
     let plugin = LoadedPlugin {
@@ -323,4 +329,49 @@ async fn a_test_run_stops_a_library_call_that_never_answers() {
         "{slow:?}"
     );
     assert!(started.elapsed() < std::time::Duration::from_secs(30));
+}
+
+/// A plugin reads its declared settings, defaults filled in, and sees an
+/// operator's change on its next read.
+#[tokio::test]
+async fn settings_export_reads_the_operators_values_over_the_defaults() {
+    let state = state_with_http_defined_settings(serde_json::json!([
+        { "key": "hosts", "name": "Hosts", "type": "list", "default": [] },
+        { "key": "mode", "name": "Mode", "type": "enum", "options": ["allow", "block"], "default": "allow" },
+        { "key": "label", "name": "Label", "type": "string" },
+    ]))
+    .await;
+    let read = || async {
+        state
+            .plugin_executor()
+            .call_library(
+                "sdk_http",
+                "settings",
+                &[],
+                &LibraryCallContext::default(),
+                0,
+            )
+            .await
+            .unwrap()
+    };
+    assert_eq!(
+        read().await,
+        serde_json::json!({ "hosts": [], "mode": "allow", "label": null })
+    );
+
+    happyview::plugin::settings::store(
+        &state.db,
+        state.db_backend,
+        "sdk_http",
+        serde_json::json!({ "mode": "block", "label": "groups" })
+            .as_object()
+            .unwrap()
+            .clone(),
+    )
+    .await
+    .unwrap();
+    assert_eq!(
+        read().await,
+        serde_json::json!({ "hosts": [], "mode": "block", "label": "groups" })
+    );
 }

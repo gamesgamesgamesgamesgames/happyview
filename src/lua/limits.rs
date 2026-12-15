@@ -1,6 +1,7 @@
-//! The two budgets a script runs under, as the operator sets them: the
-//! instruction limit, and the wall clock on a query or procedure's `handle`.
-//! Each resolves database value, then environment variable, then default.
+//! The budgets a script runs under, as the operator sets them: the
+//! instruction limit, the wall clock on a query or procedure's `handle`, and
+//! the time an XRPC script run may take in all. Each resolves database value,
+//! then environment variable, then default.
 
 use std::ops::RangeInclusive;
 use std::sync::atomic::{AtomicU32, Ordering};
@@ -13,6 +14,7 @@ use crate::db::DatabaseBackend;
 
 pub const INSTRUCTION_LIMIT_KEY: &str = "script_instruction_limit";
 pub const WALL_CLOCK_SECONDS_KEY: &str = "script_wall_clock_seconds";
+pub const REQUEST_SECONDS_KEY: &str = "script_request_seconds";
 
 pub const DEFAULT_INSTRUCTION_LIMIT: u32 = 1_000_000;
 
@@ -22,6 +24,10 @@ pub const DEFAULT_INSTRUCTION_LIMIT: u32 = 1_000_000;
 /// lifted for jobs (`plugin::executor::guest_deadline`). Time spent inside a
 /// host import, such as an HTTP request or a database query, is not counted.
 pub const DEFAULT_WALL_CLOCK_SECONDS: u32 = 10;
+
+/// How long a query or procedure's script run may take in all, host imports
+/// included, before its request is answered with a timeout.
+pub const DEFAULT_REQUEST_SECONDS: u32 = 30;
 
 /// The values a budget may take. The dashboard mirrors both ranges in
 /// `web/src/types/settings.ts`, pinned by a test below.
@@ -34,18 +40,20 @@ pub const DEFAULT_WALL_CLOCK_SECONDS: u32 = 10;
 /// five minutes is longer than any caller waits.
 pub const INSTRUCTION_LIMIT_RANGE: RangeInclusive<u32> = 1_000..=1_000_000_000;
 pub const WALL_CLOCK_SECONDS_RANGE: RangeInclusive<u32> = 1..=300;
+pub const REQUEST_SECONDS_RANGE: RangeInclusive<u32> = 1..=300;
 
 /// How long a change made on another instance sharing the database takes to
 /// reach this one.
 pub const REFRESH_INTERVAL: Duration = Duration::from_secs(10);
 
-/// The budgets as the runners read them. Two atomics rather than a lock or an
-/// `ArcSwap`: each value is one word, the runners read one on every sandbox
-/// they build, and nothing reads the pair together, so there is nothing for a
-/// lock or a swap to keep consistent.
+/// The budgets as the runners read them. Atomics rather than a lock or an
+/// `ArcSwap`: each value is one word, the runners read one at a time, and
+/// nothing reads them together, so there is nothing for a lock or a swap to
+/// keep consistent.
 pub struct ScriptLimits {
     instruction_limit: AtomicU32,
     wall_clock_seconds: AtomicU32,
+    request_seconds: AtomicU32,
 }
 
 impl Default for ScriptLimits {
@@ -59,6 +67,7 @@ impl ScriptLimits {
         Self {
             instruction_limit: AtomicU32::new(instruction_limit),
             wall_clock_seconds: AtomicU32::new(wall_clock_seconds),
+            request_seconds: AtomicU32::new(DEFAULT_REQUEST_SECONDS),
         }
     }
 
@@ -77,6 +86,10 @@ impl ScriptLimits {
         Duration::from_secs(u64::from(self.wall_clock_seconds.load(Ordering::Relaxed)))
     }
 
+    pub fn request_time(&self) -> Duration {
+        Duration::from_secs(u64::from(self.request_seconds.load(Ordering::Relaxed)))
+    }
+
     pub fn set_instruction_limit(&self, limit: u32) {
         self.instruction_limit.store(limit, Ordering::Relaxed);
     }
@@ -85,7 +98,11 @@ impl ScriptLimits {
         self.wall_clock_seconds.store(seconds, Ordering::Relaxed);
     }
 
-    /// Re-read both budgets. A stored value is validated on the way in, so an
+    pub fn set_request_seconds(&self, seconds: u32) {
+        self.request_seconds.store(seconds, Ordering::Relaxed);
+    }
+
+    /// Re-read the budgets. A stored value is validated on the way in, so an
     /// unacceptable one can only come from the environment or a hand-edited
     /// row; it is reported and the default stands. A database that cannot be
     /// read says nothing about what it holds, so the current values stand
@@ -107,12 +124,15 @@ impl ScriptLimits {
                 DEFAULT_WALL_CLOCK_SECONDS,
             )
             .await?;
-            Ok::<_, sqlx::Error>((limit, seconds))
+            let request =
+                resolve(pool, backend, REQUEST_SECONDS_KEY, DEFAULT_REQUEST_SECONDS).await?;
+            Ok::<_, sqlx::Error>((limit, seconds, request))
         };
         match read.await {
-            Ok((limit, seconds)) => {
+            Ok((limit, seconds, request)) => {
                 self.set_instruction_limit(limit);
                 self.set_wall_clock_seconds(seconds);
+                self.set_request_seconds(request);
             }
             Err(e) => {
                 tracing::warn!(
@@ -124,15 +144,16 @@ impl ScriptLimits {
     }
 }
 
-/// Whether `key` is one of the two budgets.
+/// Whether `key` is one of the budgets.
 pub fn is_limit_key(key: &str) -> bool {
-    key == INSTRUCTION_LIMIT_KEY || key == WALL_CLOCK_SECONDS_KEY
+    range_for(key).is_some()
 }
 
 fn range_for(key: &str) -> Option<RangeInclusive<u32>> {
     match key {
         INSTRUCTION_LIMIT_KEY => Some(INSTRUCTION_LIMIT_RANGE),
         WALL_CLOCK_SECONDS_KEY => Some(WALL_CLOCK_SECONDS_RANGE),
+        REQUEST_SECONDS_KEY => Some(REQUEST_SECONDS_RANGE),
         _ => None,
     }
 }
@@ -248,7 +269,11 @@ mod tests {
         }
     }
 
-    const BUDGET_ENV: &[&str] = &["SCRIPT_INSTRUCTION_LIMIT", "SCRIPT_WALL_CLOCK_SECONDS"];
+    const BUDGET_ENV: &[&str] = &[
+        "SCRIPT_INSTRUCTION_LIMIT",
+        "SCRIPT_WALL_CLOCK_SECONDS",
+        "SCRIPT_REQUEST_SECONDS",
+    ];
 
     #[test]
     fn a_budget_is_an_integer_inside_its_range() {
@@ -266,7 +291,7 @@ mod tests {
     }
 
     #[test]
-    fn validation_covers_only_the_two_budgets() {
+    fn validation_covers_only_the_budgets() {
         assert_eq!(validate(INSTRUCTION_LIMIT_KEY, "250000"), Ok(()));
         assert_eq!(validate(INSTRUCTION_LIMIT_KEY, "1000"), Ok(()));
         assert_eq!(validate(INSTRUCTION_LIMIT_KEY, "1000000000"), Ok(()));
@@ -287,6 +312,14 @@ mod tests {
                 "{bad:?}"
             );
         }
+        assert_eq!(validate(REQUEST_SECONDS_KEY, "30"), Ok(()));
+        for bad in ["0", "301", "soon"] {
+            let err = validate(REQUEST_SECONDS_KEY, bad).unwrap_err();
+            assert_eq!(
+                err, "script_request_seconds must be an integer from 1 to 300",
+                "{bad:?}"
+            );
+        }
         assert_eq!(validate("app_name", "0"), Ok(()));
     }
 
@@ -297,6 +330,8 @@ mod tests {
         assert_eq!(limits.wall_clock(), Duration::from_secs(10));
         assert!(INSTRUCTION_LIMIT_RANGE.contains(&DEFAULT_INSTRUCTION_LIMIT));
         assert!(WALL_CLOCK_SECONDS_RANGE.contains(&DEFAULT_WALL_CLOCK_SECONDS));
+        assert_eq!(limits.request_time(), Duration::from_secs(30));
+        assert!(REQUEST_SECONDS_RANGE.contains(&DEFAULT_REQUEST_SECONDS));
     }
 
     /// The floor is what it takes to build a sandbox: at it the VM comes up,
@@ -329,6 +364,12 @@ mod tests {
                 WALL_CLOCK_SECONDS_RANGE.start(),
                 WALL_CLOCK_SECONDS_RANGE.end()
             ),
+            format!("script_request_seconds: \"{DEFAULT_REQUEST_SECONDS}\""),
+            format!(
+                "script_request_seconds: {{ min: {}, max: {} }}",
+                REQUEST_SECONDS_RANGE.start(),
+                REQUEST_SECONDS_RANGE.end()
+            ),
         ] {
             assert!(source.contains(&expected), "{path} lacks `{expected}`");
         }
@@ -353,15 +394,19 @@ mod tests {
 
         env.set("SCRIPT_INSTRUCTION_LIMIT", "7000");
         env.set("SCRIPT_WALL_CLOCK_SECONDS", "4");
+        env.set("SCRIPT_REQUEST_SECONDS", "12");
         limits.refresh(&pool, DatabaseBackend::Sqlite).await;
         assert_eq!(limits.instruction_limit(), 7000);
         assert_eq!(limits.wall_clock(), Duration::from_secs(4));
+        assert_eq!(limits.request_time(), Duration::from_secs(12));
 
         store(&pool, INSTRUCTION_LIMIT_KEY, "2500").await;
         store(&pool, WALL_CLOCK_SECONDS_KEY, "3").await;
+        store(&pool, REQUEST_SECONDS_KEY, "45").await;
         limits.refresh(&pool, DatabaseBackend::Sqlite).await;
         assert_eq!(limits.instruction_limit(), 2500);
         assert_eq!(limits.wall_clock(), Duration::from_secs(3));
+        assert_eq!(limits.request_time(), Duration::from_secs(45));
 
         crate::db::query("DELETE FROM happyview_instance_settings WHERE key = ?")
             .bind(INSTRUCTION_LIMIT_KEY)
@@ -448,7 +493,7 @@ mod tests {
     }
 
     #[test]
-    fn the_env_fallback_table_names_both_variables() {
+    fn the_env_fallback_table_names_each_variable() {
         assert_eq!(
             crate::admin::settings::env_var_for(INSTRUCTION_LIMIT_KEY),
             Some("SCRIPT_INSTRUCTION_LIMIT")
@@ -456,6 +501,10 @@ mod tests {
         assert_eq!(
             crate::admin::settings::env_var_for(WALL_CLOCK_SECONDS_KEY),
             Some("SCRIPT_WALL_CLOCK_SECONDS")
+        );
+        assert_eq!(
+            crate::admin::settings::env_var_for(REQUEST_SECONDS_KEY),
+            Some("SCRIPT_REQUEST_SECONDS")
         );
     }
 }

@@ -1265,6 +1265,7 @@ async fn anonymous_credential_requests_are_rate_limited() {
         "anonymous".into(),
         Some(1),
         Some(0.000_1),
+        happyview::rate_limit::BudgetScope::Client,
         100,
         2.0,
     );
@@ -1300,6 +1301,7 @@ async fn a_delegation_token_does_not_skip_the_rate_limit() {
         "anonymous".into(),
         Some(1),
         Some(0.000_1),
+        happyview::rate_limit::BudgetScope::Client,
         100,
         2.0,
     );

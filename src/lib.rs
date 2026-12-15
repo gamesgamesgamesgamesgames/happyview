@@ -13,6 +13,7 @@ pub mod db;
 pub mod delegation;
 pub mod dev;
 pub mod dev_happyview;
+pub mod did_web_probe;
 pub mod dns;
 pub mod domain;
 pub mod domain_middleware;
@@ -77,6 +78,7 @@ pub mod update_check;
 pub mod verification_methods;
 pub mod version;
 pub mod xrpc;
+pub mod xrpc_cache;
 
 pub use run::{Providers, run};
 
@@ -138,6 +140,7 @@ pub struct AppState {
     pub signing_keys: Arc<auth::service_auth::SigningKeyCache>,
     /// Record counts and lexicon DNS answers the admin lists show.
     pub list_caches: Arc<admin::list_caches::ListCaches>,
+    pub xrpc_caches: Arc<xrpc_cache::XrpcCaches>,
     /// `checkAccess` calls per space authority, when this instance is a
     /// space's managing app.
     pub managing_app_issuers: Arc<spaces::managing_app::IssuerLimits>,
@@ -161,6 +164,8 @@ pub struct AppState {
     pub client_jwks: Vec<jose_jwk::Jwk>,
     pub telemetry_counters: std::sync::Arc<telemetry::counters::Counters>,
     pub script_limits: Arc<lua::limits::ScriptLimits>,
+    /// The `xrpc_caller_budgets` setting.
+    pub caller_budgets: Arc<rate_limit::CallerBudgetsSetting>,
     /// What this instance may hold or do (`limits`); unlimited unless set.
     pub limits: Arc<dyn happyview_provider::LimitsProvider>,
     /// Per-script run metrics: the last day in memory, longer in

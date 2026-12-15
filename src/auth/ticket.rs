@@ -10,6 +10,14 @@
 //! DPoP-style JWS binding the ticket to one request. The instance checks both,
 //! then treats the caller as that user, with that user's own permissions.
 //!
+//! Version 2 adds a `role` claim, the caller's role in the group that owns
+//! the instance: `admin`, `deployer` or `member`. A v2 ticket's DID needn't
+//! be a user here: the request gets the role's fixed permissions
+//! ([`TicketRole::permissions`]) and nothing is stored for it. The issuer
+//! checks the role when it signs, and a ticket lasts a minute, so a role the
+//! issuer stops vouching for stops working within that minute. A v1 ticket
+//! carries no role and keeps naming a user of this instance.
+//!
 //! Off unless `MANAGEMENT_TICKET_ISSUER`, `MANAGEMENT_TICKET_AUDIENCE` and
 //! `MANAGEMENT_TICKET_JWKS` are all set. The issuer's keys are pinned there,
 //! so verifying a ticket fetches nothing.
@@ -41,7 +49,10 @@ pub const PROOF_HEADER: &str = "hv-ticket-proof";
 
 const TICKET_TYP: &str = "hv-ticket+jwt";
 const PROOF_TYP: &str = "hv-ticket-proof+jwt";
-const TICKET_VERSION: u64 = 1;
+/// A ticket naming a user of this instance, who gets their own permissions.
+const TICKET_V1: u64 = 1;
+/// A ticket carrying a `role`, whose holder gets the role's permissions.
+const TICKET_V2: u64 = 2;
 
 /// Leeway on the ticket's own times, for the gap between the issuer's clock
 /// and this instance's.
@@ -60,6 +71,32 @@ const PROOF_IAT_TOLERANCE_SECS: u64 = 300;
 /// The largest request body buffered for hashing: the project bundle limit,
 /// the largest body any admin route accepts.
 pub const MAX_BODY_BYTES: usize = crate::project::deploy::bundle::MAX_COMPRESSED_BYTES;
+
+/// The role a v2 ticket carries: its holder's role in the group that owns the
+/// instance. The issuer maps any other group role onto one of these (a
+/// group's `billing` role, for one, gets `member`'s access here).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Deserialize, serde::Serialize)]
+#[serde(rename_all = "lowercase")]
+pub enum TicketRole {
+    /// Every permission. A role ticket is never the super user, so managing
+    /// the super user stays out of reach.
+    Admin,
+    /// Lexicons, scripts, script variables, backfill, labelers, plugins and
+    /// settings, and everything a member can read.
+    Deployer,
+    /// Read-only.
+    Member,
+}
+
+impl TicketRole {
+    pub fn as_str(&self) -> &'static str {
+        match self {
+            TicketRole::Admin => "admin",
+            TicketRole::Deployer => "deployer",
+            TicketRole::Member => "member",
+        }
+    }
+}
 
 /// The issuer this instance trusts, from its settings.
 #[derive(Clone)]
@@ -150,7 +187,7 @@ pub enum Refusal {
     Ticket(&'static str),
     Proof(&'static str),
     Replay,
-    /// The ticket's user is not a user of this instance.
+    /// A v1 ticket's user is not a user of this instance.
     NotAUser,
 }
 
@@ -207,6 +244,8 @@ pub struct Verified {
     pub ticket_jti: String,
     pub issuer: String,
     pub htu_origin: String,
+    /// The v2 ticket's role; `None` for a v1 ticket.
+    pub role: Option<TicketRole>,
 }
 
 /// What [`verify_head`] verified from the headers alone, and what is left to
@@ -259,6 +298,10 @@ struct TicketClaims {
     exp: u64,
     jti: String,
     v: u64,
+    /// Required in v2. A v1 ticket's `role`, like any other claim v1 doesn't
+    /// define, is ignored.
+    #[serde(default)]
+    role: Option<serde_json::Value>,
 }
 
 #[derive(Deserialize)]
@@ -302,21 +345,32 @@ pub struct VerifiedTicket {
     pub jkt: String,
     pub ticket_jti: String,
     pub issuer: String,
+    pub role: Option<TicketRole>,
     exp: u64,
 }
 
-/// Verify the ticket alone: signature, issuer, audience, version and times.
+/// Verify the ticket alone: signature, issuer, audience, version, role and
+/// times.
 pub fn verify_ticket(
     trust: &TicketTrust,
     ticket: &str,
     now: u64,
 ) -> Result<VerifiedTicket, Refusal> {
     let t = ticket_claims(trust, ticket, now)?;
+    let role = match t.v {
+        TICKET_V1 => None,
+        _ => Some(
+            t.role
+                .and_then(|r| serde_json::from_value::<TicketRole>(r).ok())
+                .ok_or(Refusal::Ticket("role"))?,
+        ),
+    };
     Ok(VerifiedTicket {
         did: t.sub,
         jkt: t.cnf.jkt,
         ticket_jti: t.jti,
         issuer: t.iss,
+        role,
         exp: t.exp,
     })
 }
@@ -338,6 +392,7 @@ impl VerifiedTicket {
                 ticket_jti: self.ticket_jti.clone(),
                 issuer: self.issuer.clone(),
                 htu_origin: p.origin,
+                role: self.role,
             },
             bh: p.bh,
             proof_jti: p.jti,
@@ -363,7 +418,7 @@ fn ticket_claims(trust: &TicketTrust, ticket: &str, now: u64) -> Result<TicketCl
     verify_signature(key, signing_input, &sig).map_err(|_| bad("signature"))?;
 
     let t: TicketClaims = serde_json::from_slice(&claims).map_err(|_| bad("claims"))?;
-    if t.v != TICKET_VERSION {
+    if t.v != TICKET_V1 && t.v != TICKET_V2 {
         return Err(bad("version"));
     }
     if t.iss != trust.issuer {
@@ -631,11 +686,11 @@ pub async fn scope<F: std::future::Future>(ticket: Verified, f: F) -> F::Output 
 }
 
 /// Event-log detail for an event written while handling a ticket request:
-/// `detail` with `auth: "ticket"` and the ticket's `jti`, issuer and key
-/// thumbprint added. `None` outside a ticket request, where the detail is
-/// written as it is.
+/// `detail` with `auth: "ticket"` and the ticket's `jti`, issuer, key
+/// thumbprint and, for a v2 ticket, role added. `None` outside a ticket
+/// request, where the detail is written as it is.
 pub fn event_detail(detail: &serde_json::Value) -> Option<serde_json::Value> {
-    current().map(|t| with_ticket_detail(detail, &t.ticket_jti, &t.issuer, &t.jkt))
+    current().map(|t| with_ticket_detail(detail, &t.ticket_jti, &t.issuer, &t.jkt, t.role))
 }
 
 fn with_ticket_detail(
@@ -643,6 +698,7 @@ fn with_ticket_detail(
     jti: &str,
     issuer: &str,
     jkt: &str,
+    role: Option<TicketRole>,
 ) -> serde_json::Value {
     use serde_json::{Value, json};
     let mut out = match detail {
@@ -652,6 +708,9 @@ fn with_ticket_detail(
     };
     out["auth"] = json!("ticket");
     out["ticket"] = json!({ "jti": jti, "iss": issuer, "jkt": jkt });
+    if let Some(role) = role {
+        out["ticket"]["role"] = json!(role.as_str());
+    }
     out
 }
 
@@ -693,6 +752,7 @@ pub async fn log_refusal(
         &ticket.ticket_jti,
         &ticket.issuer,
         &ticket.jkt,
+        ticket.role,
     );
     crate::event_log::log_event(
         &state.db,
@@ -999,7 +1059,8 @@ pub(crate) mod tests {
         for (field, value, step) in [
             ("aud", json!("hpy:instance:other"), "audience"),
             ("iss", json!("https://elsewhere.example"), "issuer"),
-            ("v", json!(2), "version"),
+            ("v", json!(3), "version"),
+            ("v", json!(0), "version"),
             ("sub", json!("not-a-did"), "subject"),
         ] {
             let mut claims = f.ticket_claims();
@@ -1066,6 +1127,7 @@ pub(crate) mod tests {
             ticket_jti: "ticket-1".into(),
             issuer: ISS.into(),
             htu_origin: "https://instance.example".into(),
+            role: None,
         };
         let stamped = scope(ticket, async { event_detail(&detail) })
             .await
@@ -1080,12 +1142,93 @@ pub(crate) mod tests {
         );
 
         assert_eq!(
-            with_ticket_detail(&Value::Null, "j", "i", "k")["auth"],
+            with_ticket_detail(&Value::Null, "j", "i", "k", None)["auth"],
             "ticket"
         );
         assert_eq!(
-            with_ticket_detail(&json!([1]), "j", "i", "k")["value"],
+            with_ticket_detail(&json!([1]), "j", "i", "k", None)["value"],
             json!([1])
+        );
+        assert_eq!(
+            with_ticket_detail(&json!({}), "j", "i", "k", Some(TicketRole::Deployer))["ticket"],
+            json!({ "jti": "j", "iss": "i", "jkt": "k", "role": "deployer" })
+        );
+    }
+
+    #[test]
+    fn a_v2_ticket_carries_its_role() {
+        let f = fixture();
+        for (claim, role) in [
+            ("admin", TicketRole::Admin),
+            ("deployer", TicketRole::Deployer),
+            ("member", TicketRole::Member),
+        ] {
+            let mut claims = f.ticket_claims();
+            claims["v"] = json!(2);
+            claims["role"] = json!(claim);
+            let ticket = f.ticket_with(claims);
+            let proof = f.proof_with(f.proof_claims(&ticket, &unique(claim)));
+            assert_eq!(
+                f.check(&ticket, &proof).unwrap().role,
+                Some(role),
+                "{claim}"
+            );
+        }
+    }
+
+    #[test]
+    fn a_v2_ticket_needs_a_role_this_instance_knows() {
+        let f = fixture();
+        for role in [
+            None,
+            Some(json!(null)),
+            Some(json!("billing")),
+            Some(json!("owner")),
+            Some(json!("Admin")),
+            Some(json!(["admin"])),
+        ] {
+            let mut claims = f.ticket_claims();
+            claims["v"] = json!(2);
+            if let Some(role) = &role {
+                claims["role"] = role.clone();
+            }
+            let ticket = f.ticket_with(claims);
+            let proof = f.proof_with(f.proof_claims(&ticket, &unique("role")));
+            assert_eq!(
+                f.check(&ticket, &proof).unwrap_err(),
+                Refusal::Ticket("role"),
+                "{role:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn a_v1_ticket_has_no_role_even_if_it_names_one() {
+        let f = fixture();
+        let ticket = f.ticket();
+        let proof = f.proof_with(f.proof_claims(&ticket, &unique("v1")));
+        assert_eq!(f.check(&ticket, &proof).unwrap().role, None);
+
+        let mut claims = f.ticket_claims();
+        claims["role"] = json!("admin");
+        let ticket = f.ticket_with(claims);
+        let proof = f.proof_with(f.proof_claims(&ticket, &unique("v1-role")));
+        assert_eq!(f.check(&ticket, &proof).unwrap().role, None);
+    }
+
+    #[test]
+    fn an_expired_v2_ticket_is_refused() {
+        let f = fixture();
+        let mut claims = f.ticket_claims();
+        claims["v"] = json!(2);
+        claims["role"] = json!("admin");
+        claims["iat"] = json!(f.now - 200);
+        claims["exp"] = json!(f.now - 140);
+        let ticket = f.ticket_with(claims);
+        let proof = f.proof_with(f.proof_claims(&ticket, &unique("v2-exp")));
+        assert_eq!(
+            f.check(&ticket, &proof).unwrap_err(),
+            Refusal::Ticket("expired")
         );
     }
 

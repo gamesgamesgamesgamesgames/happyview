@@ -1,6 +1,8 @@
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 
+use crate::rate_limit::BudgetScope;
+
 // ---------------------------------------------------------------------------
 // Lexicon types
 // ---------------------------------------------------------------------------
@@ -340,6 +342,8 @@ pub(super) struct PluginSummary {
     pub(super) enabled: bool,
     pub(super) auth_type: String,
     pub(super) required_secrets: Vec<SecretDefinition>,
+    /// The hooks the operator may implement as scripts.
+    pub(super) hooks: Vec<crate::plugin::hooks::HookDefinition>,
     /// Whether all required secrets have been configured
     pub(super) secrets_configured: bool,
     #[serde(serialize_with = "crate::db::serialize_timestamp_opt")]
@@ -574,6 +578,23 @@ pub(super) struct UpdatePluginAllowedHostsBody {
     pub(super) hosts: Vec<String>,
 }
 
+#[derive(Serialize)]
+pub(super) struct PluginSettingsResponse {
+    /// What the manifest declares.
+    pub(super) definitions: Vec<crate::plugin::settings::SettingDefinition>,
+    /// What the plugin reads: the operator's value, or the default.
+    pub(super) values: serde_json::Map<String, serde_json::Value>,
+    /// Only what the operator set; a key absent here reads its default.
+    pub(super) stored: serde_json::Map<String, serde_json::Value>,
+}
+
+#[derive(Deserialize)]
+pub(super) struct UpdatePluginSettingsBody {
+    /// Every value the operator sets. A key left out, or set to null, reads
+    /// its default.
+    pub(super) values: serde_json::Map<String, serde_json::Value>,
+}
+
 // ---------------------------------------------------------------------------
 // Domain types
 // ---------------------------------------------------------------------------
@@ -613,6 +634,9 @@ pub(super) struct CreateApiClientBody {
     pub(super) rate_limit_enabled: bool,
     pub(super) rate_limit_capacity: Option<i32>,
     pub(super) rate_limit_refill_rate: Option<f64>,
+    /// Omitted, one budget for the whole client.
+    #[serde(default)]
+    pub(super) rate_limit_scope: BudgetScope,
     #[serde(default = "default_client_type")]
     pub(super) client_type: String,
     pub(super) allowed_origins: Option<Vec<String>>,
@@ -647,6 +671,7 @@ pub(super) struct UpdateApiClientBody {
     pub(super) rate_limit_capacity: Option<Option<i32>>,
     #[serde(default, deserialize_with = "double_option")]
     pub(super) rate_limit_refill_rate: Option<Option<f64>>,
+    pub(super) rate_limit_scope: Option<BudgetScope>,
     pub(super) is_active: Option<bool>,
     pub(super) require_space_consent: Option<bool>,
 }
@@ -683,6 +708,9 @@ pub(super) struct ApiClientSummary {
     pub(super) rate_limit_mode: &'static str,
     pub(super) rate_limit_capacity: Option<i32>,
     pub(super) rate_limit_refill_rate: Option<f64>,
+    /// `"client"`: one budget for every call through the client. `"user"`:
+    /// each signed-in user calling through it has a budget of that size.
+    pub(super) rate_limit_scope: BudgetScope,
     pub(super) is_active: bool,
     pub(super) created_by: String,
     #[serde(serialize_with = "crate::db::serialize_timestamp")]

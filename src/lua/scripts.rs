@@ -81,6 +81,9 @@ pub enum TriggerKind {
     Account,
     /// `repo:<event>`: a `#sync` event for an indexed repo.
     Repo,
+    /// `hook:<plugin>/<name>`: a script on a plugin hook, a trigger the
+    /// plugin declares, run when the plugin calls it.
+    Hook,
 }
 
 /// The suffixes each repo-event kind takes, which are the events it fires on.
@@ -132,6 +135,7 @@ impl ParsedTrigger {
             TriggerKind::Identity => format!("identity:{}", self.suffix),
             TriggerKind::Account => format!("account:{}", self.suffix),
             TriggerKind::Repo => format!("repo:{}", self.suffix),
+            TriggerKind::Hook => format!("hook:{}", self.suffix),
         }
     }
 
@@ -144,7 +148,8 @@ impl ParsedTrigger {
                  valid prefixes: record.{{index,create,update,delete}}:<nsid>, \
                  xrpc.{{query,procedure}}:<nsid>, labeler.apply:<nsid|_actor>, \
                  job.run:<type>, identity:update, \
-                 account:{{update,activate,deactivate,suspend,delete}}, repo:sync"
+                 account:{{update,activate,deactivate,suspend,delete}}, repo:sync, \
+                 hook:<plugin>/<name>"
             )
         })?;
 
@@ -164,11 +169,12 @@ impl ParsedTrigger {
             "identity" => TriggerKind::Identity,
             "account" => TriggerKind::Account,
             "repo" => TriggerKind::Repo,
+            "hook" => TriggerKind::Hook,
             other => {
                 return Err(format!(
                     "unknown trigger prefix '{other}'; valid prefixes: \
                      record.{{index,create,update,delete}}, xrpc.{{query,procedure}}, \
-                     labeler.apply, job.run, identity, account, repo"
+                     labeler.apply, job.run, identity, account, repo, hook"
                 ));
             }
         };
@@ -190,6 +196,7 @@ impl ParsedTrigger {
                 }
             }
             TriggerKind::LabelerApply if suffix == "_actor" => {}
+            TriggerKind::Hook => crate::plugin::hooks::validate_trigger_suffix(suffix)?,
             TriggerKind::Identity | TriggerKind::Account | TriggerKind::Repo => {
                 let events = match kind {
                     TriggerKind::Identity => IDENTITY_EVENTS,

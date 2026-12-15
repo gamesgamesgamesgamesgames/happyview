@@ -104,6 +104,10 @@ impl PendingCalls {
             return None;
         }
         self.next_handle += 1;
+        // A hook run's depth goes with the calls it starts, or a hook reached
+        // through one would count from zero again.
+        let depth = crate::plugin::hooks::current_depth();
+        let task = crate::plugin::hooks::at_depth(depth, task);
         self.calls.insert(handle, AbortOnDrop(tokio::spawn(task)));
         Some(handle)
     }

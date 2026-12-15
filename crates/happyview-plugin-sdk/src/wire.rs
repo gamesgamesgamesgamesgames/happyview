@@ -1073,6 +1073,18 @@ pub struct JobCreate {
     pub input: Value,
     #[serde(default)]
     pub auth: bool,
+    /// Wait this many milliseconds before the first run. Absent runs it as
+    /// soon as a worker is free.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub delay_ms: Option<i64>,
+    /// Retry a failed run up to this many times. Absent or 0 means a failed
+    /// run stays failed.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub max_retries: Option<i64>,
+    /// The first retry's delay in milliseconds; each later retry doubles it.
+    /// Absent means the host's default.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub backoff_ms: Option<i64>,
 }
 
 /// Read one of the current user's jobs. Needs `jobs:read`.
@@ -1190,6 +1202,71 @@ pub struct SpaceRecordsPage {
     pub records: Vec<SpaceRecordInfo>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub cursor: Option<String>,
+}
+
+/// The spaces the caller belongs to, as their own PDS lists them
+/// (`com.atproto.space.listSpaces`). Answers that PDS's JSON as it sent it.
+/// Needs `spaces:read` and the caller's session; the app's sign-in must grant
+/// a space scope covering the spaces asked about.
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
+pub struct CallerSpacesList {
+    /// Only spaces of this type NSID.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub space_type: Option<String>,
+    /// Only spaces under this authority DID.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub space_did: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub limit: Option<u32>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub cursor: Option<String>,
+}
+
+/// One record from `repo`'s copy of a space, read as the caller from wherever
+/// the space lives (`com.atproto.space.getRecord`). Answers the host's JSON,
+/// or null when the space holds no such record. Needs `spaces:read` and the
+/// caller's session.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct CallerSpaceGetRecord {
+    /// The space's URI, in either form.
+    pub space: String,
+    /// The DID of the member whose copy holds the record.
+    pub repo: String,
+    pub collection: String,
+    pub rkey: String,
+}
+
+/// A page of `repo`'s records in one collection of a space, read as the
+/// caller (`com.atproto.space.listRecords`). Answers the host's JSON. Needs
+/// `spaces:read` and the caller's session.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct CallerSpaceListRecords {
+    pub space: String,
+    pub repo: String,
+    pub collection: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub limit: Option<u32>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub cursor: Option<String>,
+}
+
+/// Call the operator's implementation of one of the plugin's own hooks, by
+/// the name its manifest declares. Needs no capability.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct HookCall {
+    pub name: String,
+    /// What the hook script's `handle` receives.
+    #[serde(default)]
+    pub input: Value,
+}
+
+/// A hook call's answer. `implemented` is false when the operator has no
+/// script for the hook, and `value` is then null.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct HookResult {
+    pub implemented: bool,
+    #[serde(default)]
+    pub value: Value,
 }
 
 /// Look up a space's fields by URI. `Ok(None)` means no such space. Needs
@@ -1596,16 +1673,22 @@ pub enum ScriptKind {
     /// reports each through `host_test_report`. An interpreter built before
     /// this variant existed fails to decode the input and answers `BAD_INPUT`.
     Test,
+    /// An operator's implementation of a hook a plugin declares, run when the
+    /// plugin calls it. `handle(input)` returns any value, which goes back to
+    /// the plugin as it stands. An interpreter built before this variant
+    /// existed fails to decode the input and answers `BAD_INPUT`.
+    Hook,
 }
 
 impl ScriptKind {
-    pub const ALL: [ScriptKind; 6] = [
+    pub const ALL: [ScriptKind; 7] = [
         ScriptKind::XrpcQuery,
         ScriptKind::XrpcProcedure,
         ScriptKind::RecordEvent,
         ScriptKind::Label,
         ScriptKind::Job,
         ScriptKind::Test,
+        ScriptKind::Hook,
     ];
 
     pub fn as_str(&self) -> &'static str {
@@ -1616,6 +1699,7 @@ impl ScriptKind {
             ScriptKind::Label => "label",
             ScriptKind::Job => "job",
             ScriptKind::Test => "test",
+            ScriptKind::Hook => "hook",
         }
     }
 }
@@ -2090,6 +2174,27 @@ pub struct JobShouldStopRequest {}
 #[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize)]
 pub struct JobWaitRequest {
     pub seconds: f64,
+}
+
+/// What `host_cache_refresh` and `host_cache_invalidate` receive: a cached
+/// query's NSID, and the parameters of one of its answers, or none for all.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct CacheTarget {
+    pub nsid: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub params: Option<Value>,
+}
+
+/// What `host_cache_refresh` answers: the refresh job, new or already queued.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct CacheRefreshed {
+    pub job_id: String,
+}
+
+/// What `host_cache_invalidate` answers: how many answers were dropped.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub struct CacheInvalidated {
+    pub removed: u64,
 }
 
 // ---------------------------------------------------------------------------
@@ -3878,6 +3983,26 @@ mod jobs_tests {
         .unwrap();
         assert_eq!(create.input, Value::Null);
         assert!(!create.auth);
+        assert_eq!(create.delay_ms, None);
+        assert_eq!(create.max_retries, None);
+        assert_eq!(create.backoff_ms, None);
+    }
+
+    #[test]
+    fn job_create_omits_unset_options_on_the_wire() {
+        let create = JobCreate {
+            job_type: "example.sync".to_string(),
+            input: Value::Null,
+            auth: false,
+            delay_ms: None,
+            max_retries: None,
+            backoff_ms: None,
+        };
+        let value = serde_json::to_value(&create).unwrap();
+        let object = value.as_object().unwrap();
+        assert!(!object.contains_key("delay_ms"));
+        assert!(!object.contains_key("max_retries"));
+        assert!(!object.contains_key("backoff_ms"));
     }
 
     #[test]
@@ -3886,11 +4011,17 @@ mod jobs_tests {
             job_type: "example.sync".to_string(),
             input: json!({"n": 1}),
             auth: true,
+            delay_ms: Some(5_000),
+            max_retries: Some(3),
+            backoff_ms: Some(2_000),
         };
         let value = serde_json::to_value(&create).unwrap();
         assert_eq!(value["job_type"], "example.sync");
         assert_eq!(value["input"]["n"], 1);
         assert_eq!(value["auth"], true);
+        assert_eq!(value["delay_ms"], 5_000);
+        assert_eq!(value["max_retries"], 3);
+        assert_eq!(value["backoff_ms"], 2_000);
         assert_eq!(serde_json::from_value::<JobCreate>(value).unwrap(), create);
     }
 }
@@ -4537,6 +4668,10 @@ mod interpreter_tests {
             ScriptKind::Test => {
                 ctx.trigger = "test:src/lib/format.test.lua".to_string();
             }
+            ScriptKind::Hook => {
+                ctx.trigger = "hook:example/filter".to_string();
+                ctx.has_pds_auth = false;
+            }
         }
         ctx
     }
@@ -4757,7 +4892,8 @@ mod interpreter_tests {
                 json!("record_event"),
                 json!("label"),
                 json!("job"),
-                json!("test")
+                json!("test"),
+                json!("hook")
             ]
         );
         for kind in ScriptKind::ALL {

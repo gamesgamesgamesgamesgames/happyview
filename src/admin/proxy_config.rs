@@ -26,16 +26,14 @@ pub(super) async fn get(
 
 /// The PUT body.
 ///
-/// `routing` is optional and **absent means unchanged**, not "reset to the
-/// default". The dashboard's proxy-mode form does not send it, so deserialising
-/// straight into [`ProxyConfig`] — where the field carries a serde default —
-/// would silently revert an operator's routing choice every time they toggled a
-/// mode or edited an NSID.
+/// `nsids` and `routing` are optional and **absent means unchanged**, not
+/// "reset to the default". The patterns are kept whatever the mode, so
+/// switching to open or disabled and back restores the list.
 #[derive(serde::Deserialize)]
 pub(super) struct ProxyConfigUpdate {
     mode: ProxyMode,
     #[serde(default)]
-    nsids: Vec<String>,
+    nsids: Option<Vec<String>>,
     #[serde(default)]
     routing: Option<ProxyRouting>,
 }
@@ -50,16 +48,11 @@ pub(super) async fn put(
 
     let stored = (**state.proxy_config.load()).clone();
 
-    let mut config = ProxyConfig {
+    let config = ProxyConfig {
         mode: update.mode,
-        nsids: update.nsids,
+        nsids: update.nsids.unwrap_or_else(|| stored.nsids.clone()),
         routing: update.routing.unwrap_or(stored.routing),
     };
-
-    // Clear nsids for modes that don't use them
-    if matches!(config.mode, ProxyMode::Disabled | ProxyMode::Open) {
-        config.nsids.clear();
-    }
 
     // Validate only patterns that aren't already stored. A pattern accepted
     // by an older, laxer validator and still sitting in the config is

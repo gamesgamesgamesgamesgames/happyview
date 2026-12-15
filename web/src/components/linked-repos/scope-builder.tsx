@@ -5,6 +5,8 @@ import { AlertTriangle, Check, Plus, X } from "lucide-react";
 
 import { isValidNsid } from "@happyview/nsid";
 
+import { validateSpaceRest } from "@/lib/space-scope";
+
 import { Button } from "@/components/ui/button";
 import { Checkbox } from "@/components/ui/checkbox";
 import { Label } from "@/components/ui/label";
@@ -126,8 +128,8 @@ function validateBlobRest(rest: string): string | null {
 }
 
 /**
- * Scope prefixes the server accepts. `repo` and `blob` have structured values
- * it validates strictly; the rest are shape-checked only (non-empty).
+ * Scope prefixes the server accepts. `repo`, `blob` and `space` have structured
+ * values it validates strictly; the rest are shape-checked only (non-empty).
  */
 export const SCOPE_PREFIXES = [
   // No `?action=` in the repo hint: the checkboxes own the action list, and a
@@ -136,6 +138,7 @@ export const SCOPE_PREFIXES = [
   { value: "repo", hint: "com.example.note" },
   { value: "blob", hint: "image/* or */*" },
   { value: "rpc", hint: "* or com.example.doThing" },
+  { value: "space", hint: "com.example.forum?authority=*&action=read" },
   { value: "identity", hint: "*" },
   { value: "account", hint: "email" },
   { value: "transition", hint: "generic or chat.bsky" },
@@ -158,6 +161,8 @@ export function validateScopeToken(scope: string): string | null {
       return validateRepoRest(rest);
     case "blob":
       return validateBlobRest(rest);
+    case "space":
+      return validateSpaceRest(rest);
     case "rpc":
     case "identity":
     case "account":

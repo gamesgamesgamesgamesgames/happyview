@@ -1304,6 +1304,10 @@ async fn native_delete_collection_stops_on_cancelling_without_failing() {
         api_client_id: None,
         dpop_key_id: None,
         attempt: 1,
+        retries: 0,
+        max_retries: 0,
+        not_before: None,
+        schedule_id: None,
     };
 
     let outcome = happyview::jobs::native::delete_collection::run(&app.state, &job).await;
@@ -1356,6 +1360,10 @@ async fn native_delete_collection_stops_on_pausing_without_failing() {
         api_client_id: None,
         dpop_key_id: None,
         attempt: 1,
+        retries: 0,
+        max_retries: 0,
+        not_before: None,
+        schedule_id: None,
     };
 
     let outcome = happyview::jobs::native::delete_collection::run(&app.state, &job).await;

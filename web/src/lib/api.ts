@@ -1,4 +1,5 @@
 import type { LimitReached } from "@/types/limits";
+import { errorMessage } from "@/lib/error-message";
 import { parseLimitReached } from "@/lib/limits";
 import { sendsJson } from "@/lib/json-request";
 import type { ApiKeySummary, CreateApiKeyResponse } from "@/types/api-keys";
@@ -22,7 +23,13 @@ import type {
   PdsSummaryResponse,
   BackfillErrorsResponse,
 } from "@/types/backfill";
-import type { Job, JobLogsResponse, JobsListResponse } from "@/types/jobs";
+import type {
+  Job,
+  JobLogsResponse,
+  JobSchedule,
+  JobSchedulesResponse,
+  JobsListResponse,
+} from "@/types/jobs";
 import type {
   IngestMetricsResponse,
   LiveMetricsResponse,
@@ -244,7 +251,7 @@ async function apiFetch<T = unknown>(
     let limitReached: LimitReached | undefined;
     try {
       const parsed = JSON.parse(text);
-      if (typeof parsed.error === "string") message = parsed.error;
+      message = errorMessage(parsed) ?? message;
       // A refused project change names each file it would break.
       if (
         parsed.error === "InvalidProject" &&
@@ -586,6 +593,30 @@ export function resumeJob(id: string) {
   });
 }
 
+export function getJobSchedules() {
+  return apiFetch<JobSchedulesResponse>("/admin/job-schedules");
+}
+
+export function pauseJobSchedule(id: string) {
+  return apiFetch<JobSchedule>(
+    `/admin/job-schedules/${encodeURIComponent(id)}/pause`,
+    { method: "POST" },
+  );
+}
+
+export function resumeJobSchedule(id: string) {
+  return apiFetch<JobSchedule>(
+    `/admin/job-schedules/${encodeURIComponent(id)}/resume`,
+    { method: "POST" },
+  );
+}
+
+export function deleteJobSchedule(id: string) {
+  return apiFetch(`/admin/job-schedules/${encodeURIComponent(id)}`, {
+    method: "DELETE",
+  });
+}
+
 export function getJobLogs(
   id: string,
   params: { limit?: number; cursor?: string } = {},
@@ -781,7 +812,7 @@ export async function xrpcQuery<T = unknown>(
     let message = text;
     try {
       const parsed = JSON.parse(text);
-      if (typeof parsed.error === "string") message = parsed.error;
+      message = errorMessage(parsed) ?? message;
     } catch {
       /* not JSON, use raw text */
     }
@@ -1192,6 +1223,16 @@ export function getDbInfo() {
   return apiFetch<DbInfo>("/admin/settings/db-info");
 }
 
+export type CallerBudgetsStatus = {
+  chosen: "per_caller" | "shared";
+  effective: "per_caller" | "shared";
+  trusted_proxies_configured: boolean;
+};
+
+export function getCallerBudgets() {
+  return apiFetch<CallerBudgetsStatus>("/admin/settings/caller-budgets");
+}
+
 export function upsertSetting(key: string, value: string) {
   return apiFetch(`/admin/settings/${encodeURIComponent(key)}`, {
     method: "PUT",
@@ -1218,7 +1259,7 @@ export async function uploadLogo(file: File) {
     let message = text;
     try {
       const parsed = JSON.parse(text);
-      if (typeof parsed.error === "string") message = parsed.error;
+      message = errorMessage(parsed) ?? message;
     } catch {
       /* not JSON, use raw text */
     }
@@ -1672,6 +1713,49 @@ export function updatePluginAllowedHosts(id: string, hosts: string[]) {
   );
 }
 
+/** A setting a plugin's manifest declares. */
+export type PluginSettingDefinition = {
+  key: string;
+  name: string;
+  description?: string | null;
+} & (
+  | { type: "string"; default?: string | null }
+  | { type: "bool"; default?: boolean | null }
+  | {
+      type: "number";
+      default?: number | null;
+      min?: number | null;
+      max?: number | null;
+    }
+  | { type: "list"; default?: string[] | null }
+  | { type: "enum"; options: string[]; default?: string | null }
+);
+
+export interface PluginSettingsResponse {
+  definitions: PluginSettingDefinition[];
+  /** What the plugin reads: the stored value, or the default. */
+  values: Record<string, unknown>;
+  /** Only what the operator set. */
+  stored: Record<string, unknown>;
+}
+
+export function getPluginSettings(id: string) {
+  return apiFetch<PluginSettingsResponse>(
+    `/admin/plugins/${encodeURIComponent(id)}/settings`,
+  );
+}
+
+/** Replace the stored settings. A key left out, or null, reads its default. */
+export function updatePluginSettings(
+  id: string,
+  values: Record<string, unknown>,
+) {
+  return apiFetch<PluginSettingsResponse>(
+    `/admin/plugins/${encodeURIComponent(id)}/settings`,
+    { method: "PUT", body: JSON.stringify({ values }) },
+  );
+}
+
 export interface SecretDefinition {
   key: string;
   name: string;
@@ -1808,6 +1892,20 @@ export function bulkReindexDeadLetters(body: {
 }
 
 // Scripts (trigger-keyed)
+/** A script on a plugin hook nothing installed reaches. */
+export interface DerelictHook {
+  trigger_id: string;
+  plugin_id: string;
+  hook: string;
+  reason: "plugin_not_installed" | "hook_not_declared";
+  /** The project file, for a script that has one. */
+  path?: string;
+}
+
+export function getDerelictHooks() {
+  return apiFetch<DerelictHook[]>("/admin/scripts/derelict-hooks");
+}
+
 export function getScripts(opts?: { suffix?: string }) {
   const params = new URLSearchParams();
   if (opts?.suffix) params.set("suffix", opts.suffix);

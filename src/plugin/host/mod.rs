@@ -10,6 +10,7 @@ mod logging;
 mod lookup;
 mod pending_calls;
 pub(crate) mod records;
+mod remote_spaces;
 pub mod script;
 mod secrets;
 mod spaces;

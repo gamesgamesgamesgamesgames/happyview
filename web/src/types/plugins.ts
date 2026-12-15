@@ -95,6 +95,8 @@ export interface PluginSummary {
   enabled: boolean;
   auth_type: string;
   required_secrets: SecretDefinition[];
+  /** Hooks the operator may implement as `hook:<plugin>/<name>` scripts. */
+  hooks?: { name: string; description?: string | null }[];
   secrets_configured: boolean;
   loaded_at: string | null;
   update_available: boolean;

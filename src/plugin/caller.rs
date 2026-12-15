@@ -8,9 +8,11 @@ use crate::auth::Claims;
 use crate::repo::PdsAuth;
 
 /// Everything a host import needs to speak to the network as the calling
-/// script's user. Present only on runners that hold the user's credentials —
-/// a query, record-event or label script has none, and its library calls
-/// carry no session at all.
+/// script's user. Present only on runners that hold the user's credentials:
+/// a procedure, a job created with `{ auth = true }`, and a query from a
+/// signed-in caller. A record-event or label script has none, and its library
+/// calls carry no session at all.
+#[derive(Clone)]
 pub struct CallerSession {
     pub did: String,
     /// The repo record writes default to, when the script runs on another
@@ -24,10 +26,53 @@ pub struct CallerSession {
     /// session is keyed by the account it signs for, so the caller's session
     /// cannot write there; reads of the caller's account still use theirs.
     pub(crate) delegate_pds_auth: Option<Arc<PdsAuth>>,
+    /// Set for a query's session. A query reads as the caller, for example
+    /// listing their spaces on their own PDS, but it never writes: a write
+    /// belongs in a procedure. Every import that writes as the caller checks
+    /// [`check_may_write`](Self::check_may_write) first.
+    pub read_only: bool,
     pub app_state: AppState,
+    /// The PDS refusals this run's calls got, kept beside the error text the
+    /// script sees so the executor never has to trust that text.
+    pub(crate) refusals: Arc<PdsRefusals>,
+}
+
+/// A PDS's 4xx answer to one of the script's calls, as the host received it.
+#[derive(Debug, Clone, PartialEq)]
+pub struct PdsRefusal {
+    pub status: u16,
+    pub body: String,
+}
+
+#[derive(Debug, Default)]
+pub struct PdsRefusals(std::sync::Mutex<Vec<PdsRefusal>>);
+
+impl PdsRefusals {
+    pub fn record(&self, refusal: PdsRefusal) {
+        self.0
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .push(refusal);
+    }
+
+    pub fn take(&self) -> Vec<PdsRefusal> {
+        std::mem::take(&mut *self.0.lock().unwrap_or_else(|e| e.into_inner()))
+    }
 }
 
 impl CallerSession {
+    /// Refuse a write from a read-only (query) session.
+    pub fn check_may_write(&self) -> Result<(), String> {
+        if self.read_only {
+            return Err(
+                "a query script carries the caller's session for reads only; write as \
+                 the caller from a procedure instead"
+                    .into(),
+            );
+        }
+        Ok(())
+    }
+
     /// The repo a record write targets when the caller names none.
     pub fn default_repo(&self) -> &str {
         self.delegate_did.as_deref().unwrap_or(&self.did)

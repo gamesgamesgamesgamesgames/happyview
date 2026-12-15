@@ -266,6 +266,20 @@ pub(super) async fn delete(
         ));
     }
 
+    // The domain a did:web service identity names can't go while it does.
+    let identity = crate::service_identity::get_identity(&state.db, state.db_backend).await?;
+    if let Some(chosen) = identity
+        .filter(|i| i.mode == crate::service_identity::IdentityMode::DidWeb)
+        .and_then(|i| i.did)
+        .as_deref()
+        .and_then(super::identity_setup::host_of_did_web)
+        && super::identity_setup::request_host(&url).as_deref() == Some(chosen.as_str())
+    {
+        return Err(AppError::BadRequest(format!(
+            "cannot delete {chosen}: the service identity's did:web uses it. Move the service identity to another domain first."
+        )));
+    }
+
     let delete_sql = adapt_sql(
         "DELETE FROM happyview_domains WHERE id = ?",
         state.db_backend,

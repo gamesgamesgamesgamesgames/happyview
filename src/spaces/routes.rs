@@ -3137,7 +3137,8 @@ async fn get_space_credential(
         reset,
     } = state.rate_limiter.check(key, cost)
     {
-        return Err(AppError::RateLimited {
+        return Err(AppError::OverBudget {
+            budget: crate::rate_limit::RateBudget::Shared,
             retry_after,
             limit,
             reset,

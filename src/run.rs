@@ -242,6 +242,7 @@ pub async fn run(command: crate::cli::Command, providers: Providers) -> std::pro
 
     // Resume interrupted jobs and start the job worker
     crate::jobs::worker::spawn_recovery(state.clone());
+    crate::jobs::schedule::spawn_scheduler(state.clone());
     crate::jobs::worker::spawn_workers(state.clone(), state.config.job_worker_concurrency);
     crate::reseal::spawn_boot_check(state.clone());
     crate::spaces::retired::spawn_boot_check(state.clone());
@@ -1101,6 +1102,10 @@ async fn boot(
 
     let script_limits =
         std::sync::Arc::new(crate::lua::limits::ScriptLimits::load(&db_pool, db_backend).await);
+    let caller_budgets = std::sync::Arc::new(
+        crate::rate_limit::CallerBudgetsSetting::load(&db_pool, db_backend).await,
+    );
+    crate::rate_limit::note_caller_budgets(&caller_budgets, !config.trusted_proxies.is_empty());
     let limits = match crate::limits::load() {
         Ok(limits) => limits,
         Err(e) => {
@@ -1145,6 +1150,7 @@ async fn boot(
         repo_update_senders: Arc::default(),
         signing_keys: Arc::default(),
         list_caches: Arc::default(),
+        xrpc_caches: Arc::default(),
         managing_app_issuers: Arc::default(),
         rate_limiter,
         oauth: oauth_registry,
@@ -1164,6 +1170,7 @@ async fn boot(
         client_jwks,
         telemetry_counters,
         script_limits,
+        caller_budgets,
         limits: limits.provider,
         metrics,
         test: None,
@@ -1258,6 +1265,12 @@ async fn boot(
         state.db.clone(),
         state.db_backend,
     ));
+    tokio::spawn(crate::rate_limit::run_caller_budgets_refresh_loop(
+        state.caller_budgets.clone(),
+        state.db.clone(),
+        state.db_backend,
+        !state.config.trusted_proxies.is_empty(),
+    ));
     tokio::spawn(crate::metrics::run_refresh_loop(
         state.metrics.clone(),
         state.db.clone(),
@@ -1342,16 +1355,17 @@ pub async fn load_api_clients(
         i32,
         Option<i32>,
         Option<f64>,
+        String,
         Option<String>,
     );
     let client_rows: Vec<ClientRow> = crate::db::query_as(
-        "SELECT id, client_key, client_uri, rate_limit_enabled, rate_limit_capacity, rate_limit_refill_rate, parent_client_id FROM happyview_api_clients WHERE is_active = 1",
+        "SELECT id, client_key, client_uri, rate_limit_enabled, rate_limit_capacity, rate_limit_refill_rate, rate_limit_scope, parent_client_id FROM happyview_api_clients WHERE is_active = 1",
     )
     .fetch_all(db_pool)
     .await
     .unwrap_or_default();
 
-    for (client_id, client_key, client_uri, rate_limit_enabled, capacity, refill_rate, _) in
+    for (client_id, client_key, client_uri, rate_limit_enabled, capacity, refill_rate, scope, _) in
         &client_rows
     {
         if let Err(e) = crate::oauth::client_secrets::register_identity(
@@ -1378,6 +1392,7 @@ pub async fn load_api_clients(
             *rate_limit_enabled != 0,
             *capacity,
             *refill_rate,
+            crate::rate_limit::BudgetScope::from_column(scope),
             config.default_rate_limit_capacity,
             config.default_rate_limit_refill_rate,
         );

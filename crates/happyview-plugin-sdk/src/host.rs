@@ -26,17 +26,19 @@ use serde_json::{Map, Value};
 use crate::abi::read_packed;
 use crate::wire::{
     ApiSurface, AtprotoBlobDownload, AttestSign, AttestVerify, BacklinksQuery, BlobData, BlobInfo,
-    CallerAccount, CallerAssertion, CallerAssertionRequest, CallerBlobUpload, CallerEmail,
-    CallerRecordCreate, CallerRecordDelete, CallerRecordPut, CallerXrpcProcedure, CallerXrpcQuery,
-    IndexDelete, IndexPut, JobCreate, JobGet, JobListAny, JobProgressRequest, JobView, Label,
-    LabelsGet, LinkedRepoBlobUpload, LinkedRepoCall, LinkedRepoInfo, LinkedRepoRecordCreate,
-    LinkedRepoRecordDelete, LinkedRepoRecordPut, PanicReport, PluginError, RecordRef, RecordsCount,
-    RecordsPage, RecordsQuery, RecordsSearch, ResolvedIdentity, ScriptLogRequest, SpaceDelete,
-    SpaceInfo, SpaceInviteCreate, SpaceInviteInfo, SpaceMemberAdd, SpaceMemberInfo,
-    SpaceMemberRemove, SpaceRecordDelete, SpaceRecordPut, SpaceRecordWrite, SpaceRecordsPage,
-    SpaceUpdate, SpacesAcceptInvite, SpacesAccess, SpacesCreate, SpacesInfo, SpacesMembers,
-    SpacesQuery, StrongRef, TableQuery, TestCall, TestCalls, TestMock, TestPdsWrite, TestReport,
-    TestTrigger, TestTriggerResult,
+    CacheInvalidated, CacheRefreshed, CacheTarget, CallerAccount, CallerAssertion,
+    CallerAssertionRequest, CallerBlobUpload, CallerEmail, CallerRecordCreate, CallerRecordDelete,
+    CallerRecordPut, CallerSpaceGetRecord, CallerSpaceListRecords, CallerSpacesList,
+    CallerXrpcProcedure, CallerXrpcQuery, HookCall, HookResult, IndexDelete, IndexPut, JobCreate,
+    JobGet, JobListAny, JobProgressRequest, JobView, Label, LabelsGet, LinkedRepoBlobUpload,
+    LinkedRepoCall, LinkedRepoInfo, LinkedRepoRecordCreate, LinkedRepoRecordDelete,
+    LinkedRepoRecordPut, PanicReport, PluginError, RecordRef, RecordsCount, RecordsPage,
+    RecordsQuery, RecordsSearch, ResolvedIdentity, ScriptLogRequest, SpaceDelete, SpaceInfo,
+    SpaceInviteCreate, SpaceInviteInfo, SpaceMemberAdd, SpaceMemberInfo, SpaceMemberRemove,
+    SpaceRecordDelete, SpaceRecordPut, SpaceRecordWrite, SpaceRecordsPage, SpaceUpdate,
+    SpacesAcceptInvite, SpacesAccess, SpacesCreate, SpacesInfo, SpacesMembers, SpacesQuery,
+    StrongRef, TableQuery, TestCall, TestCalls, TestMock, TestPdsWrite, TestReport, TestTrigger,
+    TestTriggerResult,
 };
 #[cfg(target_arch = "wasm32")]
 use crate::wire::{
@@ -58,6 +60,8 @@ extern "C" {
     fn host_get_secret(name_ptr: i32, name_len: i32) -> i64;
     fn host_http_request(req_ptr: i32, req_len: i32) -> i64;
     fn host_allowed_hosts(req_ptr: i32, req_len: i32) -> i64;
+    fn host_settings_get(req_ptr: i32, req_len: i32) -> i64;
+    fn host_hook_call(req_ptr: i32, req_len: i32) -> i64;
     fn host_kv_get(key_ptr: i32, key_len: i32) -> i64;
     fn host_kv_set(key_ptr: i32, key_len: i32, val_ptr: i32, val_len: i32, ttl_secs: i32) -> i32;
     fn host_kv_delete(key_ptr: i32, key_len: i32) -> i32;
@@ -120,6 +124,8 @@ extern "C" {
     fn host_test_pds_writes(req_ptr: i32, req_len: i32) -> i64;
     fn host_test_report(req_ptr: i32, req_len: i32) -> i64;
     fn host_module_resolve(req_ptr: i32, req_len: i32) -> i64;
+    fn host_cache_refresh(req_ptr: i32, req_len: i32) -> i64;
+    fn host_cache_invalidate(req_ptr: i32, req_len: i32) -> i64;
     fn host_linked_repos_list(req_ptr: i32, req_len: i32) -> i64;
     fn host_linked_repo_create_record(req_ptr: i32, req_len: i32) -> i64;
     fn host_linked_repo_put_record(req_ptr: i32, req_len: i32) -> i64;
@@ -131,6 +137,9 @@ extern "C" {
     fn host_jobs_get_any(req_ptr: i32, req_len: i32) -> i64;
     fn host_jobs_list_any(req_ptr: i32, req_len: i32) -> i64;
     fn host_spaces_info(req_ptr: i32, req_len: i32) -> i64;
+    fn host_caller_spaces_list(req_ptr: i32, req_len: i32) -> i64;
+    fn host_caller_space_get_record(req_ptr: i32, req_len: i32) -> i64;
+    fn host_caller_space_list_records(req_ptr: i32, req_len: i32) -> i64;
     fn host_spaces_query(req_ptr: i32, req_len: i32) -> i64;
     fn host_spaces_members(req_ptr: i32, req_len: i32) -> i64;
     fn host_spaces_access(req_ptr: i32, req_len: i32) -> i64;
@@ -279,6 +288,52 @@ pub fn allowed_hosts() -> Result<Vec<String>, HostError> {
     }
     #[cfg(not(target_arch = "wasm32"))]
     {
+        Err(HostError::NotWasm)
+    }
+}
+
+/// The plugin's settings, as the operator set them on this instance: one
+/// entry for each setting the manifest declares, holding the operator's value
+/// or the setting's default (null when it has none). Needs no capability.
+pub fn settings() -> Result<serde_json::Map<String, Value>, HostError> {
+    #[cfg(target_arch = "wasm32")]
+    {
+        let bytes = serde_json::to_vec(&serde_json::json!({})).map_err(PluginError::from)?;
+        // SAFETY: `bytes` is live for the duration of the call.
+        let packed = unsafe { host_settings_get(bytes.as_ptr() as i32, bytes.len() as i32) };
+        decode_required(packed)
+    }
+    #[cfg(not(target_arch = "wasm32"))]
+    {
+        Err(HostError::NotWasm)
+    }
+}
+
+/// Call the operator's implementation of the plugin's hook `name` with
+/// `input`, and answer what its script returned. `Ok(None)` means the
+/// operator hasn't implemented it, so the plugin falls back to its own
+/// behaviour. Only a hook the manifest declares can be called. Needs no
+/// capability.
+pub fn hook_call(name: &str, input: Value) -> Result<Option<Value>, HostError> {
+    #[cfg(target_arch = "wasm32")]
+    {
+        let request = HookCall {
+            name: name.into(),
+            input,
+        };
+        let bytes = serde_json::to_vec(&request).map_err(PluginError::from)?;
+        // SAFETY: `bytes` is live for the duration of the call.
+        let packed = unsafe { host_hook_call(bytes.as_ptr() as i32, bytes.len() as i32) };
+        let result: HookResult = decode_required(packed)?;
+        Ok(result.implemented.then_some(result.value))
+    }
+    #[cfg(not(target_arch = "wasm32"))]
+    {
+        let _ = (
+            name,
+            input,
+            core::marker::PhantomData::<(HookCall, HookResult)>,
+        );
         Err(HostError::NotWasm)
     }
 }
@@ -929,6 +984,49 @@ pub fn jobs_list_any(spec: &JobListAny) -> Result<Vec<JobView>, PluginError> {
     }
 }
 
+/// The spaces the caller belongs to, as their own PDS lists them. Needs
+/// `spaces:read` and the caller's session.
+pub fn caller_spaces_list(spec: &CallerSpacesList) -> Result<Value, PluginError> {
+    #[cfg(target_arch = "wasm32")]
+    {
+        call_spec(host_caller_spaces_list, spec)
+    }
+    #[cfg(not(target_arch = "wasm32"))]
+    {
+        let _ = spec;
+        Err(HostError::NotWasm.into())
+    }
+}
+
+/// One record from a member's copy of a space, read as the caller wherever
+/// the space lives. `Ok(None)` means no such record. Needs `spaces:read` and
+/// the caller's session.
+pub fn caller_space_get_record(spec: &CallerSpaceGetRecord) -> Result<Option<Value>, PluginError> {
+    #[cfg(target_arch = "wasm32")]
+    {
+        call_spec(host_caller_space_get_record, spec)
+    }
+    #[cfg(not(target_arch = "wasm32"))]
+    {
+        let _ = spec;
+        Err(HostError::NotWasm.into())
+    }
+}
+
+/// A page of a member's records in one collection of a space, read as the
+/// caller. Needs `spaces:read` and the caller's session.
+pub fn caller_space_list_records(spec: &CallerSpaceListRecords) -> Result<Value, PluginError> {
+    #[cfg(target_arch = "wasm32")]
+    {
+        call_spec(host_caller_space_list_records, spec)
+    }
+    #[cfg(not(target_arch = "wasm32"))]
+    {
+        let _ = spec;
+        Err(HostError::NotWasm.into())
+    }
+}
+
 /// Look up a space's fields by URI. `Ok(None)` means no such space. Needs
 /// `spaces:read`.
 pub fn spaces_info(spec: &SpacesInfo) -> Result<Option<SpaceInfo>, PluginError> {
@@ -1336,6 +1434,34 @@ pub fn job_wait(seconds: f64) -> Result<(), PluginError> {
     #[cfg(not(target_arch = "wasm32"))]
     {
         let _ = seconds;
+        Err(HostError::NotWasm.into())
+    }
+}
+
+/// Refresh a cached query's answer for `target.params`, or all of its
+/// answers. Deduped by the host. Needs `script:host`.
+pub fn cache_refresh(target: &CacheTarget) -> Result<CacheRefreshed, PluginError> {
+    #[cfg(target_arch = "wasm32")]
+    {
+        call_spec(host_cache_refresh, target)
+    }
+    #[cfg(not(target_arch = "wasm32"))]
+    {
+        let _ = target;
+        Err(HostError::NotWasm.into())
+    }
+}
+
+/// Drop a cached query's answer for `target.params`, or all of its answers.
+/// Needs `script:host`.
+pub fn cache_invalidate(target: &CacheTarget) -> Result<CacheInvalidated, PluginError> {
+    #[cfg(target_arch = "wasm32")]
+    {
+        call_spec(host_cache_invalidate, target)
+    }
+    #[cfg(not(target_arch = "wasm32"))]
+    {
+        let _ = target;
         Err(HostError::NotWasm.into())
     }
 }

@@ -359,8 +359,9 @@ use super::auth::UserAuth;
 use super::permissions::Permission;
 use super::types::{
     AddPluginBody, ListPluginsQuery, PluginAllowedHostsResponse, PluginPreviewResponse,
-    PluginSecretsResponse, PluginSummary, PluginsListResponse, PreviewPluginBody, PreviewRegistry,
-    RegistrySelector, RemovePluginQuery, UpdatePluginAllowedHostsBody, UpdatePluginSecretsBody,
+    PluginSecretsResponse, PluginSettingsResponse, PluginSummary, PluginsListResponse,
+    PreviewPluginBody, PreviewRegistry, RegistrySelector, RemovePluginQuery,
+    UpdatePluginAllowedHostsBody, UpdatePluginSecretsBody, UpdatePluginSettingsBody,
 };
 
 /// The type/namespace/dependency/host/capability fields shared by every
@@ -488,6 +489,7 @@ fn summarize(
         enabled: true, // Currently all loaded plugins are enabled
         auth_type: p.info.auth_type.clone(),
         required_secrets: required_secrets(p),
+        hooks: p.hooks().to_vec(),
         secrets_configured,
         loaded_at,
         update_available: update.update_available,
@@ -1642,6 +1644,77 @@ pub(super) async fn update_allowed_hosts(
     .await;
 
     Ok(Json(PluginAllowedHostsResponse { hosts: body.hosts }))
+}
+
+/// The settings response for `plugin`, from what is stored now.
+async fn settings_response(
+    state: &AppState,
+    plugin: &LoadedPlugin,
+) -> Result<PluginSettingsResponse, AppError> {
+    let plugin_id = plugin.info.id.as_str();
+    let stored =
+        crate::plugin::settings::load_stored(&state.db, state.db_backend, plugin_id).await?;
+    let definitions = plugin.settings().to_vec();
+    let values = crate::plugin::settings::effective(plugin_id, &definitions, &stored);
+    Ok(PluginSettingsResponse {
+        definitions,
+        values,
+        stored,
+    })
+}
+
+/// GET /admin/plugins/{id}/settings - the settings a plugin declares, and
+/// their values on this instance
+pub(super) async fn get_settings(
+    State(state): State<AppState>,
+    auth: UserAuth,
+    Path(plugin_id): Path<String>,
+) -> Result<Json<PluginSettingsResponse>, AppError> {
+    auth.require(Permission::PluginsRead).await?;
+    let plugin = state
+        .plugin_registry
+        .get(&plugin_id)
+        .await
+        .ok_or_else(|| AppError::NotFound(format!("Plugin '{}' not found", plugin_id)))?;
+    Ok(Json(settings_response(&state, &plugin).await?))
+}
+
+/// PUT /admin/plugins/{id}/settings - replace the operator's settings for a
+/// plugin, checked against the types its manifest declares
+pub(super) async fn update_settings(
+    State(state): State<AppState>,
+    auth: UserAuth,
+    Path(plugin_id): Path<String>,
+    Json(body): Json<UpdatePluginSettingsBody>,
+) -> Result<Json<PluginSettingsResponse>, AppError> {
+    auth.require(Permission::PluginsCreate).await?;
+    let plugin = state
+        .plugin_registry
+        .get(&plugin_id)
+        .await
+        .ok_or_else(|| AppError::NotFound(format!("Plugin '{}' not found", plugin_id)))?;
+    let values = crate::plugin::settings::validate_values(plugin.settings(), &body.values)
+        .map_err(AppError::BadRequest)?;
+    // The log names which settings are set, not their values: a value is
+    // whatever the plugin asked for, and may be more than an audit trail
+    // should hold.
+    let keys: Vec<String> = values.keys().cloned().collect();
+    crate::plugin::settings::store(&state.db, state.db_backend, &plugin_id, values).await?;
+
+    log_event(
+        &state.db,
+        EventLog {
+            event_type: "plugin.settings_updated".to_string(),
+            severity: Severity::Info,
+            actor_did: Some(auth.did.clone()),
+            subject: Some(plugin_id),
+            detail: serde_json::json!({ "keys": keys }),
+        },
+        state.db_backend,
+    )
+    .await;
+
+    Ok(Json(settings_response(&state, &plugin).await?))
 }
 
 /// POST /admin/plugins/{id}/check-update — read one plugin's project from the

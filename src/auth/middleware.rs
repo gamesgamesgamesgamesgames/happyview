@@ -660,9 +660,10 @@ async fn verify_service_auth(
             Err(AppError::Auth("service auth disabled".into()))
         }
         Some(identity) => match &identity.mode {
-            crate::service_identity::IdentityMode::DidWeb => host
-                .map(|h| format!("did:web:{}", h.replace(':', "%3A")))
-                .ok_or_else(|| AppError::Auth("missing Host header for did:web".into())),
+            crate::service_identity::IdentityMode::DidWeb => {
+                did_web_audience(identity.did.as_deref(), host)
+                    .ok_or_else(|| AppError::Auth("missing Host header for did:web".into()))
+            }
             _ => identity
                 .did
                 .clone()
@@ -784,8 +785,30 @@ fn is_lxm_refusal(err: &AppError) -> bool {
     matches!(err, AppError::XrpcError { code, .. } if *code == BAD_JWT_LEXICON_METHOD)
 }
 
+/// The DID a did:web instance answers service auth as: the one on its
+/// chosen domain, or with none chosen, the domain the request names.
+fn did_web_audience(chosen: Option<&str>, host: Option<&str>) -> Option<String> {
+    match chosen {
+        Some(did) => Some(did.to_string()),
+        None => host.map(|h| format!("did:web:{}", h.replace(':', "%3A"))),
+    }
+}
+
 #[cfg(test)]
 mod tests {
+
+    #[test]
+    fn a_chosen_did_web_is_the_audience_whatever_the_request_names() {
+        assert_eq!(
+            super::did_web_audience(Some("did:web:a.example"), Some("b.example")).as_deref(),
+            Some("did:web:a.example")
+        );
+        assert_eq!(
+            super::did_web_audience(None, Some("b.example:8080")).as_deref(),
+            Some("did:web:b.example%3A8080")
+        );
+        assert_eq!(super::did_web_audience(None, None), None);
+    }
     use super::is_space_route;
 
     #[test]
