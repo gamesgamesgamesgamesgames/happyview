@@ -146,6 +146,34 @@ function mockFetchForFullFlow() {
   });
 }
 
+function decodeJwtPart(jwt: string, index: 0 | 1): any {
+  const part = jwt.split(".")[index];
+  const padded = part + "=".repeat((4 - (part.length % 4)) % 4);
+  return JSON.parse(atob(padded.replace(/-/g, "+").replace(/_/g, "/")));
+}
+
+function mockFetchRequiringParDpop(onPar?: (proof: string) => Response | undefined) {
+  const inner = mockFetchForFullFlow();
+  return mock(async (input: RequestInfo | URL, init?: RequestInit) => {
+    const url = input instanceof Request ? input.url : String(input);
+    if (url.includes("/oauth/par")) {
+      const proof = new Headers(init?.headers).get("dpop");
+      if (!proof) {
+        return new Response(
+          JSON.stringify({
+            error: "invalid_dpop_proof",
+            error_description: "DPoP proof required",
+          }),
+          { status: 400 },
+        );
+      }
+      const response = onPar?.(proof);
+      if (response) return response;
+    }
+    return inner(input, init);
+  });
+}
+
 describe("HappyViewNodeClient", () => {
   test("constructor requires storage", () => {
     const client = new HappyViewNodeClient({
@@ -229,6 +257,112 @@ describe("HappyViewNodeClient", () => {
       (parCall![1] as RequestInit).body as string,
     );
     expect(body.get("dpop_jkt")).toBe("caller-supplied");
+  });
+
+  test("authorize proves possession of the DPoP key on the PAR request", async () => {
+    const fetchFn = mockFetchForFullFlow();
+    const client = createClient(fetchFn);
+
+    await client.authorize("user.bsky.social");
+
+    const parCall = fetchFn.mock.calls.find((call: any[]) =>
+      String(call[0]).includes("/oauth/par"),
+    );
+    const proof = new Headers((parCall![1] as RequestInit).headers).get("dpop")!;
+    expect(proof).not.toBeNull();
+
+    const header = decodeJwtPart(proof, 0);
+    const payload = decodeJwtPart(proof, 1);
+    expect(header.typ).toBe("dpop+jwt");
+    expect(header.jwk.d).toBeUndefined();
+    expect(await jwkThumbprint(header.jwk)).toBe(await jwkThumbprint(testJwk));
+    expect(payload.htm).toBe("POST");
+    expect(payload.htu).toBe("https://pds.example.com/oauth/par");
+    expect(payload.nonce).toBeUndefined();
+  });
+
+  test("authorize succeeds against a server that refuses PAR without DPoP", async () => {
+    const fetchFn = mockFetchRequiringParDpop();
+    const client = createClient(fetchFn as unknown as typeof globalThis.fetch);
+
+    const url = await client.authorize("user.bsky.social");
+
+    expect(url.searchParams.get("request_uri")).toBe(
+      "urn:ietf:params:oauth:request_uri:test",
+    );
+  });
+
+  test("authorize omits the PAR proof when the caller binds a key of their own", async () => {
+    const fetchFn = mockFetchRequiringParDpop();
+    const client = createClient(fetchFn as unknown as typeof globalThis.fetch);
+
+    await expect(
+      client.authorize("user.bsky.social", { dpop_jkt: "caller-supplied" }),
+    ).rejects.toThrow(/PAR request failed: 400 .*DPoP proof required/);
+  });
+
+  test("authorize retries the PAR request with the nonce the server demands", async () => {
+    let parAttempt = 0;
+    const fetchFn = mockFetchRequiringParDpop(() => {
+      parAttempt++;
+      if (parAttempt === 1) {
+        return new Response(JSON.stringify({ error: "use_dpop_nonce" }), {
+          status: 400,
+          headers: { "dpop-nonce": "par-nonce-123" },
+        });
+      }
+      return undefined;
+    });
+    const client = createClient(fetchFn as unknown as typeof globalThis.fetch);
+
+    const url = await client.authorize("user.bsky.social");
+
+    expect(parAttempt).toBe(2);
+    expect(url.searchParams.get("request_uri")).not.toBeNull();
+
+    const parCalls = fetchFn.mock.calls.filter((call: any[]) =>
+      String(call[0]).includes("/oauth/par"),
+    );
+    const [first, retry] = parCalls.map((call: any[]) =>
+      new Headers((call[1] as RequestInit).headers).get("dpop")!,
+    );
+    expect(decodeJwtPart(retry, 1).nonce).toBe("par-nonce-123");
+    expect(decodeJwtPart(retry, 1).jti).not.toBe(decodeJwtPart(first, 1).jti);
+  });
+
+  test("authorize stops retrying PAR after one nonce challenge", async () => {
+    let parAttempt = 0;
+    const fetchFn = mockFetchRequiringParDpop(() => {
+      parAttempt++;
+      return new Response(JSON.stringify({ error: "use_dpop_nonce" }), {
+        status: 400,
+        headers: { "dpop-nonce": `par-nonce-${parAttempt}` },
+      });
+    });
+    const client = createClient(fetchFn as unknown as typeof globalThis.fetch);
+
+    await expect(client.authorize("user.bsky.social")).rejects.toThrow(
+      /PAR request failed/,
+    );
+    expect(parAttempt).toBe(2);
+  });
+
+  test("the PAR proof and the token proof use the same key", async () => {
+    const fetchFn = mockFetchRequiringParDpop();
+    const client = createClient(fetchFn as unknown as typeof globalThis.fetch);
+
+    await client.authorize("user.bsky.social", { state: "samekey" });
+    await client.callback(
+      new URLSearchParams({ code: "auth-code", state: "samekey" }),
+    );
+
+    const proofFor = (path: string) => {
+      const call = fetchFn.mock.calls.find((c: any[]) => String(c[0]).includes(path));
+      return new Headers((call![1] as RequestInit).headers).get("dpop")!;
+    };
+    const parJkt = await jwkThumbprint(decodeJwtPart(proofFor("/oauth/par"), 0).jwk);
+    const tokenJkt = await jwkThumbprint(decodeJwtPart(proofFor("/oauth/token"), 0).jwk);
+    expect(parJkt).toBe(tokenJkt);
   });
 
   test("authorize uses custom state", async () => {
