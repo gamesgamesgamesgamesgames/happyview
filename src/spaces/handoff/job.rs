@@ -89,8 +89,9 @@ pub async fn run(state: &AppState, job: &Job) -> NativeOutcome {
     };
     // A space on its creator's own DID moves by its own steps.
     match store::is_user_move(state, id).await {
-        Ok(true) => return super::legacy::run(state, job, id).await,
-        Ok(false) => {}
+        Ok(Some(true)) => return super::legacy::run(state, job, id).await,
+        Ok(Some(false)) => {}
+        Ok(None) => return NativeOutcome::Failed("the hand-off is gone".into()),
         Err(e) => return retry(serde_json::json!({ "error": e.to_string() })),
     }
     match advance(state, id).await {

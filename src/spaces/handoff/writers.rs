@@ -251,8 +251,15 @@ async fn creator_session(
     state: &AppState,
     space: &crate::spaces::types::Space,
 ) -> Option<Option<super::legacy::AppSession>> {
-    let handoff = super::store::latest(state, &space.id).await.ok()??;
-    let moved = super::store::user_move(state, &handoff.id).await.ok()?;
+    // A read that fails keeps the removal queued, rather than sending it
+    // another way.
+    let handoff = match super::store::latest(state, &space.id).await {
+        Ok(handoff) => handoff?,
+        Err(_) => return Some(None),
+    };
+    let Ok(moved) = super::store::user_move(state, &handoff.id).await else {
+        return Some(None);
+    };
     if moved.kind != super::store::KIND_USER_AUTHORITY {
         return None;
     }

@@ -155,7 +155,10 @@ pub async fn poll(
     let mut held = store::sync_credential(state, &space.id).await?;
     // A space moved onto its creator's PDS follows that creator wherever
     // their DID now points: their own PDS migration takes the space along.
-    let host = if store::is_user_move(state, &handoff.id).await? {
+    let host = if store::is_user_move(state, &handoff.id)
+        .await?
+        .ok_or_else(|| AppError::NotFound("the hand-off is gone".into()))?
+    {
         crate::profile::resolve_pds_endpoint(&state.http, &state.config.plc_url, &space.did).await?
     } else {
         handoff.target_pds.clone()

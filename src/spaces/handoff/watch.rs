@@ -46,7 +46,8 @@ pub async fn pass(state: &AppState) {
         // A space on its creator's DID is the creator's to move; there is no
         // operation of ours to watch.
         let ours = match store::is_user_move(state, &handoff.id).await {
-            Ok(user_move) => !user_move,
+            Ok(Some(user_move)) => !user_move,
+            Ok(None) => continue,
             Err(e) => {
                 tracing::warn!(space = %space.id, error = %e, "couldn't read a hand-off's kind");
                 continue;

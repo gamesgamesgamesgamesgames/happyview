@@ -1481,21 +1481,28 @@ async fn unreadable_recorded_writers_show_no_copy_ours() {
 }
 
 /// A hand-off whose kind can't be read is retried, never run as another
-/// kind of hand-off.
+/// kind; one that is gone fails.
 #[tokio::test]
 async fn a_handoff_whose_kind_cant_be_read_is_retried() {
     let w = world(Pds::default()).await;
-    let id = w.start().await.unwrap();
-    let mut job = w.job().await;
-    job.input = serde_json::json!({ "handoff_id": "no-such-handoff" });
+    w.start().await.unwrap();
+    let job = w.job().await;
+
+    let mut gone = job.clone();
+    gone.input = serde_json::json!({ "handoff_id": "no-such-handoff" });
+    let outcome = crate::spaces::handoff::job::run(&w.state, &gone).await;
+    assert!(matches!(outcome, NativeOutcome::Failed(_)), "{outcome:?}");
+
+    crate::db::query(
+        "ALTER TABLE happyview_space_handoffs RENAME TO happyview_space_handoffs_away",
+    )
+    .execute(&w.state.db)
+    .await
+    .unwrap();
     let outcome = crate::spaces::handoff::job::run(&w.state, &job).await;
     assert!(
         matches!(outcome, NativeOutcome::RetryAt { .. }),
         "{outcome:?}"
-    );
-    assert_eq!(
-        store::get(&w.state, &id).await.unwrap().unwrap().state,
-        store::ACTIVE
     );
 }
 

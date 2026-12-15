@@ -1120,7 +1120,7 @@ async fn give_up(
     state: &AppState,
     handoff: &store::Handoff,
     message: &str,
-) -> Result<(), AppError> {
+) -> Result<bool, AppError> {
     let moved = store::user_move(state, &handoff.id).await?;
     let space =
         crate::spaces::db::get_space(&state.db, state.db_backend, &handoff.space_id).await?;
@@ -1198,7 +1198,7 @@ async fn give_up(
         }
     }
     if !unfreeze_failed(state, handoff, message).await? {
-        return Ok(());
+        return Ok(false);
     }
     if let Some(space) = &space {
         crate::spaces::handoff::job::alert(
@@ -1208,7 +1208,7 @@ async fn give_up(
         )
         .await;
     }
-    Ok(())
+    Ok(true)
 }
 
 /// How long the move has been under way.
@@ -1362,9 +1362,20 @@ pub async fn run(state: &AppState, _job: &Job, id: &str) -> NativeOutcome {
             }
             let _guard = crate::spaces::handoff::control::lock(&handoff.space_id).await;
             // Read again under the lock: an admin or the creator may have
-            // ended the move since.
-            let handoff = match store::get(state, id).await {
-                Ok(Some(h)) if h.state == store::ACTIVE => h,
+            // ended, finished or held the move since.
+            let fresh = match store::get(state, id).await {
+                Ok(Some(h)) => store::user_move(state, id).await.map(|m| Some((h, m))),
+                Ok(None) => Ok(None),
+                Err(e) => Err(e),
+            };
+            let handoff = match fresh {
+                Ok(Some((h, m)))
+                    if h.state == store::ACTIVE
+                        && m.held_at.is_none()
+                        && Step::parse(&h.step) < Step::Switched =>
+                {
+                    h
+                }
                 Ok(_) => {
                     return NativeOutcome::Completed(
                         serde_json::json!({ "step": step.as_str(), "cancelled": true }),
@@ -1378,7 +1389,7 @@ pub async fn run(state: &AppState, _job: &Job, id: &str) -> NativeOutcome {
                 }
             };
             match give_up(state, &handoff, &message).await {
-                Ok(()) => NativeOutcome::Failed(message),
+                Ok(_) => NativeOutcome::Failed(message),
                 Err(e) if is_held(&e) => NativeOutcome::Completed(
                     serde_json::json!({ "step": step.as_str(), "held": e.to_string() }),
                 ),
@@ -1811,7 +1822,11 @@ pub async fn abandon_held(
     _guard: tokio::sync::OwnedMutexGuard<()>,
 ) -> Result<(), AppError> {
     let handoff = check_abandon(state, space).await?;
-    give_up(state, &handoff, "abandoned by an admin").await?;
+    if !give_up(state, &handoff, "abandoned by an admin").await? {
+        return Err(AppError::Conflict(
+            "this space has no move under way".into(),
+        ));
+    }
     crate::spaces::handoff::control::audit(
         state,
         EVENT_ABANDONED,
