@@ -136,12 +136,14 @@ pub async fn space_named(
     {
         return Ok(Some(space));
     }
-    Ok(
-        crate::spaces::db::list_spaces_by_owner(pool, backend, &uri.did)
-            .await?
-            .into_iter()
-            .find(|s| s.type_nsid == uri.type_nsid && s.skey == uri.skey),
+    crate::spaces::db::get_space_by_creator_address(
+        pool,
+        backend,
+        &uri.did,
+        &uri.type_nsid,
+        &uri.skey,
     )
+    .await
 }
 
 /// A join and filter, from hand-offs `h`, to the delegated spaces: those the
@@ -199,5 +201,73 @@ mod tests {
             }
         }
         assert!(offenders.is_empty(), "{}", offenders.join("\n"));
+    }
+
+    fn space(id: &str, did: &str, created_at: &str) -> crate::spaces::types::Space {
+        crate::spaces::types::Space {
+            id: id.into(),
+            did: did.into(),
+            authority_did: did.into(),
+            creator_did: "did:plc:creatorhostingaaaaaaaaaa".into(),
+            type_nsid: "com.example.forum".into(),
+            skey: "general".into(),
+            display_name: None,
+            description: None,
+            read_policy: crate::spaces::types::Policy::MemberList,
+            write_policy: crate::spaces::types::Policy::MemberList,
+            app_access: crate::spaces::types::AppAccess::Open,
+            config: Default::default(),
+            revision: None,
+            created_at: created_at.into(),
+            updated_at: created_at.into(),
+        }
+    }
+
+    /// An address under a creator's DID finds the newest space they made
+    /// with that type and key, on whatever DID it lives.
+    #[tokio::test]
+    async fn a_creators_address_finds_their_newest_space() {
+        let state = crate::test_support::test_state_with_pool(
+            crate::test_support::migrated_memory_pool().await,
+        );
+        for s in [
+            space(
+                "older",
+                "did:plc:spacediddaaaaaaaaaaaaaaa",
+                "2026-12-01T00:00:00+00:00",
+            ),
+            space(
+                "newer",
+                "did:plc:spacediddbbbbbbbbbbbbbbb",
+                "2026-12-02T00:00:00+00:00",
+            ),
+        ] {
+            crate::spaces::db::create_space(&state.db, state.db_backend, &s)
+                .await
+                .unwrap();
+        }
+        let named = |uri: &str| {
+            let uri = crate::spaces::SpaceUri::parse(uri).unwrap();
+            let state = &state;
+            async move {
+                super::space_named(&state.db, state.db_backend, &uri)
+                    .await
+                    .unwrap()
+                    .map(|s| s.id)
+            }
+        };
+        assert_eq!(
+            named("at:space/did:plc:creatorhostingaaaaaaaaaa/com.example.forum/general").await,
+            Some("newer".into())
+        );
+        assert_eq!(
+            named("at:space/did:plc:spacediddaaaaaaaaaaaaaaa/com.example.forum/general").await,
+            Some("older".into()),
+            "its own address first"
+        );
+        assert_eq!(
+            named("at:space/did:plc:creatorhostingaaaaaaaaaa/com.example.forum/other").await,
+            None
+        );
     }
 }
