@@ -737,7 +737,23 @@ enum View<'a> {
     Confirm { space: &'a Space },
 }
 
-const STYLE: &str = "body{font:16px/1.5 system-ui,sans-serif;max-width:36rem;margin:3rem auto;padding:0 1rem;color:#111;background:#fff}code{word-break:break-all}label{display:block;margin:1rem 0 .25rem}input{width:100%;font:inherit;padding:.4rem}button{margin-top:1rem;font:inherit;padding:.4rem 1rem}.warn{border-left:4px solid #b00;padding-left:.75rem}#out{margin-top:1rem}";
+const STYLE: &str = ":root{color-scheme:dark light;--bg:#060606;--surface:#0d0d0d;--fg:#f5f5f5;--muted:#a4a4a4;--input:#666;--accent:#2fcdfb;--accent-surface:#042e3a;--accent-surface-fg:#f5f5f5;--focus:#2fcdfb;--danger:#e88780;--sans:\"Space Grotesk\",ui-sans-serif,system-ui,sans-serif;--mono:\"Space Mono\",ui-monospace,\"SF Mono\",Menlo,monospace}\
+@media (prefers-color-scheme:light){:root{--bg:#f5f5f5;--surface:#fff;--fg:#060606;--muted:#595959;--input:#767676;--accent-surface:#042e3a;--focus:#042e3a;--danger:#a8322b}}\
+*{box-sizing:border-box}\
+body{margin:0;background:var(--bg);color:var(--fg);font:14px/1.5 var(--sans)}\
+main{max-width:36rem;margin:0 auto;padding:4rem 1.5rem}\
+h1{margin:0 0 1.5rem;font:400 2rem/1.15 var(--mono);letter-spacing:-.02em}\
+p{margin:0 0 1rem}\
+code{font-family:var(--mono);font-size:12px;overflow-wrap:anywhere}\
+label{display:block;margin:1.25rem 0 .375rem;font:12px/16px var(--mono);color:var(--muted)}\
+input{display:block;width:100%;min-height:36px;padding:0 .75rem;border:1px solid var(--input);border-radius:6px;background:var(--surface);color:var(--fg);font:13px var(--mono)}\
+input:focus-visible,button:focus-visible{outline:2px solid var(--focus);outline-offset:2px}\
+button{margin-top:1.25rem;min-height:36px;padding:0 1rem;border:1px solid var(--accent-surface);border-radius:5px;background:var(--accent-surface);color:var(--accent-surface-fg);font:500 12px var(--sans);cursor:pointer}\
+button:hover{background:var(--accent);border-color:var(--accent);color:#060606}\
+.warn{padding-left:.625rem;border-left:2px solid var(--danger);font:12px/16px var(--mono)}\
+#echo,#out{font:12px/16px var(--mono);color:var(--muted)}\
+#out{margin-top:1rem}\
+#echo:empty{margin:0}";
 
 const SCRIPT: &str = r#"(function(){
 var body=document.body,space=body.getAttribute("data-space"),out=document.getElementById("out");
