@@ -860,6 +860,8 @@ mod routes {
         assert_eq!(status, StatusCode::OK);
         assert_eq!(body["hosting"], "hosted");
         assert_eq!(body["handoff"]["id"], id);
+        assert_eq!(body["handoff"]["kind"], "space_did");
+        assert!(body["handoff"]["move"].is_null(), "{body}");
 
         // Undelegate is refused: the space is still hosted here.
         let undelegate = format!("/admin/spaces/{}/undelegate", w.space.id);

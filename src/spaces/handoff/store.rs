@@ -605,6 +605,41 @@ pub async fn is_user_move(state: &AppState, id: &str) -> Result<Option<bool>, Ap
     Ok(row.map(|(kind,)| kind == KIND_USER_AUTHORITY))
 }
 
+/// A hand-off as the admin status route shows it: the attempt, its kind,
+/// and, for a creator's move, how far its import has got.
+#[derive(Debug, Clone, serde::Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct HandoffView {
+    #[serde(flatten)]
+    pub handoff: Handoff,
+    pub kind: String,
+    #[serde(rename = "move")]
+    pub user_move: Option<MoveProgress>,
+}
+
+#[derive(Debug, Clone, serde::Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct MoveProgress {
+    pub import_started_at: Option<String>,
+    pub imported_at: Option<String>,
+    /// Held for an admin: a repo was already at the move's address.
+    pub held_at: Option<String>,
+}
+
+pub async fn view(state: &AppState, handoff: Handoff) -> Result<HandoffView, AppError> {
+    let m = user_move(state, &handoff.id).await?;
+    let user_move = (m.kind == KIND_USER_AUTHORITY).then_some(MoveProgress {
+        import_started_at: m.import_started_at,
+        imported_at: m.imported_at,
+        held_at: m.held_at,
+    });
+    Ok(HandoffView {
+        handoff,
+        kind: m.kind,
+        user_move,
+    })
+}
+
 /// What a `user_authority` hand-off keeps beyond the common row.
 #[derive(Debug, Clone)]
 pub struct UserMove {

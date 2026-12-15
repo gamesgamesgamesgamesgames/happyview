@@ -60,7 +60,10 @@ pub(super) async fn status(
     let space = load_space(&state, &id).await?;
     let hosting =
         crate::spaces::authority::space_hosting(&state.db, state.db_backend, &space).await?;
-    let handoff = store::latest(&state, &space.id).await?;
+    let handoff = match store::latest(&state, &space.id).await? {
+        Some(h) => Some(store::view(&state, h).await?),
+        None => None,
+    };
     Ok(Json(serde_json::json!({
         "hosting": hosting.as_str(),
         "handoff": handoff,

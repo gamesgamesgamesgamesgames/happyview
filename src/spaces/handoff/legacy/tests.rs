@@ -516,6 +516,16 @@ async fn a_repo_already_there_is_never_imported_over_and_holds_the_move() {
         store::ACTIVE
     );
     assert_eq!(w.hosting().await, Hosting::HandingOff, "still frozen");
+    let shown = serde_json::to_value(
+        store::view(&w.state, store::get(&w.state, &id).await.unwrap().unwrap())
+            .await
+            .unwrap(),
+    )
+    .unwrap();
+    assert_eq!(shown["id"], id);
+    assert_eq!(shown["kind"], "user_authority");
+    assert!(shown["move"]["heldAt"].is_string(), "{shown}");
+    assert!(shown["move"]["importStartedAt"].is_string(), "{shown}");
     // A run while held does nothing.
     run(&w.state, &w.job().await, &id).await;
     assert_eq!(w.calls("com.atproto.space.importSpaceMeta").await, 1);
