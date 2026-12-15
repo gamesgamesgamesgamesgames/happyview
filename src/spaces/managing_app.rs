@@ -366,15 +366,26 @@ pub struct IssuerLimits {
 }
 
 impl IssuerLimits {
-    /// Charge one call by `issuer` about `space_id`: to that space's budget,
-    /// then to the issuer's ceiling.
+    /// Charge one call by `issuer` about `space_id`: to the issuer's ceiling,
+    /// then to that space's budget. A call either budget refuses is charged
+    /// to neither.
     pub fn charge(&self, issuer: &str, space_id: &str) -> Result<(), AppError> {
         self.charge_space_at(issuer, space_id, chrono::Utc::now().timestamp())
     }
 
     fn charge_space_at(&self, issuer: &str, space_id: &str, now: i64) -> Result<(), AppError> {
-        self.charge_at(&format!("{issuer}\n{space_id}"), now, CHECKS_PER_MINUTE)?;
-        self.charge_at(issuer, now, ISSUER_CHECKS_PER_MINUTE)
+        self.charge_at(issuer, now, ISSUER_CHECKS_PER_MINUTE)?;
+        self.charge_at(&format!("{issuer}\n{space_id}"), now, CHECKS_PER_MINUTE)
+            .inspect_err(|_| self.refund(issuer, now))
+    }
+
+    fn refund(&self, key: &str, now: i64) {
+        if let Some(mut entry) = self.issuers.get_mut(key) {
+            let (start, count) = &mut *entry;
+            if now - *start < 60 {
+                *count = count.saturating_sub(1);
+            }
+        }
     }
 
     /// A new issuer past [`MAX_TRACKED_ISSUERS`] first drops the issuers whose
@@ -901,6 +912,26 @@ mod tests {
                 .charge_space_at("did:plc:a", "another", 1_000)
                 .is_err()
         );
+    }
+
+    /// A call either budget refuses spends neither.
+    #[test]
+    fn only_admitted_calls_are_charged() {
+        let limits = IssuerLimits::default();
+        let count = |key: &str| limits.issuers.get(key).map(|e| e.1).unwrap_or(0);
+        limits
+            .issuers
+            .insert("did:plc:a".into(), (1_000, ISSUER_CHECKS_PER_MINUTE));
+        assert!(limits.charge_space_at("did:plc:a", "s1", 1_000).is_err());
+        assert_eq!(count("did:plc:a\ns1"), 0, "the ceiling refused it first");
+
+        let limits = IssuerLimits::default();
+        let count = |key: &str| limits.issuers.get(key).map(|e| e.1).unwrap_or(0);
+        limits
+            .issuers
+            .insert("did:plc:b\ns1".into(), (1_000, CHECKS_PER_MINUTE));
+        assert!(limits.charge_space_at("did:plc:b", "s1", 1_000).is_err());
+        assert_eq!(count("did:plc:b"), 0, "refunded when the space refused it");
     }
 
     #[test]
