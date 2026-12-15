@@ -42,26 +42,6 @@ on:
         description: "Build server (unit tests, e2e, frontend, lint)"
         type: boolean
         default: true
-      oauth-client:
-        description: "Build oauth-client"
-        type: boolean
-        default: false
-      oauth-client-browser:
-        description: "Build oauth-client-browser"
-        type: boolean
-        default: false
-      oauth-client-node:
-        description: "Build oauth-client-node"
-        type: boolean
-        default: false
-      lex-agent:
-        description: "Build lex-agent"
-        type: boolean
-        default: false
-      nsid:
-        description: "Build nsid"
-        type: boolean
-        default: false
   delete:
 
 env:
@@ -72,12 +52,12 @@ permissions:
 
 # Concurrency is set per job. A newer run on the same pull request, or the
 # same branch, cancels the older run's checks (`ci-…` groups). The jobs that
-# cut a version (`release`, `release-*`) are never cancelled once started
+# cut a version (`release`) are never cancelled once started
 # (`release-…` groups, cancel-in-progress false; a newer run can only drop one
 # still pending, which has cut nothing), and the job after it (`artifacts`)
 # has no group and follows `release`
-# alone (`always() && needs.release.result == 'success'`). The release jobs
-# run only in a release run, where none of the checks run; each needs only
+# alone (`always() && needs.release.result == 'success'`). The release job
+# runs only in a release run, where none of the checks run; it needs only
 # `changes` and `ci-gate`. The event name in the `ci-` group keeps a branch
 # deletion's run from cancelling a push's, and a release run's from
 # cancelling a push run's.
@@ -121,17 +101,7 @@ jobs:
       # A release run tests nothing: it leaves these empty, and reports what
       # changed since the last release under `release-*` instead.
       server: ${{ !inputs.release && steps.filter.outputs.server || '' }}
-      oauth-client: ${{ !inputs.release && steps.filter.outputs.oauth-client || '' }}
-      oauth-client-browser: ${{ !inputs.release && steps.filter.outputs.oauth-client-browser || '' }}
-      oauth-client-node: ${{ !inputs.release && steps.filter.outputs.oauth-client-node || '' }}
-      lex-agent: ${{ !inputs.release && steps.filter.outputs.lex-agent || '' }}
-      nsid: ${{ !inputs.release && steps.filter.outputs.nsid || '' }}
       release-server: ${{ inputs.release && steps.filter.outputs.server || '' }}
-      release-oauth-client: ${{ inputs.release && steps.filter.outputs.oauth-client || '' }}
-      release-oauth-client-browser: ${{ inputs.release && steps.filter.outputs.oauth-client-browser || '' }}
-      release-oauth-client-node: ${{ inputs.release && steps.filter.outputs.oauth-client-node || '' }}
-      release-lex-agent: ${{ inputs.release && steps.filter.outputs.lex-agent || '' }}
-      release-nsid: ${{ inputs.release && steps.filter.outputs.nsid || '' }}
       moved-docs: ${{ steps.filter.outputs.moved-docs }}
     steps:
       - name: Checkout repository
@@ -197,20 +167,6 @@ jobs:
               # a change that weakens a check has to face the suite it guards.
               - 'scripts/**'
               - '.github/workflows/**'
-            oauth-client:
-              - 'packages/oauth-client/**'
-            oauth-client-browser:
-              - 'packages/oauth-client/**'
-              - 'packages/oauth-client-browser/**'
-            oauth-client-node:
-              - 'packages/oauth-client/**'
-              - 'packages/oauth-client-node/**'
-            lex-agent:
-              - 'packages/oauth-client/**'
-              - 'packages/lex-agent/**'
-            nsid:
-              - 'crates/happyview-nsid/**'
-              - 'packages/nsid/**'
             # Read by `docs-moved`. Added and modified files only, so a change
             # that deletes the old tree passes. A rename counts as a delete of
             # the old path and an add of the new one, so moving a file in here
@@ -1240,11 +1196,6 @@ jobs:
     # `failed` lists the parts (or `head`) whose tests failed.
     outputs:
       server: ${{ steps.gate.outputs.server }}
-      oauth-client: ${{ steps.gate.outputs.oauth-client }}
-      oauth-client-browser: ${{ steps.gate.outputs.oauth-client-browser }}
-      oauth-client-node: ${{ steps.gate.outputs.oauth-client-node }}
-      lex-agent: ${{ steps.gate.outputs.lex-agent }}
-      nsid: ${{ steps.gate.outputs.nsid }}
       failed: ${{ steps.gate.outputs.failed }}
     steps:
       - name: Checkout repository
@@ -1265,7 +1216,7 @@ jobs:
           SHA: ${{ github.sha }}
         run: |
           set -euo pipefail
-          parts="server oauth-client oauth-client-browser oauth-client-node lex-agent nsid"
+          parts="server"
           if [ "$SKIP" = true ]; then
             echo "::warning::skip_ci_gate is set: releasing ${SHA:0:12} without checking its push runs."
             for p in $parts; do echo "$p=passed" >> "$GITHUB_OUTPUT"; done
@@ -1389,399 +1340,6 @@ jobs:
       ATCR_NAMESPACE: ${{ secrets.ATCR_NAMESPACE }}
       RELEASE_RECORDS_IDENTIFIER: ${{ secrets.RELEASE_RECORDS_IDENTIFIER }}
       RELEASE_RECORDS_APP_PASSWORD: ${{ secrets.RELEASE_RECORDS_APP_PASSWORD }}
-
-  # ---------------------------------------------------------------------------
-  # SDK — per-package tests + releases
-  # ---------------------------------------------------------------------------
-  test-oauth-client:
-    concurrency:
-      group: ci-${{ github.event_name }}-${{ github.event.pull_request.number || github.ref }}-test-oauth-client
-      cancel-in-progress: true
-    needs: changes
-    if: always() && (needs.changes.outputs.oauth-client == 'true' || (github.event_name == 'workflow_dispatch' && !inputs.release && inputs.oauth-client))
-    runs-on: depot-ubuntu-24.04
-    steps:
-      - name: Checkout repository
-        uses: actions/checkout@v7
-
-      - name: Setup Bun
-        uses: oven-sh/setup-bun@v2
-
-      - name: Install dependencies
-        run: bun install
-
-      - name: Build
-        run: bun run --filter '@happyview/oauth-client' build
-
-      - name: Typecheck
-        run: bun run --filter '@happyview/oauth-client' typecheck
-
-      - name: Test
-        run: bun run --filter '@happyview/oauth-client' test
-
-  test-oauth-client-browser:
-    concurrency:
-      group: ci-${{ github.event_name }}-${{ github.event.pull_request.number || github.ref }}-test-oauth-client-browser
-      cancel-in-progress: true
-    needs: changes
-    if: always() && (needs.changes.outputs.oauth-client-browser == 'true' || (github.event_name == 'workflow_dispatch' && !inputs.release && inputs.oauth-client-browser))
-    runs-on: depot-ubuntu-24.04
-    steps:
-      - name: Checkout repository
-        uses: actions/checkout@v7
-
-      - name: Setup Bun
-        uses: oven-sh/setup-bun@v2
-
-      - name: Install dependencies
-        run: bun install
-
-      - name: Build oauth-client
-        run: bun run --filter '@happyview/oauth-client' build
-
-      - name: Build oauth-client-browser
-        run: bun run --filter '@happyview/oauth-client-browser' build
-
-      - name: Typecheck
-        run: bun run --filter '@happyview/oauth-client-browser' typecheck
-
-      - name: Test
-        run: bun run --filter '@happyview/oauth-client-browser' test
-
-  test-oauth-client-node:
-    concurrency:
-      group: ci-${{ github.event_name }}-${{ github.event.pull_request.number || github.ref }}-test-oauth-client-node
-      cancel-in-progress: true
-    needs: changes
-    if: always() && (needs.changes.outputs.oauth-client-node == 'true' || (github.event_name == 'workflow_dispatch' && !inputs.release && inputs.oauth-client-node))
-    runs-on: depot-ubuntu-24.04
-    steps:
-      - name: Checkout repository
-        uses: actions/checkout@v7
-
-      - name: Setup Bun
-        uses: oven-sh/setup-bun@v2
-
-      - name: Install dependencies
-        run: bun install
-
-      - name: Build oauth-client
-        run: bun run --filter '@happyview/oauth-client' build
-
-      - name: Build oauth-client-node
-        run: bun run --filter '@happyview/oauth-client-node' build
-
-      - name: Typecheck
-        run: bun run --filter '@happyview/oauth-client-node' typecheck
-
-      - name: Test
-        run: bun run --filter '@happyview/oauth-client-node' test
-
-  test-lex-agent:
-    concurrency:
-      group: ci-${{ github.event_name }}-${{ github.event.pull_request.number || github.ref }}-test-lex-agent
-      cancel-in-progress: true
-    needs: changes
-    if: always() && (needs.changes.outputs.lex-agent == 'true' || (github.event_name == 'workflow_dispatch' && !inputs.release && inputs.lex-agent))
-    runs-on: depot-ubuntu-24.04
-    steps:
-      - name: Checkout repository
-        uses: actions/checkout@v7
-
-      - name: Setup Bun
-        uses: oven-sh/setup-bun@v2
-
-      - name: Install dependencies
-        run: bun install
-
-      - name: Build oauth-client
-        run: bun run --filter '@happyview/oauth-client' build
-
-      - name: Build lex-agent
-        run: bun run --filter '@happyview/lex-agent' build
-
-      - name: Typecheck
-        run: bun run --filter '@happyview/lex-agent' typecheck
-
-      - name: Test
-        run: bun run --filter '@happyview/lex-agent' test
-
-  test-nsid:
-    concurrency:
-      group: ci-${{ github.event_name }}-${{ github.event.pull_request.number || github.ref }}-test-nsid
-      cancel-in-progress: true
-    needs: changes
-    if: always() && (needs.changes.outputs.nsid == 'true' || (github.event_name == 'workflow_dispatch' && !inputs.release && inputs.nsid))
-    runs-on: depot-ubuntu-24.04
-    steps:
-      - name: Checkout repository
-        uses: actions/checkout@v7
-
-      - name: Setup Bun
-        uses: oven-sh/setup-bun@v2
-
-      - name: Install dependencies
-        run: bun install
-
-      - name: Build
-        run: bun run --filter '@happyview/nsid' build
-
-      - name: Typecheck
-        run: bun run --filter '@happyview/nsid' typecheck
-
-      - name: Test
-        run: bun run --filter '@happyview/nsid' test
-
-  release-oauth-client:
-    concurrency:
-      group: release-${{ github.ref }}-release-oauth-client
-      cancel-in-progress: false
-    if: >-
-      contains(fromJSON('["refs/heads/main", "refs/heads/beta", "refs/heads/alpha"]'), github.ref)
-      && github.event_name == 'workflow_dispatch' && inputs.release
-      && needs.ci-gate.outputs.oauth-client == 'passed'
-      && needs.changes.outputs.release-oauth-client == 'true'
-    needs: [changes, ci-gate]
-    runs-on: ubuntu-latest
-    permissions:
-      contents: write
-      id-token: write
-      # @semantic-release/github comments on the released issues and PRs.
-      issues: write
-      pull-requests: write
-    steps:
-      - name: Checkout repository
-        uses: actions/checkout@v7
-        with:
-          fetch-depth: 0
-
-      - name: Setup Bun
-        uses: oven-sh/setup-bun@v2
-
-      - name: Setup Node.js
-        uses: actions/setup-node@v7
-        with:
-          node-version: 24
-
-      - name: Install dependencies
-        run: bun install
-
-      - name: Build oauth-client
-        run: bun run --filter '@happyview/oauth-client' build
-
-      - name: Ensure npm supports trusted publishing
-        run: npm install -g npm@latest
-
-      - name: Release oauth-client
-        env:
-          GITHUB_TOKEN: ${{ github.token }}
-        working-directory: packages/oauth-client
-        run: npx semantic-release
-
-  release-oauth-client-browser:
-    concurrency:
-      group: release-${{ github.ref }}-release-oauth-client-browser
-      cancel-in-progress: false
-    if: >-
-      always()
-      && !cancelled()
-      && needs.changes.result == 'success'
-      && contains(fromJSON('["refs/heads/main", "refs/heads/beta", "refs/heads/alpha"]'), github.ref)
-      && github.event_name == 'workflow_dispatch' && inputs.release
-      && needs.ci-gate.outputs.oauth-client-browser == 'passed'
-      && needs.changes.outputs.release-oauth-client-browser == 'true'
-      && (needs.release-oauth-client.result == 'success' || needs.changes.outputs.release-oauth-client != 'true')
-    needs: [changes, ci-gate, release-oauth-client]
-    runs-on: ubuntu-latest
-    permissions:
-      contents: write
-      id-token: write
-      # @semantic-release/github comments on the released issues and PRs.
-      issues: write
-      pull-requests: write
-    steps:
-      - name: Checkout repository
-        uses: actions/checkout@v7
-        with:
-          fetch-depth: 0
-
-      - name: Setup Bun
-        uses: oven-sh/setup-bun@v2
-
-      - name: Setup Node.js
-        uses: actions/setup-node@v7
-        with:
-          node-version: 24
-
-      - name: Install dependencies
-        run: bun install
-
-      - name: Build SDK packages
-        run: bun run --filter '@happyview/*' build
-
-      - name: Resolve workspace dependencies to published versions
-        run: bash scripts/resolve-workspace-deps.sh packages/oauth-client-browser
-
-      - name: Ensure npm supports trusted publishing
-        run: npm install -g npm@latest
-
-      - name: Release oauth-client-browser
-        env:
-          GITHUB_TOKEN: ${{ github.token }}
-        working-directory: packages/oauth-client-browser
-        run: npx semantic-release
-
-  release-oauth-client-node:
-    concurrency:
-      group: release-${{ github.ref }}-release-oauth-client-node
-      cancel-in-progress: false
-    if: >-
-      always()
-      && !cancelled()
-      && needs.changes.result == 'success'
-      && contains(fromJSON('["refs/heads/main", "refs/heads/beta", "refs/heads/alpha"]'), github.ref)
-      && github.event_name == 'workflow_dispatch' && inputs.release
-      && needs.ci-gate.outputs.oauth-client-node == 'passed'
-      && needs.changes.outputs.release-oauth-client-node == 'true'
-      && (needs.release-oauth-client.result == 'success' || needs.changes.outputs.release-oauth-client != 'true')
-    needs: [changes, ci-gate, release-oauth-client]
-    runs-on: ubuntu-latest
-    permissions:
-      contents: write
-      id-token: write
-      # @semantic-release/github comments on the released issues and PRs.
-      issues: write
-      pull-requests: write
-    steps:
-      - name: Checkout repository
-        uses: actions/checkout@v7
-        with:
-          fetch-depth: 0
-
-      - name: Setup Bun
-        uses: oven-sh/setup-bun@v2
-
-      - name: Setup Node.js
-        uses: actions/setup-node@v7
-        with:
-          node-version: 24
-
-      - name: Install dependencies
-        run: bun install
-
-      - name: Build SDK packages
-        run: bun run --filter '@happyview/*' build
-
-      - name: Resolve workspace dependencies to published versions
-        run: bash scripts/resolve-workspace-deps.sh packages/oauth-client-node
-
-      - name: Ensure npm supports trusted publishing
-        run: npm install -g npm@latest
-
-      - name: Release oauth-client-node
-        env:
-          GITHUB_TOKEN: ${{ github.token }}
-        working-directory: packages/oauth-client-node
-        run: npx semantic-release
-
-  release-lex-agent:
-    concurrency:
-      group: release-${{ github.ref }}-release-lex-agent
-      cancel-in-progress: false
-    if: >-
-      always()
-      && !cancelled()
-      && needs.changes.result == 'success'
-      && contains(fromJSON('["refs/heads/main", "refs/heads/beta", "refs/heads/alpha"]'), github.ref)
-      && github.event_name == 'workflow_dispatch' && inputs.release
-      && needs.ci-gate.outputs.lex-agent == 'passed'
-      && needs.changes.outputs.release-lex-agent == 'true'
-      && (needs.release-oauth-client.result == 'success' || needs.changes.outputs.release-oauth-client != 'true')
-    needs: [changes, ci-gate, release-oauth-client]
-    runs-on: ubuntu-latest
-    permissions:
-      contents: write
-      id-token: write
-      # @semantic-release/github comments on the released issues and PRs.
-      issues: write
-      pull-requests: write
-    steps:
-      - name: Checkout repository
-        uses: actions/checkout@v7
-        with:
-          fetch-depth: 0
-
-      - name: Setup Bun
-        uses: oven-sh/setup-bun@v2
-
-      - name: Setup Node.js
-        uses: actions/setup-node@v7
-        with:
-          node-version: 24
-
-      - name: Install dependencies
-        run: bun install
-
-      - name: Build SDK packages
-        run: bun run --filter '@happyview/*' build
-
-      - name: Resolve workspace dependencies to published versions
-        run: bash scripts/resolve-workspace-deps.sh packages/lex-agent
-
-      - name: Ensure npm supports trusted publishing
-        run: npm install -g npm@latest
-
-      - name: Release lex-agent
-        env:
-          GITHUB_TOKEN: ${{ github.token }}
-        working-directory: packages/lex-agent
-        run: npx semantic-release
-
-  release-nsid:
-    concurrency:
-      group: release-${{ github.ref }}-release-nsid
-      cancel-in-progress: false
-    if: >-
-      contains(fromJSON('["refs/heads/main", "refs/heads/beta", "refs/heads/alpha"]'), github.ref)
-      && github.event_name == 'workflow_dispatch' && inputs.release
-      && needs.ci-gate.outputs.nsid == 'passed'
-      && needs.changes.outputs.release-nsid == 'true'
-    needs: [changes, ci-gate]
-    runs-on: ubuntu-latest
-    permissions:
-      contents: write
-      id-token: write
-      # @semantic-release/github comments on the released issues and PRs.
-      issues: write
-      pull-requests: write
-    steps:
-      - name: Checkout repository
-        uses: actions/checkout@v7
-        with:
-          fetch-depth: 0
-
-      - name: Setup Bun
-        uses: oven-sh/setup-bun@v2
-
-      - name: Setup Node.js
-        uses: actions/setup-node@v7
-        with:
-          node-version: 24
-
-      - name: Install dependencies
-        run: bun install
-
-      - name: Build nsid
-        run: bun run --filter '@happyview/nsid' build
-
-      - name: Ensure npm supports trusted publishing
-        run: npm install -g npm@latest
-
-      - name: Release nsid
-        env:
-          GITHUB_TOKEN: ${{ github.token }}
-        working-directory: packages/nsid
-        run: npx semantic-release
 
   # ---------------------------------------------------------------------------
   # Mirror to Tangled

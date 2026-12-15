@@ -23,8 +23,8 @@
 #
 #    Anything but `passed` ends the output there.
 #
-# 2. One line per releasable part (the `server` filter and each SDK
-#    package's filter in <sha>'s ci.yml): whether its code at <sha> was
+# 2. One line per releasable part (the `server` filter in <sha>'s
+#    ci.yml): whether its code at <sha> was
 #    tested. A newer push cancels the older push's run, and the newer run
 #    tests only what the newer push changed, so a change in a cancelled push
 #    can reach a head whose own run skipped that part's tests. Among the push
@@ -91,12 +91,7 @@ read_failed() {
 
 # part | filter in ci.yml | its last release tag | its test jobs (a trailing
 # `*` matches a matrix job's name prefix)
-parts='server|server|v[0-9]*|unit-tests e2e-tests e2e-tests-sqlite lua-differential frontend playwright lint portability*
-oauth-client|oauth-client|@happyview/oauth-client-v[0-9]*|test-oauth-client
-oauth-client-browser|oauth-client-browser|@happyview/oauth-client-browser-v[0-9]*|test-oauth-client-browser
-oauth-client-node|oauth-client-node|@happyview/oauth-client-node-v[0-9]*|test-oauth-client-node
-lex-agent|lex-agent|@happyview/lex-agent-v[0-9]*|test-lex-agent
-nsid|nsid|@happyview/nsid-v[0-9]*|test-nsid'
+parts='server|server|v[0-9]*|unit-tests e2e-tests e2e-tests-sqlite lua-differential frontend playwright lint portability*'
 
 # --- push runs, newest first, one page at a time -------------------------------------
 # One per line, `id|sha|status|conclusion|url|check suite id`: `|`, not a
