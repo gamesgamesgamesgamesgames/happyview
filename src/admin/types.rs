@@ -144,6 +144,12 @@ pub(super) struct CountsResponse {
 }
 
 #[derive(Serialize)]
+pub(super) struct IngestResponse {
+    /// `INGEST_PAUSED`: no record source or backfill runs.
+    pub paused: bool,
+}
+
+#[derive(Serialize)]
 pub(super) struct CollectionStat {
     pub(super) collection: String,
     pub(super) count: i64,

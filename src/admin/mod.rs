@@ -61,14 +61,15 @@ pub(crate) use lexicons::records_not_locally_deletable;
 pub fn admin_routes(state: AppState) -> Router<AppState> {
     // The record source's routes, each behind the admin auth layer. Its
     // router carries its own state, so it joins this one as a stateless one.
-    let source_routes = state
-        .source
-        .admin_routes()
-        .route_layer(axum::middleware::from_fn_with_state(
+    // A source that never started, as while ingest is paused, has none.
+    let mut source_routes = state.source.admin_routes();
+    if source_routes.has_routes() {
+        source_routes = source_routes.route_layer(axum::middleware::from_fn_with_state(
             state.clone(),
             auth::require_admin_caller,
-        ))
-        .with_state(());
+        ));
+    }
+    let source_routes = source_routes.with_state(());
     let audited_read =
         axum::middleware::from_fn_with_state(state.clone(), crate::csrf::audited_read);
     Router::new()
@@ -122,6 +123,7 @@ pub fn admin_routes(state: AppState) -> Router<AppState> {
         .route("/project/bundles/{sha256}", get(project::get_bundle))
         .route("/stats", get(stats::stats))
         .route("/stats/counts", get(stats::counts))
+        .route("/ingest", get(stats::ingest))
         .route(
             "/spaces/migration-status",
             get(spaces_migration::migration_status),

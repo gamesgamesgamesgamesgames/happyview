@@ -22,9 +22,11 @@ use serde_json::{Value, json};
 use tower::ServiceExt;
 
 use common::fake_storage::FakeStorage;
+use common::jetstream::{self as js, MockJetstream};
 
 const ADMIN: &str = "did:plc:runentrypointadmin";
 const JOB: &str = "double-job";
+const GAME: &str = "games.gamesgamesgamesgames.game";
 
 /// A source that records what HappyView asked of it.
 #[derive(Default)]
@@ -179,7 +181,7 @@ async fn boot_runs_the_given_source_and_routes_backfills_and_admin_requests_to_i
     assert_eq!(
         *double.backfills.lock().unwrap(),
         [BackfillRequest {
-            collection: Some("games.gamesgamesgamesgames.game".into()),
+            collection: Some(GAME.into()),
             dids: Vec::new(),
             source: None,
             actor: ADMIN.into(),
@@ -201,6 +203,225 @@ async fn boot_routes_claimed_collections_to_the_given_storage() {
     )
     .await;
     assert!(state.records.external().is_some());
+}
+
+fn paused(dir: &std::path::Path) -> happyview::config::Config {
+    let mut config = config(dir);
+    config.ingest = happyview::config::Ingest::Paused;
+    config
+}
+
+/// Paused, boot never starts the source, starts no backfill, and serves
+/// everything else.
+#[tokio::test]
+async fn a_paused_boot_starts_no_source_or_backfill_and_still_serves() {
+    let dir = tempfile::tempdir().unwrap();
+    let double = Arc::new(Double::default());
+    let state = happyview::run::boot_for_test(
+        paused(dir.path()),
+        Providers {
+            source: double.clone(),
+            storage: None,
+        },
+    )
+    .await;
+
+    assert_eq!(double.starts.load(Ordering::SeqCst), 0);
+
+    let (status, body) = send(
+        &state,
+        admin(&state, Request::post("/admin/lexicons"))
+            .header("content-type", "application/json")
+            .body(Body::from(
+                json!({
+                    "lexicon_json": common::fixtures::game_record_lexicon(),
+                    "backfill": true,
+                })
+                .to_string(),
+            ))
+            .unwrap(),
+    )
+    .await;
+    assert_eq!(status, StatusCode::CREATED, "{body}");
+    assert!(body["backfill_job_id"].is_null(), "{body}");
+    assert!(double.backfills.lock().unwrap().is_empty());
+
+    let (status, body) = send(
+        &state,
+        admin(&state, Request::get("/admin/ingest"))
+            .body(Body::empty())
+            .unwrap(),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    assert_eq!(body, json!({ "paused": true }));
+
+    let (status, body) = send(
+        &state,
+        admin(&state, Request::get("/admin/stats"))
+            .body(Body::empty())
+            .unwrap(),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    assert_eq!(body["collections"][0]["collection"], GAME);
+
+    let (status, _) = send(
+        &state,
+        Request::get("/health")
+            .header("host", "127.0.0.1")
+            .body(Body::empty())
+            .unwrap(),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK);
+}
+
+#[tokio::test]
+async fn admin_ingest_says_running_when_not_paused() {
+    let dir = tempfile::tempdir().unwrap();
+    let state = boot_in(dir.path()).await;
+    let (status, body) = send(
+        &state,
+        admin(&state, Request::get("/admin/ingest"))
+            .body(Body::empty())
+            .unwrap(),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    assert_eq!(body, json!({ "paused": false }));
+
+    let (status, _) = send(
+        &state,
+        Request::get("/admin/ingest")
+            .header("host", "127.0.0.1")
+            .body(Body::empty())
+            .unwrap(),
+    )
+    .await;
+    assert_eq!(status, StatusCode::UNAUTHORIZED);
+}
+
+fn jetstream(mock: &MockJetstream) -> Arc<happyview_source_jetstream::JetstreamSource> {
+    use happyview_source_jetstream::consumer::config::{
+        DRAIN_TIMEOUT, ProtocolChoice, Settings, parse_endpoint,
+    };
+    happyview_source_jetstream::JetstreamSource::builder()
+        .settings(Settings {
+            endpoint: parse_endpoint(&mock.url()),
+            protocol: ProtocolChoice::Auto,
+            compression: true,
+            workers: 2,
+            invalid_request_retry: std::time::Duration::from_millis(100),
+            drain_timeout: DRAIN_TIMEOUT,
+            stall_timeout: None,
+        })
+        .build()
+}
+
+async fn settings(state: &AppState, keys: &[&str]) -> Vec<Option<String>> {
+    let mut out = Vec::new();
+    for key in keys {
+        out.push(happyview::admin::settings::get_setting(&state.db, key, state.db_backend).await);
+    }
+    out
+}
+
+/// A paused instance leaves the Jetstream cursor alone and never connects;
+/// unpaused and restarted, it resumes from that cursor.
+#[tokio::test]
+async fn unpausing_resumes_jetstream_from_the_stored_cursor() {
+    const CURSOR_KEYS: [&str; 3] = ["jetstream_seq", "jetstream_cursor", "jetstream_host"];
+    let dir = tempfile::tempdir().unwrap();
+    let mock = MockJetstream::start().await;
+
+    let state = happyview::run::boot_for_test(
+        paused(dir.path()),
+        Providers {
+            source: jetstream(&mock),
+            storage: None,
+        },
+    )
+    .await;
+    let (status, body) = send(
+        &state,
+        admin(&state, Request::post("/admin/lexicons"))
+            .header("content-type", "application/json")
+            .body(Body::from(
+                json!({
+                    "lexicon_json": common::fixtures::game_record_lexicon(),
+                    "backfill": true,
+                })
+                .to_string(),
+            ))
+            .unwrap(),
+    )
+    .await;
+    assert_eq!(status, StatusCode::CREATED, "{body}");
+    let witnessed = js::witnessed_us(10).to_string();
+    for (key, value) in
+        CURSOR_KEYS
+            .into_iter()
+            .zip(["10", witnessed.as_str(), mock.host().as_str()])
+    {
+        happyview::db::query(
+            "INSERT INTO happyview_instance_settings (key, value, updated_at) VALUES (?, ?, '2026-01-01T00:00:00+00:00')",
+        )
+        .bind(key)
+        .bind(value)
+        .execute(&state.db)
+        .await
+        .unwrap();
+    }
+    let stored = settings(&state, &CURSOR_KEYS).await;
+    let (status, _) = send(
+        &state,
+        admin(&state, Request::get("/admin/jetstream/status"))
+            .body(Body::empty())
+            .unwrap(),
+    )
+    .await;
+    assert_eq!(
+        status,
+        StatusCode::NOT_FOUND,
+        "a paused source has no routes"
+    );
+
+    tokio::time::sleep(std::time::Duration::from_secs(1)).await;
+    assert!(mock.connections().is_empty(), "a paused instance connected");
+    assert_eq!(settings(&state, &CURSOR_KEYS).await, stored);
+    let (jobs,): (i64,) = happyview::db::query_as("SELECT COUNT(*) FROM happyview_backfill_jobs")
+        .fetch_one(&state.db)
+        .await
+        .unwrap();
+    assert_eq!(jobs, 0, "a paused instance started a backfill");
+    drop(state);
+
+    let state = happyview::run::boot_for_test(
+        config(dir.path()),
+        Providers {
+            source: jetstream(&mock),
+            storage: None,
+        },
+    )
+    .await;
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(30);
+    while mock.connections().is_empty() {
+        assert!(
+            std::time::Instant::now() < deadline,
+            "the unpaused instance never connected"
+        );
+        tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+    }
+    assert_eq!(mock.connections()[0].param("cursor").as_deref(), Some("10"));
+    let (status, _) = send(
+        &state,
+        admin(&state, Request::get("/admin/jetstream/status"))
+            .body(Body::empty())
+            .unwrap(),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK);
 }
 
 /// Boot installs `HAPPYVIEW_DEFAULT_PLUGINS` in the background, after the

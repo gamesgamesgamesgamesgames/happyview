@@ -218,6 +218,13 @@ impl AppState {
             );
             return Ok(None);
         }
+        if self.config.ingest.is_paused() {
+            tracing::info!(
+                collection = collection.as_str(),
+                "ingest is paused; not backfilling"
+            );
+            return Ok(None);
+        }
         self.source
             .start_backfill(happyview_provider::BackfillRequest {
                 collection: Some(collection),

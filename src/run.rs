@@ -1302,8 +1302,14 @@ async fn boot(
     tokio::spawn(crate::spaces::handoff::watch::run(state.clone()));
 
     // Where `jetstream::spawn` stood: live ingest starts after the project
-    // is installed and before anything else is spawned.
-    if let Err(e) = state
+    // is installed and before anything else is spawned. Paused, the source
+    // never starts, so every cursor stays where the last run left it.
+    if state.config.ingest.is_paused() {
+        warn!(
+            source = state.source.id(),
+            "ingest is paused (INGEST_PAUSED): no record source or backfill runs"
+        );
+    } else if let Err(e) = state
         .source
         .clone()
         .start(crate::host::AppHost::new(state.clone()))
