@@ -18,6 +18,13 @@ pub trait RecordSource: Send + Sync + 'static {
     ) -> Option<&'static sqlx::migrate::Migrator>;
     /// Spawn live ingest and resume interrupted jobs. Returns once spawned.
     async fn start(self: Arc<Self>, host: Arc<dyn Host>) -> Result<(), ProviderError>;
+    /// Instead of `start` while ingest is paused: take `host` and serve
+    /// what the source serves (admin routes, claimed collections) without
+    /// ingesting, resuming jobs or moving a cursor.
+    async fn start_paused(self: Arc<Self>, host: Arc<dyn Host>) -> Result<(), ProviderError> {
+        let _ = host;
+        Ok(())
+    }
     /// Mounted under `/admin` behind the host's auth layer.
     fn admin_routes(&self) -> axum::Router;
     async fn start_backfill(&self, req: BackfillRequest) -> Result<Option<String>, BackfillError>;

@@ -160,25 +160,42 @@ pub fn parse_dev_backfill(raw: Option<&str>) -> Result<bool, String> {
 pub enum Ingest {
     #[default]
     Running,
-    /// No record source starts and no backfill runs; everything else serves.
-    Paused,
+    /// No record source runs and no backfill starts; everything else serves.
+    Paused(PauseReason),
+}
+
+/// Why ingest is paused.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, serde::Serialize)]
+#[serde(rename_all = "snake_case")]
+pub enum PauseReason {
+    /// `INGEST_PAUSED=true`.
+    Configured,
+    /// `INGEST_PAUSED` held a value other than `true` or `false`.
+    InvalidValue,
 }
 
 impl Ingest {
     pub fn is_paused(self) -> bool {
-        self == Ingest::Paused
+        matches!(self, Ingest::Paused(_))
+    }
+
+    pub fn pause_reason(self) -> Option<PauseReason> {
+        match self {
+            Ingest::Running => None,
+            Ingest::Paused(reason) => Some(reason),
+        }
     }
 }
+
+const INVALID_INGEST_PAUSED: &str = "INGEST_PAUSED must be `true` or `false`";
 
 /// Parse `INGEST_PAUSED`: `true` pauses ingest; unset, empty or `false`
 /// leaves it running.
 pub fn parse_ingest_paused(raw: Option<&str>) -> Result<Ingest, String> {
     match raw.map(str::trim) {
         None | Some("") | Some("false") => Ok(Ingest::Running),
-        Some("true") => Ok(Ingest::Paused),
-        Some(other) => Err(format!(
-            "INGEST_PAUSED must be `true` or `false`, got {other:?}"
-        )),
+        Some("true") => Ok(Ingest::Paused(PauseReason::Configured)),
+        Some(other) => Err(format!("{INVALID_INGEST_PAUSED}, got {other:?}")),
     }
 }
 
@@ -650,7 +667,7 @@ impl Config {
                 Ok(ingest) => ingest,
                 Err(reason) => {
                     tracing::error!("{reason}. Ingest is PAUSED until it is fixed.");
-                    Ingest::Paused
+                    Ingest::Paused(PauseReason::InvalidValue)
                 }
             },
             superadmin_did: match parse_superadmin_did(var("SUPERADMIN_DID").as_deref()) {
@@ -689,6 +706,11 @@ impl Config {
         let mut errors = Vec::new();
         if let Err(e) = validate_session_secret(&self.session_secret) {
             errors.push(e);
+        }
+        if self.ingest == Ingest::Paused(PauseReason::InvalidValue) {
+            errors.push(format!(
+                "{INVALID_INGEST_PAUSED}. Ingest is paused until it is fixed."
+            ));
         }
         errors
     }
@@ -1718,8 +1740,9 @@ mod tests {
         assert_eq!(parse_ingest_paused(None), Ok(Ingest::Running));
         assert_eq!(parse_ingest_paused(Some("")), Ok(Ingest::Running));
         assert_eq!(parse_ingest_paused(Some("false")), Ok(Ingest::Running));
-        assert_eq!(parse_ingest_paused(Some("true")), Ok(Ingest::Paused));
-        assert_eq!(parse_ingest_paused(Some(" true ")), Ok(Ingest::Paused));
+        let paused = Ok(Ingest::Paused(PauseReason::Configured));
+        assert_eq!(parse_ingest_paused(Some("true")), paused);
+        assert_eq!(parse_ingest_paused(Some(" true ")), paused);
         assert!(parse_ingest_paused(Some("yes")).is_err());
         assert!(parse_ingest_paused(Some("TRUE")).is_err());
     }
@@ -1727,17 +1750,26 @@ mod tests {
     #[test]
     #[serial]
     fn from_env_pauses_ingest_on_a_value_it_cannot_read() {
-        for (raw, ingest) in [
-            ("true", Ingest::Paused),
-            ("false", Ingest::Running),
-            ("1", Ingest::Paused),
+        for (raw, ingest, reported) in [
+            ("true", Ingest::Paused(PauseReason::Configured), false),
+            ("false", Ingest::Running, false),
+            ("1", Ingest::Paused(PauseReason::InvalidValue), true),
         ] {
             unsafe {
                 clear_env();
                 set_required_env();
                 env::set_var("INGEST_PAUSED", raw);
             }
-            assert_eq!(Config::from_env().ingest, ingest, "INGEST_PAUSED={raw}");
+            let config = Config::from_env();
+            assert_eq!(config.ingest, ingest, "INGEST_PAUSED={raw}");
+            assert_eq!(
+                config
+                    .config_errors()
+                    .iter()
+                    .any(|e| e.contains("INGEST_PAUSED")),
+                reported,
+                "INGEST_PAUSED={raw}"
+            );
         }
     }
 

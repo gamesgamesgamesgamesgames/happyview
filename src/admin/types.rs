@@ -147,6 +147,7 @@ pub(super) struct CountsResponse {
 pub(super) struct IngestResponse {
     /// `INGEST_PAUSED`: no record source or backfill runs.
     pub paused: bool,
+    pub reason: Option<crate::config::PauseReason>,
 }
 
 #[derive(Serialize)]

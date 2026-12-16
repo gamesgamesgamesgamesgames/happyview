@@ -299,6 +299,15 @@ export function getStats() {
   return apiFetch<StatsResponse>("/admin/stats");
 }
 
+export interface IngestStatus {
+  paused: boolean;
+  reason: "configured" | "invalid_value" | null;
+}
+
+export function getIngest() {
+  return apiFetch<IngestStatus>("/admin/ingest");
+}
+
 export function getCollections() {
   return apiFetch<{ collections: string[] }>("/admin/records/collections");
 }
@@ -427,6 +436,7 @@ export function addNetworkLexicon(body: {
     authority_did: string;
     revision: number;
     backfill_job_id: string | null;
+    backfill_deferred: boolean;
   }>("/admin/network-lexicons", { method: "POST", body: JSON.stringify(body) });
 }
 

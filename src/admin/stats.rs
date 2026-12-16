@@ -85,6 +85,7 @@ pub(super) async fn ingest(
     auth.require(Permission::StatsRead).await?;
     Ok(Json(IngestResponse {
         paused: state.config.ingest.is_paused(),
+        reason: state.config.ingest.pause_reason(),
     }))
 }
 

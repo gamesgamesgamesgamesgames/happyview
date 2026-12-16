@@ -201,6 +201,10 @@ pub enum PluginSqlAccess {
     Refused,
 }
 
+/// An automatic backfill deferred while ingest is paused, keyed by
+/// collection, holding the actor who asked.
+const DEFERRED_BACKFILL_PREFIX: &str = "deferred_backfill:";
+
 impl AppState {
     /// The one way to start a backfill nobody explicitly asked for (an
     /// upload's or a project lexicon's `backfill = true`), so that
@@ -219,9 +223,17 @@ impl AppState {
             return Ok(None);
         }
         if self.config.ingest.is_paused() {
+            let key = format!("{DEFERRED_BACKFILL_PREFIX}{collection}");
+            admin::settings::put_setting(&self.db, &key, actor, self.db_backend)
+                .await
+                .map_err(|e| {
+                    happyview_provider::BackfillError::Internal(format!(
+                        "failed to defer the backfill: {e}"
+                    ))
+                })?;
             tracing::info!(
                 collection = collection.as_str(),
-                "ingest is paused; not backfilling"
+                "ingest is paused; the backfill starts once it resumes"
             );
             return Ok(None);
         }
@@ -234,6 +246,53 @@ impl AppState {
                 kind: happyview_provider::BackfillKind::Automatic,
             })
             .await
+    }
+
+    /// Start the automatic backfills deferred while ingest was paused, for
+    /// each collection still an indexed record lexicon that has none yet.
+    pub async fn start_deferred_backfills(&self) {
+        let sql = db::adapt_sql(
+            "SELECT key, value FROM happyview_instance_settings WHERE key LIKE ?",
+            self.db_backend,
+        );
+        let deferred: Vec<(String, String)> = match db::query_as(&sql)
+            .bind(format!("{DEFERRED_BACKFILL_PREFIX}%"))
+            .fetch_all(&self.db)
+            .await
+        {
+            Ok(rows) => rows,
+            Err(e) => {
+                tracing::warn!(error = %e, "failed to read the deferred backfills");
+                return;
+            }
+        };
+        for (key, actor) in deferred {
+            let Some(collection) = key.strip_prefix(DEFERRED_BACKFILL_PREFIX) else {
+                continue;
+            };
+            let wanted = self
+                .lexicons
+                .get(collection)
+                .await
+                .is_some_and(|l| l.lexicon_type == lexicon::LexiconType::Record)
+                && self.lexicons.is_indexed(collection)
+                && !self.source.has_backfill(collection).await;
+            if wanted
+                && let Err(e) = self
+                    .start_automatic_backfill(collection.to_string(), &actor)
+                    .await
+            {
+                tracing::warn!(collection, error = %e, "failed to start the deferred backfill");
+                continue;
+            }
+            let sql = db::adapt_sql(
+                "DELETE FROM happyview_instance_settings WHERE key = ?",
+                self.db_backend,
+            );
+            if let Err(e) = db::query(&sql).bind(&key).execute(&self.db).await {
+                tracing::warn!(collection, error = %e, "failed to clear the deferred backfill");
+            }
+        }
     }
 
     /// A dispatcher over this instance's plugin registry. Cheap: every field

@@ -140,12 +140,12 @@ pub(super) async fn add(
         notify_collections(&state).await;
     }
 
-    let backfill_job_id: Option<String> = if tracked.is_record
+    let wants_backfill = tracked.is_record
         && body.backfill
         && tracked.indexed
         && tracked.revision == 1
-        && auth.has(Permission::BackfillCreate)
-    {
+        && auth.has(Permission::BackfillCreate);
+    let backfill_job_id: Option<String> = if wants_backfill {
         match state
             .start_automatic_backfill(nsid.clone(), &auth.did)
             .await
@@ -170,6 +170,7 @@ pub(super) async fn add(
             "authority_did": tracked.authority_did,
             "revision": tracked.revision,
             "backfill_job_id": backfill_job_id,
+            "backfill_deferred": wants_backfill && state.config.ingest.is_paused(),
         })),
     ))
 }

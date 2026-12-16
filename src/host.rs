@@ -249,6 +249,13 @@ impl RecordSource for WeakSource {
         }
     }
 
+    async fn start_paused(self: Arc<Self>, host: Arc<dyn Host>) -> Result<(), ProviderError> {
+        match self.source.upgrade() {
+            Some(source) => source.start_paused(host).await,
+            None => Ok(()),
+        }
+    }
+
     fn admin_routes(&self) -> axum::Router {
         match self.source.upgrade() {
             Some(source) => source.admin_routes(),

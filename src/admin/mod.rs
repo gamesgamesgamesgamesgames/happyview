@@ -61,9 +61,14 @@ pub(crate) use lexicons::records_not_locally_deletable;
 pub fn admin_routes(state: AppState) -> Router<AppState> {
     // The record source's routes, each behind the admin auth layer. Its
     // router carries its own state, so it joins this one as a stateless one.
-    // A source that never started, as while ingest is paused, has none.
+    // A source that never started has none. While ingest is paused, they
+    // only read.
     let mut source_routes = state.source.admin_routes();
     if source_routes.has_routes() {
+        if state.config.ingest.is_paused() {
+            source_routes =
+                source_routes.route_layer(axum::middleware::from_fn(refuse_while_paused));
+        }
         source_routes = source_routes.route_layer(axum::middleware::from_fn_with_state(
             state.clone(),
             auth::require_admin_caller,
@@ -530,4 +535,17 @@ pub fn admin_routes(state: AppState) -> Router<AppState> {
             state.clone(),
             crate::auth::ticket::gate,
         ))
+}
+
+/// The record source's routes while ingest is paused: reads answer, and
+/// anything that would start or change a backfill is refused.
+async fn refuse_while_paused(
+    request: axum::extract::Request,
+    next: axum::middleware::Next,
+) -> axum::response::Response {
+    use axum::response::IntoResponse;
+    if request.method() == axum::http::Method::GET || request.method() == axum::http::Method::HEAD {
+        return next.run(request).await;
+    }
+    crate::error::AppError::Conflict("ingest is paused (INGEST_PAUSED)".into()).into_response()
 }
