@@ -155,6 +155,50 @@ pub fn parse_dev_backfill(raw: Option<&str>) -> Result<bool, String> {
     }
 }
 
+/// Whether this instance ingests records, from `INGEST_PAUSED`.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum Ingest {
+    #[default]
+    Running,
+    /// No record source runs and no backfill starts; everything else serves.
+    Paused(PauseReason),
+}
+
+/// Why ingest is paused.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, serde::Serialize)]
+#[serde(rename_all = "snake_case")]
+pub enum PauseReason {
+    /// `INGEST_PAUSED=true`.
+    Configured,
+    /// `INGEST_PAUSED` held a value other than `true` or `false`.
+    InvalidValue,
+}
+
+impl Ingest {
+    pub fn is_paused(self) -> bool {
+        matches!(self, Ingest::Paused(_))
+    }
+
+    pub fn pause_reason(self) -> Option<PauseReason> {
+        match self {
+            Ingest::Running => None,
+            Ingest::Paused(reason) => Some(reason),
+        }
+    }
+}
+
+const INVALID_INGEST_PAUSED: &str = "INGEST_PAUSED must be `true` or `false`";
+
+/// Parse `INGEST_PAUSED`: `true` pauses ingest; unset, empty or `false`
+/// leaves it running.
+pub fn parse_ingest_paused(raw: Option<&str>) -> Result<Ingest, String> {
+    match raw.map(str::trim) {
+        None | Some("") | Some("false") => Ok(Ingest::Running),
+        Some("true") => Ok(Ingest::Paused(PauseReason::Configured)),
+        Some(other) => Err(format!("{INVALID_INGEST_PAUSED}, got {other:?}")),
+    }
+}
+
 /// Parse `JOB_WORKER_CONCURRENCY`. Defaults to 1 (the historical behaviour);
 /// anything unparseable or below 1 falls back to 1; values above
 /// `MAX_JOB_WORKERS` clamp to it.
@@ -317,6 +361,8 @@ pub struct Config {
     /// Number of background job workers. 1 unless `JOB_WORKER_CONCURRENCY` says
     /// otherwise.
     pub job_worker_concurrency: usize,
+    /// From `INGEST_PAUSED`, read at boot.
+    pub ingest: Ingest,
     /// The account seeded as a super user at boot, from `SUPERADMIN_DID` or
     /// the project's `[instance] superadmin`.
     pub superadmin_did: Option<String>,
@@ -617,6 +663,13 @@ impl Config {
             job_worker_concurrency: parse_job_worker_concurrency(
                 var("JOB_WORKER_CONCURRENCY").as_deref(),
             ),
+            ingest: match parse_ingest_paused(var("INGEST_PAUSED").as_deref()) {
+                Ok(ingest) => ingest,
+                Err(reason) => {
+                    tracing::error!("{reason}. Ingest is PAUSED until it is fixed.");
+                    Ingest::Paused(PauseReason::InvalidValue)
+                }
+            },
             superadmin_did: match parse_superadmin_did(var("SUPERADMIN_DID").as_deref()) {
                 Ok(did) => did,
                 Err(reason) => {
@@ -653,6 +706,11 @@ impl Config {
         let mut errors = Vec::new();
         if let Err(e) = validate_session_secret(&self.session_secret) {
             errors.push(e);
+        }
+        if self.ingest == Ingest::Paused(PauseReason::InvalidValue) {
+            errors.push(format!(
+                "{INVALID_INGEST_PAUSED}. Ingest is paused until it is fixed."
+            ));
         }
         errors
     }
@@ -728,6 +786,7 @@ mod tests {
             "MANAGEMENT_TICKET_AUDIENCE",
             "MANAGEMENT_TICKET_JWKS",
             "JOB_WORKER_CONCURRENCY",
+            "INGEST_PAUSED",
             "SUPERADMIN_DID",
             "TELEMETRY_MANAGED_BY",
             "TOKEN_ENCRYPTION_KEY",
@@ -922,6 +981,7 @@ mod tests {
             did_web_host: None,
             management_return_origins: Vec::new(),
             job_worker_concurrency: 1,
+            ingest: Ingest::Running,
             superadmin_did: None,
             project_root: None,
             project: None,
@@ -1384,6 +1444,7 @@ mod tests {
             did_web_host: None,
             management_return_origins: Vec::new(),
             job_worker_concurrency: 1,
+            ingest: Ingest::Running,
             superadmin_did: None,
             project_root: None,
             project: None,
@@ -1429,6 +1490,7 @@ mod tests {
             did_web_host: None,
             management_return_origins: Vec::new(),
             job_worker_concurrency: 1,
+            ingest: Ingest::Running,
             superadmin_did: None,
             project_root: None,
             project: None,
@@ -1474,6 +1536,7 @@ mod tests {
             did_web_host: None,
             management_return_origins: Vec::new(),
             job_worker_concurrency: 1,
+            ingest: Ingest::Running,
             superadmin_did: None,
             project_root: None,
             project: None,
@@ -1519,6 +1582,7 @@ mod tests {
             did_web_host: None,
             management_return_origins: Vec::new(),
             job_worker_concurrency: 1,
+            ingest: Ingest::Running,
             superadmin_did: None,
             project_root: None,
             project: None,
@@ -1594,6 +1658,7 @@ mod tests {
             did_web_host: None,
             management_return_origins: Vec::new(),
             job_worker_concurrency: 1,
+            ingest: Ingest::Running,
             superadmin_did: None,
             project_root: None,
             project: None,
@@ -1667,6 +1732,45 @@ mod tests {
         let config = Config::from_env();
         assert_eq!(config.platform_api_key_hash, None);
         assert_eq!(config.job_worker_concurrency, 1);
+        assert_eq!(config.ingest, Ingest::Running);
+    }
+
+    #[test]
+    fn ingest_paused_takes_true_or_false() {
+        assert_eq!(parse_ingest_paused(None), Ok(Ingest::Running));
+        assert_eq!(parse_ingest_paused(Some("")), Ok(Ingest::Running));
+        assert_eq!(parse_ingest_paused(Some("false")), Ok(Ingest::Running));
+        let paused = Ok(Ingest::Paused(PauseReason::Configured));
+        assert_eq!(parse_ingest_paused(Some("true")), paused);
+        assert_eq!(parse_ingest_paused(Some(" true ")), paused);
+        assert!(parse_ingest_paused(Some("yes")).is_err());
+        assert!(parse_ingest_paused(Some("TRUE")).is_err());
+    }
+
+    #[test]
+    #[serial]
+    fn from_env_pauses_ingest_on_a_value_it_cannot_read() {
+        for (raw, ingest, reported) in [
+            ("true", Ingest::Paused(PauseReason::Configured), false),
+            ("false", Ingest::Running, false),
+            ("1", Ingest::Paused(PauseReason::InvalidValue), true),
+        ] {
+            unsafe {
+                clear_env();
+                set_required_env();
+                env::set_var("INGEST_PAUSED", raw);
+            }
+            let config = Config::from_env();
+            assert_eq!(config.ingest, ingest, "INGEST_PAUSED={raw}");
+            assert_eq!(
+                config
+                    .config_errors()
+                    .iter()
+                    .any(|e| e.contains("INGEST_PAUSED")),
+                reported,
+                "INGEST_PAUSED={raw}"
+            );
+        }
     }
 
     /// `Config::from_env` with `toml` installed as the project layer, then

@@ -22,14 +22,18 @@ use serde_json::{Value, json};
 use tower::ServiceExt;
 
 use common::fake_storage::FakeStorage;
+use common::jetstream::{self as js, MockJetstream};
+use happyview::config::{Ingest, PauseReason};
 
 const ADMIN: &str = "did:plc:runentrypointadmin";
 const JOB: &str = "double-job";
+const GAME: &str = "games.gamesgamesgamesgames.game";
 
 /// A source that records what HappyView asked of it.
 #[derive(Default)]
 struct Double {
     starts: AtomicUsize,
+    paused_starts: AtomicUsize,
     /// What `start` read back through the host after writing it.
     host_roundtrip: Mutex<Option<Option<String>>>,
     backfills: Mutex<Vec<BackfillRequest>>,
@@ -58,12 +62,18 @@ impl RecordSource for Double {
         Ok(())
     }
 
+    async fn start_paused(self: Arc<Self>, _host: Arc<dyn Host>) -> Result<(), ProviderError> {
+        self.paused_starts.fetch_add(1, Ordering::SeqCst);
+        Ok(())
+    }
+
     fn admin_routes(&self) -> axum::Router {
         axum::Router::new().route(
             "/backfill",
             get(|caller: AdminCaller| async move {
                 Json(json!({ "answered_by": "double", "caller": caller.did }))
-            }),
+            })
+            .post(|| async { Json(json!({ "id": JOB })) }),
         )
     }
 
@@ -179,7 +189,7 @@ async fn boot_runs_the_given_source_and_routes_backfills_and_admin_requests_to_i
     assert_eq!(
         *double.backfills.lock().unwrap(),
         [BackfillRequest {
-            collection: Some("games.gamesgamesgamesgames.game".into()),
+            collection: Some(GAME.into()),
             dids: Vec::new(),
             source: None,
             actor: ADMIN.into(),
@@ -201,6 +211,350 @@ async fn boot_routes_claimed_collections_to_the_given_storage() {
     )
     .await;
     assert!(state.records.external().is_some());
+}
+
+fn paused(dir: &std::path::Path) -> happyview::config::Config {
+    let mut config = config(dir);
+    config.ingest = Ingest::Paused(PauseReason::Configured);
+    config
+}
+
+async fn boot_with(config: happyview::config::Config, source: Arc<Double>) -> AppState {
+    happyview::run::boot_for_test(
+        config,
+        Providers {
+            source,
+            storage: None,
+        },
+    )
+    .await
+}
+
+async fn get_as_admin(state: &AppState, uri: &str) -> (StatusCode, Value) {
+    send(
+        state,
+        admin(state, Request::get(uri)).body(Body::empty()).unwrap(),
+    )
+    .await
+}
+
+async fn upload_game_lexicon(state: &AppState) -> Value {
+    let (status, body) = send(
+        state,
+        admin(state, Request::post("/admin/lexicons"))
+            .header("content-type", "application/json")
+            .body(Body::from(
+                json!({
+                    "lexicon_json": common::fixtures::game_record_lexicon(),
+                    "backfill": true,
+                })
+                .to_string(),
+            ))
+            .unwrap(),
+    )
+    .await;
+    assert_eq!(status, StatusCode::CREATED, "{body}");
+    body
+}
+
+/// Paused, boot gives the source its host without starting it, starts no
+/// backfill, and serves everything else; the source's routes only read.
+#[tokio::test]
+async fn a_paused_boot_starts_no_source_or_backfill_and_still_serves() {
+    let dir = tempfile::tempdir().unwrap();
+    let double = Arc::new(Double::default());
+    let state = boot_with(paused(dir.path()), double.clone()).await;
+
+    assert_eq!(double.starts.load(Ordering::SeqCst), 0);
+    assert_eq!(double.paused_starts.load(Ordering::SeqCst), 1);
+
+    let body = upload_game_lexicon(&state).await;
+    assert!(body["backfill_job_id"].is_null(), "{body}");
+    assert_eq!(body["backfill_deferred"], true, "{body}");
+    assert!(double.backfills.lock().unwrap().is_empty());
+
+    let (status, body) = get_as_admin(&state, "/admin/ingest").await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    assert_eq!(body, json!({ "paused": true, "reason": "configured" }));
+
+    let (status, body) = get_as_admin(&state, "/admin/backfill").await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    assert_eq!(body["answered_by"], "double");
+    let (status, body) = send(
+        &state,
+        admin(&state, Request::post("/admin/backfill"))
+            .body(Body::empty())
+            .unwrap(),
+    )
+    .await;
+    assert_eq!(status, StatusCode::CONFLICT, "{body}");
+
+    let (status, body) = get_as_admin(&state, "/admin/stats").await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    assert_eq!(body["collections"][0]["collection"], GAME);
+
+    let (status, _) = send(
+        &state,
+        Request::get("/health")
+            .header("host", "127.0.0.1")
+            .body(Body::empty())
+            .unwrap(),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK);
+}
+
+/// A backfill an upload asked for while paused starts on the first boot
+/// that isn't, once.
+#[tokio::test]
+async fn a_backfill_deferred_while_paused_starts_once_ingest_resumes() {
+    let dir = tempfile::tempdir().unwrap();
+    let state = boot_with(paused(dir.path()), Arc::new(Double::default())).await;
+    upload_game_lexicon(&state).await;
+    drop(state);
+
+    let resumed = Arc::new(Double::default());
+    let state = boot_with(config(dir.path()), resumed.clone()).await;
+    assert_eq!(resumed.starts.load(Ordering::SeqCst), 1);
+    assert_eq!(
+        *resumed.backfills.lock().unwrap(),
+        [BackfillRequest {
+            collection: Some(GAME.into()),
+            dids: Vec::new(),
+            source: None,
+            actor: ADMIN.into(),
+            kind: BackfillKind::Automatic,
+        }]
+    );
+    drop(state);
+
+    let again = Arc::new(Double::default());
+    let _state = boot_with(config(dir.path()), again.clone()).await;
+    assert!(again.backfills.lock().unwrap().is_empty());
+}
+
+#[tokio::test]
+async fn admin_ingest_answers_stats_readers_and_the_platform() {
+    use sha2::Digest;
+    const PLATFORM_KEY: &str = "hv_00000000000000000000000000ingest";
+    let dir = tempfile::tempdir().unwrap();
+    let mut config = config(dir.path());
+    config.platform_api_key_hash = Some(hex::encode(sha2::Sha256::digest(PLATFORM_KEY.as_bytes())));
+    let state = boot_with(config, Arc::new(Double::default())).await;
+
+    let (status, body) = get_as_admin(&state, "/admin/ingest").await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    assert_eq!(body, json!({ "paused": false, "reason": null }));
+
+    let bearer = |token: &str| {
+        Request::get("/admin/ingest")
+            .header("host", "127.0.0.1")
+            .header("authorization", format!("Bearer {token}"))
+            .body(Body::empty())
+            .unwrap()
+    };
+    let (status, body) = send(&state, bearer(PLATFORM_KEY)).await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    assert_eq!(body["paused"], false);
+
+    let (status, body) = send(
+        &state,
+        admin(&state, Request::post("/admin/api-keys"))
+            .header("content-type", "application/json")
+            .body(Body::from(
+                json!({ "name": "reader", "permissions": ["lexicons:read"] }).to_string(),
+            ))
+            .unwrap(),
+    )
+    .await;
+    assert_eq!(status, StatusCode::CREATED, "{body}");
+    let (status, _) = send(&state, bearer(body["key"].as_str().unwrap())).await;
+    assert_eq!(status, StatusCode::FORBIDDEN);
+
+    let (status, _) = send(
+        &state,
+        Request::get("/admin/ingest")
+            .header("host", "127.0.0.1")
+            .body(Body::empty())
+            .unwrap(),
+    )
+    .await;
+    assert_eq!(status, StatusCode::UNAUTHORIZED);
+}
+
+/// A value `INGEST_PAUSED` can't be read as pauses ingest, and says why.
+#[tokio::test]
+async fn an_unreadable_ingest_paused_is_reported() {
+    let dir = tempfile::tempdir().unwrap();
+    let mut config = config(dir.path());
+    config.ingest = Ingest::Paused(PauseReason::InvalidValue);
+    let double = Arc::new(Double::default());
+    let state = boot_with(config, double.clone()).await;
+    assert_eq!(double.starts.load(Ordering::SeqCst), 0);
+
+    let (status, body) = get_as_admin(&state, "/admin/ingest").await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    assert_eq!(body, json!({ "paused": true, "reason": "invalid_value" }));
+    assert!(
+        state
+            .config
+            .config_errors()
+            .iter()
+            .any(|e| e.contains("INGEST_PAUSED")),
+    );
+}
+
+fn jetstream(mock: &MockJetstream) -> Arc<happyview_source_jetstream::JetstreamSource> {
+    use happyview_source_jetstream::consumer::config::{
+        DRAIN_TIMEOUT, ProtocolChoice, Settings, parse_endpoint,
+    };
+    happyview_source_jetstream::JetstreamSource::builder()
+        .settings(Settings {
+            endpoint: parse_endpoint(&mock.url()),
+            protocol: ProtocolChoice::Auto,
+            compression: true,
+            workers: 2,
+            invalid_request_retry: std::time::Duration::from_millis(100),
+            drain_timeout: DRAIN_TIMEOUT,
+            stall_timeout: None,
+        })
+        .build()
+}
+
+async fn settings(state: &AppState, keys: &[&str]) -> Vec<Option<String>> {
+    let mut out = Vec::new();
+    for key in keys {
+        out.push(happyview::admin::settings::get_setting(&state.db, key, state.db_backend).await);
+    }
+    out
+}
+
+const CURSOR_KEYS: [&str; 3] = ["jetstream_seq", "jetstream_cursor", "jetstream_host"];
+
+/// A Jetstream source booted paused, with the game lexicon tracked and the
+/// cursor saved at seq 10.
+async fn paused_jetstream(dir: &std::path::Path, mock: &MockJetstream) -> AppState {
+    let state = happyview::run::boot_for_test(
+        paused(dir),
+        Providers {
+            source: jetstream(mock),
+            storage: None,
+        },
+    )
+    .await;
+    upload_game_lexicon(&state).await;
+    let witnessed = js::witnessed_us(10).to_string();
+    for (key, value) in
+        CURSOR_KEYS
+            .into_iter()
+            .zip(["10", witnessed.as_str(), mock.host().as_str()])
+    {
+        happyview::db::query(
+            "INSERT INTO happyview_instance_settings (key, value, updated_at) VALUES (?, ?, '2026-01-01T00:00:00+00:00')",
+        )
+        .bind(key)
+        .bind(value)
+        .execute(&state.db)
+        .await
+        .unwrap();
+    }
+    state
+}
+
+async fn resume_jetstream(
+    dir: &std::path::Path,
+    mock: &MockJetstream,
+    connections: usize,
+) -> AppState {
+    let state = happyview::run::boot_for_test(
+        config(dir),
+        Providers {
+            source: jetstream(mock),
+            storage: None,
+        },
+    )
+    .await;
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(30);
+    while mock.connections().len() < connections {
+        assert!(
+            std::time::Instant::now() < deadline,
+            "the unpaused instance made {} of {connections} connections",
+            mock.connections().len()
+        );
+        tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+    }
+    state
+}
+
+/// A paused instance leaves the Jetstream cursor alone and never connects,
+/// while its backfill and status routes still read; unpaused and restarted,
+/// it resumes from that cursor.
+#[tokio::test]
+async fn unpausing_resumes_jetstream_from_the_stored_cursor() {
+    let dir = tempfile::tempdir().unwrap();
+    let mock = MockJetstream::start().await;
+    let state = paused_jetstream(dir.path(), &mock).await;
+    let stored = settings(&state, &CURSOR_KEYS).await;
+
+    let (status, body) = get_as_admin(&state, "/admin/jetstream/status").await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    let (status, body) = get_as_admin(&state, "/admin/backfill/status").await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    let (status, body) = send(
+        &state,
+        admin(&state, Request::post("/admin/backfill"))
+            .header("content-type", "application/json")
+            .body(Body::from(json!({ "collection": GAME }).to_string()))
+            .unwrap(),
+    )
+    .await;
+    assert_eq!(status, StatusCode::CONFLICT, "{body}");
+
+    tokio::time::sleep(std::time::Duration::from_secs(1)).await;
+    assert!(mock.connections().is_empty(), "a paused instance connected");
+    assert_eq!(settings(&state, &CURSOR_KEYS).await, stored);
+    let (jobs,): (i64,) = happyview::db::query_as("SELECT COUNT(*) FROM happyview_backfill_jobs")
+        .fetch_one(&state.db)
+        .await
+        .unwrap();
+    assert_eq!(jobs, 0, "a paused instance started a backfill");
+    drop(state);
+
+    let _state = resume_jetstream(dir.path(), &mock, 1).await;
+    assert_eq!(mock.connections()[0].param("cursor").as_deref(), Some("10"));
+}
+
+/// A pause that outlasted the Jetstream's retention resumes at the oldest
+/// event it still has, and logs the gap.
+#[tokio::test]
+async fn unpausing_past_retention_logs_the_gap() {
+    let dir = tempfile::tempdir().unwrap();
+    let mock = MockJetstream::start().await;
+    let state = paused_jetstream(dir.path(), &mock).await;
+    drop(state);
+    mock.set_retention_floor(90);
+
+    let state = resume_jetstream(dir.path(), &mock, 2).await;
+    let connections = mock.connections();
+    assert_eq!(connections[0].param("cursor").as_deref(), Some("10"));
+    assert_eq!(
+        connections[1].param("cursor"),
+        Some(js::witnessed_us(10).to_string()),
+    );
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(30);
+    loop {
+        let (gaps,): (i64,) = happyview::db::query_as(
+            "SELECT COUNT(*) FROM happyview_event_logs WHERE event_type = 'jetstream.gap'",
+        )
+        .fetch_one(&state.db)
+        .await
+        .unwrap();
+        if gaps > 0 {
+            break;
+        }
+        assert!(std::time::Instant::now() < deadline, "no gap was logged");
+        tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+    }
 }
 
 /// Boot installs `HAPPYVIEW_DEFAULT_PLUGINS` in the background, after the

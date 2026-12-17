@@ -10,7 +10,7 @@ use crate::record_store::CountError;
 
 use super::auth::AllowPlatform;
 use super::permissions::Permission;
-use super::types::{CollectionStat, CountsResponse, StatsResponse};
+use super::types::{CollectionStat, CountsResponse, IngestResponse, StatsResponse};
 
 /// GET /admin/stats — system statistics.
 pub(super) async fn stats(
@@ -74,6 +74,18 @@ pub(super) async fn counts(
     Ok(Json(CountsResponse {
         users: count("happyview_users").await?,
         api_clients: count("happyview_api_clients").await?,
+    }))
+}
+
+/// GET /admin/ingest — whether ingest is paused.
+pub(super) async fn ingest(
+    State(state): State<AppState>,
+    AllowPlatform(auth): AllowPlatform,
+) -> Result<Json<IngestResponse>, AppError> {
+    auth.require(Permission::StatsRead).await?;
+    Ok(Json(IngestResponse {
+        paused: state.config.ingest.is_paused(),
+        reason: state.config.ingest.pause_reason(),
     }))
 }
 

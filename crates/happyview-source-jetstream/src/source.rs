@@ -287,6 +287,12 @@ impl RecordSource for JetstreamSource {
         Ok(())
     }
 
+    /// Bound to `host` as [`Self::attach`] binds it; nothing is spawned.
+    async fn start_paused(self: Arc<Self>, host: Arc<dyn Host>) -> Result<(), ProviderError> {
+        self.attach(host);
+        Ok(())
+    }
+
     fn admin_routes(&self) -> axum::Router {
         match self.jobs() {
             Some(jobs) => crate::admin::routes(jobs),

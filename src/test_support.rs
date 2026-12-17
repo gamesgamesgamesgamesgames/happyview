@@ -308,6 +308,7 @@ pub fn test_config(backend: crate::db::DatabaseBackend) -> Config {
         did_web_host: None,
         management_return_origins: Vec::new(),
         job_worker_concurrency: 1,
+        ingest: crate::config::Ingest::Running,
         superadmin_did: None,
         project_root: None,
         project: None,

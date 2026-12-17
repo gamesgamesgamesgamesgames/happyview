@@ -1302,15 +1302,26 @@ async fn boot(
     tokio::spawn(crate::spaces::handoff::watch::run(state.clone()));
 
     // Where `jetstream::spawn` stood: live ingest starts after the project
-    // is installed and before anything else is spawned.
-    if let Err(e) = state
-        .source
-        .clone()
-        .start(crate::host::AppHost::new(state.clone()))
-        .await
-    {
+    // is installed and before anything else is spawned. Paused, the source
+    // only takes its host, so every cursor stays where the last run left it.
+    let host = crate::host::AppHost::new(state.clone());
+    let started = match state.config.ingest.pause_reason() {
+        Some(reason) => {
+            warn!(
+                source = state.source.id(),
+                ?reason,
+                "INGEST_PAUSED: ingest is paused; records are served but none are ingested or backfilled"
+            );
+            state.source.clone().start_paused(host).await
+        }
+        None => state.source.clone().start(host).await,
+    };
+    if let Err(e) = started {
         tracing::error!(source = state.source.id(), error = %e, "the record source did not start");
         return Err(std::process::ExitCode::FAILURE);
+    }
+    if !state.config.ingest.is_paused() {
+        state.start_deferred_backfills().await;
     }
     // After the source resumed the jobs that were running, which would
     // otherwise run one started here twice.

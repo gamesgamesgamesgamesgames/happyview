@@ -101,12 +101,12 @@ pub(super) async fn upload_lexicon(
         notify_collections(&state).await;
     }
 
-    let backfill_job_id: Option<String> = if is_record
+    let wants_backfill = is_record
         && body.backfill.unwrap_or(true)
         && indexed
         && revision == 1
-        && auth.has(Permission::BackfillCreate)
-    {
+        && auth.has(Permission::BackfillCreate);
+    let backfill_job_id: Option<String> = if wants_backfill {
         match state.start_automatic_backfill(id.clone(), &auth.did).await {
             Ok(job_id) => job_id,
             Err(e) => {
@@ -154,6 +154,7 @@ pub(super) async fn upload_lexicon(
             "id": id,
             "revision": revision,
             "backfill_job_id": backfill_job_id,
+            "backfill_deferred": wants_backfill && state.config.ingest.is_paused(),
             "issues": warnings,
         })),
     ))
