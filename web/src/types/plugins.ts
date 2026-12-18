@@ -97,6 +97,10 @@ export interface PluginSummary {
   required_secrets: SecretDefinition[];
   /** Hooks the operator may implement as `hook:<plugin>/<name>` scripts. */
   hooks?: { name: string; description?: string | null }[];
+  /** Lexicons the plugin installed and still owns. */
+  lexicons: string[];
+  /** Collections whose record events the plugin's own script hears first. */
+  record_scripts: string[];
   secrets_configured: boolean;
   loaded_at: string | null;
   update_available: boolean;

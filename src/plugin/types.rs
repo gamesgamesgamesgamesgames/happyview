@@ -87,6 +87,13 @@ pub struct PluginManifest {
     /// through `host_hook_call`.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub hooks: Vec<crate::plugin::hooks::HookDefinition>,
+    /// Lexicon documents installed with the plugin.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub lexicons: Vec<serde_json::Value>,
+    /// Library only: record collections, each among `lexicons`, whose events
+    /// the plugin's `handle_record` export hears before the operator's script.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub record_scripts: Vec<String>,
 }
 
 fn default_wasm_file() -> String {
@@ -319,6 +326,22 @@ impl LoadedPlugin {
             .as_ref()
             .map(|m| m.hooks.as_slice())
             .unwrap_or(&[])
+    }
+
+    pub fn lexicons(&self) -> &[serde_json::Value] {
+        self.manifest
+            .as_ref()
+            .map(|m| m.lexicons.as_slice())
+            .unwrap_or(&[])
+    }
+
+    /// The collections whose record events this plugin hears first; none
+    /// unless it is a library.
+    pub fn record_scripts(&self) -> &[String] {
+        match self.manifest.as_ref() {
+            Some(m) if m.plugin_type == PluginType::Library => &m.record_scripts,
+            _ => &[],
+        }
     }
 
     /// Import name for library plugins; `None` for every other type.

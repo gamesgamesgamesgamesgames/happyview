@@ -176,7 +176,8 @@ export default function LexiconDetailPage() {
   // A file on the instance's own disk owns this lexicon: it changes by
   // editing that file. A deployed project's lexicons are edited here.
   const locked = lexicon.locked;
-  const readOnly = isNetwork || locked;
+  const pluginId = lexicon.layer === "plugin" ? lexicon.plugin_id : undefined;
+  const readOnly = isNetwork || locked || pluginId !== undefined;
 
   // Triggers that target this lexicon's id, given its type.
   //
@@ -370,6 +371,11 @@ export default function LexiconDetailPage() {
             <p className="text-muted-foreground text-sm self-center">
               Defined by <span className="font-mono">{projectPath}</span>. Edit
               that file to change this lexicon.
+            </p>
+          ) : pluginId ? (
+            <p className="text-muted-foreground text-sm self-center">
+              Installed by the <span className="font-mono">{pluginId}</span>{" "}
+              plugin. Remove the plugin to delete it.
             </p>
           ) : lexicon.declared ? (
             <p className="text-muted-foreground text-sm self-center">

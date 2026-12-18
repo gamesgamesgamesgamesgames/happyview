@@ -38,6 +38,12 @@ pub(super) async fn upload_lexicon(
         .ok_or_else(|| AppError::BadRequest("lexicon JSON must have a string 'id' field".into()))?
         .to_string();
 
+    if !state.project.load().lexicons.contains_key(&id)
+        && let Some(plugin) = state.lexicons.plugin_owner(&id)
+    {
+        return upload_plugin_settings(&state, &auth, plugin, id, body).await;
+    }
+
     // Before any other validation, so a project on disk is always a 409.
     let owner = super::project_edits::lexicon(&state, &id)?;
 
@@ -156,6 +162,72 @@ pub(super) async fn upload_lexicon(
             "backfill_job_id": backfill_job_id,
             "backfill_deferred": wants_backfill && state.config.ingest.is_paused(),
             "issues": warnings,
+        })),
+    ))
+}
+
+/// An upload of a lexicon a plugin owns, which may change its settings and
+/// nothing else.
+async fn upload_plugin_settings(
+    state: &AppState,
+    auth: &UserAuth,
+    plugin: String,
+    id: String,
+    body: UploadLexiconBody,
+) -> Result<(StatusCode, Json<Value>), AppError> {
+    let backend = state.db_backend;
+    let current = state
+        .lexicons
+        .get_listing(&state.db, backend, &id)
+        .await?
+        .ok_or_else(|| AppError::NotFound(format!("lexicon '{id}' not found")))?;
+    let revision = state
+        .lexicons
+        .put_plugin_settings(
+            &state.db,
+            backend,
+            &plugin,
+            crate::catalog::LexiconWrite {
+                lexicon_json: body.lexicon_json,
+                backfill: body.backfill.unwrap_or(current.backfill),
+                token_cost: body.token_cost.unwrap_or(current.token_cost),
+                authority_did: None,
+                indexed: body.indexed.unwrap_or(current.indexed),
+                rate_limited: body.rate_limited.unwrap_or(current.rate_limited),
+            },
+        )
+        .await?;
+    if state
+        .lexicons
+        .get(&id)
+        .await
+        .is_some_and(|l| l.lexicon_type == LexiconType::Record)
+    {
+        notify_collections(state).await;
+    }
+    log_event(
+        &state.db,
+        EventLog {
+            event_type: "lexicon.updated".to_string(),
+            severity: Severity::Info,
+            actor_did: Some(auth.did.clone()),
+            subject: Some(id.clone()),
+            detail: serde_json::json!({
+                "revision": revision,
+                "source": "plugin",
+                "plugin": plugin,
+            }),
+        },
+        backend,
+    )
+    .await;
+    Ok((
+        StatusCode::OK,
+        Json(serde_json::json!({
+            "id": id,
+            "revision": revision,
+            "backfill_job_id": null,
+            "issues": [],
         })),
     ))
 }
@@ -287,7 +359,7 @@ const LEXICON_TYPES: &[&str] = &[
     "definitions",
     "unknown",
 ];
-const LEXICON_LAYERS: &[&str] = &["project", "manual", "network"];
+const LEXICON_LAYERS: &[&str] = &["project", "manual", "network", "plugin"];
 const MAX_LEXICON_PAGE: i64 = 500;
 
 /// GET /admin/lexicons — list the lexicons.

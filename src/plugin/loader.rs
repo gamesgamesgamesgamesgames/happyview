@@ -57,6 +57,10 @@ pub enum LoadError {
     InvalidSettings(String),
     #[error("Invalid hooks: {0}")]
     InvalidHooks(String),
+    #[error("Invalid lexicons: {0}")]
+    InvalidLexicons(String),
+    #[error("Invalid record scripts: {0}")]
+    InvalidRecordScripts(String),
     #[error("Missing required secret: {0}")]
     MissingSecret(String),
     #[error(
@@ -321,6 +325,7 @@ pub async fn load_from_manifest(
     let info: PluginInfo = preview.manifest.clone().into();
     validate_api_version(&info)?;
     validate_capabilities(&preview.manifest, &wasm_bytes)?;
+    validate_exports(&preview.manifest, &wasm_bytes)?;
 
     Ok(LoadedPlugin {
         info,
@@ -353,6 +358,7 @@ pub async fn load_from_file(path: &Path) -> Result<LoadedPlugin, LoadError> {
     let info: PluginInfo = manifest.clone().into();
     validate_api_version(&info)?;
     validate_capabilities(&manifest, &wasm_bytes)?;
+    validate_exports(&manifest, &wasm_bytes)?;
 
     Ok(LoadedPlugin {
         info,
@@ -395,6 +401,20 @@ fn validate_api_version(info: &PluginInfo) -> Result<(), LoadError> {
     }
 
     Ok(())
+}
+
+/// A plugin that lists record scripts must export their handler.
+pub fn validate_exports(manifest: &PluginManifest, wasm_bytes: &[u8]) -> Result<(), LoadError> {
+    if manifest.record_scripts.is_empty()
+        || crate::plugin::records::exports_handler(wasm_bytes).map_err(LoadError::WasmValidation)?
+    {
+        return Ok(());
+    }
+    Err(LoadError::InvalidRecordScripts(format!(
+        "plugin '{}' lists record_scripts but exports no {}",
+        manifest.id,
+        crate::plugin::records::EXPORT
+    )))
 }
 
 /// Every plugin must declare every capability its imports need.
@@ -563,6 +583,8 @@ pub fn validate_manifest(manifest: &PluginManifest) -> Result<(), LoadError> {
     crate::plugin::settings::validate_definitions(&manifest.settings)
         .map_err(LoadError::InvalidSettings)?;
     crate::plugin::hooks::validate_definitions(&manifest.hooks).map_err(LoadError::InvalidHooks)?;
+    crate::plugin::lexicons::validate(manifest).map_err(LoadError::InvalidLexicons)?;
+    crate::plugin::records::validate(manifest).map_err(LoadError::InvalidRecordScripts)?;
     // Neither an auth plugin nor an interpreter calls another plugin by name,
     // so a dependency edge would pin one it never reaches.
     if matches!(

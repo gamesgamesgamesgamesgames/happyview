@@ -21,6 +21,7 @@ struct StoredLexicon {
     layer: Layer,
     authority_did: Option<String>,
     indexed: bool,
+    plugin_id: Option<String>,
 }
 
 impl StoredLexicon {
@@ -112,6 +113,7 @@ pub struct LexiconListing {
     pub revision: i32,
     pub backfill: bool,
     pub authority_did: Option<String>,
+    pub plugin_id: Option<String>,
     pub last_fetched_at: Option<String>,
     pub created_at: Option<String>,
     pub updated_at: Option<String>,
@@ -133,6 +135,7 @@ impl LexiconListing {
             revision: row.revision,
             backfill: row.backfill,
             authority_did: row.authority_did,
+            plugin_id: row.plugin_id,
             last_fetched_at: row.last_fetched_at,
             created_at: Some(row.created_at),
             updated_at: Some(row.updated_at),
@@ -152,6 +155,7 @@ impl LexiconListing {
             revision: lex.parsed.revision,
             backfill: lex.backfill,
             authority_did: None,
+            plugin_id: None,
             last_fetched_at: None,
             created_at: None,
             updated_at: None,
@@ -253,6 +257,7 @@ impl LexiconCatalog {
                             layer: Layer::from_source(&row.source),
                             authority_did: row.authority_did,
                             indexed: row.indexed,
+                            plugin_id: row.plugin_id,
                         },
                     );
                 }
@@ -395,12 +400,152 @@ impl LexiconCatalog {
     /// Refuses an id a project file owns. Writes an operator asks for check
     /// this; writes the network drives do not.
     pub fn check_writable(&self, id: &str) -> Result<(), CatalogError> {
-        match self.project.load().lexicons.get(id) {
-            Some(lex) => Err(CatalogError::ProjectOwned {
+        if let Some(lex) = self.project.load().lexicons.get(id) {
+            return Err(CatalogError::ProjectOwned {
                 path: lex.path.clone(),
-            }),
+            });
+        }
+        match self.plugin_owner(id) {
+            Some(plugin) => Err(CatalogError::PluginOwned { plugin }),
             None => Ok(()),
         }
+    }
+
+    /// The document a stored row holds for `id`, whichever layer answers.
+    pub fn stored_json(&self, id: &str) -> Option<Value> {
+        self.stored().get(id).map(|s| s.parsed.raw.clone())
+    }
+
+    /// The plugin whose row holds `id`.
+    pub fn plugin_owner(&self, id: &str) -> Option<String> {
+        self.stored().get(id).and_then(|s| s.plugin_id.clone())
+    }
+
+    /// Stores `plugin_id`'s copy of a lexicon it ships, indexed unless the
+    /// operator has turned that off. `None` when another source holds the id.
+    pub async fn put_plugin(
+        &self,
+        db: &AnyPool,
+        backend: DatabaseBackend,
+        plugin_id: &str,
+        lexicon_json: Value,
+    ) -> Result<Option<i32>, CatalogError> {
+        let lexicon = LexiconWrite {
+            lexicon_json,
+            backfill: true,
+            token_cost: None,
+            authority_did: None,
+            indexed: true,
+            rate_limited: true,
+        };
+        let id = lexicon.id()?;
+        let mut parsed = lexicon.parse(1)?;
+        let _gate = self.write_gate.lock().await;
+        let Some(revision) =
+            lexicon_rows::upsert_plugin(db, backend, &id, &lexicon.lexicon_json, plugin_id).await?
+        else {
+            return Ok(None);
+        };
+        parsed.revision = revision;
+        let indexed = match self.stored().get(&id) {
+            Some(current) => {
+                parsed.token_cost = current.parsed.token_cost;
+                parsed.rate_limited = current.parsed.rate_limited;
+                current.indexed
+            }
+            None => true,
+        };
+        self.stored_mut().insert(
+            id,
+            StoredLexicon {
+                parsed,
+                layer: Layer::Plugin,
+                authority_did: None,
+                indexed,
+                plugin_id: Some(plugin_id.to_string()),
+            },
+        );
+        Ok(Some(revision))
+    }
+
+    /// Changes the settings of a lexicon a plugin owns. Its document is the
+    /// plugin's, so one that differs from the stored copy is refused.
+    pub async fn put_plugin_settings(
+        &self,
+        db: &AnyPool,
+        backend: DatabaseBackend,
+        plugin_id: &str,
+        lexicon: LexiconWrite,
+    ) -> Result<i32, CatalogError> {
+        let id = lexicon.id()?;
+        let plugin = plugin_id.to_string();
+        let _gate = self.write_gate.lock().await;
+        let Some(mut stored) = self
+            .stored()
+            .get(&id)
+            .filter(|s| s.plugin_id.as_deref() == Some(plugin_id))
+            .cloned()
+        else {
+            return Err(CatalogError::Invalid(format!(
+                "'{id}' is not a lexicon the plugin '{plugin}' owns"
+            )));
+        };
+        if stored.parsed.raw != lexicon.lexicon_json {
+            return Err(CatalogError::PluginOwned { plugin });
+        }
+        let Some(revision) =
+            lexicon_rows::update_plugin_settings(db, backend, &id, plugin_id, &lexicon).await?
+        else {
+            return Err(CatalogError::PluginOwned { plugin });
+        };
+        stored.parsed.revision = revision;
+        stored.parsed.token_cost = lexicon.token_cost.map(|c| c as u32);
+        stored.parsed.rate_limited = lexicon.rate_limited;
+        stored.indexed = lexicon.indexed;
+        self.stored_mut().insert(id, stored);
+        Ok(revision)
+    }
+
+    /// Hands `plugin_id`'s row for `id` to the operator as a manual row.
+    pub async fn adopt_plugin(
+        &self,
+        db: &AnyPool,
+        backend: DatabaseBackend,
+        id: &str,
+        plugin_id: &str,
+    ) -> Result<bool, CatalogError> {
+        let _gate = self.write_gate.lock().await;
+        let adopted = lexicon_rows::adopt_plugin(db, backend, id, plugin_id).await?;
+        if adopted && let Some(stored) = self.stored_mut().get_mut(id) {
+            stored.layer = Layer::Manual;
+            stored.plugin_id = None;
+        }
+        Ok(adopted)
+    }
+
+    pub async fn remove_plugin(
+        &self,
+        db: &AnyPool,
+        backend: DatabaseBackend,
+        id: &str,
+        plugin_id: &str,
+    ) -> Result<bool, CatalogError> {
+        let _gate = self.write_gate.lock().await;
+        let removed = lexicon_rows::delete_plugin(db, backend, id, plugin_id).await?;
+        if removed {
+            self.stored_mut().remove(id);
+        }
+        Ok(removed)
+    }
+
+    /// The ids `plugin_id`'s rows hold, sorted.
+    pub async fn owned_by_plugin(
+        &self,
+        db: &AnyPool,
+        backend: DatabaseBackend,
+        plugin_id: &str,
+    ) -> Result<Vec<String>, CatalogError> {
+        Ok(lexicon_rows::owned_by_plugin(db, backend, plugin_id).await?)
     }
 
     pub async fn put_manual(
@@ -422,6 +567,7 @@ impl LexiconCatalog {
                 layer: Layer::Manual,
                 authority_did: None,
                 indexed: lexicon.indexed,
+                plugin_id: None,
             },
         );
         Ok(revision)
@@ -450,6 +596,7 @@ impl LexiconCatalog {
                 layer: Layer::Network,
                 authority_did: Some(authority_did),
                 indexed: lexicon.indexed,
+                plugin_id: None,
             },
         );
         Ok(revision)
@@ -492,6 +639,7 @@ impl LexiconCatalog {
                 layer: Layer::Network,
                 authority_did: current.authority_did,
                 indexed: current.indexed,
+                plugin_id: None,
             },
         );
         Ok(Some(revision))
@@ -632,6 +780,7 @@ impl LexiconCatalog {
                 layer: Layer::Manual,
                 authority_did: None,
                 indexed,
+                plugin_id: None,
             },
         );
     }

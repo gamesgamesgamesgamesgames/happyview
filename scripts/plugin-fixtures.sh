@@ -29,6 +29,7 @@ PLUGIN_FIXTURES=(
   tests/fixtures/sdk_http/target/wasm32-unknown-unknown/release/sdk_http.wasm
   tests/fixtures/sdk_linked_repos/target/wasm32-unknown-unknown/release/sdk_linked_repos.wasm
   tests/fixtures/sdk_objects/target/wasm32-unknown-unknown/release/sdk_objects.wasm
+  tests/fixtures/sdk_records/target/wasm32-unknown-unknown/release/sdk_records.wasm
   tests/fixtures/sdk_spaces/target/wasm32-unknown-unknown/release/sdk_spaces.wasm
   tests/fixtures/test_library/target/wasm32-unknown-unknown/release/test_library.wasm
   tests/fixtures/test_plugin/target/wasm32-unknown-unknown/release/test_plugin.wasm

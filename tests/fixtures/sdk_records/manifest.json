@@ -1,0 +1,24 @@
+{
+  "id": "sdk_records",
+  "name": "SDK records fixture",
+  "version": "1.0.0",
+  "api_version": "2",
+  "plugin_type": "library",
+  "namespace": "records_fixture",
+  "capabilities": [],
+  "lexicons": [
+    {
+      "lexicon": 1,
+      "id": "com.example.plugin.thing",
+      "defs": {
+        "main": {
+          "type": "record",
+          "key": "tid",
+          "record": { "type": "object", "properties": {} }
+        }
+      }
+    }
+  ],
+  "record_scripts": ["com.example.plugin.thing"],
+  "wasm_file": "target/wasm32-unknown-unknown/release/sdk_records.wasm"
+}

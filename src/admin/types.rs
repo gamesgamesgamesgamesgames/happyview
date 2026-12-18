@@ -26,6 +26,9 @@ pub(super) struct LexiconSummary {
     /// is refused: the file would restore it at the next boot.
     pub(super) declared: bool,
     pub(super) authority_did: Option<String>,
+    /// The plugin that installed it, while it owns it.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub(super) plugin_id: Option<String>,
     #[serde(serialize_with = "crate::db::serialize_timestamp_opt")]
     pub(super) last_fetched_at: Option<String>,
     /// `None` for a project lexicon, which has no row.
@@ -83,6 +86,7 @@ impl From<crate::catalog::LexiconListing> for LexiconSummary {
             shadows_stored: l.shadows_stored,
             declared: false,
             authority_did: l.authority_did,
+            plugin_id: l.plugin_id,
             last_fetched_at: l.last_fetched_at,
             created_at: l.created_at,
             updated_at: l.updated_at,
@@ -351,6 +355,12 @@ pub(super) struct PluginSummary {
     pub(super) required_secrets: Vec<SecretDefinition>,
     /// The hooks the operator may implement as scripts.
     pub(super) hooks: Vec<crate::plugin::hooks::HookDefinition>,
+    /// The lexicons the plugin installed and still owns. Removing the plugin
+    /// asks what to do with each.
+    pub(super) lexicons: Vec<String>,
+    /// The collections whose record events the plugin's own script hears
+    /// before the operator's.
+    pub(super) record_scripts: Vec<String>,
     /// Whether all required secrets have been configured
     pub(super) secrets_configured: bool,
     #[serde(serialize_with = "crate::db::serialize_timestamp_opt")]
@@ -412,6 +422,14 @@ pub(super) struct ListPluginsQuery {
 pub(super) struct RemovePluginQuery {
     #[serde(default)]
     pub(super) force: bool,
+    /// Comma-separated ids of lexicons the plugin owns to keep as the
+    /// operator's own.
+    #[serde(default)]
+    pub(super) keep_lexicons: Option<String>,
+    /// Comma-separated ids of lexicons the plugin owns to remove, with the
+    /// records indexed under them.
+    #[serde(default)]
+    pub(super) remove_lexicons: Option<String>,
 }
 
 #[derive(Serialize)]

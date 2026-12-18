@@ -39,6 +39,7 @@ import { PluginDetail, type PluginView } from "@/components/plugin-detail";
 import { PluginUpdateDialog } from "@/components/plugin-update-dialog";
 import { PluginChannelDialog } from "@/components/plugin-channel-dialog";
 import { PluginReloadConsentDialog } from "@/components/plugin-reload-consent-dialog";
+import { PluginRemoveDialog } from "@/components/plugin-remove-dialog";
 import {
   LifecycleNotice,
   channelsFor,
@@ -169,6 +170,7 @@ export default function InstalledPlugin() {
   const [saving, setSaving] = useState(false);
   const [updateOpen, setUpdateOpen] = useState(false);
   const [channelOpen, setChannelOpen] = useState(false);
+  const [removeOpen, setRemoveOpen] = useState(false);
   const [reloadConsent, setReloadConsent] = useState<{
     preview: PluginPreview;
     added: CapabilityEntry[];
@@ -430,7 +432,9 @@ export default function InstalledPlugin() {
                       <Button
                         variant="destructive"
                         onClick={() =>
-                          void run("remove", () => removePlugin(id))
+                          plugin?.lexicons.length
+                            ? setRemoveOpen(true)
+                            : void run("remove", () => removePlugin(id))
                         }
                         disabled={busy !== null}
                       >
@@ -539,6 +543,12 @@ export default function InstalledPlugin() {
         />
       ) : null}
 
+      <PluginRemoveDialog
+        plugin={plugin}
+        open={removeOpen}
+        onClose={() => setRemoveOpen(false)}
+        onRemoved={() => router.push("/dashboard/settings/plugins")}
+      />
       <PluginReloadConsentDialog
         plugin={plugin}
         consent={reloadConsent}

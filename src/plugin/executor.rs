@@ -24,6 +24,7 @@ use crate::plugin::{
     ScriptExecuteInput, ScriptExecuteOutput, ScriptExecuteReport, ScriptKind, ScriptValidateInput,
     ScriptValidateOutput, TokenSet,
 };
+use happyview_plugin_sdk::wire::{RecordDecision, RecordScriptEvent};
 use std::collections::{HashMap, HashSet};
 use std::sync::Arc;
 use thiserror::Error;
@@ -783,6 +784,24 @@ impl PluginExecutor {
                 .unwrap_or(Err(ExecutionError::Timeout)),
             None => call.await,
         }
+    }
+
+    /// Run library `lib_id`'s record script on `event`. It acts for no caller.
+    pub async fn run_record_script(
+        &self,
+        lib_id: &str,
+        event: &RecordScriptEvent,
+    ) -> Result<RecordDecision, ExecutionError> {
+        let input = serde_json::to_value(event)
+            .map_err(|e| ExecutionError::InvalidResponse(e.to_string()))?;
+        let mut inst = self
+            .instantiate_library(lib_id, &LibraryCallContext::default(), None, 0)
+            .await?;
+        let decision = inst
+            .call_plugin_function(crate::plugin::records::EXPORT, &input)
+            .await?;
+        inst.settle_pending_calls(self.script_wall_clock()).await;
+        Ok(decision)
     }
 
     /// Run a script through interpreter `plugin_id`.

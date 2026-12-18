@@ -29,6 +29,8 @@ pub enum Layer {
     Project,
     Manual,
     Network,
+    /// Installed with a plugin, and owned by it until it is uninstalled.
+    Plugin,
 }
 
 impl Layer {
@@ -37,16 +39,17 @@ impl Layer {
             Layer::Project => "project",
             Layer::Manual => "manual",
             Layer::Network => "network",
+            Layer::Plugin => "plugin",
         }
     }
 
     /// The layer a stored row's `source` column names. Anything other than
-    /// `network` is manual, which is the column's default.
+    /// `network` or `plugin` is manual, which is the column's default.
     pub fn from_source(source: &str) -> Self {
-        if source == "network" {
-            Layer::Network
-        } else {
-            Layer::Manual
+        match source {
+            "network" => Layer::Network,
+            "plugin" => Layer::Plugin,
+            _ => Layer::Manual,
         }
     }
 }
@@ -67,6 +70,8 @@ pub enum CatalogError {
         path_string(path)
     )]
     ProjectOwned { path: PathBuf },
+    #[error("owned by the plugin '{plugin}' until the plugin is removed")]
+    PluginOwned { plugin: String },
     #[error("{0}")]
     Invalid(String),
     #[error("{0}")]
@@ -83,7 +88,9 @@ impl From<CatalogError> for AppError {
     fn from(e: CatalogError) -> Self {
         let message = e.to_string();
         match e {
-            CatalogError::ProjectOwned { .. } => AppError::Conflict(message),
+            CatalogError::ProjectOwned { .. } | CatalogError::PluginOwned { .. } => {
+                AppError::Conflict(message)
+            }
             CatalogError::Invalid(_) => AppError::BadRequest(message),
             CatalogError::Db(_) => AppError::Internal(message),
         }

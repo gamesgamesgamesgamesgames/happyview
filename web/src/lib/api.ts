@@ -1653,8 +1653,21 @@ export function addPlugin(
   });
 }
 
-export function removePlugin(id: string) {
-  return apiFetch(`/admin/plugins/${encodeURIComponent(id)}`, {
+export type LexiconDisposal = "keep" | "remove";
+
+/** `lexicons` says, for each lexicon the plugin installed, whether it stays
+ * as the operator's own or goes with its indexed records. */
+export function removePlugin(
+  id: string,
+  lexicons: Record<string, LexiconDisposal> = {},
+) {
+  const params = new URLSearchParams();
+  for (const disposal of ["keep", "remove"] as const) {
+    const ids = Object.keys(lexicons).filter((l) => lexicons[l] === disposal);
+    if (ids.length > 0) params.set(`${disposal}_lexicons`, ids.join(","));
+  }
+  const query = params.size > 0 ? `?${params}` : "";
+  return apiFetch(`/admin/plugins/${encodeURIComponent(id)}${query}`, {
     method: "DELETE",
   });
 }

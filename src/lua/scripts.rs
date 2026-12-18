@@ -295,11 +295,39 @@ pub enum RecordHookOutcome {
     Skip,
 }
 
-/// Run the record-event script (if any) for a given event.
+/// Run the record scripts for a given event: the plugins' first, then the
+/// operator's.
 ///
 /// Failure mode is fail-open: a script that exhausts its retry budget is
 /// dead-lettered and the event proceeds as if no script had run.
 pub async fn run_record_event_script(
+    state: &AppState,
+    payload: RecordEventPayload<'_>,
+) -> RecordHookOutcome {
+    match crate::plugin::records::run(state, payload).await {
+        RecordHookOutcome::Skip => RecordHookOutcome::Skip,
+        RecordHookOutcome::Proceed => run_operator_record_script(state, payload).await,
+        RecordHookOutcome::Replace(record) => {
+            let payload = RecordEventPayload {
+                record: Some(&record),
+                ..payload
+            };
+            let outcome = run_operator_record_script(state, payload).await;
+            after_replace(record, outcome)
+        }
+    }
+}
+
+/// The operator's outcome for a body a plugin's script replaced, which
+/// stands unless the operator's script changes it again.
+fn after_replace(record: Value, operator: RecordHookOutcome) -> RecordHookOutcome {
+    match operator {
+        RecordHookOutcome::Proceed => RecordHookOutcome::Replace(record),
+        other => other,
+    }
+}
+
+async fn run_operator_record_script(
     state: &AppState,
     payload: RecordEventPayload<'_>,
 ) -> RecordHookOutcome {
@@ -414,6 +442,32 @@ pub async fn run_record_event_script(
 /// is an `Err` rather than a fail-open `Proceed`, and nothing is
 /// dead-lettered, since the caller decides what a failure means.
 pub async fn run_record_event_script_strict(
+    state: &AppState,
+    payload: RecordEventPayload<'_>,
+) -> Result<RecordHookOutcome, String> {
+    let from_plugins = crate::plugin::records::run_strict(state, payload)
+        .await
+        .map_err(|failed| {
+            format!(
+                "plugin '{}' record script failed: {}",
+                failed.plugin_id, failed.error
+            )
+        })?;
+    match from_plugins {
+        RecordHookOutcome::Skip => Ok(RecordHookOutcome::Skip),
+        RecordHookOutcome::Proceed => run_operator_record_script_strict(state, payload).await,
+        RecordHookOutcome::Replace(record) => {
+            let payload = RecordEventPayload {
+                record: Some(&record),
+                ..payload
+            };
+            let outcome = run_operator_record_script_strict(state, payload).await?;
+            Ok(after_replace(record, outcome))
+        }
+    }
+}
+
+async fn run_operator_record_script_strict(
     state: &AppState,
     payload: RecordEventPayload<'_>,
 ) -> Result<RecordHookOutcome, String> {

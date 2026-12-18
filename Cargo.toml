@@ -11,6 +11,7 @@ exclude = [
     "tests/fixtures/sdk_atproto",
     "tests/fixtures/sdk_linked_repos",
     "tests/fixtures/sdk_spaces",
+    "tests/fixtures/sdk_records",
     "tests/fixtures/wasi_probe",
     "tests/fixtures/wasi_forbidden",
     "tests/fixtures/interpreter_echo",

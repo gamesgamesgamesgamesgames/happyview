@@ -1269,6 +1269,41 @@ pub struct HookResult {
     pub value: Value,
 }
 
+/// What happened to a record a plugin's record script hears of.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum RecordAction {
+    Create,
+    Update,
+    Delete,
+}
+
+/// The `handle_record` export's input: one record event in a collection the
+/// plugin's manifest lists under `record_scripts`. `record` is absent on a
+/// delete.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct RecordScriptEvent {
+    pub action: RecordAction,
+    pub uri: String,
+    pub did: String,
+    pub collection: String,
+    pub rkey: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub record: Option<Value>,
+}
+
+/// What a plugin's record script decides. The operator's own record script
+/// for the collection runs next, on the replaced body after `Replace`, and
+/// not at all after `Skip`. On a delete, `Skip` keeps the stored record and
+/// `Replace` is read as `Proceed`.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(tag = "decision", rename_all = "snake_case")]
+pub enum RecordDecision {
+    Proceed,
+    Replace { record: Value },
+    Skip,
+}
+
 /// Look up a space's fields by URI. `Ok(None)` means no such space. Needs
 /// `spaces:read`.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -2674,6 +2709,32 @@ mod tests {
     use core::str::FromStr;
 
     use super::*;
+
+    #[test]
+    fn record_decisions_are_tagged() {
+        assert_eq!(
+            serde_json::to_value(RecordDecision::Replace {
+                record: serde_json::json!({"a": 1})
+            })
+            .unwrap(),
+            serde_json::json!({"decision": "replace", "record": {"a": 1}})
+        );
+        assert_eq!(
+            serde_json::from_value::<RecordDecision>(serde_json::json!({"decision": "skip"}))
+                .unwrap(),
+            RecordDecision::Skip
+        );
+        let event: RecordScriptEvent = serde_json::from_value(serde_json::json!({
+            "action": "delete",
+            "uri": "at://did:plc:a/com.example.r/1",
+            "did": "did:plc:a",
+            "collection": "com.example.r",
+            "rkey": "1"
+        }))
+        .unwrap();
+        assert_eq!(event.action, RecordAction::Delete);
+        assert_eq!(event.record, None);
+    }
 
     #[test]
     fn ok_envelope_round_trips() {

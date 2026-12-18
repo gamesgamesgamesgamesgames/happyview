@@ -7,11 +7,13 @@ pub mod executor;
 pub mod graph;
 pub mod hooks;
 pub mod host;
+pub mod lexicons;
 pub mod library;
 pub mod loader;
 pub mod memory;
 pub mod official_registry;
 pub mod prepared;
+pub mod records;
 pub mod registry_source;
 mod runtime;
 pub mod secrets;
@@ -595,6 +597,16 @@ impl PluginRegistry {
     /// case dependents are removed too. Returns the ids removed, dependents
     /// first; empty when `id` was not installed.
     pub async fn uninstall(&self, id: &str, force: bool) -> Result<Vec<String>, GraphError> {
+        let ids = self.removal_order(id, force).await?;
+        for id in &ids {
+            self.remove(id).await;
+        }
+        Ok(ids)
+    }
+
+    /// The ids [`uninstall`](Self::uninstall) would remove, dependents
+    /// first, without removing them.
+    pub async fn removal_order(&self, id: &str, force: bool) -> Result<Vec<String>, GraphError> {
         if self.get(id).await.is_none() {
             return Ok(Vec::new());
         }
@@ -606,9 +618,6 @@ impl PluginRegistry {
             Vec::new()
         };
         ids.push(id.to_string());
-        for id in &ids {
-            self.remove(id).await;
-        }
         Ok(ids)
     }
 
@@ -662,6 +671,20 @@ impl PluginRegistry {
         }
         failures.sort_by(|a, b| a.0.cmp(&b.0));
         failures
+    }
+
+    /// The libraries running a record script for `collection`, by id.
+    pub async fn record_scripts_for(&self, collection: &str) -> Vec<Arc<LoadedPlugin>> {
+        let mut out: Vec<Arc<LoadedPlugin>> = self
+            .plugins
+            .read()
+            .await
+            .values()
+            .filter(|p| p.record_scripts().iter().any(|c| c == collection))
+            .cloned()
+            .collect();
+        out.sort_by(|a, b| a.info.id.cmp(&b.info.id));
+        out
     }
 
     pub async fn list_by_type(&self, plugin_type: PluginType) -> Vec<Arc<LoadedPlugin>> {
