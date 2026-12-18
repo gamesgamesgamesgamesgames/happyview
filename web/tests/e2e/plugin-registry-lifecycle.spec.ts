@@ -179,6 +179,8 @@ test("the update dialog moves a registry install along its channel", async ({
       {
         registry: { expected_version: "1.1.0" },
         accepted_capabilities: [UNRESTRICTED.name],
+        accepted_collections: {},
+        accepted_lexicons: [],
       },
     ]);
   expect(JSON.stringify(previewed)).not.toContain("did:plc:stranger");
@@ -219,7 +221,12 @@ test("an update refused because the channel moved says so", async ({
 
   await expect(dialog.getByText("the channel moved")).toBeVisible();
   expect(reloaded).toEqual([
-    { registry: { expected_version: "1.1.0" }, accepted_capabilities: [] },
+    {
+      registry: { expected_version: "1.1.0" },
+      accepted_capabilities: [],
+      accepted_collections: {},
+      accepted_lexicons: [],
+    },
   ]);
 });
 
@@ -335,6 +342,8 @@ test("switch channel reloads the plugin onto the chosen channel", async ({
       {
         registry: { channel: "beta", expected_version: "1.1.0-beta.1" },
         accepted_capabilities: [],
+        accepted_collections: {},
+        accepted_lexicons: [],
       },
     ]);
   expect(previewed).toEqual([
@@ -520,6 +529,8 @@ test("the catalogue installs by project and channel", async ({ page }) => {
           expected_version: "1.0.0",
         },
         accepted_capabilities: [],
+        accepted_collections: {},
+        accepted_lexicons: [],
       },
     ]);
 });
