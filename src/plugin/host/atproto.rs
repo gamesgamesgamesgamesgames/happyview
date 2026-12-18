@@ -1,10 +1,13 @@
 //! AT Protocol network reads and attestation signing for plugins.
 
 use std::collections::BTreeMap;
+use std::future::Future;
+use std::time::Duration;
 
 use serde_json::Value;
 
 use crate::db::{adapt_sql, now_rfc3339};
+use crate::error::AppError;
 use crate::plugin::attestation::AttestationSigner;
 use crate::profile;
 
@@ -51,6 +54,108 @@ pub async fn resolve_service(
         Ok(endpoint) => Ok(Some(endpoint)),
         Err(_) => Ok(None),
     }
+}
+
+/// A DID document is a few kilobytes; a larger body is not one.
+const MAX_DID_DOC_BYTES: u64 = 64 * 1024;
+
+/// Bounds a whole resolution, the handle lookup included.
+const DID_DOC_TIMEOUT: Duration = Duration::from_secs(10);
+
+/// The DID document a handle or a DID resolves to, as served, and never
+/// cached. `Ok(None)` when there is no document; a host that could not answer
+/// is [`AtprotoError::Resolve`], so a script can tell "none" from "try again".
+pub async fn resolve_did_doc(
+    http: &reqwest::Client,
+    plc_url: &str,
+    identifier: &str,
+) -> Result<Option<Value>, AtprotoError> {
+    resolve_did_doc_with(http, plc_url, identifier, |handle| async move {
+        crate::identity::resolve_handle(&handle).await
+    })
+    .await
+}
+
+pub(crate) async fn resolve_did_doc_with<RH, RHF>(
+    http: &reqwest::Client,
+    plc_url: &str,
+    identifier: &str,
+    resolve_handle: RH,
+) -> Result<Option<Value>, AtprotoError>
+where
+    RH: FnOnce(String) -> RHF,
+    RHF: Future<Output = Result<String, AppError>>,
+{
+    let input = identifier.trim();
+    let work = async {
+        let did = if input.starts_with("did:") {
+            input.to_string()
+        } else {
+            match resolve_handle(input.trim_start_matches('@').to_string()).await {
+                Ok(did) => did,
+                Err(_) => return Ok(None),
+            }
+        };
+        let Ok(did) = atrium_api::types::string::Did::new(did) else {
+            return Ok(None);
+        };
+        if !matches!(did.method(), "did:plc" | "did:web") {
+            return Ok(None);
+        }
+        if crate::testing::identity::forging() {
+            return Ok(Some(crate::testing::identity::did_document_json(
+                did.as_str(),
+            )));
+        }
+        fetch_did_doc(
+            http,
+            &profile::did_document_url(plc_url, did.as_str()),
+            did.as_str(),
+        )
+        .await
+    };
+    tokio::time::timeout(DID_DOC_TIMEOUT, work)
+        .await
+        .map_err(|_| AtprotoError::Resolve(format!("timed out resolving {input}")))?
+}
+
+/// Failure detail is logged, not returned, so probing `did:web:<host>` does
+/// not tell a plugin which hosts this instance can reach.
+async fn fetch_did_doc(
+    http: &reqwest::Client,
+    url: &str,
+    did: &str,
+) -> Result<Option<Value>, AtprotoError> {
+    let unreachable =
+        || AtprotoError::Resolve(format!("could not reach the DID document host for {did}"));
+    match send_bounded(http.get(url), MAX_DID_DOC_BYTES, DID_DOC_TIMEOUT).await {
+        Ok((200..=299, _, body)) => Ok(document_for(&body, did)),
+        Ok((429 | 500..=599, _, _)) | Err(BoundedError::TimedOut(_)) => Err(unreachable()),
+        Ok((status, _, _)) => {
+            tracing::debug!(did, status, "DID document fetch refused");
+            Ok(None)
+        }
+        Err(BoundedError::Over(size)) => {
+            tracing::debug!(did, size, "DID document too large");
+            Ok(None)
+        }
+        Err(BoundedError::Failed(e)) => {
+            let failure = happyview_provider::failure::BackfillFailure::from_reqwest(&e);
+            tracing::debug!(did, detail = %failure.message, "DID document fetch failed");
+            if failure.kind.is_retryable() {
+                Err(unreachable())
+            } else {
+                Ok(None)
+            }
+        }
+    }
+}
+
+/// A `did:web` host can serve anything, so a body that is not `did`'s own
+/// document is no document.
+fn document_for(body: &[u8], did: &str) -> Option<Value> {
+    let doc: Value = serde_json::from_slice(body).ok()?;
+    (doc.get("id").and_then(Value::as_str) == Some(did)).then_some(doc)
 }
 
 /// Refuse a resolved service endpoint that `blob_download` should not fetch
@@ -840,6 +945,248 @@ mod tests {
         .unwrap_err();
 
         assert!(matches!(err, AtprotoError::Resolve(_)), "{err}");
+    }
+
+    fn labeler_doc(did: &str) -> Value {
+        serde_json::json!({
+            "@context": ["https://www.w3.org/ns/did/v1"],
+            "id": did,
+            "alsoKnownAs": ["at://alice.example.com"],
+            "verificationMethod": [{
+                "id": format!("{did}#atproto_label"),
+                "type": "Multikey",
+                "controller": did,
+                "publicKeyMultibase": "zQ3shXjHeiBuRCKmM36cuYnm7YEMzhGnCmCyW92sRJ9pribSF"
+            }],
+            "service": [{
+                "id": "#atproto_labeler",
+                "type": "AtprotoLabeler",
+                "serviceEndpoint": "https://labeler.example.com"
+            }]
+        })
+    }
+
+    async fn serve(mock: &wiremock::MockServer, at: &str, response: wiremock::ResponseTemplate) {
+        wiremock::Mock::given(wiremock::matchers::method("GET"))
+            .and(wiremock::matchers::path(at))
+            .respond_with(response)
+            .mount(mock)
+            .await;
+    }
+
+    async fn no_handles(handle: String) -> Result<String, AppError> {
+        Err(AppError::BadRequest(format!(
+            "could not resolve handle {handle}"
+        )))
+    }
+
+    #[tokio::test]
+    async fn resolve_did_doc_returns_a_plc_document_as_served() {
+        let mock = wiremock::MockServer::start().await;
+        let doc = labeler_doc("did:plc:labeler");
+        serve(
+            &mock,
+            "/did:plc:labeler",
+            wiremock::ResponseTemplate::new(200).set_body_json(&doc),
+        )
+        .await;
+
+        let resolved = resolve_did_doc(&reqwest::Client::new(), &mock.uri(), "did:plc:labeler")
+            .await
+            .unwrap();
+        assert_eq!(resolved, Some(doc));
+    }
+
+    #[tokio::test]
+    async fn resolve_did_doc_reads_a_did_web_document() {
+        let mock = wiremock::MockServer::start().await;
+        let doc = labeler_doc("did:web:labeler.example.com");
+        serve(
+            &mock,
+            "/.well-known/did.json",
+            wiremock::ResponseTemplate::new(200).set_body_json(&doc),
+        )
+        .await;
+
+        let resolved = fetch_did_doc(
+            &reqwest::Client::new(),
+            &format!("{}/.well-known/did.json", mock.uri()),
+            "did:web:labeler.example.com",
+        )
+        .await
+        .unwrap();
+        assert_eq!(resolved, Some(doc));
+    }
+
+    #[tokio::test]
+    async fn resolve_did_doc_resolves_a_handle_first() {
+        let mock = wiremock::MockServer::start().await;
+        let doc = labeler_doc("did:plc:labeler");
+        serve(
+            &mock,
+            "/did:plc:labeler",
+            wiremock::ResponseTemplate::new(200).set_body_json(&doc),
+        )
+        .await;
+
+        let resolved = resolve_did_doc_with(
+            &reqwest::Client::new(),
+            &mock.uri(),
+            "@alice.example.com",
+            |handle| async move {
+                assert_eq!(handle, "alice.example.com");
+                Ok("did:plc:labeler".to_string())
+            },
+        )
+        .await
+        .unwrap();
+        assert_eq!(resolved, Some(doc));
+    }
+
+    #[tokio::test]
+    async fn resolve_did_doc_is_none_for_a_handle_that_does_not_resolve() {
+        let resolved = resolve_did_doc_with(
+            &reqwest::Client::new(),
+            "http://127.0.0.1:1",
+            "nobody.example.com",
+            no_handles,
+        )
+        .await
+        .unwrap();
+        assert_eq!(resolved, None);
+    }
+
+    #[tokio::test]
+    async fn resolve_did_doc_is_none_when_the_document_is_not_found() {
+        let mock = wiremock::MockServer::start().await;
+        serve(
+            &mock,
+            "/did:plc:unknown",
+            wiremock::ResponseTemplate::new(404),
+        )
+        .await;
+
+        let resolved = resolve_did_doc(&reqwest::Client::new(), &mock.uri(), "did:plc:unknown")
+            .await
+            .unwrap();
+        assert_eq!(resolved, None);
+    }
+
+    /// Nothing is fetched for these: the directory address is unreachable, so
+    /// a request would be an error rather than `None`.
+    #[tokio::test]
+    async fn resolve_did_doc_is_none_for_invalid_input() {
+        for input in [
+            "",
+            "did:plc:",
+            "did:plc:has space",
+            "not a handle!",
+            "did:key:z6Mk",
+        ] {
+            let resolved = resolve_did_doc_with(
+                &reqwest::Client::new(),
+                "http://127.0.0.1:1",
+                input,
+                no_handles,
+            )
+            .await
+            .unwrap();
+            assert_eq!(resolved, None, "{input:?}");
+        }
+    }
+
+    #[tokio::test]
+    async fn resolve_did_doc_is_none_for_another_dids_document() {
+        let mock = wiremock::MockServer::start().await;
+        serve(
+            &mock,
+            "/did:plc:asked",
+            wiremock::ResponseTemplate::new(200).set_body_json(labeler_doc("did:plc:other")),
+        )
+        .await;
+
+        let resolved = resolve_did_doc(&reqwest::Client::new(), &mock.uri(), "did:plc:asked")
+            .await
+            .unwrap();
+        assert_eq!(resolved, None);
+    }
+
+    #[tokio::test]
+    async fn resolve_did_doc_is_none_for_a_body_that_is_not_a_document() {
+        let mock = wiremock::MockServer::start().await;
+        serve(
+            &mock,
+            "/did:plc:garbled",
+            wiremock::ResponseTemplate::new(200).set_body_string("<html>"),
+        )
+        .await;
+        serve(
+            &mock,
+            "/did:plc:huge",
+            wiremock::ResponseTemplate::new(200)
+                .set_body_string("x".repeat(MAX_DID_DOC_BYTES as usize + 1)),
+        )
+        .await;
+
+        let http = reqwest::Client::new();
+        for did in ["did:plc:garbled", "did:plc:huge"] {
+            let resolved = resolve_did_doc(&http, &mock.uri(), did).await.unwrap();
+            assert_eq!(resolved, None, "{did}");
+        }
+    }
+
+    /// A script told "no document" would act on it, so a failure that may
+    /// clear on a retry is an error instead.
+    #[tokio::test]
+    async fn resolve_did_doc_reports_a_host_that_could_not_answer() {
+        let mock = wiremock::MockServer::start().await;
+        serve(&mock, "/did:plc:busy", wiremock::ResponseTemplate::new(429)).await;
+        serve(&mock, "/did:plc:down", wiremock::ResponseTemplate::new(503)).await;
+
+        let http = reqwest::Client::new();
+        for did in ["did:plc:busy", "did:plc:down"] {
+            let err = resolve_did_doc(&http, &mock.uri(), did).await.unwrap_err();
+            assert!(matches!(err, AtprotoError::Resolve(_)), "{did}: {err}");
+            assert_eq!(
+                err.to_string(),
+                format!("could not reach the DID document host for {did}")
+            );
+        }
+
+        let err = resolve_did_doc(&http, "http://127.0.0.1:1", "did:plc:offline")
+            .await
+            .unwrap_err();
+        assert!(matches!(err, AtprotoError::Resolve(_)), "{err}");
+        assert!(!err.to_string().contains("127.0.0.1"), "{err}");
+    }
+
+    #[tokio::test]
+    async fn resolve_did_doc_reads_the_current_document_every_time() {
+        let mock = wiremock::MockServer::start().await;
+        let before = serde_json::json!({"id": "did:plc:changing", "service": []});
+        let after = labeler_doc("did:plc:changing");
+        wiremock::Mock::given(wiremock::matchers::method("GET"))
+            .and(wiremock::matchers::path("/did:plc:changing"))
+            .respond_with(wiremock::ResponseTemplate::new(200).set_body_json(&before))
+            .up_to_n_times(1)
+            .mount(&mock)
+            .await;
+        serve(
+            &mock,
+            "/did:plc:changing",
+            wiremock::ResponseTemplate::new(200).set_body_json(&after),
+        )
+        .await;
+
+        let http = reqwest::Client::new();
+        let first = resolve_did_doc(&http, &mock.uri(), "did:plc:changing")
+            .await
+            .unwrap();
+        let second = resolve_did_doc(&http, &mock.uri(), "did:plc:changing")
+            .await
+            .unwrap();
+        assert_eq!(first, Some(before));
+        assert_eq!(second, Some(after));
     }
 
     fn did_doc_with_endpoint(did: &str, endpoint: &str) -> Value {

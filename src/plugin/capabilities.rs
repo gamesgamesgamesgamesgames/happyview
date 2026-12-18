@@ -428,6 +428,10 @@ const IMPORT_REQUIREMENTS: &[Requirement] = &[
         any_of: &[PluginCapability::AtprotoRead],
     },
     Requirement {
+        import: "host_atproto_resolve_did_doc",
+        any_of: &[PluginCapability::AtprotoRead],
+    },
+    Requirement {
         import: "host_atproto_blob_download",
         any_of: &[PluginCapability::AtprotoRead],
     },
@@ -884,6 +888,7 @@ mod tests {
             "host_records_index_delete",
             "host_lexicon_get",
             "host_atproto_resolve_service",
+            "host_atproto_resolve_did_doc",
             "host_atproto_blob_download",
             "host_labels_get",
             "host_attest_sign",
@@ -1191,7 +1196,7 @@ mod tests {
         );
     }
 
-    /// The six AT Protocol/attestation imports: all but signing read the
+    /// The AT Protocol/attestation imports: all but signing read the
     /// network or the label/record tables, so they share `atproto:read`;
     /// only producing a signature needs the stronger `attest:sign`.
     #[test]
@@ -1203,6 +1208,10 @@ mod tests {
             ),
             (
                 "host_atproto_resolve_identity",
+                PluginCapability::AtprotoRead,
+            ),
+            (
+                "host_atproto_resolve_did_doc",
                 PluginCapability::AtprotoRead,
             ),
             ("host_atproto_blob_download", PluginCapability::AtprotoRead),

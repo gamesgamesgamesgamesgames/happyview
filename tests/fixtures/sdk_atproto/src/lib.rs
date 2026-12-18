@@ -1,6 +1,6 @@
-//! Pins the five atproto/attestation host imports: one pass-through function
-//! per SDK wrapper. `resolve_service` takes a bare DID string, the other four
-//! take a single spec argument.
+//! Pins the atproto/attestation host imports: one pass-through function per
+//! SDK wrapper. `resolve_service` and `resolve_did_doc` take a bare string,
+//! the others a single spec argument.
 
 #![cfg_attr(target_arch = "wasm32", no_std)]
 
@@ -20,6 +20,7 @@ fn surface() -> ApiSurface {
     ApiSurface::new("atproto_fixture").exports(
         [
             "resolve_service",
+            "resolve_did_doc",
             "blob_download",
             "labels_get",
             "attest_sign",
@@ -47,6 +48,13 @@ fn dispatch(function: &str, args: &[Value], _ctx: &CallContext) -> Result<Value,
             Ok(host::atproto_resolve_service(did)?
                 .map(Value::from)
                 .unwrap_or(Value::Null))
+        }
+        "resolve_did_doc" => {
+            let identifier = args
+                .first()
+                .and_then(Value::as_str)
+                .ok_or_else(|| PluginError::bad_input("identifier is required"))?;
+            Ok(host::atproto_resolve_did_doc(identifier)?.unwrap_or(Value::Null))
         }
         "blob_download" => serde_json::to_value(host::atproto_blob_download(&one::<
             AtprotoBlobDownload,

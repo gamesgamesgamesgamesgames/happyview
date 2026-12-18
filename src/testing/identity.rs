@@ -3,7 +3,9 @@
 
 use std::sync::atomic::{AtomicBool, Ordering};
 
-use crate::profile::{DidDocument, DidService};
+use serde_json::{Value, json};
+
+use crate::profile::DidDocument;
 
 /// The PDS every forged document names. Nothing listens there: a test run's
 /// writes go through the in-process PDS, which no URL reaches.
@@ -46,14 +48,20 @@ pub fn did_for(handle: &str) -> Option<String> {
 }
 
 pub fn did_document(did: &str) -> DidDocument {
-    DidDocument {
-        also_known_as: vec![format!("at://{}", handle_for(did))],
-        verification_method: Vec::new(),
-        service: vec![DidService {
-            id: "#atproto_pds".into(),
-            service_endpoint: FORGED_PDS.into(),
+    serde_json::from_value(did_document_json(did)).expect("a forged DID document parses")
+}
+
+pub fn did_document_json(did: &str) -> Value {
+    json!({
+        "id": did,
+        "alsoKnownAs": [format!("at://{}", handle_for(did))],
+        "verificationMethod": [],
+        "service": [{
+            "id": "#atproto_pds",
+            "type": "AtprotoPersonalDataServer",
+            "serviceEndpoint": FORGED_PDS,
         }],
-    }
+    })
 }
 
 /// Refuse a fetch from the PDS a forged document names, before any request:

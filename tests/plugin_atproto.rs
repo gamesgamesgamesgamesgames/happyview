@@ -1,4 +1,4 @@
-//! End-to-end coverage of the five atproto/attestation host imports, through
+//! End-to-end coverage of the atproto/attestation host imports, through
 //! the executor and the `sdk_atproto` fixture rather than the bare Rust
 //! functions in `src/plugin/host/atproto.rs` (already unit-tested there).
 //! None of these need a `CallerSession` — every import here reads the public
@@ -114,6 +114,125 @@ async fn resolve_service_returns_the_mock_endpoint_and_none_for_unknown_did() {
         .await
         .unwrap();
     assert_eq!(unknown, serde_json::Value::Null);
+}
+
+#[tokio::test]
+async fn resolve_did_doc_returns_the_whole_document_and_null_for_unknown_did() {
+    common::require_db!();
+    let app = TestApp::new().await;
+    let plc_store = plc::setup_mock_plc(&app.mock_server).await;
+    let doc = json!({
+        "id": "did:plc:labeler",
+        "alsoKnownAs": ["at://labeler.example.com"],
+        "verificationMethod": [{
+            "id": "did:plc:labeler#atproto_label",
+            "type": "Multikey",
+            "controller": "did:plc:labeler",
+            "publicKeyMultibase": "zQ3shXjHeiBuRCKmM36cuYnm7YEMzhGnCmCyW92sRJ9pribSF",
+        }],
+        "service": [{
+            "id": "#atproto_labeler",
+            "type": "AtprotoLabeler",
+            "serviceEndpoint": "https://labeler.example.com",
+        }],
+    });
+    plc_store
+        .write()
+        .await
+        .insert("did:plc:labeler".to_string(), doc.clone());
+
+    app.state
+        .plugin_registry
+        .register(atproto_plugin("sdk_atproto", &["atproto:read"]))
+        .await;
+    let executor = app.state.plugin_executor();
+
+    let known = executor
+        .call_library(
+            "sdk_atproto",
+            "resolve_did_doc",
+            &[json!("did:plc:labeler")],
+            &LibraryCallContext::default(),
+            0,
+        )
+        .await
+        .unwrap();
+    assert_eq!(known, doc);
+
+    let unknown = executor
+        .call_library(
+            "sdk_atproto",
+            "resolve_did_doc",
+            &[json!("did:plc:unknown")],
+            &LibraryCallContext::default(),
+            0,
+        )
+        .await
+        .unwrap();
+    assert_eq!(unknown, serde_json::Value::Null);
+}
+
+/// An `identity:update` script reads the document right after it changed, so
+/// a second call must see the new one rather than a remembered copy.
+#[tokio::test]
+async fn resolve_did_doc_sees_a_changed_document_on_the_next_call() {
+    common::require_db!();
+    let app = TestApp::new().await;
+    let plc_store = plc::setup_mock_plc(&app.mock_server).await;
+    plc_store.write().await.insert(
+        "did:plc:changing".to_string(),
+        did_doc_with_pds("did:plc:changing", "https://pds.example.com"),
+    );
+
+    app.state
+        .plugin_registry
+        .register(atproto_plugin("sdk_atproto", &["atproto:read"]))
+        .await;
+    let executor = app.state.plugin_executor();
+    let args = [json!("did:plc:changing")];
+    let ctx = LibraryCallContext::default();
+    let resolve = || executor.call_library("sdk_atproto", "resolve_did_doc", &args, &ctx, 0);
+
+    let before = resolve().await.unwrap();
+    assert_eq!(before["service"][0]["id"], "#atproto_pds");
+
+    let mut changed = did_doc_with_pds("did:plc:changing", "https://pds.example.com");
+    changed["service"].as_array_mut().unwrap().push(json!({
+        "id": "#atproto_labeler",
+        "type": "AtprotoLabeler",
+        "serviceEndpoint": "https://labeler.example.com",
+    }));
+    plc_store
+        .write()
+        .await
+        .insert("did:plc:changing".to_string(), changed.clone());
+
+    let after = resolve().await.unwrap();
+    assert_eq!(after, changed);
+}
+
+#[tokio::test]
+async fn resolve_did_doc_without_the_capability_is_forbidden() {
+    common::require_db!();
+    let app = TestApp::new().await;
+
+    app.state
+        .plugin_registry
+        .register(atproto_plugin("sdk_atproto_noauth", &[]))
+        .await;
+    let executor = app.state.plugin_executor();
+
+    let err = executor
+        .call_library(
+            "sdk_atproto_noauth",
+            "resolve_did_doc",
+            &[json!("did:plc:labeler")],
+            &LibraryCallContext::default(),
+            0,
+        )
+        .await
+        .unwrap_err();
+    assert!(err.to_string().contains("FORBIDDEN"), "{err}");
 }
 
 // `blob_download` fetches whatever `serviceEndpoint` a DID document names,
