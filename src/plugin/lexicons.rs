@@ -134,9 +134,47 @@ pub async fn sync(state: &AppState, plugin: &LoadedPlugin) -> Result<Synced, Cat
 
 /// Store every installed plugin's lexicons, as boot does once plugins load.
 pub async fn sync_all(state: &AppState) {
+    adopt_orphans(state).await;
     for plugin in state.plugin_registry.list().await {
         if let Err(e) = sync(state, &plugin).await {
             tracing::warn!(plugin = %plugin.info.id, "could not store the plugin's lexicons: {e}");
+        }
+    }
+}
+
+/// Hand the operator each lexicon whose plugin has no install row at all.
+/// Nothing could release one otherwise: a plugin that is installed but failed
+/// to load keeps its row, and is removed like any other.
+async fn adopt_orphans(state: &AppState) {
+    let sql = crate::db::adapt_sql("SELECT id FROM happyview_plugins", state.db_backend);
+    let installed: HashSet<String> = match crate::db::query_as::<(String,)>(&sql)
+        .fetch_all(&state.db)
+        .await
+    {
+        Ok(rows) => rows.into_iter().map(|(id,)| id).collect(),
+        Err(e) => {
+            tracing::warn!("could not read the installed plugins: {e}");
+            return;
+        }
+    };
+    for (id, plugin) in state.lexicons.plugin_owned() {
+        if installed.contains(&plugin) {
+            continue;
+        }
+        match state
+            .lexicons
+            .adopt_plugin(&state.db, state.db_backend, &id, &plugin)
+            .await
+        {
+            Ok(true) => tracing::warn!(
+                lexicon = %id,
+                plugin = %plugin,
+                "the lexicon's plugin isn't installed, so it is now the operator's"
+            ),
+            Ok(false) => {}
+            Err(e) => {
+                tracing::warn!(lexicon = %id, "could not hand the lexicon to the operator: {e}")
+            }
         }
     }
 }

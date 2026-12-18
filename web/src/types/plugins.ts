@@ -14,6 +14,20 @@ export interface CapabilityEntry {
   collections?: string[];
 }
 
+/** A lexicon a plugin ships, and what installing it does here. */
+export interface ShippedLexicon {
+  id: string;
+  /** The main definition's type, such as `record` or `query`. */
+  lexicon_type: string | null;
+  /** `adds`: the install adds it, owned by the plugin. `owned`: the plugin
+   * already owns it. `held_elsewhere`: another source here keeps it. */
+  status: "adds" | "owned" | "held_elsewhere";
+  /** A record lexicon the install adds, which is indexed. */
+  indexes: boolean;
+  /** One of those the install also backfills from the network. */
+  backfills: boolean;
+}
+
 export interface CapabilityReport {
   declared: CapabilityEntry[];
   required_by_imports: CapabilityEntry[];
@@ -101,9 +115,11 @@ export interface PluginSummary {
   hooks?: { name: string; description?: string | null }[];
   /** Lexicons the plugin installed and still owns. */
   lexicons: string[];
-  /** Collections whose record events the plugin's own script hears first. */
   /** Lexicons it installed and no longer ships, waiting for a keep or remove. */
   dropped_lexicons: string[];
+  /** Every lexicon the plugin ships, and where each stands here. */
+  shipped_lexicons: ShippedLexicon[];
+  /** Collections whose record events the plugin's own script hears first. */
   record_scripts: string[];
   secrets_configured: boolean;
   loaded_at: string | null;

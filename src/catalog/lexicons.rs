@@ -426,6 +426,24 @@ impl LexiconCatalog {
         self.stored().get(id).and_then(|s| s.plugin_id.clone())
     }
 
+    /// Every plugin-owned id, with its plugin.
+    pub fn plugin_owned(&self) -> Vec<(String, String)> {
+        self.stored()
+            .iter()
+            .filter_map(|(id, s)| s.plugin_id.clone().map(|plugin| (id.clone(), plugin)))
+            .collect()
+    }
+
+    /// Whether a source other than `plugin_id` holds `id`: a project file, a
+    /// stored row, or another plugin.
+    pub fn held_by_other_than(&self, id: &str, plugin_id: &str) -> bool {
+        self.project.load().lexicons.contains_key(id)
+            || self
+                .stored()
+                .get(id)
+                .is_some_and(|s| s.plugin_id.as_deref() != Some(plugin_id))
+    }
+
     /// Stores `plugin_id`'s copy of a lexicon it ships, indexed unless the
     /// operator has turned that off. `None` when another source holds the id.
     pub async fn put_plugin(

@@ -1564,6 +1564,7 @@ import type {
   PluginType,
   PluginDependency,
   CapabilityReport,
+  ShippedLexicon,
   LifecycleState,
 } from "@/types/plugins";
 export type {
@@ -1644,9 +1645,15 @@ export function previewedVersion(preview: PluginPreview): string {
 export type PluginOrigin =
   { url: string; sha256?: string } | { registry: RegistryProjectRef };
 
-export function addPlugin(
-  body: PluginOrigin & { accepted_capabilities?: string[] },
-) {
+/** What a request consents to: each capability, the collections each
+ * record-script capability reaches, and each lexicon the plugin ships. */
+export interface Acceptance {
+  accepted_capabilities: string[];
+  accepted_collections: Record<string, string[]>;
+  accepted_lexicons: string[];
+}
+
+export function addPlugin(body: PluginOrigin & Partial<Acceptance>) {
   return apiFetch<PluginSummary>("/admin/plugins", {
     method: "POST",
     body: JSON.stringify(body),
@@ -1690,8 +1697,8 @@ export function releaseDroppedLexicons(
 export function reloadPlugin(
   id: string,
   body?:
-    | { url?: string; accepted_capabilities?: string[] }
-    | { registry: RegistrySelector; accepted_capabilities?: string[] },
+    | ({ url?: string } & Partial<Acceptance>)
+    | ({ registry: RegistrySelector } & Partial<Acceptance>),
 ) {
   return apiFetch<PluginSummary>(
     `/admin/plugins/${encodeURIComponent(id)}/reload`,
@@ -1816,6 +1823,8 @@ export interface PluginPreview {
   dependencies: PluginDependency[];
   allowed_hosts: string[];
   capabilities: CapabilityReport;
+  /** Every lexicon the plugin ships, and what installing it would do here. */
+  lexicons: ShippedLexicon[];
   sha256: string;
   /** The registry version a registry preview resolved to. */
   registry?: PreviewRegistry;

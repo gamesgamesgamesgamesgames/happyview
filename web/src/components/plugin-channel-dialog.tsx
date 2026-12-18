@@ -23,8 +23,9 @@ import {
 } from "@/components/plugin-lifecycle";
 import {
   CapabilityConsent,
+  acceptance,
   newCapabilities,
-  visibleCapabilities,
+  newLexicons,
 } from "@/components/plugin-capabilities";
 import {
   previewPlugin,
@@ -120,8 +121,12 @@ export function PluginChannelDialog({
   const added = preview
     ? newCapabilities(plugin.capabilities, preview.capabilities)
     : [];
+  const addedLexicons = preview
+    ? newLexicons(plugin.shipped_lexicons, preview.lexicons)
+    : [];
   const accepted = acceptedFor !== null && acceptedFor === target;
-  const consented = added.length === 0 || accepted;
+  const consented =
+    (added.length === 0 && addedLexicons.length === 0) || accepted;
 
   const close = (next: boolean) => {
     if (!next) {
@@ -139,11 +144,9 @@ export function PluginChannelDialog({
     try {
       const updated = await reloadPlugin(plugin.id, {
         registry: { channel, expected_version: previewedVersion(preview) },
-        // Everything the version declares, so the server refuses one that
-        // would be granted more than this dialog showed.
-        accepted_capabilities: visibleCapabilities(preview.capabilities).map(
-          (c) => c.name,
-        ),
+        // Everything the version declares and ships, so the server refuses
+        // one that would be granted more than this dialog showed.
+        ...acceptance(preview.capabilities, preview.lexicons),
       });
       onSwitched(updated);
       close(false);
@@ -224,6 +227,7 @@ export function PluginChannelDialog({
             <CapabilityConsent
               id="switch-capabilities-consent"
               entries={added}
+              lexicons={addedLexicons}
               allowedHosts={preview.allowed_hosts}
               accepted={accepted}
               onAcceptedChange={(v) => setAcceptedFor(v ? target : null)}

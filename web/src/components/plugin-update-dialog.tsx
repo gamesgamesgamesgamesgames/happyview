@@ -28,8 +28,9 @@ import {
 import { ReleaseStateBadge } from "@/components/plugin-lifecycle";
 import {
   CapabilityConsent,
+  acceptance,
   newCapabilities,
-  visibleCapabilities,
+  newLexicons,
 } from "@/components/plugin-capabilities";
 
 interface PluginUpdateDialogProps {
@@ -122,7 +123,11 @@ export function PluginUpdateDialog({
   const addedCapabilities = newManifestPreview
     ? newCapabilities(plugin.capabilities, newManifestPreview.capabilities)
     : [];
-  const consented = addedCapabilities.length === 0 || accepted;
+  const addedLexicons = newManifestPreview
+    ? newLexicons(plugin.shipped_lexicons, newManifestPreview.lexicons)
+    : [];
+  const consented =
+    (addedCapabilities.length === 0 && addedLexicons.length === 0) || accepted;
 
   const pendingReleases = [...(plugin.pending_releases ?? [])];
   const hasReleaseNotes = pendingReleases.length > 0;
@@ -132,18 +137,19 @@ export function PluginUpdateDialog({
     if (!source || !newManifestPreview || !consented) return;
     setUpdating(true);
     setError(null);
-    // Everything the new version declares, so the server refuses a version
-    // that would be granted more than this dialog showed.
-    const accepted_capabilities = visibleCapabilities(
+    // Everything the new version declares and ships, so the server refuses a
+    // version that would be granted more than this dialog showed.
+    const accepted = acceptance(
       newManifestPreview.capabilities,
-    ).map((c) => c.name);
+      newManifestPreview.lexicons,
+    );
     try {
       // An empty selector keeps the channel the install follows.
       // The previewed version is named, so a channel that moved since is
       // refused rather than installing a version this dialog didn't show.
       const updated = await reloadPlugin(plugin.id, {
         registry: { expected_version: previewedVersion(newManifestPreview) },
-        accepted_capabilities,
+        ...accepted,
       });
       if (plugin.latest_version) {
         try {
@@ -267,6 +273,7 @@ export function PluginUpdateDialog({
             <CapabilityConsent
               id="update-capabilities-consent"
               entries={addedCapabilities}
+              lexicons={addedLexicons}
               allowedHosts={newManifestPreview.allowed_hosts}
               accepted={accepted}
               onAcceptedChange={setAccepted}

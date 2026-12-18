@@ -2,6 +2,7 @@ pub mod attestation;
 pub mod caller;
 pub mod capabilities;
 pub mod config;
+pub mod consent;
 pub mod encryption;
 pub mod executor;
 pub mod graph;
@@ -130,6 +131,10 @@ pub struct PluginRegistry {
     /// Bumped whenever an interpreter registers or leaves, so a project
     /// snapshot whose artifacts it made can be rebuilt.
     interpreter_generation: tokio::sync::watch::Sender<u64>,
+    /// Held across an admin install, reload or removal, so one never
+    /// interleaves with another: a removal releasing a plugin's lexicons
+    /// can't race a reload storing them again.
+    changes: tokio::sync::Mutex<()>,
 }
 
 impl Default for PluginRegistry {
@@ -143,6 +148,7 @@ impl Default for PluginRegistry {
             stamps: std::sync::RwLock::new(HashMap::new()),
             prepared: prepared::PreparedCache::default(),
             interpreter_generation: tokio::sync::watch::channel(0).0,
+            changes: tokio::sync::Mutex::new(()),
         }
     }
 }
@@ -163,6 +169,7 @@ impl PluginRegistry {
             stamps: std::sync::RwLock::new(HashMap::new()),
             prepared: prepared::PreparedCache::default(),
             interpreter_generation: tokio::sync::watch::channel(0).0,
+            changes: tokio::sync::Mutex::new(()),
         }
     }
 
@@ -393,6 +400,12 @@ impl PluginRegistry {
         Ok(())
     }
 
+    /// Wait for any other admin change to plugins to finish, and hold off
+    /// the next until the guard drops.
+    pub async fn lock_changes(&self) -> tokio::sync::MutexGuard<'_, ()> {
+        self.changes.lock().await
+    }
+
     pub async fn get(&self, id: &str) -> Option<Arc<LoadedPlugin>> {
         self.plugins.read().await.get(id).cloned()
     }
@@ -435,6 +448,7 @@ impl PluginRegistry {
 
         let mut plugins = Vec::new();
 
+        let installed: Vec<String> = rows.iter().map(|r| r.id.clone()).collect();
         for row in rows {
             let registry = row.registry_install();
             let StoredPlugin {
@@ -508,6 +522,14 @@ impl PluginRegistry {
         let failures = self.register_all(plugins).await;
         for (id, err) in &failures {
             tracing::error!(plugin_id = %id, error = %err, "Failed to install plugin from DB");
+        }
+        let loaded = self.plugins.read().await;
+        for id in installed.iter().filter(|id| !loaded.contains_key(*id)) {
+            tracing::warn!(
+                plugin_id = %id,
+                "plugin is installed but not loaded: its record scripts don't run, so records \
+                 they would see are stored without them until it loads"
+            );
         }
         Ok(count - failures.len())
     }

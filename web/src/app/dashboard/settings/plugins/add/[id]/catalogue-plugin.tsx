@@ -14,7 +14,7 @@ import {
   type PluginPreview,
 } from "@/lib/api";
 import { URL_PLUGIN_ID, installedPluginHref } from "@/lib/plugin-routes";
-import { visibleCapabilities } from "@/components/plugin-capabilities";
+import { acceptance } from "@/components/plugin-capabilities";
 import {
   InstallAction,
   PluginDetail,
@@ -143,6 +143,7 @@ export default function CataloguePlugin() {
       type: preview.plugin_type,
       namespace: preview.namespace,
       capabilities: preview.capabilities,
+      lexicons: preview.lexicons,
       dependencies: preview.dependencies,
       allowedHosts: preview.allowed_hosts,
       requiredSecrets: preview.required_secrets,
@@ -173,9 +174,7 @@ export default function CataloguePlugin() {
     const origin = JSON.parse(originKey) as PluginOrigin;
     setInstalling(true);
     setInstallError(null);
-    const accepted_capabilities = visibleCapabilities(preview.capabilities).map(
-      (c) => c.name,
-    );
+    const accepted = acceptance(preview.capabilities, preview.lexicons);
     try {
       await addPlugin(
         "registry" in origin
@@ -184,12 +183,12 @@ export default function CataloguePlugin() {
                 ...origin.registry,
                 expected_version: previewedVersion(preview),
               },
-              accepted_capabilities,
+              ...accepted,
             }
           : {
               url: preview.manifest_url,
               sha256: preview.sha256,
-              accepted_capabilities,
+              ...accepted,
             },
       );
       router.push(installedPluginHref(preview.id));

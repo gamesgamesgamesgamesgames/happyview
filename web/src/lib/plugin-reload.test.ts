@@ -11,6 +11,7 @@ import type {
   CapabilityEntry,
   CapabilityReport,
   PluginSummary,
+  ShippedLexicon,
 } from "@/types/plugins";
 
 vi.mock("./api", () => ({
@@ -36,19 +37,47 @@ function report(...names: string[]): CapabilityReport {
   return { declared: names.map(cap) } as unknown as CapabilityReport;
 }
 
+function lexicon(id: string): ShippedLexicon {
+  return {
+    id,
+    lexicon_type: "record",
+    status: "adds",
+    indexes: true,
+    backfills: true,
+  };
+}
+
 function installed(
   capabilities: CapabilityReport,
   url: string | null = "https://example.com/plugin/manifest.json",
+  shipped_lexicons: ShippedLexicon[] = [],
 ): PluginSummary {
-  return { id: "steam", url, capabilities } as unknown as PluginSummary;
+  return {
+    id: "steam",
+    url,
+    capabilities,
+    shipped_lexicons,
+  } as unknown as PluginSummary;
 }
 
-function manifest(capabilities: CapabilityReport): PluginPreview {
+function manifest(
+  capabilities: CapabilityReport,
+  lexicons: ShippedLexicon[] = [],
+): PluginPreview {
   return {
     id: "steam",
     capabilities,
+    lexicons,
     allowed_hosts: [],
   } as unknown as PluginPreview;
+}
+
+function accepting(names: string[], lexicons: string[] = []) {
+  return {
+    accepted_capabilities: names,
+    accepted_collections: {},
+    accepted_lexicons: lexicons,
+  };
 }
 
 const refused = new ApiError(400, "capability consent missing: database:write");
@@ -66,9 +95,10 @@ describe("reloadInstalledPlugin", () => {
       kind: "reloaded",
       plugin,
     });
-    expect(reload).toHaveBeenCalledWith("steam", {
-      accepted_capabilities: ["network:request", "kv:read"],
-    });
+    expect(reload).toHaveBeenCalledWith(
+      "steam",
+      accepting(["network:request", "kv:read"]),
+    );
     expect(preview).not.toHaveBeenCalled();
   });
 
@@ -84,6 +114,7 @@ describe("reloadInstalledPlugin", () => {
       kind: "consent",
       preview: next,
       added: [cap("database:write")],
+      addedLexicons: [],
     });
     expect(preview).toHaveBeenCalledWith({ url: plugin.url });
     // Nothing is reloaded until the operator consents.
@@ -100,9 +131,55 @@ describe("reloadInstalledPlugin", () => {
       kind: "reloaded",
       plugin: reloaded,
     });
-    expect(reload).toHaveBeenLastCalledWith("steam", {
-      accepted_capabilities: ["kv:read"],
+    expect(reload).toHaveBeenLastCalledWith("steam", accepting(["kv:read"]));
+  });
+
+  it("asks again when a capability it holds reaches a new collection", async () => {
+    const named = (collections: string[]) =>
+      ({
+        declared: [{ ...cap("record_scripts:named"), collections }],
+      }) as unknown as CapabilityReport;
+    const plugin = installed(named(["com.x.a"]));
+    const next = manifest(named(["com.x.a", "app.bsky.feed.post"]));
+    reload.mockRejectedValue(refused);
+    preview.mockResolvedValue(next);
+
+    expect(await reloadInstalledPlugin(plugin)).toEqual({
+      kind: "consent",
+      preview: next,
+      added: [
+        { ...cap("record_scripts:named"), collections: ["app.bsky.feed.post"] },
+      ],
+      addedLexicons: [],
     });
+    expect(reload).toHaveBeenCalledWith("steam", {
+      accepted_capabilities: ["record_scripts:named"],
+      accepted_collections: { "record_scripts:named": ["com.x.a"] },
+      accepted_lexicons: [],
+    });
+  });
+
+  it("asks again when a manifest ships a new lexicon", async () => {
+    const plugin = installed(report("kv:read"), undefined, [
+      lexicon("com.x.a"),
+    ]);
+    const next = manifest(report("kv:read"), [
+      lexicon("com.x.a"),
+      lexicon("app.bsky.feed.post"),
+    ]);
+    reload.mockRejectedValue(refused);
+    preview.mockResolvedValue(next);
+
+    expect(await reloadInstalledPlugin(plugin)).toEqual({
+      kind: "consent",
+      preview: next,
+      added: [],
+      addedLexicons: [lexicon("app.bsky.feed.post")],
+    });
+    expect(reload).toHaveBeenCalledWith(
+      "steam",
+      accepting(["kv:read"], ["com.x.a"]),
+    );
   });
 
   it("passes other refusals through", async () => {
@@ -121,11 +198,12 @@ describe("reloadPreviewed", () => {
 
     await reloadPreviewed(
       "steam",
-      manifest(report("kv:read", "database:write")),
+      manifest(report("kv:read", "database:write"), [lexicon("com.x.a")]),
     );
 
-    expect(reload).toHaveBeenCalledWith("steam", {
-      accepted_capabilities: ["kv:read", "database:write"],
-    });
+    expect(reload).toHaveBeenCalledWith(
+      "steam",
+      accepting(["kv:read", "database:write"], ["com.x.a"]),
+    );
   });
 });

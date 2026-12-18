@@ -7,6 +7,7 @@ use std::collections::HashSet;
 use serde::{Deserialize, Serialize};
 
 use crate::plugin::LoadedPlugin;
+use crate::plugin::records::{HeldElsewhere, RecordScope};
 
 /// How much an operator is trusting a plugin with. Drives the consent UI.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
@@ -830,14 +831,16 @@ impl From<PluginCapability> for CapabilityEntry {
 }
 
 impl CapabilityEntry {
-    fn of(plugin: &LoadedPlugin, c: PluginCapability) -> Self {
+    fn of(plugin: &LoadedPlugin, c: PluginCapability, held: &HeldElsewhere) -> Self {
         let mut entry = Self::from(c);
         if let Some(manifest) = plugin.manifest.as_ref() {
             entry.collections = plugin
                 .record_scripts()
                 .iter()
                 .filter(|e| e.as_str() != crate::plugin::records::ANY)
-                .filter(|e| crate::plugin::records::RecordScope::of(manifest, e).capability() == c)
+                .filter(|e| {
+                    RecordScope::of(manifest, e, held).capability_in(&manifest.capabilities) == c
+                })
                 .cloned()
                 .collect();
         }
@@ -855,7 +858,9 @@ pub struct CapabilityReport {
     pub undeclared: Vec<String>,
 }
 
-pub fn report(plugin: &LoadedPlugin) -> Result<CapabilityReport, String> {
+/// `plugin`'s capability report on an instance where `held` are another
+/// source's lexicons.
+pub fn report(plugin: &LoadedPlugin, held: &HeldElsewhere) -> Result<CapabilityReport, String> {
     let requirements = analyze_imports(&plugin.wasm_bytes)?;
     let declared = plugin.declared_capabilities();
     let required = minimal_set(&requirements);
@@ -868,7 +873,7 @@ pub fn report(plugin: &LoadedPlugin) -> Result<CapabilityReport, String> {
     Ok(CapabilityReport {
         declared: declared
             .iter()
-            .map(|c| CapabilityEntry::of(plugin, *c))
+            .map(|c| CapabilityEntry::of(plugin, *c, held))
             .collect(),
         required_by_imports: required.into_iter().map(Into::into).collect(),
         undeclared,
@@ -1123,7 +1128,7 @@ mod tests {
             wasm_bytes: module_importing(&["host_kv_get", "host_db_execute"]),
             manifest: Some(manifest),
         };
-        let report = report(&plugin).unwrap();
+        let report = report(&plugin, &HeldElsewhere::default()).unwrap();
         assert_eq!(report.declared.len(), 1);
         assert_eq!(report.declared[0].name, "kv:read");
         assert_eq!(report.required_by_imports.len(), 2);

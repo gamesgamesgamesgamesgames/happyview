@@ -584,7 +584,8 @@ pub fn validate_manifest(manifest: &PluginManifest) -> Result<(), LoadError> {
         .map_err(LoadError::InvalidSettings)?;
     crate::plugin::hooks::validate_definitions(&manifest.hooks).map_err(LoadError::InvalidHooks)?;
     crate::plugin::lexicons::validate(manifest).map_err(LoadError::InvalidLexicons)?;
-    crate::plugin::records::validate(manifest).map_err(LoadError::InvalidRecordScripts)?;
+    crate::plugin::records::validate(manifest, &Default::default())
+        .map_err(LoadError::InvalidRecordScripts)?;
     // Neither an auth plugin nor an interpreter calls another plugin by name,
     // so a dependency edge would pin one it never reaches.
     if matches!(

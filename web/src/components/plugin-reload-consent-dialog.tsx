@@ -15,13 +15,21 @@ import { Button } from "@/components/ui/button";
 import { CapabilityConsent } from "@/components/plugin-capabilities";
 import type { PluginPreview } from "@/lib/api";
 import { reloadPreviewed } from "@/lib/plugin-reload";
-import type { CapabilityEntry, PluginSummary } from "@/types/plugins";
+import type {
+  CapabilityEntry,
+  PluginSummary,
+  ShippedLexicon,
+} from "@/types/plugins";
 
 interface PluginReloadConsentDialogProps {
   plugin: PluginSummary | null;
   /** The manifest the reload would load, and what it adds. `null` closes
    * the dialog. */
-  consent: { preview: PluginPreview; added: CapabilityEntry[] } | null;
+  consent: {
+    preview: PluginPreview;
+    added: CapabilityEntry[];
+    addedLexicons: ShippedLexicon[];
+  } | null;
   onClose: () => void;
   onReloaded: (reloaded: PluginSummary) => void;
 }
@@ -76,6 +84,7 @@ export function PluginReloadConsentDialog({
           <CapabilityConsent
             id="reload-capabilities-consent"
             entries={consent.added}
+            lexicons={consent.addedLexicons}
             allowedHosts={consent.preview.allowed_hosts}
             accepted={accepted}
             onAcceptedChange={setAccepted}

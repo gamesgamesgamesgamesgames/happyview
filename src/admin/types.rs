@@ -369,6 +369,8 @@ pub(super) struct PluginSummary {
     /// Lexicons the plugin installed and no longer ships. Each stays in use
     /// until the operator keeps or removes it.
     pub(super) dropped_lexicons: Vec<String>,
+    /// Every lexicon the plugin ships, and where each stands here.
+    pub(super) shipped_lexicons: Vec<ShippedLexicon>,
     /// The collections whose record events the plugin's own script hears
     /// before the operator's.
     pub(super) record_scripts: Vec<String>,
@@ -503,8 +505,8 @@ pub(super) struct ReloadPluginBody {
     /// channel's, or a pinned version.
     #[serde(default)]
     pub(super) registry: Option<RegistrySelector>,
-    #[serde(default)]
-    pub(super) accepted_capabilities: Option<Vec<String>>,
+    #[serde(flatten)]
+    pub(super) accepted: crate::plugin::consent::Accepted,
 }
 
 /// Which version of a project: a channel to follow or a version to pin. At
@@ -556,8 +558,8 @@ pub(super) struct AddPluginBody {
     #[serde(default)]
     pub(super) registry: Option<RegistryProjectRef>,
     pub(super) sha256: Option<String>,
-    #[serde(default)]
-    pub(super) accepted_capabilities: Option<Vec<String>>,
+    #[serde(flatten)]
+    pub(super) accepted: crate::plugin::consent::Accepted,
 }
 
 #[derive(Deserialize)]
@@ -606,9 +608,35 @@ pub(super) struct PluginPreviewResponse {
     #[serde(default)]
     pub(super) allowed_hosts: Vec<String>,
     pub(super) capabilities: crate::plugin::capabilities::CapabilityReport,
+    /// Every lexicon the plugin ships, and what installing it would do here.
+    pub(super) lexicons: Vec<ShippedLexicon>,
     pub(super) sha256: String,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub(super) registry: Option<PreviewRegistry>,
+}
+
+/// A lexicon a plugin ships.
+#[derive(Serialize, Debug, Clone, PartialEq, Eq)]
+pub(super) struct ShippedLexicon {
+    pub(super) id: String,
+    /// The main definition's type, such as `record` or `query`.
+    pub(super) lexicon_type: Option<String>,
+    pub(super) status: ShippedStatus,
+    /// A record lexicon the install adds, which is indexed.
+    pub(super) indexes: bool,
+    /// One of those the install also backfills from the network.
+    pub(super) backfills: bool,
+}
+
+#[derive(Serialize, Debug, Clone, Copy, PartialEq, Eq)]
+#[serde(rename_all = "snake_case")]
+pub(super) enum ShippedStatus {
+    /// The install adds it, owned by the plugin.
+    Adds,
+    /// The plugin already owns it.
+    Owned,
+    /// Another source here holds it, and keeps it.
+    HeldElsewhere,
 }
 
 #[derive(Serialize)]

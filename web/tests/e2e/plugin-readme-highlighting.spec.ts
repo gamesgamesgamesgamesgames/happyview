@@ -80,6 +80,7 @@ test("a publisher's fenced code is highlighted, and an unknown language still re
           required_by_imports: [],
           undeclared: [],
         },
+        lexicons: [],
         sha256: "a".repeat(64),
       },
     }),

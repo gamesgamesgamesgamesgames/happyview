@@ -23,7 +23,6 @@ import {
   updatePluginAllowedHosts,
   updatePluginSecrets,
   updatePluginSettings,
-  type PluginPreview,
   type PluginSettingDefinition,
 } from "@/lib/api";
 import { PluginSettingsForm } from "@/components/plugin-settings-form";
@@ -32,8 +31,8 @@ import {
   valuesFromDraft,
   type SettingDraft,
 } from "@/lib/plugin-settings";
-import type { CapabilityEntry, PluginSummary } from "@/types/plugins";
-import { reloadInstalledPlugin } from "@/lib/plugin-reload";
+import type { PluginSummary } from "@/types/plugins";
+import { reloadInstalledPlugin, type ReloadOutcome } from "@/lib/plugin-reload";
 import { visibleCapabilities } from "@/components/plugin-capabilities";
 import { PluginDetail, type PluginView } from "@/components/plugin-detail";
 import { PluginUpdateDialog } from "@/components/plugin-update-dialog";
@@ -209,10 +208,10 @@ export default function InstalledPlugin() {
   const [channelOpen, setChannelOpen] = useState(false);
   const [removeOpen, setRemoveOpen] = useState(false);
   const [droppedOpen, setDroppedOpen] = useState(false);
-  const [reloadConsent, setReloadConsent] = useState<{
-    preview: PluginPreview;
-    added: CapabilityEntry[];
-  } | null>(null);
+  const [reloadConsent, setReloadConsent] = useState<Extract<
+    ReloadOutcome,
+    { kind: "consent" }
+  > | null>(null);
 
   // The permissions the admin API checks: every change but removal is
   // `plugins:create`.
@@ -286,6 +285,7 @@ export default function InstalledPlugin() {
       type: plugin.plugin_type,
       namespace: plugin.namespace,
       capabilities: plugin.capabilities,
+      lexicons: plugin.shipped_lexicons,
       dependencies: plugin.dependencies,
       allowedHosts: plugin.allowed_hosts,
       requiredSecrets: plugin.required_secrets,

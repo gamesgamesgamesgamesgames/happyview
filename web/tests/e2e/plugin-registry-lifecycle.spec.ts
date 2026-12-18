@@ -41,6 +41,7 @@ function registryInstall(overrides: Record<string, unknown> = {}) {
     required_secrets: [],
     lexicons: [],
     dropped_lexicons: [],
+    shipped_lexicons: [],
     record_scripts: [],
     secrets_configured: true,
     loaded_at: null,
@@ -96,6 +97,7 @@ function previewOf(
     dependencies: [],
     allowed_hosts: [],
     capabilities: { declared, required_by_imports: [], undeclared: [] },
+    lexicons: [],
     sha256: "a".repeat(64),
     ...(registry ? { registry } : {}),
   };
@@ -476,6 +478,7 @@ test("the catalogue installs by project and channel", async ({ page }) => {
         dependencies: [],
         allowed_hosts: [],
         capabilities: { declared: [], required_by_imports: [], undeclared: [] },
+        lexicons: [],
         sha256: "a".repeat(64),
         registry: {
           did: OFFICIAL_DID,

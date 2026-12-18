@@ -38,9 +38,40 @@ pub enum RecordScope {
     Any,
 }
 
+/// The lexicons a plugin ships that another source on this instance already
+/// holds. Those stay where they are, so the plugin's script for one is a
+/// named one, not a shipped one.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct HeldElsewhere(HashSet<String>);
+
+impl HeldElsewhere {
+    pub fn of(state: &AppState, plugin_id: &str, manifest: Option<&PluginManifest>) -> Self {
+        Self(
+            manifest
+                .into_iter()
+                .flat_map(|m| m.lexicons.iter())
+                .filter_map(|lexicon| lexicon.get("id").and_then(Value::as_str))
+                .filter(|id| state.lexicons.held_by_other_than(id, plugin_id))
+                .map(str::to_string)
+                .collect(),
+        )
+    }
+
+    pub fn contains(&self, id: &str) -> bool {
+        self.0.contains(id)
+    }
+}
+
+impl FromIterator<String> for HeldElsewhere {
+    fn from_iter<I: IntoIterator<Item = String>>(iter: I) -> Self {
+        Self(iter.into_iter().collect())
+    }
+}
+
 impl RecordScope {
-    /// The entry `entry` of `manifest`'s `record_scripts`, typed.
-    pub fn of(manifest: &PluginManifest, entry: &str) -> Self {
+    /// The entry `entry` of `manifest`'s `record_scripts`, typed, on an
+    /// instance where `held` are another source's.
+    pub fn of(manifest: &PluginManifest, entry: &str, held: &HeldElsewhere) -> Self {
         if entry == ANY {
             return Self::Any;
         }
@@ -48,7 +79,7 @@ impl RecordScope {
             .lexicons
             .iter()
             .any(|lexicon| lexicon.get("id").and_then(Value::as_str) == Some(entry));
-        if ships {
+        if ships && !held.contains(entry) {
             Self::Shipped(entry.to_string())
         } else {
             Self::Named(entry.to_string())
@@ -62,6 +93,21 @@ impl RecordScope {
             Self::Any => PluginCapability::RecordScriptsAny,
         }
     }
+
+    /// The capability among `declared` this entry runs under. `named` reaches
+    /// any collection by name, so it covers a shipped one too.
+    pub fn capability_in(&self, declared: &[PluginCapability]) -> PluginCapability {
+        let own = self.capability();
+        match self {
+            Self::Shipped(_)
+                if !declared.contains(&own)
+                    && declared.contains(&PluginCapability::RecordScriptsNamed) =>
+            {
+                PluginCapability::RecordScriptsNamed
+            }
+            _ => own,
+        }
+    }
 }
 
 /// Whether a `record_scripts` list covers `collection`.
@@ -73,8 +119,8 @@ pub fn covers(record_scripts: &[String], collection: &str) -> bool {
 
 /// Check a manifest's `record_scripts`: a library's; each entry `*` alone,
 /// or an NSID listed once; a shipped one a record lexicon; and each scope's
-/// capability declared.
-pub fn validate(manifest: &PluginManifest) -> Result<(), String> {
+/// capability declared, on an instance where `held` are another source's.
+pub fn validate(manifest: &PluginManifest, held: &HeldElsewhere) -> Result<(), String> {
     if manifest.record_scripts.is_empty() {
         return Ok(());
     }
@@ -96,7 +142,7 @@ pub fn validate(manifest: &PluginManifest) -> Result<(), String> {
         if !seen.insert(entry.as_str()) {
             return Err(format!("'{entry}' is listed twice"));
         }
-        let scope = RecordScope::of(manifest, entry);
+        let scope = RecordScope::of(manifest, entry, held);
         match &scope {
             RecordScope::Any => {}
             RecordScope::Named(nsid) => {
@@ -114,10 +160,15 @@ pub fn validate(manifest: &PluginManifest) -> Result<(), String> {
                 }
             }
         }
-        let needs = scope.capability();
+        let needs = scope.capability_in(&manifest.capabilities);
         if !manifest.capabilities.contains(&needs) {
+            let held_here = if held.contains(entry) {
+                format!(", because this instance already has '{entry}' as another source's lexicon")
+            } else {
+                String::new()
+            };
             return Err(format!(
-                "record_scripts entry '{entry}' needs the capability '{}'",
+                "record_scripts entry '{entry}' needs the capability '{}'{held_here}",
                 needs.as_str()
             ));
         }
@@ -352,15 +403,52 @@ mod tests {
         serde_json::from_value(m).unwrap()
     }
 
+    fn validate(manifest: &PluginManifest) -> Result<(), String> {
+        super::validate(manifest, &HeldElsewhere::default())
+    }
+
+    #[test]
+    fn a_shipped_lexicon_another_source_holds_is_named() {
+        let m = manifest(serde_json::json!({
+            "record_scripts": [NSID],
+            "capabilities": ["record_scripts:shipped"],
+        }));
+        let held: HeldElsewhere = [NSID.to_string()].into_iter().collect();
+        assert_eq!(
+            RecordScope::of(&m, NSID, &held),
+            RecordScope::Named(NSID.into())
+        );
+        let err = super::validate(&m, &held).unwrap_err();
+        assert!(err.contains("record_scripts:named"), "{err}");
+        assert!(err.contains("already has"), "{err}");
+
+        let m = manifest(serde_json::json!({
+            "record_scripts": [NSID],
+            "capabilities": ["record_scripts:named"],
+        }));
+        assert!(super::validate(&m, &held).is_ok());
+        assert!(super::validate(&m, &HeldElsewhere::default()).is_ok());
+        assert_eq!(
+            RecordScope::Shipped(NSID.into()).capability_in(&m.capabilities),
+            PluginCapability::RecordScriptsNamed
+        );
+    }
+
     #[test]
     fn each_entry_is_typed_by_what_the_plugin_ships() {
         let m = manifest(serde_json::json!({}));
-        assert_eq!(RecordScope::of(&m, NSID), RecordScope::Shipped(NSID.into()));
         assert_eq!(
-            RecordScope::of(&m, "com.example.other"),
+            RecordScope::of(&m, NSID, &HeldElsewhere::default()),
+            RecordScope::Shipped(NSID.into())
+        );
+        assert_eq!(
+            RecordScope::of(&m, "com.example.other", &HeldElsewhere::default()),
             RecordScope::Named("com.example.other".into())
         );
-        assert_eq!(RecordScope::of(&m, ANY), RecordScope::Any);
+        assert_eq!(
+            RecordScope::of(&m, ANY, &HeldElsewhere::default()),
+            RecordScope::Any
+        );
         assert!(covers(&[ANY.to_string()], "com.example.anything"));
         assert!(covers(&[NSID.to_string()], NSID));
         assert!(!covers(&[NSID.to_string()], "com.example.other"));

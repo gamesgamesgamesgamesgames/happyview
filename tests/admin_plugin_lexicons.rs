@@ -51,6 +51,38 @@ async fn serve(app: &TestApp, id: &str, extra: Value, exports: &str) -> String {
     format!("{}/{id}/manifest.json", app.mock_server.uri())
 }
 
+/// A body adding `url` that accepts everything its preview shows, as the
+/// dashboard's install dialog sends.
+async fn accepting_all(app: &TestApp, url: &str) -> Value {
+    let (status, preview) = app
+        .post_json_status("/admin/plugins/preview", json!({ "url": url }))
+        .await;
+    assert_eq!(status, 200, "{preview}");
+    acceptance(url, &preview)
+}
+
+fn acceptance(url: &str, preview: &Value) -> Value {
+    let declared = preview["capabilities"]["declared"].as_array().unwrap();
+    let collections: serde_json::Map<String, Value> = declared
+        .iter()
+        .filter_map(|c| {
+            let collections = c.get("collections")?;
+            Some((c["name"].as_str()?.to_string(), collections.clone()))
+        })
+        .collect();
+    json!({
+        "url": url,
+        "accepted_capabilities": declared.iter().map(|c| c["name"].clone()).collect::<Vec<_>>(),
+        "accepted_collections": collections,
+        "accepted_lexicons": preview["lexicons"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|l| l["id"].clone())
+            .collect::<Vec<_>>(),
+    })
+}
+
 #[tokio::test]
 #[serial]
 async fn a_plugins_lexicons_come_and_go_with_it() {
@@ -60,6 +92,15 @@ async fn a_plugins_lexicons_come_and_go_with_it() {
 
     let (status, body) = app
         .post_json_status("/admin/plugins", json!({ "url": url }))
+        .await;
+    assert_eq!(status, 400, "{body}");
+    assert!(
+        body.to_string().contains(&format!("lexicon {RECORD}")),
+        "{body}"
+    );
+
+    let (status, body) = app
+        .post_json_status("/admin/plugins", accepting_all(&app, &url).await)
         .await;
     assert_eq!(status, 200, "{body}");
     assert_eq!(body["lexicons"], json!([RECORD, QUERY]));
@@ -150,10 +191,7 @@ async fn record_scripts_need_the_handler_export() {
 
     let url = serve(&app, "withexport", shipped, HANDLER).await;
     let (status, body) = app
-        .post_json_status(
-            "/admin/plugins",
-            json!({ "url": url, "accepted_capabilities": ["record_scripts:shipped"] }),
-        )
+        .post_json_status("/admin/plugins", accepting_all(&app, &url).await)
         .await;
     assert_eq!(status, 200, "{body}");
     assert_eq!(body["record_scripts"], json!([RECORD]));
@@ -201,6 +239,11 @@ async fn each_record_script_scope_needs_its_own_capability_and_consent() {
                 json!({ "url": url, "accepted_capabilities": [capability] }),
             )
             .await;
+        assert_eq!(status, 400, "{id}: {body}");
+
+        let (status, body) = app
+            .post_json_status("/admin/plugins", accepting_all(&app, &url).await)
+            .await;
         assert_eq!(status, 200, "{id}: {body}");
         assert_eq!(body["record_scripts"], entries, "{id}");
     }
@@ -213,7 +256,7 @@ async fn a_lexicon_an_update_drops_waits_for_a_keep_or_remove() {
     let app = TestApp::new().await;
     let url = serve(&app, "p", json!({}), "").await;
     let (status, body) = app
-        .post_json_status("/admin/plugins", json!({ "url": url }))
+        .post_json_status("/admin/plugins", accepting_all(&app, &url).await)
         .await;
     assert_eq!(status, 200, "{body}");
 
@@ -225,7 +268,7 @@ async fn a_lexicon_an_update_drops_waits_for_a_keep_or_remove() {
     )
     .await;
     let (status, body) = app
-        .post_json_status("/admin/plugins/p/reload", json!({ "url": url }))
+        .post_json_status("/admin/plugins/p/reload", accepting_all(&app, &url).await)
         .await;
     assert_eq!(status, 200, "{body}");
     assert_eq!(body["lexicons"], json!([QUERY]));
@@ -263,4 +306,333 @@ async fn a_lexicon_an_update_drops_waits_for_a_keep_or_remove() {
     let (status, body) = app.delete_json("/admin/plugins/p").await;
     assert_eq!(status, 409, "{body}");
     assert_eq!(body["lexicons"], json!([QUERY]));
+}
+
+const ELSEWHERE: &str = "com.example.elsewhere.thing";
+const ELSEWHERE_TOO: &str = "com.example.elsewhere.other";
+
+/// Installs `url` for `p` accepting what it shows, and returns the body that
+/// accepted it.
+async fn install_accepting(app: &TestApp, url: &str) -> Value {
+    let accepted = accepting_all(app, url).await;
+    let (status, body) = app
+        .post_json_status("/admin/plugins", accepted.clone())
+        .await;
+    assert_eq!(status, 200, "{body}");
+    accepted
+}
+
+#[tokio::test]
+#[serial]
+async fn an_update_that_reaches_further_is_asked_again() {
+    common::require_db!();
+    let app = TestApp::new().await;
+    let named = |entries: Value, lexicons: Value| {
+        json!({
+            "id": "p", "lexicons": lexicons, "record_scripts": entries,
+            "capabilities": ["record_scripts:named"],
+        })
+    };
+    let v1 = serve(&app, "p", named(json!([ELSEWHERE]), json!([])), HANDLER).await;
+    let accepted_v1 = install_accepting(&app, &v1).await;
+
+    let v2 = serve(
+        &app,
+        "p-v2",
+        named(json!([ELSEWHERE, ELSEWHERE_TOO]), json!([])),
+        HANDLER,
+    )
+    .await;
+    let mut reload = accepted_v1.clone();
+    reload["url"] = json!(v2);
+    let (status, body) = app
+        .post_json_status("/admin/plugins/p/reload", reload)
+        .await;
+    assert_eq!(status, 400, "{body}");
+    assert!(
+        body.to_string()
+            .contains(&format!("record_scripts:named ({ELSEWHERE_TOO})")),
+        "{body}"
+    );
+    assert_eq!(
+        app.get_json("/admin/plugins").await["plugins"][0]["record_scripts"],
+        json!([ELSEWHERE])
+    );
+
+    let v3 = serve(
+        &app,
+        "p-v3",
+        named(json!([ELSEWHERE]), json!([record()])),
+        HANDLER,
+    )
+    .await;
+    let mut reload = accepted_v1;
+    reload["url"] = json!(v3);
+    let (status, body) = app
+        .post_json_status("/admin/plugins/p/reload", reload)
+        .await;
+    assert_eq!(status, 400, "{body}");
+    assert!(
+        body.to_string().contains(&format!("lexicon {RECORD}")),
+        "{body}"
+    );
+    assert!(app.state.lexicons.plugin_owner(RECORD).is_none());
+
+    let (status, body) = app
+        .post_json_status("/admin/plugins/p/reload", accepting_all(&app, &v2).await)
+        .await;
+    assert_eq!(status, 200, "{body}");
+    assert_eq!(body["record_scripts"], json!([ELSEWHERE, ELSEWHERE_TOO]));
+}
+
+#[tokio::test]
+#[serial]
+async fn a_preview_shows_each_lexicon_and_what_installing_it_does() {
+    common::require_db!();
+    let app = TestApp::new().await;
+    let (status, body) = app
+        .post_json_status("/admin/lexicons", json!({ "lexicon_json": query() }))
+        .await;
+    assert_eq!(status, 201, "{body}");
+
+    let url = serve(&app, "p", json!({}), "").await;
+    let preview = app
+        .post_json("/admin/plugins/preview", json!({ "url": url }))
+        .await;
+    assert_eq!(
+        preview["lexicons"],
+        json!([
+            {
+                "id": RECORD, "lexicon_type": "record", "status": "adds",
+                "indexes": true, "backfills": true,
+            },
+            {
+                "id": QUERY, "lexicon_type": "query", "status": "held_elsewhere",
+                "indexes": false, "backfills": false,
+            },
+        ])
+    );
+
+    let mut accepted = acceptance(&url, &preview);
+    accepted["accepted_lexicons"] = json!([QUERY]);
+    let (status, body) = app.post_json_status("/admin/plugins", accepted).await;
+    assert_eq!(status, 400, "{body}");
+    assert!(
+        body.to_string().contains(&format!("lexicon {RECORD}")),
+        "{body}"
+    );
+
+    let (status, body) = app
+        .post_json_status("/admin/plugins", acceptance(&url, &preview))
+        .await;
+    assert_eq!(status, 200, "{body}");
+    assert_eq!(body["lexicons"], json!([RECORD]));
+    assert_eq!(body["shipped_lexicons"][0]["status"], "owned");
+    assert_eq!(body["shipped_lexicons"][1]["status"], "held_elsewhere");
+}
+
+#[tokio::test]
+#[serial]
+async fn a_script_for_a_lexicon_the_operator_holds_is_a_named_one() {
+    common::require_db!();
+    let app = TestApp::new().await;
+    let (status, body) = app
+        .post_json_status("/admin/lexicons", json!({ "lexicon_json": record() }))
+        .await;
+    assert_eq!(status, 201, "{body}");
+
+    let shipped_only = json!({
+        "record_scripts": [RECORD], "capabilities": ["record_scripts:shipped"],
+    });
+    let url = serve(&app, "stub", shipped_only, HANDLER).await;
+    let (status, body) = app
+        .post_json_status("/admin/plugins/preview", json!({ "url": url }))
+        .await;
+    assert_eq!(status, 400, "{body}");
+    assert!(body.to_string().contains("record_scripts:named"), "{body}");
+    let (status, body) = app
+        .post_json_status(
+            "/admin/plugins",
+            json!({
+                "url": url,
+                "accepted_capabilities": ["record_scripts:shipped"],
+                "accepted_collections": { "record_scripts:shipped": [RECORD] },
+                "accepted_lexicons": [RECORD, QUERY],
+            }),
+        )
+        .await;
+    assert_eq!(status, 400, "{body}");
+    assert!(app.state.plugin_registry.get("stub").await.is_none());
+
+    let named = json!({
+        "id": "stub", "record_scripts": [RECORD], "capabilities": ["record_scripts:named"],
+    });
+    let url = serve(&app, "stub-named", named, HANDLER).await;
+    let preview = app
+        .post_json("/admin/plugins/preview", json!({ "url": url }))
+        .await;
+    assert_eq!(
+        preview["capabilities"]["declared"][0]["collections"],
+        json!([RECORD])
+    );
+    let (status, body) = app
+        .post_json_status("/admin/plugins", acceptance(&url, &preview))
+        .await;
+    assert_eq!(status, 200, "{body}");
+    let lexicon = app.get_json(&format!("/admin/lexicons/{RECORD}")).await;
+    assert_eq!(lexicon["layer"], "manual");
+}
+
+#[tokio::test]
+#[serial]
+async fn a_plugin_that_did_not_load_can_still_be_removed() {
+    common::require_db!();
+    let app = TestApp::new().await;
+    let url = serve(&app, "p", json!({}), "").await;
+    install_accepting(&app, &url).await;
+    app.state.plugin_registry.remove("p").await;
+
+    let (status, body) = app.delete_json("/admin/plugins/p").await;
+    assert_eq!(status, 409, "{body}");
+    assert_eq!(body["lexicons"], json!([QUERY, RECORD]));
+
+    let (status, body) = app
+        .delete_json(&format!(
+            "/admin/plugins/p?keep_lexicons={QUERY}&remove_lexicons={RECORD}"
+        ))
+        .await;
+    assert_eq!(status, 200, "{body}");
+    assert_eq!(body["removed"], json!(["p"]));
+    assert_eq!(body["lexicons"]["kept"], json!([QUERY]));
+    let kept = app.get_json(&format!("/admin/lexicons/{QUERY}")).await;
+    assert_eq!(kept["layer"], "manual");
+
+    let (status, _) = app.delete_json("/admin/plugins/p").await;
+    assert_eq!(status, 404);
+}
+
+#[tokio::test]
+#[serial]
+async fn a_plugin_that_did_not_load_can_still_release_what_it_dropped() {
+    common::require_db!();
+    let app = TestApp::new().await;
+    let url = serve(&app, "p", json!({}), "").await;
+    install_accepting(&app, &url).await;
+    let v2 = serve(
+        &app,
+        "p-v2",
+        json!({ "id": "p", "lexicons": [query()] }),
+        "",
+    )
+    .await;
+    let (status, body) = app
+        .post_json_status("/admin/plugins/p/reload", accepting_all(&app, &v2).await)
+        .await;
+    assert_eq!(status, 200, "{body}");
+    app.state.plugin_registry.remove("p").await;
+
+    let (status, body) = app
+        .post_json_status(
+            &format!("/admin/plugins/p/dropped-lexicons?keep_lexicons={RECORD}"),
+            json!({}),
+        )
+        .await;
+    assert_eq!(status, 200, "{body}");
+    assert_eq!(body["lexicons"]["kept"], json!([RECORD]));
+}
+
+#[tokio::test]
+#[serial]
+async fn a_lexicon_whose_plugin_is_gone_becomes_the_operators() {
+    common::require_db!();
+    let app = TestApp::new().await;
+    let url = serve(&app, "p", json!({}), "").await;
+    install_accepting(&app, &url).await;
+    app.state.plugin_registry.remove("p").await;
+    let sql = happyview::db::adapt_sql(
+        "DELETE FROM happyview_plugins WHERE id = ?",
+        app.state.db_backend,
+    );
+    happyview::db::query(&sql)
+        .bind("p")
+        .execute(&app.state.db)
+        .await
+        .unwrap();
+
+    happyview::plugin::lexicons::sync_all(&app.state).await;
+
+    let lexicon = app.get_json(&format!("/admin/lexicons/{RECORD}")).await;
+    assert_eq!(lexicon["layer"], "manual");
+    let (status, _) = app.delete_json(&format!("/admin/lexicons/{RECORD}")).await;
+    assert_eq!(status, 204);
+}
+
+#[tokio::test]
+#[serial]
+async fn a_removal_and_a_reload_never_interleave() {
+    common::require_db!();
+    let app = TestApp::new().await;
+    let url = serve(&app, "p", json!({}), "").await;
+    let accepted = install_accepting(&app, &url).await;
+
+    let remove = format!("/admin/plugins/p?remove_lexicons={RECORD},{QUERY}");
+    let ((removed, _), (reloaded, body)) = tokio::join!(
+        app.delete_json(&remove),
+        app.post_json_status("/admin/plugins/p/reload", accepted),
+    );
+    assert_eq!(removed, 200);
+    assert!(reloaded == 200 || reloaded == 404, "{reloaded}: {body}");
+
+    assert!(app.state.plugin_registry.get("p").await.is_none());
+    for id in [RECORD, QUERY] {
+        assert!(app.state.lexicons.plugin_owner(id).is_none(), "{id}");
+    }
+}
+
+#[tokio::test]
+#[serial]
+async fn keeping_a_plugins_lexicon_needs_lexicons_create() {
+    common::require_db!();
+    let app = TestApp::new().await;
+    let url = serve(&app, "p", json!({}), "").await;
+    install_accepting(&app, &url).await;
+
+    let grant = |permission: &'static str| {
+        let app = &app;
+        async move {
+            let sql = happyview::db::adapt_sql(
+                "INSERT INTO happyview_user_permissions (user_id, permission, granted_at)
+                 SELECT id, ?, ? FROM happyview_users WHERE did = ?",
+                app.state.db_backend,
+            );
+            happyview::db::query(&sql)
+                .bind(permission)
+                .bind("2026-01-01T00:00:00+00:00")
+                .bind(&app.admin_did)
+                .execute(&app.state.db)
+                .await
+                .unwrap();
+        }
+    };
+    let sql = happyview::db::adapt_sql(
+        "UPDATE happyview_users SET is_super = 0 WHERE did = ?",
+        app.state.db_backend,
+    );
+    happyview::db::query(&sql)
+        .bind(&app.admin_did)
+        .execute(&app.state.db)
+        .await
+        .unwrap();
+    for permission in ["plugins:read", "plugins:create", "plugins:delete"] {
+        grant(permission).await;
+    }
+
+    let keep = format!("/admin/plugins/p?keep_lexicons={RECORD},{QUERY}");
+    let (status, body) = app.delete_json(&keep).await;
+    assert_eq!(status, 403, "{body}");
+    assert!(app.state.plugin_registry.get("p").await.is_some());
+
+    grant("lexicons:create").await;
+    let (status, body) = app.delete_json(&keep).await;
+    assert_eq!(status, 200, "{body}");
 }
