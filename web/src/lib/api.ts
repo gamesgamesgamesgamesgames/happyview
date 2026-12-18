@@ -1655,21 +1655,36 @@ export function addPlugin(
 
 export type LexiconDisposal = "keep" | "remove";
 
+function disposalQuery(lexicons: Record<string, LexiconDisposal>): string {
+  const params = new URLSearchParams();
+  for (const disposal of ["keep", "remove"] as const) {
+    const ids = Object.keys(lexicons).filter((l) => lexicons[l] === disposal);
+    if (ids.length > 0) params.set(`${disposal}_lexicons`, ids.join(","));
+  }
+  return params.size > 0 ? `?${params}` : "";
+}
+
 /** `lexicons` says, for each lexicon the plugin installed, whether it stays
  * as the operator's own or goes with its indexed records. */
 export function removePlugin(
   id: string,
   lexicons: Record<string, LexiconDisposal> = {},
 ) {
-  const params = new URLSearchParams();
-  for (const disposal of ["keep", "remove"] as const) {
-    const ids = Object.keys(lexicons).filter((l) => lexicons[l] === disposal);
-    if (ids.length > 0) params.set(`${disposal}_lexicons`, ids.join(","));
-  }
-  const query = params.size > 0 ? `?${params}` : "";
-  return apiFetch(`/admin/plugins/${encodeURIComponent(id)}${query}`, {
-    method: "DELETE",
-  });
+  return apiFetch(
+    `/admin/plugins/${encodeURIComponent(id)}${disposalQuery(lexicons)}`,
+    { method: "DELETE" },
+  );
+}
+
+/** Keeps or removes lexicons the plugin no longer ships. */
+export function releaseDroppedLexicons(
+  id: string,
+  lexicons: Record<string, LexiconDisposal>,
+) {
+  return apiFetch(
+    `/admin/plugins/${encodeURIComponent(id)}/dropped-lexicons${disposalQuery(lexicons)}`,
+    { method: "POST" },
+  );
 }
 
 export function reloadPlugin(

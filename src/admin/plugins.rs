@@ -359,9 +359,9 @@ fn entry_for<'a>(
 use super::auth::UserAuth;
 use super::permissions::Permission;
 use super::types::{
-    AddPluginBody, ListPluginsQuery, PluginAllowedHostsResponse, PluginPreviewResponse,
-    PluginSecretsResponse, PluginSettingsResponse, PluginSummary, PluginsListResponse,
-    PreviewPluginBody, PreviewRegistry, RegistrySelector, RemovePluginQuery,
+    AddPluginBody, LexiconDisposalQuery, ListPluginsQuery, PluginAllowedHostsResponse,
+    PluginPreviewResponse, PluginSecretsResponse, PluginSettingsResponse, PluginSummary,
+    PluginsListResponse, PreviewPluginBody, PreviewRegistry, RegistrySelector, RemovePluginQuery,
     UpdatePluginAllowedHostsBody, UpdatePluginSecretsBody, UpdatePluginSettingsBody,
 };
 
@@ -492,6 +492,7 @@ fn summarize(
         required_secrets: required_secrets(p),
         hooks: p.hooks().to_vec(),
         lexicons: Vec::new(),
+        dropped_lexicons: Vec::new(),
         record_scripts: p.record_scripts().to_vec(),
         secrets_configured,
         loaded_at,
@@ -526,6 +527,7 @@ async fn summary_of(
         loaded_at,
     );
     summary.lexicons = owned_lexicons(state, p);
+    summary.dropped_lexicons = plugin_lexicons::dropped(state, &p.info.id);
     Ok(summary)
 }
 
@@ -573,6 +575,7 @@ pub(super) async fn list(
                 None, // Would need to track this in registry
             );
             summary.lexicons = owned_lexicons(&state, &p);
+            summary.dropped_lexicons = plugin_lexicons::dropped(&state, &p.info.id);
             summary
         })
         .collect();
@@ -1077,7 +1080,7 @@ pub(super) async fn install(state: &AppState, req: Install<'_>) -> Result<Instal
     }
 
     detail["capabilities"] = serde_json::json!(consented_capabilities);
-    if synced.changed() || !synced.held_elsewhere.is_empty() {
+    if synced.changed() || !synced.held_elsewhere.is_empty() || !synced.dropped.is_empty() {
         detail["lexicons"] = serde_json::json!(synced);
     }
 
@@ -1128,7 +1131,7 @@ async fn store_lexicons(
 }
 
 /// The keep and remove lists of a plugin removal, as one choice per id.
-fn disposals_of(q: &RemovePluginQuery) -> Result<plugin_lexicons::Disposals, AppError> {
+fn disposals_of(q: &LexiconDisposalQuery) -> Result<plugin_lexicons::Disposals, AppError> {
     let ids = |list: &Option<String>| -> Vec<String> {
         list.as_deref()
             .unwrap_or_default()
@@ -1163,7 +1166,7 @@ pub(super) async fn remove(
     Query(q): Query<RemovePluginQuery>,
 ) -> Result<axum::response::Response, AppError> {
     auth.require(Permission::PluginsDelete).await?;
-    let disposals = disposals_of(&q)?;
+    let disposals = disposals_of(&q.lexicons())?;
 
     // Every lexicon the removed plugins own needs a choice before anything
     // is removed. `order` is dependents-first: for a forced cascade,
@@ -1212,43 +1215,19 @@ pub(super) async fn remove(
         )
             .into_response());
     }
-    if disposals
-        .values()
-        .any(|d| *d == plugin_lexicons::Disposal::Remove)
-    {
-        auth.require(Permission::LexiconsDelete).await?;
-        auth.require(Permission::RecordsDeleteCollection).await?;
-        auth.require(Permission::RecordsDelete).await?;
-    }
+    require_disposal_permissions(&auth, &disposals).await?;
 
-    let mut kept = Vec::new();
-    let mut removed_lexicons = Vec::new();
-    let mut jobs = Vec::new();
-    let mut warnings = Vec::new();
+    let mut outcome = ReleaseOutcome::default();
     for id in &order {
         let released = plugin_lexicons::release(&state, id, &disposals).await?;
-        kept.extend(released.kept);
-        removed_lexicons.extend(released.removed);
-        for collection in released.collections {
-            if let Some(reason) =
-                super::lexicons::records_not_locally_deletable(&state, &collection)
-            {
-                warnings.push(reason);
-                continue;
-            }
-            let job_id = crate::jobs::db::create_job(
-                &state,
-                "happyview.delete-collection",
-                &serde_json::json!({ "collection": collection }),
-                &auth.did,
-                false,
-                None,
-                None,
-            )
-            .await?;
-            jobs.push(serde_json::json!({ "collection": collection, "job_id": job_id }));
-        }
+        outcome.add(&state, &auth, released).await?;
     }
+    let ReleaseOutcome {
+        kept,
+        removed: removed_lexicons,
+        jobs,
+        warnings,
+    } = outcome;
 
     let removed = state
         .plugin_registry
@@ -1316,6 +1295,113 @@ pub(super) async fn remove(
         )
             .into_response())
     }
+}
+
+/// Removing a lexicon removes its records, so it needs the permissions
+/// deleting those would.
+async fn require_disposal_permissions(
+    auth: &UserAuth,
+    disposals: &plugin_lexicons::Disposals,
+) -> Result<(), AppError> {
+    if disposals
+        .values()
+        .any(|d| *d == plugin_lexicons::Disposal::Remove)
+    {
+        auth.require(Permission::LexiconsDelete).await?;
+        auth.require(Permission::RecordsDeleteCollection).await?;
+        auth.require(Permission::RecordsDelete).await?;
+    }
+    Ok(())
+}
+
+/// What releasing a plugin's lexicons did, with a job deleting the records
+/// of each removed collection.
+#[derive(Default)]
+struct ReleaseOutcome {
+    kept: Vec<String>,
+    removed: Vec<String>,
+    jobs: Vec<serde_json::Value>,
+    warnings: Vec<String>,
+}
+
+impl ReleaseOutcome {
+    async fn add(
+        &mut self,
+        state: &AppState,
+        auth: &UserAuth,
+        released: plugin_lexicons::Released,
+    ) -> Result<(), AppError> {
+        self.kept.extend(released.kept);
+        self.removed.extend(released.removed);
+        for collection in released.collections {
+            if let Some(reason) = super::lexicons::records_not_locally_deletable(state, &collection)
+            {
+                self.warnings.push(reason);
+                continue;
+            }
+            let job_id = crate::jobs::db::create_job(
+                state,
+                "happyview.delete-collection",
+                &serde_json::json!({ "collection": collection }),
+                &auth.did,
+                false,
+                None,
+                None,
+            )
+            .await?;
+            self.jobs
+                .push(serde_json::json!({ "collection": collection, "job_id": job_id }));
+        }
+        Ok(())
+    }
+}
+
+/// POST /admin/plugins/{id}/dropped-lexicons - keep or remove lexicons the
+/// plugin stopped shipping. Any it does not name stay waiting.
+pub(super) async fn release_dropped(
+    State(state): State<AppState>,
+    auth: UserAuth,
+    Path(plugin_id): Path<String>,
+    Query(q): Query<LexiconDisposalQuery>,
+) -> Result<Json<serde_json::Value>, AppError> {
+    auth.require(Permission::PluginsCreate).await?;
+    let disposals = disposals_of(&q)?;
+    if disposals.is_empty() {
+        return Err(AppError::BadRequest(
+            "name at least one lexicon in keep_lexicons or remove_lexicons".into(),
+        ));
+    }
+    if state.plugin_registry.get(&plugin_id).await.is_none() {
+        return Err(AppError::NotFound(format!(
+            "Plugin '{plugin_id}' not found"
+        )));
+    }
+    require_disposal_permissions(&auth, &disposals).await?;
+    let released = plugin_lexicons::release_dropped(&state, &plugin_id, &disposals).await?;
+    let mut outcome = ReleaseOutcome::default();
+    outcome.add(&state, &auth, released).await?;
+    log_event(
+        &state.db,
+        EventLog {
+            event_type: "plugin.lexicons_released".to_string(),
+            severity: Severity::Info,
+            actor_did: Some(auth.did.clone()),
+            subject: Some(plugin_id.clone()),
+            detail: serde_json::json!({
+                "kept": outcome.kept,
+                "removed": outcome.removed,
+                "delete_records_jobs": outcome.jobs,
+            }),
+        },
+        state.db_backend,
+    )
+    .await;
+    Ok(Json(serde_json::json!({
+        "lexicons": { "kept": outcome.kept, "removed": outcome.removed },
+        "dropped_lexicons": plugin_lexicons::dropped(&state, &plugin_id),
+        "delete_records_jobs": outcome.jobs,
+        "warnings": outcome.warnings,
+    })))
 }
 
 /// POST /admin/plugins/{id}/reload - reload a plugin from its source. A
@@ -1515,7 +1601,7 @@ pub(super) async fn reload(
     }
 
     detail["capabilities"] = serde_json::json!(consented_capabilities);
-    if synced.changed() || !synced.held_elsewhere.is_empty() {
+    if synced.changed() || !synced.held_elsewhere.is_empty() || !synced.dropped.is_empty() {
         detail["lexicons"] = serde_json::json!(synced);
     }
 

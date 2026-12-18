@@ -21,6 +21,7 @@ import {
 import type { LexiconDetail, LexiconSummary } from "@/types/lexicons";
 import type { Script, TriggerKind } from "@/types/scripts";
 import { BackfillHint } from "@/components/backfill-hint";
+import { LifecycleNotice } from "@/components/plugin-lifecycle";
 import { SiteHeader } from "@/components/site-header";
 import { EditedSinceDeploy } from "@/components/project/edited-since-deploy";
 import { Badge } from "@/components/ui/badge";
@@ -211,6 +212,24 @@ export default function LexiconDetailPage() {
             <BackfillHint />
           </div>
 
+          {pluginId && lexicon.plugin_dropped_at ? (
+            <div className="mb-4">
+              <LifecycleNotice
+                tone="warning"
+                title={`The ${pluginId} plugin no longer ships this lexicon`}
+              >
+                It stays in use until you keep or remove it on the{" "}
+                <Link
+                  href={`/dashboard/settings/plugins/${encodeURIComponent(pluginId)}`}
+                  className="underline"
+                >
+                  plugin&apos;s page
+                </Link>
+                .
+              </LifecycleNotice>
+            </div>
+          ) : null}
+
           {/* Metadata */}
           <div className="grid grid-cols-2 gap-x-8 gap-y-3 sm:grid-cols-3 lg:grid-cols-4">
             <div>
@@ -372,7 +391,7 @@ export default function LexiconDetailPage() {
               Defined by <span className="font-mono">{projectPath}</span>. Edit
               that file to change this lexicon.
             </p>
-          ) : pluginId ? (
+          ) : pluginId && lexicon.plugin_dropped_at ? null : pluginId ? (
             <p className="text-muted-foreground text-sm self-center">
               Installed by the <span className="font-mono">{pluginId}</span>{" "}
               plugin. Remove the plugin to delete it.

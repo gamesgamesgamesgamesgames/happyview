@@ -1,6 +1,6 @@
 //! A record script whose decision a record's `plugin` field picks: `skip`,
 //! `tag` (replace, adding `tagged`), `fail`, or anything else to proceed. A
-//! delete of the rkey `keep` is skipped.
+//! delete of the rkey `keep` is skipped, and one of the rkey `fail` fails.
 
 #![cfg_attr(target_arch = "wasm32", no_std)]
 
@@ -26,11 +26,11 @@ fn dispatch(function: &str, _: &[Value], _: &CallContext) -> Result<Value, Plugi
 
 fn record(event: &RecordScriptEvent) -> Result<RecordDecision, PluginError> {
     if event.action == RecordAction::Delete {
-        return Ok(if event.rkey == "keep" {
-            RecordDecision::Skip
-        } else {
-            RecordDecision::Proceed
-        });
+        return match event.rkey.as_str() {
+            "keep" => Ok(RecordDecision::Skip),
+            "fail" => Err(PluginError::new("FAILED", "asked to fail")),
+            _ => Ok(RecordDecision::Proceed),
+        };
     }
     let Some(record) = &event.record else {
         return Ok(RecordDecision::Proceed);

@@ -10,6 +10,8 @@ export interface CapabilityEntry {
   name: string;
   risk: CapabilityRisk;
   description: string;
+  /** For a record-script capability, the collections it covers. */
+  collections?: string[];
 }
 
 export interface CapabilityReport {
@@ -100,6 +102,8 @@ export interface PluginSummary {
   /** Lexicons the plugin installed and still owns. */
   lexicons: string[];
   /** Collections whose record events the plugin's own script hears first. */
+  /** Lexicons it installed and no longer ships, waiting for a keep or remove. */
+  dropped_lexicons: string[];
   record_scripts: string[];
   secrets_configured: boolean;
   loaded_at: string | null;

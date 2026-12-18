@@ -62,6 +62,11 @@ export function PluginCapabilities({
                 Hosts: {allowedHosts.join(", ")}
               </p>
             )}
+          {entry.collections && entry.collections.length > 0 && (
+            <p className="text-xs text-muted-foreground">
+              Collections: {entry.collections.join(", ")}
+            </p>
+          )}
           {entry.name === "network:request:defined" && (
             <p className="text-xs text-muted-foreground">
               {allowedHosts && allowedHosts.length > 0

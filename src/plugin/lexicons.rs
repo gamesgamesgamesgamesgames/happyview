@@ -1,6 +1,7 @@
 //! Lexicons a plugin ships. Installing the plugin stores them, indexed, as
 //! rows the plugin owns; uninstalling it keeps or removes each one, as the
-//! operator chooses.
+//! operator chooses. One an update stops shipping stays in use, still the
+//! plugin's, until the operator keeps or removes it the same way.
 
 use std::collections::{BTreeMap, HashSet};
 
@@ -9,6 +10,7 @@ use serde_json::Value;
 
 use crate::AppState;
 use crate::catalog::CatalogError;
+use crate::event_log::{EventLog, Severity as EventSeverity, log_event};
 use crate::lexicon::validate::Severity;
 use crate::plugin::{LoadedPlugin, PluginManifest};
 
@@ -53,18 +55,19 @@ pub struct Synced {
     /// Ids the plugin ships that another source already holds. Those stay
     /// as they are.
     pub held_elsewhere: Vec<String>,
-    /// Ids the plugin owned and no longer ships, now the operator's.
-    pub released: Vec<String>,
+    /// Ids the plugin owned and stopped shipping in this version. Each
+    /// waits for the operator to keep or remove it.
+    pub dropped: Vec<String>,
 }
 
 impl Synced {
     pub fn changed(&self) -> bool {
-        !(self.added.is_empty() && self.updated.is_empty() && self.released.is_empty())
+        !(self.added.is_empty() && self.updated.is_empty())
     }
 }
 
 /// Store `plugin`'s lexicons as it ships them now. One it owned and no
-/// longer ships stays, as the operator's.
+/// longer ships is marked dropped and otherwise left as it is.
 pub async fn sync(state: &AppState, plugin: &LoadedPlugin) -> Result<Synced, CatalogError> {
     let plugin_id = plugin.info.id.as_str();
     let (db, backend) = (&state.db, state.db_backend);
@@ -79,7 +82,10 @@ pub async fn sync(state: &AppState, plugin: &LoadedPlugin) -> Result<Synced, Cat
     for lexicon in plugin.lexicons() {
         let Some(id) = id_of(lexicon) else { continue };
         shipped.insert(id);
-        if owned.contains(id) && state.lexicons.stored_json(id).as_ref() == Some(lexicon) {
+        if owned.contains(id)
+            && !state.lexicons.plugin_dropped(id)
+            && state.lexicons.stored_json(id).as_ref() == Some(lexicon)
+        {
             continue;
         }
         match state
@@ -100,14 +106,28 @@ pub async fn sync(state: &AppState, plugin: &LoadedPlugin) -> Result<Synced, Cat
     for id in dropped {
         if state
             .lexicons
-            .adopt_plugin(db, backend, id, plugin_id)
+            .mark_plugin_dropped(db, backend, id, plugin_id)
             .await?
         {
-            synced.released.push(id.clone());
+            synced.dropped.push(id.clone());
         }
     }
     if synced.changed() {
         notify_collections(state).await;
+    }
+    if !synced.dropped.is_empty() {
+        log_event(
+            &state.db,
+            EventLog {
+                event_type: "plugin.lexicons_dropped".to_string(),
+                severity: EventSeverity::Warn,
+                actor_did: None,
+                subject: Some(plugin_id.to_string()),
+                detail: serde_json::json!({ "lexicons": synced.dropped }),
+            },
+            state.db_backend,
+        )
+        .await;
     }
     Ok(synced)
 }
@@ -115,9 +135,6 @@ pub async fn sync(state: &AppState, plugin: &LoadedPlugin) -> Result<Synced, Cat
 /// Store every installed plugin's lexicons, as boot does once plugins load.
 pub async fn sync_all(state: &AppState) {
     for plugin in state.plugin_registry.list().await {
-        if plugin.lexicons().is_empty() {
-            continue;
-        }
         if let Err(e) = sync(state, &plugin).await {
             tracing::warn!(plugin = %plugin.info.id, "could not store the plugin's lexicons: {e}");
         }
@@ -136,6 +153,11 @@ pub enum Disposal {
 
 /// A choice for every lexicon a plugin owns, by id.
 pub type Disposals = BTreeMap<String, Disposal>;
+
+/// The lexicons `plugin_id` owns and no longer ships, sorted.
+pub fn dropped(state: &AppState, plugin_id: &str) -> Vec<String> {
+    state.lexicons.plugin_dropped_ids(plugin_id)
+}
 
 /// The lexicons `plugin_id` owns that `disposals` says nothing about.
 pub async fn undecided(
@@ -169,13 +191,40 @@ pub async fn release(
     plugin_id: &str,
     disposals: &Disposals,
 ) -> Result<Released, CatalogError> {
+    let owned = state
+        .lexicons
+        .owned_by_plugin(&state.db, state.db_backend, plugin_id)
+        .await?;
+    release_ids(state, plugin_id, owned, disposals).await
+}
+
+/// Keep or remove the dropped lexicons `disposals` names, leaving the rest
+/// waiting. An id that is not one of `plugin_id`'s dropped lexicons is
+/// refused before anything changes.
+pub async fn release_dropped(
+    state: &AppState,
+    plugin_id: &str,
+    disposals: &Disposals,
+) -> Result<Released, CatalogError> {
+    let dropped = dropped(state, plugin_id);
+    if let Some(id) = disposals.keys().find(|id| !dropped.contains(id)) {
+        return Err(CatalogError::Invalid(format!(
+            "'{id}' is not a lexicon the plugin '{plugin_id}' stopped shipping"
+        )));
+    }
+    let ids = disposals.keys().cloned().collect();
+    release_ids(state, plugin_id, ids, disposals).await
+}
+
+async fn release_ids(
+    state: &AppState,
+    plugin_id: &str,
+    ids: Vec<String>,
+    disposals: &Disposals,
+) -> Result<Released, CatalogError> {
     let (db, backend) = (&state.db, state.db_backend);
     let mut released = Released::default();
-    for id in state
-        .lexicons
-        .owned_by_plugin(db, backend, plugin_id)
-        .await?
-    {
+    for id in ids {
         match disposals.get(&id).copied().unwrap_or(Disposal::Keep) {
             Disposal::Keep => {
                 if state
@@ -336,18 +385,47 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn a_lexicon_a_new_version_drops_becomes_the_operators() {
+    async fn a_lexicon_a_new_version_drops_waits_for_the_operator() {
         let state = state().await;
         sync(&state, &plugin(vec![record("a"), query()]))
             .await
             .unwrap();
         let synced = sync(&state, &plugin(vec![query()])).await.unwrap();
-        assert_eq!(synced.released, vec![RECORD.to_string()]);
+        assert_eq!(synced.dropped, vec![RECORD.to_string()]);
+        assert_eq!(
+            state.lexicons.get_entry(RECORD).await.unwrap().layer,
+            Layer::Plugin
+        );
+        assert_eq!(state.lexicons.plugin_owner(RECORD).as_deref(), Some("p"));
+        assert!(state.lexicons.is_indexed(RECORD));
+        assert!(state.lexicons.check_writable(RECORD).is_err());
+        assert_eq!(dropped(&state, "p"), vec![RECORD.to_string()]);
+
+        let again = sync(&state, &plugin(vec![query()])).await.unwrap();
+        assert!(again.dropped.is_empty());
+
+        let not_dropped = Disposals::from([(QUERY.to_string(), Disposal::Keep)]);
+        assert!(release_dropped(&state, "p", &not_dropped).await.is_err());
+        let keep = Disposals::from([(RECORD.to_string(), Disposal::Keep)]);
+        let released = release_dropped(&state, "p", &keep).await.unwrap();
+        assert_eq!(released.kept, vec![RECORD.to_string()]);
         assert_eq!(
             state.lexicons.get_entry(RECORD).await.unwrap().layer,
             Layer::Manual
         );
-        assert_eq!(state.lexicons.plugin_owner(RECORD), None);
+        assert_eq!(state.lexicons.plugin_owner(QUERY).as_deref(), Some("p"));
+    }
+
+    #[tokio::test]
+    async fn shipping_a_dropped_lexicon_again_clears_the_mark() {
+        let state = state().await;
+        sync(&state, &plugin(vec![record("a")])).await.unwrap();
+        sync(&state, &plugin(vec![])).await.unwrap();
+        assert!(state.lexicons.plugin_dropped(RECORD));
+        let synced = sync(&state, &plugin(vec![record("a")])).await.unwrap();
+        assert_eq!(synced.updated, vec![RECORD.to_string()]);
+        assert!(!state.lexicons.plugin_dropped(RECORD));
+        assert!(dropped(&state, "p").is_empty());
     }
 
     #[tokio::test]

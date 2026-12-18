@@ -22,6 +22,7 @@ struct StoredLexicon {
     authority_did: Option<String>,
     indexed: bool,
     plugin_id: Option<String>,
+    plugin_dropped: bool,
 }
 
 impl StoredLexicon {
@@ -114,6 +115,7 @@ pub struct LexiconListing {
     pub backfill: bool,
     pub authority_did: Option<String>,
     pub plugin_id: Option<String>,
+    pub plugin_dropped_at: Option<String>,
     pub last_fetched_at: Option<String>,
     pub created_at: Option<String>,
     pub updated_at: Option<String>,
@@ -136,6 +138,7 @@ impl LexiconListing {
             backfill: row.backfill,
             authority_did: row.authority_did,
             plugin_id: row.plugin_id,
+            plugin_dropped_at: row.plugin_dropped_at,
             last_fetched_at: row.last_fetched_at,
             created_at: Some(row.created_at),
             updated_at: Some(row.updated_at),
@@ -156,6 +159,7 @@ impl LexiconListing {
             backfill: lex.backfill,
             authority_did: None,
             plugin_id: None,
+            plugin_dropped_at: None,
             last_fetched_at: None,
             created_at: None,
             updated_at: None,
@@ -258,6 +262,7 @@ impl LexiconCatalog {
                             authority_did: row.authority_did,
                             indexed: row.indexed,
                             plugin_id: row.plugin_id,
+                            plugin_dropped: row.plugin_dropped,
                         },
                     );
                 }
@@ -463,6 +468,7 @@ impl LexiconCatalog {
                 authority_did: None,
                 indexed,
                 plugin_id: Some(plugin_id.to_string()),
+                plugin_dropped: false,
             },
         );
         Ok(Some(revision))
@@ -519,8 +525,44 @@ impl LexiconCatalog {
         if adopted && let Some(stored) = self.stored_mut().get_mut(id) {
             stored.layer = Layer::Manual;
             stored.plugin_id = None;
+            stored.plugin_dropped = false;
         }
         Ok(adopted)
+    }
+
+    /// Marks `plugin_id`'s row for `id` as one the plugin no longer ships.
+    /// It stays the plugin's, and in use, until the operator keeps or
+    /// removes it.
+    pub async fn mark_plugin_dropped(
+        &self,
+        db: &AnyPool,
+        backend: DatabaseBackend,
+        id: &str,
+        plugin_id: &str,
+    ) -> Result<bool, CatalogError> {
+        let _gate = self.write_gate.lock().await;
+        let marked = lexicon_rows::mark_plugin_dropped(db, backend, id, plugin_id).await?;
+        if marked && let Some(stored) = self.stored_mut().get_mut(id) {
+            stored.plugin_dropped = true;
+        }
+        Ok(marked)
+    }
+
+    /// The ids `plugin_id` owns and no longer ships, sorted.
+    pub fn plugin_dropped_ids(&self, plugin_id: &str) -> Vec<String> {
+        let mut ids: Vec<String> = self
+            .stored()
+            .iter()
+            .filter(|(_, s)| s.plugin_dropped && s.plugin_id.as_deref() == Some(plugin_id))
+            .map(|(id, _)| id.clone())
+            .collect();
+        ids.sort();
+        ids
+    }
+
+    /// Whether `id` is a plugin's row that the plugin no longer ships.
+    pub fn plugin_dropped(&self, id: &str) -> bool {
+        self.stored().get(id).is_some_and(|s| s.plugin_dropped)
     }
 
     pub async fn remove_plugin(
@@ -568,6 +610,7 @@ impl LexiconCatalog {
                 authority_did: None,
                 indexed: lexicon.indexed,
                 plugin_id: None,
+                plugin_dropped: false,
             },
         );
         Ok(revision)
@@ -597,6 +640,7 @@ impl LexiconCatalog {
                 authority_did: Some(authority_did),
                 indexed: lexicon.indexed,
                 plugin_id: None,
+                plugin_dropped: false,
             },
         );
         Ok(revision)
@@ -640,6 +684,7 @@ impl LexiconCatalog {
                 authority_did: current.authority_did,
                 indexed: current.indexed,
                 plugin_id: None,
+                plugin_dropped: false,
             },
         );
         Ok(Some(revision))
@@ -781,6 +826,7 @@ impl LexiconCatalog {
                 authority_did: None,
                 indexed,
                 plugin_id: None,
+                plugin_dropped: false,
             },
         );
     }

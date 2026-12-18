@@ -11,6 +11,7 @@ export interface LexiconSummary {
   authority_did: string | null;
   /** The plugin that installed it, while it owns it. */
   plugin_id?: string;
+  plugin_dropped_at?: string;
   last_fetched_at: string | null;
   /** `null` for a project lexicon, which has no stored row. */
   created_at: string | null;

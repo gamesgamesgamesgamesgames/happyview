@@ -680,7 +680,7 @@ impl PluginRegistry {
             .read()
             .await
             .values()
-            .filter(|p| p.record_scripts().iter().any(|c| c == collection))
+            .filter(|p| records::covers(p.record_scripts(), collection))
             .cloned()
             .collect();
         out.sort_by(|a, b| a.info.id.cmp(&b.info.id));

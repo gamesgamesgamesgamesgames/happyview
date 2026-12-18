@@ -29,6 +29,13 @@ pub(super) struct LexiconSummary {
     /// The plugin that installed it, while it owns it.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub(super) plugin_id: Option<String>,
+    /// When the plugin stopped shipping it. It stays in use, and the
+    /// plugin's, until the operator keeps or removes it.
+    #[serde(
+        skip_serializing_if = "Option::is_none",
+        serialize_with = "crate::db::serialize_timestamp_opt"
+    )]
+    pub(super) plugin_dropped_at: Option<String>,
     #[serde(serialize_with = "crate::db::serialize_timestamp_opt")]
     pub(super) last_fetched_at: Option<String>,
     /// `None` for a project lexicon, which has no row.
@@ -87,6 +94,7 @@ impl From<crate::catalog::LexiconListing> for LexiconSummary {
             declared: false,
             authority_did: l.authority_did,
             plugin_id: l.plugin_id,
+            plugin_dropped_at: l.plugin_dropped_at,
             last_fetched_at: l.last_fetched_at,
             created_at: l.created_at,
             updated_at: l.updated_at,
@@ -358,6 +366,9 @@ pub(super) struct PluginSummary {
     /// The lexicons the plugin installed and still owns. Removing the plugin
     /// asks what to do with each.
     pub(super) lexicons: Vec<String>,
+    /// Lexicons the plugin installed and no longer ships. Each stays in use
+    /// until the operator keeps or removes it.
+    pub(super) dropped_lexicons: Vec<String>,
     /// The collections whose record events the plugin's own script hears
     /// before the operator's.
     pub(super) record_scripts: Vec<String>,
@@ -422,6 +433,24 @@ pub(super) struct ListPluginsQuery {
 pub(super) struct RemovePluginQuery {
     #[serde(default)]
     pub(super) force: bool,
+    #[serde(default)]
+    pub(super) keep_lexicons: Option<String>,
+    #[serde(default)]
+    pub(super) remove_lexicons: Option<String>,
+}
+
+impl RemovePluginQuery {
+    pub(super) fn lexicons(&self) -> LexiconDisposalQuery {
+        LexiconDisposalQuery {
+            keep_lexicons: self.keep_lexicons.clone(),
+            remove_lexicons: self.remove_lexicons.clone(),
+        }
+    }
+}
+
+/// A keep-or-remove choice for lexicons a plugin owns, as query params.
+#[derive(Deserialize, Default)]
+pub(super) struct LexiconDisposalQuery {
     /// Comma-separated ids of lexicons the plugin owns to keep as the
     /// operator's own.
     #[serde(default)]

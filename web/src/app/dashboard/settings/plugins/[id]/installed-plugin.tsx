@@ -39,7 +39,10 @@ import { PluginDetail, type PluginView } from "@/components/plugin-detail";
 import { PluginUpdateDialog } from "@/components/plugin-update-dialog";
 import { PluginChannelDialog } from "@/components/plugin-channel-dialog";
 import { PluginReloadConsentDialog } from "@/components/plugin-reload-consent-dialog";
-import { PluginRemoveDialog } from "@/components/plugin-remove-dialog";
+import {
+  PluginDroppedLexiconsDialog,
+  PluginRemoveDialog,
+} from "@/components/plugin-remove-dialog";
 import {
   LifecycleNotice,
   channelsFor,
@@ -140,6 +143,40 @@ function LifecycleNotices({ plugin }: { plugin: PluginSummary }) {
   ) : null;
 }
 
+function DroppedLexiconsNotice({
+  plugin,
+  canChange,
+  onChoose,
+}: {
+  plugin: PluginSummary;
+  canChange: boolean;
+  onChoose: () => void;
+}) {
+  const dropped = plugin.dropped_lexicons;
+  if (dropped.length === 0) return null;
+  return (
+    <LifecycleNotice
+      tone="warning"
+      title={
+        dropped.length === 1
+          ? "This version no longer ships a lexicon it installed"
+          : `This version no longer ships ${dropped.length} lexicons it installed`
+      }
+    >
+      <p className="font-mono">{dropped.join(", ")}</p>
+      <p>
+        {dropped.length === 1 ? "It stays" : "They stay"} in use until you keep
+        or remove {dropped.length === 1 ? "it" : "them"}.
+      </p>
+      {canChange ? (
+        <Button variant="outline" size="sm" className="mt-2" onClick={onChoose}>
+          Keep or remove
+        </Button>
+      ) : null}
+    </LifecycleNotice>
+  );
+}
+
 /** Only `network:request:defined` has a host list the operator may set. */
 function managesHosts(plugin: PluginSummary): boolean {
   return visibleCapabilities(plugin.capabilities).some(
@@ -171,6 +208,7 @@ export default function InstalledPlugin() {
   const [updateOpen, setUpdateOpen] = useState(false);
   const [channelOpen, setChannelOpen] = useState(false);
   const [removeOpen, setRemoveOpen] = useState(false);
+  const [droppedOpen, setDroppedOpen] = useState(false);
   const [reloadConsent, setReloadConsent] = useState<{
     preview: PluginPreview;
     added: CapabilityEntry[];
@@ -370,6 +408,13 @@ export default function InstalledPlugin() {
         ) : (
           <>
             {plugin ? <LifecycleNotices plugin={plugin} /> : null}
+            {plugin ? (
+              <DroppedLexiconsNotice
+                plugin={plugin}
+                canChange={canChange}
+                onChoose={() => setDroppedOpen(true)}
+              />
+            ) : null}
             <PluginDetail
               plugin={view}
               actions={
@@ -432,7 +477,8 @@ export default function InstalledPlugin() {
                       <Button
                         variant="destructive"
                         onClick={() =>
-                          plugin?.lexicons.length
+                          plugin?.lexicons.length ||
+                          plugin?.dropped_lexicons.length
                             ? setRemoveOpen(true)
                             : void run("remove", () => removePlugin(id))
                         }
@@ -547,7 +593,16 @@ export default function InstalledPlugin() {
         plugin={plugin}
         open={removeOpen}
         onClose={() => setRemoveOpen(false)}
-        onRemoved={() => router.push("/dashboard/settings/plugins")}
+        onDone={() => router.push("/dashboard/settings/plugins")}
+      />
+      <PluginDroppedLexiconsDialog
+        plugin={plugin}
+        open={droppedOpen}
+        onClose={() => setDroppedOpen(false)}
+        onDone={() => {
+          setDroppedOpen(false);
+          void load();
+        }}
       />
       <PluginReloadConsentDialog
         plugin={plugin}

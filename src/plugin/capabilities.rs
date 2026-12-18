@@ -82,6 +82,12 @@ pub enum PluginCapability {
     ScriptHost,
     #[serde(rename = "script:test")]
     ScriptTest,
+    #[serde(rename = "record_scripts:shipped")]
+    RecordScriptsShipped,
+    #[serde(rename = "record_scripts:named")]
+    RecordScriptsNamed,
+    #[serde(rename = "record_scripts:any")]
+    RecordScriptsAny,
 }
 
 impl PluginCapability {
@@ -118,6 +124,9 @@ impl PluginCapability {
             WasiStdio,
             ScriptHost,
             ScriptTest,
+            RecordScriptsShipped,
+            RecordScriptsNamed,
+            RecordScriptsAny,
         ]
     }
 
@@ -154,6 +163,9 @@ impl PluginCapability {
             WasiStdio => "wasi:stdio",
             ScriptHost => "script:host",
             ScriptTest => "script:test",
+            RecordScriptsShipped => "record_scripts:shipped",
+            RecordScriptsNamed => "record_scripts:named",
+            RecordScriptsAny => "record_scripts:any",
         }
     }
 
@@ -175,7 +187,8 @@ impl PluginCapability {
             | CallerRead
             | AtprotoRead
             | JobsCreate
-            | WasiStdio => Risk::Medium,
+            | WasiStdio
+            | RecordScriptsShipped => Risk::Medium,
             NetworkRequestUnrestricted
             | DatabaseRead
             | CallerEmail
@@ -185,8 +198,9 @@ impl PluginCapability {
             | LinkedReposUse
             | JobsReadAny
             | SpacesRead
-            | SpacesWrite => Risk::High,
-            DatabaseWrite | CallerCall => Risk::Critical,
+            | SpacesWrite
+            | RecordScriptsNamed => Risk::High,
+            DatabaseWrite | CallerCall | RecordScriptsAny => Risk::Critical,
         }
     }
 
@@ -270,6 +284,15 @@ impl PluginCapability {
             }
             ScriptTest => {
                 "Fire this project's triggers, mock its libraries and record results, only while the test command runs one of its test files."
+            }
+            RecordScriptsShipped => {
+                "Run its own script on records in the collections whose lexicons it installs, before yours. It can change or drop those records before they are stored."
+            }
+            RecordScriptsNamed => {
+                "Run its own script on records in the collections it names, before yours, once you install their lexicons. It can change or drop those records before they are stored."
+            }
+            RecordScriptsAny => {
+                "Run its own script on every record this instance indexes, in any collection, before yours. It can change or drop any record before it is stored."
             }
         }
     }
@@ -789,6 +812,10 @@ pub struct CapabilityEntry {
     pub name: String,
     pub risk: Risk,
     pub description: String,
+    /// For a record-script capability: the collections the plugin's script
+    /// covers under it.
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub collections: Vec<String>,
 }
 
 impl From<PluginCapability> for CapabilityEntry {
@@ -797,7 +824,24 @@ impl From<PluginCapability> for CapabilityEntry {
             name: c.as_str().into(),
             risk: c.risk(),
             description: c.description().into(),
+            collections: Vec::new(),
         }
+    }
+}
+
+impl CapabilityEntry {
+    fn of(plugin: &LoadedPlugin, c: PluginCapability) -> Self {
+        let mut entry = Self::from(c);
+        if let Some(manifest) = plugin.manifest.as_ref() {
+            entry.collections = plugin
+                .record_scripts()
+                .iter()
+                .filter(|e| e.as_str() != crate::plugin::records::ANY)
+                .filter(|e| crate::plugin::records::RecordScope::of(manifest, e).capability() == c)
+                .cloned()
+                .collect();
+        }
+        entry
     }
 }
 
@@ -822,7 +866,10 @@ pub fn report(plugin: &LoadedPlugin) -> Result<CapabilityReport, String> {
         .map(|r| r.any_of[0].as_str().to_string())
         .collect();
     Ok(CapabilityReport {
-        declared: declared.iter().copied().map(Into::into).collect(),
+        declared: declared
+            .iter()
+            .map(|c| CapabilityEntry::of(plugin, *c))
+            .collect(),
         required_by_imports: required.into_iter().map(Into::into).collect(),
         undeclared,
     })

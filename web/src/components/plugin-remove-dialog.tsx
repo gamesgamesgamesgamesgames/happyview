@@ -14,14 +14,18 @@ import {
 import { Button } from "@/components/ui/button";
 import { Label } from "@/components/ui/label";
 import { RadioGroup, RadioGroupItem } from "@/components/ui/radio-group";
-import { removePlugin, type LexiconDisposal } from "@/lib/api";
+import {
+  releaseDroppedLexicons,
+  removePlugin,
+  type LexiconDisposal,
+} from "@/lib/api";
 import type { PluginSummary } from "@/types/plugins";
 
-interface PluginRemoveDialogProps {
+interface PluginDialogProps {
   plugin: PluginSummary | null;
   open: boolean;
   onClose: () => void;
-  onRemoved: () => void;
+  onDone: () => void;
 }
 
 /** Asks what becomes of each lexicon a plugin installed before removing it. */
@@ -29,32 +33,97 @@ export function PluginRemoveDialog({
   plugin,
   open,
   onClose,
-  onRemoved,
-}: PluginRemoveDialogProps) {
+  onDone,
+}: PluginDialogProps) {
+  if (!plugin) return null;
+  return (
+    <LexiconChoicesDialog
+      open={open}
+      lexicons={[...plugin.lexicons, ...plugin.dropped_lexicons]}
+      title={`Remove ${plugin.name}`}
+      description={`${plugin.name} installed these lexicons. Keep each one as your own, or remove it along with the records indexed under it.`}
+      confirm="Remove plugin"
+      destructive
+      onConfirm={(choices) => removePlugin(plugin.id, choices)}
+      onClose={onClose}
+      onDone={onDone}
+    />
+  );
+}
+
+/** Asks what becomes of each lexicon a plugin stopped shipping. */
+export function PluginDroppedLexiconsDialog({
+  plugin,
+  open,
+  onClose,
+  onDone,
+}: PluginDialogProps) {
+  if (!plugin) return null;
+  return (
+    <LexiconChoicesDialog
+      open={open}
+      lexicons={plugin.dropped_lexicons}
+      title="Lexicons this version no longer ships"
+      description={`Keep each one as your own, or remove it along with the records indexed under it. Until you choose, it stays in use and ${plugin.name} still holds it.`}
+      confirm="Save"
+      onConfirm={(choices) => releaseDroppedLexicons(plugin.id, choices)}
+      onClose={onClose}
+      onDone={onDone}
+    />
+  );
+}
+
+function LexiconChoicesDialog({
+  open,
+  lexicons,
+  title,
+  description,
+  confirm,
+  destructive,
+  onConfirm,
+  onClose,
+  onDone,
+}: {
+  open: boolean;
+  lexicons: string[];
+  title: string;
+  description: string;
+  confirm: string;
+  destructive?: boolean;
+  onConfirm: (choices: Record<string, LexiconDisposal>) => Promise<unknown>;
+  onClose: () => void;
+  onDone: () => void;
+}) {
   const [choices, setChoices] = useState<Record<string, LexiconDisposal>>({});
-  const [removing, setRemoving] = useState(false);
+  const [saving, setSaving] = useState(false);
   const [error, setError] = useState<string | null>(null);
+  const ids = lexicons.join(",");
 
   useEffect(() => {
-    if (!open || !plugin) return;
+    if (!open) return;
     setChoices(
-      Object.fromEntries(plugin.lexicons.map((id) => [id, "keep" as const])),
+      Object.fromEntries(
+        ids
+          .split(",")
+          .filter(Boolean)
+          .map((id) => [id, "keep" as const]),
+      ),
     );
     setError(null);
-  }, [open, plugin]);
+  }, [open, ids]);
 
-  if (!plugin || !open) return null;
+  if (!open) return null;
 
-  const handleRemove = async () => {
-    setRemoving(true);
+  const handleConfirm = async () => {
+    setSaving(true);
     setError(null);
     try {
-      await removePlugin(plugin.id, choices);
-      onRemoved();
+      await onConfirm(choices);
+      onDone();
     } catch (e) {
       setError(e instanceof Error ? e.message : String(e));
     } finally {
-      setRemoving(false);
+      setSaving(false);
     }
   };
 
@@ -62,26 +131,25 @@ export function PluginRemoveDialog({
     <ResponsiveDialog
       open
       onOpenChange={(next) => {
-        if (!next && !removing) onClose();
+        if (!next && !saving) onClose();
       }}
     >
       <ResponsiveDialogContent>
         <ResponsiveDialogHeader>
-          <ResponsiveDialogTitle>Remove {plugin.name}</ResponsiveDialogTitle>
+          <ResponsiveDialogTitle>{title}</ResponsiveDialogTitle>
           <ResponsiveDialogDescription>
-            {plugin.name} installed these lexicons. Keep each one as your own,
-            or remove it along with the records indexed under it.
+            {description}
           </ResponsiveDialogDescription>
         </ResponsiveDialogHeader>
 
         <div className="flex flex-col gap-4 px-4 md:px-0">
-          {plugin.lexicons.map((id) => (
+          {lexicons.map((id) => (
             <div key={id} className="flex flex-col gap-2">
               <code className="text-sm">{id}</code>
               <RadioGroup
                 className="flex gap-6"
                 value={choices[id] ?? "keep"}
-                disabled={removing}
+                disabled={saving}
                 onValueChange={(value) =>
                   setChoices((current) => ({
                     ...current,
@@ -111,16 +179,16 @@ export function PluginRemoveDialog({
         </div>
 
         <ResponsiveDialogFooter>
-          <Button variant="outline" onClick={onClose} disabled={removing}>
+          <Button variant="outline" onClick={onClose} disabled={saving}>
             Cancel
           </Button>
           <Button
-            variant="destructive"
-            onClick={handleRemove}
-            disabled={removing}
+            variant={destructive ? "destructive" : "default"}
+            onClick={handleConfirm}
+            disabled={saving}
           >
-            {removing && <Loader2 className="mr-2 h-4 w-4 animate-spin" />}
-            Remove plugin
+            {saving && <Loader2 className="mr-2 h-4 w-4 animate-spin" />}
+            {confirm}
           </Button>
         </ResponsiveDialogFooter>
       </ResponsiveDialogContent>

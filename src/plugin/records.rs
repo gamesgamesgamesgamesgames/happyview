@@ -1,9 +1,13 @@
-//! Record scripts a library plugin runs for the record lexicons it ships.
+//! Record scripts a library plugin runs before the operator's own script
+//! for a collection.
 //!
-//! A plugin's script runs before the operator's own script for the
-//! collection. Skip ends the chain, and a replaced body is what the next
-//! script sees. The operator cannot edit a plugin's script: it is the
-//! plugin's `handle_record` export.
+//! Which collections a plugin's script covers is typed: the record lexicons
+//! it ships, a named set it does not ship, or every collection, each behind
+//! its own capability. Skip ends the chain, and a replaced body is what the
+//! next script sees. A script that keeps failing is dead-lettered and the
+//! chain goes on without it, as an operator script's failure does. The
+//! operator cannot edit a plugin's script: it is the plugin's
+//! `handle_record` export.
 
 use std::collections::HashSet;
 
@@ -11,14 +15,65 @@ use happyview_plugin_sdk::wire::{RecordAction, RecordDecision, RecordScriptEvent
 use serde_json::Value;
 
 use crate::AppState;
-use crate::event_log::{EventLog, Severity, log_event};
-use crate::lua::scripts::{RecordEventPayload, RecordHookOutcome};
+use crate::lua::scripts::{
+    DeadLetterEntry, DeadLetterSource, RecordEventPayload, RecordHookOutcome,
+};
+use crate::plugin::capabilities::PluginCapability;
 use crate::plugin::{PluginManifest, PluginType};
 
 pub const EXPORT: &str = "handle_record";
 
-/// Check a manifest's `record_scripts`: a library's, each a record lexicon
-/// the manifest ships, none twice.
+/// The `record_scripts` entry that covers every collection.
+pub const ANY: &str = "*";
+
+/// Which collections one `record_scripts` entry covers.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum RecordScope {
+    /// A record lexicon the plugin ships.
+    Shipped(String),
+    /// A collection the plugin does not ship. Its script runs once the
+    /// operator has the lexicon installed, and not before.
+    Named(String),
+    /// Every collection.
+    Any,
+}
+
+impl RecordScope {
+    /// The entry `entry` of `manifest`'s `record_scripts`, typed.
+    pub fn of(manifest: &PluginManifest, entry: &str) -> Self {
+        if entry == ANY {
+            return Self::Any;
+        }
+        let ships = manifest
+            .lexicons
+            .iter()
+            .any(|lexicon| lexicon.get("id").and_then(Value::as_str) == Some(entry));
+        if ships {
+            Self::Shipped(entry.to_string())
+        } else {
+            Self::Named(entry.to_string())
+        }
+    }
+
+    pub fn capability(&self) -> PluginCapability {
+        match self {
+            Self::Shipped(_) => PluginCapability::RecordScriptsShipped,
+            Self::Named(_) => PluginCapability::RecordScriptsNamed,
+            Self::Any => PluginCapability::RecordScriptsAny,
+        }
+    }
+}
+
+/// Whether a `record_scripts` list covers `collection`.
+pub fn covers(record_scripts: &[String], collection: &str) -> bool {
+    record_scripts
+        .iter()
+        .any(|entry| entry == ANY || entry == collection)
+}
+
+/// Check a manifest's `record_scripts`: a library's; each entry `*` alone,
+/// or an NSID listed once; a shipped one a record lexicon; and each scope's
+/// capability declared.
 pub fn validate(manifest: &PluginManifest) -> Result<(), String> {
     if manifest.record_scripts.is_empty() {
         return Ok(());
@@ -30,18 +85,40 @@ pub fn validate(manifest: &PluginManifest) -> Result<(), String> {
             manifest.plugin_type.as_str()
         ));
     }
+    let any = manifest.record_scripts.iter().any(|e| e == ANY);
+    if any && manifest.record_scripts.len() > 1 {
+        return Err(format!(
+            "'{ANY}' covers every collection, so it must be the only record_scripts entry"
+        ));
+    }
     let mut seen = HashSet::new();
-    for collection in &manifest.record_scripts {
-        if !seen.insert(collection.as_str()) {
-            return Err(format!("'{collection}' is listed twice"));
+    for entry in &manifest.record_scripts {
+        if !seen.insert(entry.as_str()) {
+            return Err(format!("'{entry}' is listed twice"));
         }
-        let ships = manifest.lexicons.iter().any(|lexicon| {
-            lexicon.get("id").and_then(Value::as_str) == Some(collection)
-                && lexicon.pointer("/defs/main/type").and_then(Value::as_str) == Some("record")
-        });
-        if !ships {
+        let scope = RecordScope::of(manifest, entry);
+        match &scope {
+            RecordScope::Any => {}
+            RecordScope::Named(nsid) => {
+                happyview_nsid::validate_nsid(nsid)
+                    .map_err(|e| format!("'{nsid}' is not an NSID: {e}"))?;
+            }
+            RecordScope::Shipped(nsid) => {
+                let is_record = manifest.lexicons.iter().any(|lexicon| {
+                    lexicon.get("id").and_then(Value::as_str) == Some(nsid)
+                        && lexicon.pointer("/defs/main/type").and_then(Value::as_str)
+                            == Some("record")
+                });
+                if !is_record {
+                    return Err(format!("'{nsid}' is shipped but not a record lexicon"));
+                }
+            }
+        }
+        let needs = scope.capability();
+        if !manifest.capabilities.contains(&needs) {
             return Err(format!(
-                "'{collection}' is not a record lexicon this plugin ships"
+                "record_scripts entry '{entry}' needs the capability '{}'",
+                needs.as_str()
             ));
         }
     }
@@ -73,44 +150,84 @@ pub struct Failed {
     pub error: String,
 }
 
+impl std::fmt::Display for Failed {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(
+            f,
+            "plugin '{}' record script failed: {}",
+            self.plugin_id, self.error
+        )
+    }
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum OnFailure {
-    PassOver,
+    DeadLetter,
     Stop,
 }
 
 /// Every plugin script for `payload`'s collection, in plugin id order.
-/// `Proceed` when none ran or none changed anything. A failed script is
-/// logged and passed over.
+/// `Proceed` when none ran or none changed anything. A script that fails
+/// every attempt is dead-lettered and the next one hears the body as it was.
 pub async fn run(state: &AppState, payload: RecordEventPayload<'_>) -> RecordHookOutcome {
-    run_each(state, payload, OnFailure::PassOver)
+    let attempts = crate::lua::scripts::attempts(state);
+    run_each(state, payload, None, attempts, OnFailure::DeadLetter)
         .await
         .unwrap_or(RecordHookOutcome::Proceed)
 }
 
-/// As [`run`], stopping at the first failed script.
+/// As [`run`], stopping at the first script that fails every attempt.
 pub async fn run_strict(
     state: &AppState,
     payload: RecordEventPayload<'_>,
 ) -> Result<RecordHookOutcome, Failed> {
-    run_each(state, payload, OnFailure::Stop).await
+    let attempts = crate::lua::scripts::attempts(state);
+    run_each(state, payload, None, attempts, OnFailure::Stop).await
+}
+
+/// A dead letter's retry: the scripts from `plugin_id`'s on, once each,
+/// stopping at a failure. Refused when `plugin_id` no longer runs a script
+/// for the collection.
+pub async fn resume_from(
+    state: &AppState,
+    plugin_id: &str,
+    payload: RecordEventPayload<'_>,
+) -> Result<RecordHookOutcome, Failed> {
+    let runs = state
+        .plugin_registry
+        .record_scripts_for(payload.nsid)
+        .await
+        .iter()
+        .any(|p| p.info.id == plugin_id);
+    if !runs {
+        return Err(Failed {
+            plugin_id: plugin_id.to_string(),
+            error: format!(
+                "the plugin no longer runs a record script for {}",
+                payload.nsid
+            ),
+        });
+    }
+    run_each(state, payload, Some(plugin_id), 1, OnFailure::Stop).await
 }
 
 async fn run_each(
     state: &AppState,
     payload: RecordEventPayload<'_>,
+    from: Option<&str>,
+    attempts: u32,
     on_failure: OnFailure,
 ) -> Result<RecordHookOutcome, Failed> {
     let Some(action) = action_of(payload.action) else {
         return Ok(RecordHookOutcome::Proceed);
     };
     let plugins = state.plugin_registry.record_scripts_for(payload.nsid).await;
-    if plugins.is_empty() {
-        return Ok(RecordHookOutcome::Proceed);
-    }
     let executor = state.plugin_executor();
     let mut replaced: Option<Value> = None;
-    for plugin in plugins {
+    for plugin in plugins
+        .iter()
+        .filter(|p| from.is_none_or(|from| p.info.id.as_str() >= from))
+    {
         let event = RecordScriptEvent {
             action,
             uri: payload.uri.to_string(),
@@ -119,21 +236,43 @@ async fn run_each(
             rkey: payload.rkey.to_string(),
             record: replaced.clone().or_else(|| payload.record.cloned()),
         };
-        match executor.run_record_script(&plugin.info.id, &event).await {
-            Ok(RecordDecision::Skip) => return Ok(RecordHookOutcome::Skip),
-            Ok(RecordDecision::Replace { record }) if action != RecordAction::Delete => {
+        let mut last_error = String::new();
+        let mut decision = None;
+        for attempt in 0..attempts {
+            if attempt > 0 {
+                tokio::time::sleep(std::time::Duration::from_secs(1 << (attempt - 1))).await;
+            }
+            match executor.run_record_script(&plugin.info.id, &event).await {
+                Ok(d) => {
+                    decision = Some(d);
+                    break;
+                }
+                Err(e) => {
+                    last_error = e.to_string();
+                    tracing::warn!(
+                        plugin = %plugin.info.id,
+                        uri = %payload.uri,
+                        attempt = attempt + 1,
+                        "plugin record script attempt failed: {last_error}"
+                    );
+                }
+            }
+        }
+        match decision {
+            Some(RecordDecision::Skip) => return Ok(RecordHookOutcome::Skip),
+            Some(RecordDecision::Replace { record }) if action != RecordAction::Delete => {
                 replaced = Some(record);
             }
-            Ok(_) => {}
-            Err(e) => {
+            Some(_) => {}
+            None => {
                 let failed = Failed {
                     plugin_id: plugin.info.id.clone(),
-                    error: e.to_string(),
+                    error: last_error,
                 };
                 if on_failure == OnFailure::Stop {
                     return Err(failed);
                 }
-                report(state, payload, &failed).await;
+                dead_letter(state, payload, &event, &failed, attempts).await;
             }
         }
     }
@@ -149,30 +288,40 @@ fn action_of(action: &str) -> Option<RecordAction> {
     }
 }
 
-async fn report(state: &AppState, payload: RecordEventPayload<'_>, failed: &Failed) {
-    tracing::warn!(
-        plugin = %failed.plugin_id,
-        uri = %payload.uri,
-        "plugin record script failed: {}",
-        failed.error
-    );
-    log_event(
-        &state.db,
-        EventLog {
-            event_type: "plugin.record_script_failed".to_string(),
-            severity: Severity::Warn,
-            actor_did: None,
-            subject: Some(payload.uri.to_string()),
-            detail: serde_json::json!({
-                "plugin": failed.plugin_id,
-                "collection": payload.nsid,
-                "action": payload.action,
-                "error": failed.error,
-            }),
+/// Dead-letter a plugin's failed run with the body it was given, so a retry
+/// resumes the chain where it broke.
+async fn dead_letter(
+    state: &AppState,
+    payload: RecordEventPayload<'_>,
+    event: &RecordScriptEvent,
+    failed: &Failed,
+    attempts: u32,
+) {
+    let host_id = format!("{}:{}", payload.nsid, payload.action);
+    let event_payload = serde_json::json!({
+        "plugin": failed.plugin_id,
+        "action": payload.action,
+        "uri": payload.uri,
+        "did": payload.did,
+        "collection": payload.nsid,
+        "rkey": payload.rkey,
+        "record": event.record,
+    });
+    crate::lua::scripts::dead_letter(
+        state,
+        &DeadLetterEntry {
+            source: DeadLetterSource::Plugin(&failed.plugin_id),
+            host_kind: "record",
+            host_id: &host_id,
+            payload: &event_payload,
+            error: &failed.to_string(),
+            attempts,
+            collection: Some(payload.nsid),
         },
-        state.db_backend,
+        payload.uri,
     )
     .await;
+    crate::metrics::ingest::note_dead_lettered();
 }
 
 #[cfg(test)]
@@ -188,6 +337,7 @@ mod tests {
         let mut m = serde_json::json!({
             "id": "p", "name": "p", "version": "1.0.0", "api_version": "2",
             "plugin_type": "library",
+            "capabilities": ["record_scripts:shipped", "record_scripts:named", "record_scripts:any"],
             "lexicons": [{
                 "lexicon": 1, "id": NSID,
                 "defs": {"main": {"type": "record", "key": "tid", "record": {"type": "object", "properties": {}}}},
@@ -203,26 +353,67 @@ mod tests {
     }
 
     #[test]
-    fn a_record_script_must_be_a_shipped_record_lexicon() {
-        assert!(validate(&manifest(serde_json::json!({"record_scripts": [NSID]}))).is_ok());
-        let err = validate(&manifest(
-            serde_json::json!({"record_scripts": ["com.example.other"]}),
-        ))
-        .unwrap_err();
-        assert!(
-            err.contains("not a record lexicon this plugin ships"),
-            "{err}"
+    fn each_entry_is_typed_by_what_the_plugin_ships() {
+        let m = manifest(serde_json::json!({}));
+        assert_eq!(RecordScope::of(&m, NSID), RecordScope::Shipped(NSID.into()));
+        assert_eq!(
+            RecordScope::of(&m, "com.example.other"),
+            RecordScope::Named("com.example.other".into())
         );
-        let err = validate(&manifest(
-            serde_json::json!({"record_scripts": ["com.example.plugin.list"]}),
-        ))
-        .unwrap_err();
-        assert!(err.contains("not a record lexicon"), "{err}");
-        let err = validate(&manifest(
-            serde_json::json!({"record_scripts": [NSID, NSID]}),
-        ))
-        .unwrap_err();
-        assert!(err.contains("listed twice"), "{err}");
+        assert_eq!(RecordScope::of(&m, ANY), RecordScope::Any);
+        assert!(covers(&[ANY.to_string()], "com.example.anything"));
+        assert!(covers(&[NSID.to_string()], NSID));
+        assert!(!covers(&[NSID.to_string()], "com.example.other"));
+    }
+
+    #[test]
+    fn record_scripts_entries_are_checked() {
+        for ok in [
+            serde_json::json!([NSID]),
+            serde_json::json!(["com.example.other"]),
+            serde_json::json!([NSID, "com.example.other"]),
+            serde_json::json!([ANY]),
+        ] {
+            assert!(
+                validate(&manifest(serde_json::json!({"record_scripts": ok}))).is_ok(),
+                "{ok}"
+            );
+        }
+        for (entries, says) in [
+            (
+                serde_json::json!(["com.example.plugin.list"]),
+                "not a record lexicon",
+            ),
+            (serde_json::json!([NSID, NSID]), "listed twice"),
+            (serde_json::json!([ANY, NSID]), "only record_scripts entry"),
+            (serde_json::json!(["not an nsid"]), "not an NSID"),
+        ] {
+            let err =
+                validate(&manifest(serde_json::json!({"record_scripts": entries}))).unwrap_err();
+            assert!(err.contains(says), "{entries}: {err}");
+        }
+    }
+
+    #[test]
+    fn each_scope_needs_its_own_capability() {
+        for (entry, capability) in [
+            (NSID, "record_scripts:shipped"),
+            ("com.example.other", "record_scripts:named"),
+            (ANY, "record_scripts:any"),
+        ] {
+            let err = validate(&manifest(serde_json::json!({
+                "record_scripts": [entry], "capabilities": [],
+            })))
+            .unwrap_err();
+            assert!(err.contains(capability), "{entry}: {err}");
+            assert!(
+                validate(&manifest(serde_json::json!({
+                    "record_scripts": [entry], "capabilities": [capability],
+                })))
+                .is_ok(),
+                "{entry}"
+            );
+        }
     }
 
     #[test]
@@ -391,24 +582,45 @@ mod tests {
         );
     }
 
+    async fn dead_letters(
+        state: &AppState,
+    ) -> Vec<(String, String, String, Option<String>, String)> {
+        crate::db::query_as(
+            "SELECT script_ref, host_id, payload, plugin_id, error FROM happyview_dead_letter_scripts ORDER BY id",
+        )
+        .fetch_all(&state.db)
+        .await
+        .unwrap()
+    }
+
     #[tokio::test]
-    async fn a_failed_plugin_script_is_passed_over_and_logged() {
+    async fn a_failed_plugin_script_is_dead_lettered_and_the_chain_goes_on() {
         let Some(state) = state().await else { return };
-        let outcome = hook(
+        operator_script(&state, "create", "echo").await;
+        let RecordHookOutcome::Replace(echoed) = hook(
             &state,
             "create",
             "1",
             Some(serde_json::json!({"plugin": "fail"})),
         )
-        .await;
-        assert_eq!(outcome, RecordHookOutcome::Proceed);
-        let (logged,): (i64,) = crate::db::query_as(
-            "SELECT COUNT(*) FROM happyview_event_logs WHERE event_type = 'plugin.record_script_failed'",
-        )
-        .fetch_one(&state.db)
         .await
-        .unwrap();
-        assert_eq!(logged, 1);
+        else {
+            panic!("the operator's script still runs");
+        };
+        assert_eq!(
+            echoed["input"]["record"],
+            serde_json::json!({"plugin": "fail"})
+        );
+        let rows = dead_letters(&state).await;
+        assert_eq!(rows.len(), 1);
+        let (script_ref, host_id, payload, plugin_id, error) = &rows[0];
+        assert_eq!(script_ref, "plugin:sdk_records");
+        assert_eq!(host_id, &format!("{NSID}:create"));
+        assert_eq!(plugin_id.as_deref(), Some("sdk_records"));
+        assert!(error.contains("asked to fail"), "{error}");
+        let payload: Value = serde_json::from_str(payload).unwrap();
+        assert_eq!(payload["plugin"], "sdk_records");
+        assert_eq!(payload["record"], serde_json::json!({"plugin": "fail"}));
 
         let record = serde_json::json!({"plugin": "fail"});
         let strict = crate::lua::scripts::run_record_event_script_strict(
@@ -424,6 +636,112 @@ mod tests {
         )
         .await;
         assert!(strict.unwrap_err().contains("sdk_records"));
+    }
+
+    #[tokio::test]
+    async fn a_failed_delete_is_dead_lettered_and_the_delete_goes_on() {
+        let Some(state) = state().await else { return };
+        assert_eq!(
+            hook(&state, "delete", "fail", None).await,
+            RecordHookOutcome::Proceed
+        );
+        let rows = dead_letters(&state).await;
+        assert_eq!(rows.len(), 1);
+        assert_eq!(rows[0].1, format!("{NSID}:delete"));
+    }
+
+    #[tokio::test]
+    async fn a_retry_runs_the_chain_again_from_the_plugin_that_failed() {
+        let Some(state) = state().await else { return };
+        operator_script(&state, "create", "echo").await;
+        let retry = |record: Value| {
+            let state = state.clone();
+            async move {
+                crate::lua::scripts::retry_record_chain_from(
+                    &state,
+                    "sdk_records",
+                    RecordEventPayload {
+                        nsid: NSID,
+                        action: "create",
+                        uri: "at://did:plc:a/com.example.plugin.thing/1",
+                        did: "did:plc:a",
+                        rkey: "1",
+                        record: Some(&record),
+                    },
+                )
+                .await
+            }
+        };
+        let err = retry(serde_json::json!({"plugin": "fail"}))
+            .await
+            .unwrap_err();
+        assert!(err.contains("asked to fail"), "{err}");
+        let Ok(RecordHookOutcome::Replace(echoed)) =
+            retry(serde_json::json!({"plugin": "tag"})).await
+        else {
+            panic!("the plugin's body reaches the operator's script");
+        };
+        assert_eq!(echoed["input"]["record"]["tagged"], true);
+        assert!(
+            dead_letters(&state).await.is_empty(),
+            "a retry dead-letters nothing"
+        );
+
+        let gone = crate::lua::scripts::retry_record_chain_from(
+            &state,
+            "uninstalled",
+            RecordEventPayload {
+                nsid: NSID,
+                action: "create",
+                uri: "at://did:plc:a/com.example.plugin.thing/1",
+                did: "did:plc:a",
+                rkey: "1",
+                record: None,
+            },
+        )
+        .await
+        .unwrap_err();
+        assert!(gone.contains("no longer runs a record script"), "{gone}");
+    }
+
+    #[tokio::test]
+    async fn the_plugins_script_runs_on_an_operators_lexicon_of_the_same_id() {
+        let Some(state) = state().await else { return };
+        state
+            .lexicons
+            .put_manual(
+                &state.db,
+                state.db_backend,
+                crate::catalog::LexiconWrite {
+                    lexicon_json: serde_json::json!({
+                        "lexicon": 1, "id": NSID, "description": "mine",
+                        "defs": {"main": {"type": "record", "key": "tid", "record": {"type": "object", "properties": {}}}},
+                    }),
+                    backfill: false,
+                    token_cost: None,
+                    authority_did: None,
+                    indexed: true,
+                    rate_limited: true,
+                },
+            )
+            .await
+            .unwrap();
+        let plugin = state.plugin_registry.get("sdk_records").await.unwrap();
+        let synced = crate::plugin::lexicons::sync(&state, &plugin)
+            .await
+            .unwrap();
+        assert_eq!(synced.held_elsewhere, vec![NSID.to_string()]);
+        assert_eq!(state.lexicons.plugin_owner(NSID), None);
+        assert_eq!(
+            hook(
+                &state,
+                "create",
+                "1",
+                Some(serde_json::json!({"plugin": "tag"}))
+            )
+            .await,
+            RecordHookOutcome::Replace(serde_json::json!({"plugin": "tag", "tagged": true}))
+        );
     }
 
     #[tokio::test]

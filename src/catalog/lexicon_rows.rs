@@ -20,6 +20,7 @@ pub(crate) struct LoadedRow {
     pub indexed: bool,
     pub rate_limited: bool,
     pub plugin_id: Option<String>,
+    pub plugin_dropped: bool,
 }
 
 #[allow(clippy::type_complexity)]
@@ -34,8 +35,9 @@ pub(crate) async fn load_all(db: &AnyPool) -> Result<Vec<LoadedRow>, sqlx::Error
         i32,
         i32,
         Option<String>,
+        Option<String>,
     )> = crate::db::query_as(
-        "SELECT id, lexicon_json, revision, token_cost, source, authority_did, indexed, rate_limited, plugin_id FROM happyview_lexicons",
+        "SELECT id, lexicon_json, revision, token_cost, source, authority_did, indexed, rate_limited, plugin_id, plugin_dropped_at FROM happyview_lexicons",
     )
     .fetch_all(db)
     .await?;
@@ -52,6 +54,7 @@ pub(crate) async fn load_all(db: &AnyPool) -> Result<Vec<LoadedRow>, sqlx::Error
                 indexed,
                 rate_limited,
                 plugin_id,
+                plugin_dropped_at,
             )| LoadedRow {
                 id,
                 lexicon_json,
@@ -62,6 +65,7 @@ pub(crate) async fn load_all(db: &AnyPool) -> Result<Vec<LoadedRow>, sqlx::Error
                 indexed: indexed != 0,
                 rate_limited: rate_limited != 0,
                 plugin_id,
+                plugin_dropped: plugin_dropped_at.is_some(),
             },
         )
         .collect())
@@ -86,9 +90,10 @@ pub(crate) struct FullRow {
     pub indexed: bool,
     pub rate_limited: bool,
     pub plugin_id: Option<String>,
+    pub plugin_dropped_at: Option<String>,
 }
 
-const FULL_COLUMNS: &str = "id, revision, lexicon_json, backfill, source, authority_did, last_fetched_at, created_at, updated_at, token_cost, indexed, rate_limited, plugin_id";
+const FULL_COLUMNS: &str = "id, revision, lexicon_json, backfill, source, authority_did, last_fetched_at, created_at, updated_at, token_cost, indexed, rate_limited, plugin_id, plugin_dropped_at";
 
 type FullColumns = (
     String,
@@ -103,6 +108,7 @@ type FullColumns = (
     Option<i32>,
     i32,
     i32,
+    Option<String>,
     Option<String>,
 );
 
@@ -121,6 +127,7 @@ fn full(c: FullColumns) -> FullRow {
         indexed: c.10 != 0,
         rate_limited: c.11 != 0,
         plugin_id: c.12,
+        plugin_dropped_at: c.13,
     }
 }
 
@@ -170,6 +177,7 @@ pub(crate) async fn upsert_manual(
             rate_limited = EXCLUDED.rate_limited,
             source = 'manual',
             plugin_id = NULL,
+            plugin_dropped_at = NULL,
             authority_did = NULL,
             last_fetched_at = NULL,
             revision = happyview_lexicons.revision + 1,
@@ -211,6 +219,7 @@ pub(crate) async fn upsert_network(
             rate_limited = EXCLUDED.rate_limited,
             source = 'network',
             plugin_id = NULL,
+            plugin_dropped_at = NULL,
             authority_did = EXCLUDED.authority_did,
             last_fetched_at = ?,
             revision = happyview_lexicons.revision + 1,
@@ -274,6 +283,7 @@ pub(crate) async fn upsert_plugin(
         VALUES (?, ?, 1, 1, 1, 'plugin', ?, ?)
         ON CONFLICT (id) DO UPDATE SET
             lexicon_json = EXCLUDED.lexicon_json,
+            plugin_dropped_at = NULL,
             revision = happyview_lexicons.revision + 1,
             updated_at = ?
         WHERE happyview_lexicons.source = 'plugin' AND happyview_lexicons.plugin_id = EXCLUDED.plugin_id
@@ -338,7 +348,7 @@ pub(crate) async fn adopt_plugin(
     plugin_id: &str,
 ) -> Result<bool, sqlx::Error> {
     let sql = adapt_sql(
-        "UPDATE happyview_lexicons SET source = 'manual', plugin_id = NULL, updated_at = ? WHERE id = ? AND source = 'plugin' AND plugin_id = ?",
+        "UPDATE happyview_lexicons SET source = 'manual', plugin_id = NULL, plugin_dropped_at = NULL, updated_at = ? WHERE id = ? AND source = 'plugin' AND plugin_id = ?",
         backend,
     );
     Ok(crate::db::query(&sql)
@@ -362,6 +372,28 @@ pub(crate) async fn delete_plugin(
         backend,
     );
     Ok(crate::db::query(&sql)
+        .bind(id)
+        .bind(plugin_id)
+        .execute(db)
+        .await?
+        .rows_affected()
+        > 0)
+}
+
+/// Marks `plugin_id`'s row for `id` as one the plugin no longer ships.
+/// `false` when it does not own `id` or the row is already marked.
+pub(crate) async fn mark_plugin_dropped(
+    db: &AnyPool,
+    backend: DatabaseBackend,
+    id: &str,
+    plugin_id: &str,
+) -> Result<bool, sqlx::Error> {
+    let sql = adapt_sql(
+        "UPDATE happyview_lexicons SET plugin_dropped_at = ? WHERE id = ? AND source = 'plugin' AND plugin_id = ? AND plugin_dropped_at IS NULL",
+        backend,
+    );
+    Ok(crate::db::query(&sql)
+        .bind(now_rfc3339())
         .bind(id)
         .bind(plugin_id)
         .execute(db)

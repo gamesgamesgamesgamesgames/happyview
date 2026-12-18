@@ -10,6 +10,7 @@ export interface DeadLetterSummary {
   attempts: number;
   created_at: string;
   resolved_at: string | null;
+  plugin_id?: string;
 }
 
 export interface DeadLetterDetail extends DeadLetterSummary {

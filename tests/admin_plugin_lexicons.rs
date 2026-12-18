@@ -137,23 +137,130 @@ async fn a_plugin_without_lexicons_still_removes_with_204() {
 async fn record_scripts_need_the_handler_export() {
     common::require_db!();
     let app = TestApp::new().await;
-    let url = serve(&app, "noexport", json!({ "record_scripts": [RECORD] }), "").await;
+    let shipped = json!({ "record_scripts": [RECORD], "capabilities": ["record_scripts:shipped"] });
+    let url = serve(&app, "noexport", shipped.clone(), "").await;
     let (status, body) = app
-        .post_json_status("/admin/plugins", json!({ "url": url }))
+        .post_json_status(
+            "/admin/plugins",
+            json!({ "url": url, "accepted_capabilities": ["record_scripts:shipped"] }),
+        )
         .await;
     assert_eq!(status, 400, "{body}");
     assert!(body.to_string().contains("handle_record"), "{body}");
 
-    let url = serve(
-        &app,
-        "withexport",
-        json!({ "record_scripts": [RECORD] }),
-        "(func (export \"handle_record\") (param i32 i32) (result i64) i64.const 0)",
-    )
-    .await;
+    let url = serve(&app, "withexport", shipped, HANDLER).await;
+    let (status, body) = app
+        .post_json_status(
+            "/admin/plugins",
+            json!({ "url": url, "accepted_capabilities": ["record_scripts:shipped"] }),
+        )
+        .await;
+    assert_eq!(status, 200, "{body}");
+    assert_eq!(body["record_scripts"], json!([RECORD]));
+}
+
+const HANDLER: &str = "(func (export \"handle_record\") (param i32 i32) (result i64) i64.const 0)";
+
+#[tokio::test]
+#[serial]
+async fn each_record_script_scope_needs_its_own_capability_and_consent() {
+    common::require_db!();
+    let app = TestApp::new().await;
+    for (id, entries, capability) in [
+        ("shipped", json!([RECORD]), "record_scripts:shipped"),
+        (
+            "named",
+            json!(["com.example.elsewhere.thing"]),
+            "record_scripts:named",
+        ),
+        ("any", json!(["*"]), "record_scripts:any"),
+    ] {
+        let url = serve(&app, id, json!({ "record_scripts": entries }), HANDLER).await;
+        let (status, body) = app
+            .post_json_status("/admin/plugins/preview", json!({ "url": url }))
+            .await;
+        assert_eq!(status, 400, "{id}: {body}");
+        assert!(body.to_string().contains(capability), "{id}: {body}");
+
+        let url = serve(
+            &app,
+            &format!("{id}-declared"),
+            json!({ "id": id, "record_scripts": entries, "capabilities": [capability] }),
+            HANDLER,
+        )
+        .await;
+        let (status, body) = app
+            .post_json_status("/admin/plugins", json!({ "url": url }))
+            .await;
+        assert_eq!(status, 400, "{id}: {body}");
+        assert!(body.to_string().contains("consent"), "{id}: {body}");
+
+        let (status, body) = app
+            .post_json_status(
+                "/admin/plugins",
+                json!({ "url": url, "accepted_capabilities": [capability] }),
+            )
+            .await;
+        assert_eq!(status, 200, "{id}: {body}");
+        assert_eq!(body["record_scripts"], entries, "{id}");
+    }
+}
+
+#[tokio::test]
+#[serial]
+async fn a_lexicon_an_update_drops_waits_for_a_keep_or_remove() {
+    common::require_db!();
+    let app = TestApp::new().await;
+    let url = serve(&app, "p", json!({}), "").await;
     let (status, body) = app
         .post_json_status("/admin/plugins", json!({ "url": url }))
         .await;
     assert_eq!(status, 200, "{body}");
-    assert_eq!(body["record_scripts"], json!([RECORD]));
+
+    let url = serve(
+        &app,
+        "p-v2",
+        json!({ "id": "p", "lexicons": [query()] }),
+        "",
+    )
+    .await;
+    let (status, body) = app
+        .post_json_status("/admin/plugins/p/reload", json!({ "url": url }))
+        .await;
+    assert_eq!(status, 200, "{body}");
+    assert_eq!(body["lexicons"], json!([QUERY]));
+    assert_eq!(body["dropped_lexicons"], json!([RECORD]));
+
+    let lexicon = app.get_json(&format!("/admin/lexicons/{RECORD}")).await;
+    assert_eq!(lexicon["layer"], "plugin");
+    assert_eq!(lexicon["plugin_id"], "p");
+    assert!(lexicon["plugin_dropped_at"].is_string(), "{lexicon}");
+    assert_eq!(lexicon["indexed"], true);
+    let (status, _) = app.delete_json(&format!("/admin/lexicons/{RECORD}")).await;
+    assert_eq!(status, 409);
+
+    let (status, body) = app
+        .post_json_status(
+            &format!("/admin/plugins/p/dropped-lexicons?keep_lexicons={QUERY}"),
+            json!({}),
+        )
+        .await;
+    assert_eq!(status, 400, "{body}");
+
+    let (status, body) = app
+        .post_json_status(
+            &format!("/admin/plugins/p/dropped-lexicons?keep_lexicons={RECORD}"),
+            json!({}),
+        )
+        .await;
+    assert_eq!(status, 200, "{body}");
+    assert_eq!(body["lexicons"]["kept"], json!([RECORD]));
+    assert_eq!(body["dropped_lexicons"], json!([]));
+    let lexicon = app.get_json(&format!("/admin/lexicons/{RECORD}")).await;
+    assert_eq!(lexicon["layer"], "manual");
+    assert!(lexicon["plugin_dropped_at"].is_null(), "{lexicon}");
+
+    let (status, body) = app.delete_json("/admin/plugins/p").await;
+    assert_eq!(status, 409, "{body}");
+    assert_eq!(body["lexicons"], json!([QUERY]));
 }
