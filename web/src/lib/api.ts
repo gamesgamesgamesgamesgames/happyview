@@ -1651,6 +1651,7 @@ export interface Acceptance {
   accepted_capabilities: string[];
   accepted_collections: Record<string, string[]>;
   accepted_lexicons: string[];
+  accepted_hosts: string[];
 }
 
 export function addPlugin(body: PluginOrigin & Partial<Acceptance>) {
