@@ -395,11 +395,15 @@ fn presentation_fields(p: &LoadedPlugin) -> PresentationFields {
 }
 
 fn capability_fields(p: &LoadedPlugin, held: &HeldElsewhere) -> CapabilityFields {
-    let report = capabilities::report(p, held).unwrap_or_else(|e| capabilities::CapabilityReport {
-        declared: Vec::new(),
-        required_by_imports: Vec::new(),
-        undeclared: vec![e],
-    });
+    let report = if p.wasm_bytes.is_empty() {
+        capabilities::declared_report(p, held)
+    } else {
+        capabilities::report(p, held).unwrap_or_else(|e| capabilities::CapabilityReport {
+            declared: Vec::new(),
+            required_by_imports: Vec::new(),
+            undeclared: vec![e],
+        })
+    };
     CapabilityFields {
         plugin_type: p.plugin_type().as_str().to_string(),
         namespace: p.namespace().map(String::from),
@@ -492,6 +496,7 @@ fn summarize(
         url,
         sha256,
         enabled: true, // Currently all loaded plugins are enabled
+        loaded: true,
         auth_type: p.info.auth_type.clone(),
         required_secrets: required_secrets(p),
         hooks: p.hooks().to_vec(),
@@ -561,8 +566,9 @@ fn set_instance_fields(
     summary.beyond_consent = state.plugin_registry.beyond_consent(&p.info.id);
 }
 
-/// Each lexicon `p` ships, and what installing it would do here. A record
-/// lexicon the install adds is indexed, and backfilled when `backfills`.
+/// Each lexicon `p` ships, and where it stands here. A record lexicon the
+/// install adds is indexed, and backfilled when `backfills`. One `p` owns
+/// says whether it is indexed now.
 fn shipped_lexicons(
     state: &AppState,
     p: &LoadedPlugin,
@@ -584,21 +590,25 @@ fn shipped_lexicons(
             } else {
                 ShippedStatus::Adds
             };
-            let indexes =
-                status == ShippedStatus::Adds && lexicon_type.as_deref() == Some("record");
+            let record = lexicon_type.as_deref() == Some("record");
+            let indexes = match status {
+                ShippedStatus::Adds => record,
+                ShippedStatus::Owned => state.lexicons.is_indexed(id),
+                ShippedStatus::HeldElsewhere => false,
+            };
             Some(ShippedLexicon {
                 id: id.to_string(),
                 lexicon_type,
                 status,
                 indexes,
-                backfills: indexes && backfills,
+                backfills: status == ShippedStatus::Adds && indexes && backfills,
             })
         })
         .collect()
 }
 
-/// GET /admin/plugins - list all loaded plugins, optionally filtered by
-/// `?type=library|interpreter|auth`.
+/// GET /admin/plugins - list every installed plugin, loaded or not,
+/// optionally filtered by `?type=library|interpreter|auth`.
 pub(super) async fn list(
     State(state): State<AppState>,
     auth: UserAuth,
@@ -606,13 +616,26 @@ pub(super) async fn list(
 ) -> Result<Json<PluginsListResponse>, AppError> {
     auth.require(Permission::PluginsRead).await?;
 
-    let plugins = if let Some(type_str) = &q.plugin_type {
-        let t = PluginType::parse_str(type_str)
-            .ok_or_else(|| AppError::BadRequest(format!("Unknown plugin type '{}'", type_str)))?;
-        state.plugin_registry.list_by_type(t).await
-    } else {
-        state.plugin_registry.list().await
+    let plugin_type = q
+        .plugin_type
+        .as_deref()
+        .map(|t| {
+            PluginType::parse_str(t)
+                .ok_or_else(|| AppError::BadRequest(format!("Unknown plugin type '{t}'")))
+        })
+        .transpose()?;
+    let plugins = match plugin_type {
+        Some(t) => state.plugin_registry.list_by_type(t).await,
+        None => state.plugin_registry.list().await,
     };
+    let unloaded: Vec<LoadedPlugin> = state
+        .plugin_registry
+        .unloaded()
+        .await
+        .map_err(AppError::Internal)?
+        .into_iter()
+        .filter(|p| plugin_type.is_none_or(|t| p.manifest.is_some() && p.plugin_type() == t))
+        .collect();
 
     let configured = configured_plugins(&state).await;
 
@@ -635,6 +658,21 @@ pub(super) async fn list(
             set_instance_fields(&state, &p, &held, &mut summary);
             summary
         })
+        .chain(unloaded.iter().map(|p| {
+            let row = rows.get(&p.info.id).cloned().unwrap_or_default();
+            let held = held_elsewhere(&state, p);
+            let mut summary = summarize(
+                p,
+                &row,
+                entry_for(&row, &p.info.id, &official_guard),
+                secrets_configured(p, &configured),
+                None,
+                &held,
+            );
+            set_instance_fields(&state, p, &held, &mut summary);
+            summary.loaded = false;
+            summary
+        }))
         .collect();
 
     Ok(Json(PluginsListResponse {
@@ -893,8 +931,8 @@ pub(super) async fn preview(
 }
 
 /// Everything `plugin` would be granted here must be accepted: each
-/// capability, each collection a record-script capability reaches, and each
-/// lexicon it ships. Used identically by `add` and `reload`, so an update
+/// capability, each collection a record-script capability reaches, each host
+/// `network:request` reaches, and each lexicon it ships. Used identically by `add` and `reload`, so an update
 /// can't widen what the operator agreed to without asking again.
 ///
 /// An omitted field accepts nothing. A plugin that declares and ships nothing
@@ -932,13 +970,20 @@ fn check_record_scripts_here(plugin: &LoadedPlugin, held: &HeldElsewhere) -> Res
 /// What the event log records of what an install granted.
 fn log_grants(detail: &mut serde_json::Value, grants: &Grants) {
     detail["capabilities"] = serde_json::json!(grants.capability_names());
+    let hosts = grants.hosts();
     let collections: std::collections::BTreeMap<_, _> = grants
         .capabilities
         .iter()
-        .filter(|(_, collections)| !collections.is_empty())
+        .filter(|(c, reach)| {
+            !reach.is_empty()
+                && c.as_str() != capabilities::PluginCapability::NetworkRequest.as_str()
+        })
         .collect();
     if !collections.is_empty() {
         detail["collections"] = serde_json::json!(collections);
+    }
+    if !hosts.is_empty() {
+        detail["hosts"] = serde_json::json!(hosts);
     }
     if !grants.lexicons.is_empty() {
         detail["shipped_lexicons"] = serde_json::json!(grants.lexicons);
@@ -1382,6 +1427,18 @@ pub(super) async fn remove(
     }
 }
 
+/// `plugin_id` as its row has it, for one installed but not loaded.
+async fn unloaded_plugin(state: &AppState, plugin_id: &str) -> Result<LoadedPlugin, AppError> {
+    state
+        .plugin_registry
+        .unloaded()
+        .await
+        .map_err(AppError::Internal)?
+        .into_iter()
+        .find(|p| p.info.id == plugin_id)
+        .ok_or_else(|| AppError::NotFound(format!("Plugin '{plugin_id}' not found")))
+}
+
 /// Whether `plugin_id` is installed though not loaded: its row is there, or
 /// it still owns lexicons.
 async fn installed_unloaded(state: &AppState, plugin_id: &str) -> Result<bool, AppError> {
@@ -1522,7 +1579,8 @@ pub(super) async fn release_dropped(
 /// POST /admin/plugins/{id}/reload - reload a plugin from its source. A
 /// registry plugin reloads from the registry: by default the version it has,
 /// fetched again by CID; with `registry`, its channel's current version,
-/// another channel's, or a pinned version.
+/// another channel's, or a pinned version. A plugin installed but not loaded
+/// reloads from what its row records.
 pub(super) async fn reload(
     State(state): State<AppState>,
     auth: UserAuth,
@@ -1531,12 +1589,10 @@ pub(super) async fn reload(
 ) -> Result<Json<PluginSummary>, AppError> {
     auth.require(Permission::PluginsCreate).await?;
 
-    // Get current plugin to find its source
-    let current = state
-        .plugin_registry
-        .get(&plugin_id)
-        .await
-        .ok_or_else(|| AppError::NotFound(format!("Plugin '{}' not found", plugin_id)))?;
+    let current = match state.plugin_registry.get(&plugin_id).await {
+        Some(loaded) => loaded,
+        None => std::sync::Arc::new(unloaded_plugin(&state, &plugin_id).await?),
+    };
 
     let (url, sha256) = match &current.source {
         PluginSource::Url { url, sha256, .. } => (url.clone(), sha256.clone()),
@@ -1667,7 +1723,9 @@ pub(super) async fn reload(
         )));
     }
     let _changes = state.plugin_registry.lock_changes().await;
-    if state.plugin_registry.get(&plugin_id).await.is_none() {
+    if state.plugin_registry.get(&plugin_id).await.is_none()
+        && !installed_unloaded(&state, &plugin_id).await?
+    {
         return Err(AppError::NotFound(format!(
             "Plugin '{plugin_id}' was removed while it reloaded"
         )));

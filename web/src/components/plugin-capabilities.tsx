@@ -61,13 +61,9 @@ export function PluginCapabilities({
             </Badge>
           </div>
           <p className="text-sm text-muted-foreground">{entry.description}</p>
-          {entry.name === "network:request" &&
-            allowedHosts &&
-            allowedHosts.length > 0 && (
-              <p className="text-xs text-muted-foreground">
-                Hosts: {allowedHosts.join(", ")}
-              </p>
-            )}
+          {entry.name === "network:request" && (
+            <HostList hosts={entry.hosts ?? allowedHosts} />
+          )}
           {entry.collections && entry.collections.length > 0 && (
             <p className="text-xs text-muted-foreground">
               Collections: {entry.collections.join(", ")}
@@ -86,12 +82,19 @@ export function PluginCapabilities({
   );
 }
 
+function HostList({ hosts }: { hosts?: string[] }) {
+  if (!hosts || hosts.length === 0) return null;
+  return (
+    <p className="text-xs text-muted-foreground">Hosts: {hosts.join(", ")}</p>
+  );
+}
+
 function lexiconBadge(lexicon: ShippedLexicon): string | null {
   switch (lexicon.status) {
     case "held_elsewhere":
       return "Already on this instance";
     case "owned":
-      return "Installed";
+      return lexicon.indexes ? "Installed and indexed" : "Installed";
     case "adds":
       if (lexicon.backfills) return "Indexed and backfilled";
       return lexicon.indexes ? "Indexed" : null;

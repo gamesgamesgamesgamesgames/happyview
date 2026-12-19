@@ -99,10 +99,16 @@ fn acceptance(url: &str, preview: &Value) -> Value {
             Some((c["name"].as_str()?.to_string(), collections.clone()))
         })
         .collect();
+    let hosts: Vec<Value> = declared
+        .iter()
+        .filter_map(|c| c.get("hosts")?.as_array().cloned())
+        .flatten()
+        .collect();
     json!({
         "url": url,
         "accepted_capabilities": declared.iter().map(|c| c["name"].clone()).collect::<Vec<_>>(),
         "accepted_collections": collections,
+        "accepted_hosts": hosts,
         "accepted_lexicons": preview["lexicons"]
             .as_array()
             .unwrap()
@@ -940,4 +946,169 @@ async fn a_url_plugin_that_needs_more_to_start_waits_unloaded() {
         app.state.lexicons.plugin_owner(RECORD).as_deref(),
         Some("p")
     );
+}
+
+#[tokio::test]
+#[serial]
+async fn a_plugin_whose_initializer_needs_more_is_listed_unloaded_and_reloads() {
+    common::require_db!();
+    let app = persisted().await;
+    let url = serve(&app, "p", json!({}), "").await;
+    install_accepting(&app, &url).await;
+
+    edit_manifest(&app, "p", json!({ "capabilities": ["wasi:random"] })).await;
+    edit_module(
+        &app,
+        "p",
+        &format!(
+            "(module {RANDOM_GET} {MODULE_EXPORTS} \
+             (func (export \"_initialize\") \
+               (drop (call $random_get (i32.const 0) (i32.const 4)))))"
+        ),
+    )
+    .await;
+    restart_plugins(&app).await;
+
+    assert!(app.state.plugin_registry.get("p").await.is_none());
+    let listed = app.get_json("/admin/plugins").await;
+    let summary = &listed["plugins"][0];
+    assert_eq!(summary["id"], "p");
+    assert_eq!(summary["loaded"], false);
+    assert_eq!(summary["version"], "1.0.0");
+    assert_eq!(summary["beyond_consent"], json!(["wasi:random"]));
+    assert_eq!(summary["capabilities"]["declared"], json!([]));
+    assert_eq!(summary["lexicons"], json!([RECORD, QUERY]));
+    let libraries = app.get_json("/admin/plugins?type=library").await;
+    assert_eq!(libraries["plugins"][0]["id"], "p");
+    let interpreters = app.get_json("/admin/plugins?type=interpreter").await;
+    assert_eq!(interpreters["plugins"], json!([]));
+
+    let (status, body) = app
+        .post_json_status(
+            "/admin/plugins/p/reload",
+            acceptance(&url, &summary_as_preview(summary)),
+        )
+        .await;
+    assert_eq!(status, 400, "{body}");
+    assert!(body.to_string().contains("wasi:random"), "{body}");
+
+    let (status, body) = app
+        .post_json_status("/admin/plugins/p/reload", accepting_all(&app, &url).await)
+        .await;
+    assert_eq!(status, 200, "{body}");
+    assert_eq!(body["loaded"], true);
+    assert_eq!(body["beyond_consent"], json!([]));
+    assert!(app.state.plugin_registry.get("p").await.is_some());
+}
+
+/// The fields of a summary a reload accepts, shaped as a preview is.
+fn summary_as_preview(summary: &Value) -> Value {
+    json!({
+        "capabilities": summary["capabilities"],
+        "lexicons": summary["shipped_lexicons"],
+    })
+}
+
+#[tokio::test]
+#[serial]
+async fn an_installed_plugins_lexicons_say_whether_they_are_indexed() {
+    common::require_db!();
+    let app = TestApp::new().await;
+    let url = serve(&app, "p", json!({}), "").await;
+    install_accepting(&app, &url).await;
+
+    let shipped =
+        || async { app.get_json("/admin/plugins").await["plugins"][0]["shipped_lexicons"].clone() };
+    assert_eq!(
+        shipped().await,
+        json!([
+            {
+                "id": RECORD, "lexicon_type": "record", "status": "owned",
+                "indexes": true, "backfills": false,
+            },
+            {
+                "id": QUERY, "lexicon_type": "query", "status": "owned",
+                "indexes": false, "backfills": false,
+            },
+        ])
+    );
+
+    let (status, body) = app
+        .post_json_status(
+            "/admin/lexicons",
+            json!({ "lexicon_json": record(), "indexed": false }),
+        )
+        .await;
+    assert_eq!(status, 200, "{body}");
+    assert_eq!(shipped().await[0]["indexes"], false);
+}
+
+const API: &str = "api.example.com";
+const ELSEWHERE_HOST: &str = "elsewhere.example";
+
+#[tokio::test]
+#[serial]
+async fn each_host_a_plugin_reaches_is_accepted_and_held_at_boot() {
+    common::require_db!();
+    let app = persisted().await;
+    let url = serve(
+        &app,
+        "p",
+        json!({ "capabilities": ["network:request"], "allowed_hosts": [API] }),
+        "",
+    )
+    .await;
+
+    let preview = app
+        .post_json("/admin/plugins/preview", json!({ "url": url }))
+        .await;
+    let network = &preview["capabilities"]["declared"][0];
+    assert_eq!(network["name"], "network:request");
+    assert_eq!(network["hosts"], json!([API]));
+
+    let mut accepted = acceptance(&url, &preview);
+    accepted["accepted_hosts"] = json!([]);
+    let (status, body) = app.post_json_status("/admin/plugins", accepted).await;
+    assert_eq!(status, 400, "{body}");
+    assert!(
+        body.to_string()
+            .contains(&format!("network:request ({API})")),
+        "{body}"
+    );
+    let accepted = install_accepting(&app, &url).await;
+
+    edit_manifest(
+        &app,
+        "p",
+        json!({ "capabilities": ["network:request"], "allowed_hosts": [API, ELSEWHERE_HOST] }),
+    )
+    .await;
+    restart_plugins(&app).await;
+
+    let plugin = app
+        .state
+        .plugin_registry
+        .get("p")
+        .await
+        .expect("still runs");
+    assert_eq!(plugin.allowed_hosts(), [API]);
+    let summary = &app.get_json("/admin/plugins").await["plugins"][0];
+    assert_eq!(
+        summary["beyond_consent"],
+        json!([format!("network:request ({ELSEWHERE_HOST})")])
+    );
+    assert_eq!(summary["allowed_hosts"], json!([API]));
+
+    let (status, body) = app
+        .post_json_status("/admin/plugins/p/reload", accepted)
+        .await;
+    assert_eq!(status, 400, "{body}");
+    assert!(body.to_string().contains(ELSEWHERE_HOST), "{body}");
+
+    let (status, body) = app
+        .post_json_status("/admin/plugins/p/reload", accepting_all(&app, &url).await)
+        .await;
+    assert_eq!(status, 200, "{body}");
+    assert_eq!(body["allowed_hosts"], json!([API, ELSEWHERE_HOST]));
+    assert_eq!(body["beyond_consent"], json!([]));
 }

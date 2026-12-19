@@ -37,6 +37,7 @@ function registryInstall(overrides: Record<string, unknown> = {}) {
     url: null,
     sha256: null,
     enabled: true,
+    loaded: true,
     auth_type: "none",
     required_secrets: [],
     lexicons: [],
@@ -182,6 +183,7 @@ test("the update dialog moves a registry install along its channel", async ({
         accepted_capabilities: [UNRESTRICTED.name],
         accepted_collections: {},
         accepted_lexicons: [],
+        accepted_hosts: [],
       },
     ]);
   expect(JSON.stringify(previewed)).not.toContain("did:plc:stranger");
@@ -227,6 +229,7 @@ test("an update refused because the channel moved says so", async ({
       accepted_capabilities: [],
       accepted_collections: {},
       accepted_lexicons: [],
+      accepted_hosts: [],
     },
   ]);
 });
@@ -345,6 +348,7 @@ test("switch channel reloads the plugin onto the chosen channel", async ({
         accepted_capabilities: [],
         accepted_collections: {},
         accepted_lexicons: [],
+        accepted_hosts: [],
       },
     ]);
   expect(previewed).toEqual([
@@ -532,6 +536,7 @@ test("the catalogue installs by project and channel", async ({ page }) => {
         accepted_capabilities: [],
         accepted_collections: {},
         accepted_lexicons: [],
+        accepted_hosts: [],
       },
     ]);
 });

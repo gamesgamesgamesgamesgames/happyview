@@ -176,6 +176,39 @@ function DroppedLexiconsNotice({
   );
 }
 
+function NotLoadedNotice({
+  plugin,
+  canChange,
+  onReload,
+}: {
+  plugin: PluginSummary;
+  canChange: boolean;
+  onReload: () => void;
+}) {
+  if (plugin.loaded) return null;
+  const beyond = plugin.beyond_consent;
+  return (
+    <LifecycleNotice
+      tone="danger"
+      title={
+        beyond.length > 0
+          ? "Not loaded: it needs more than you accepted to start"
+          : "Not loaded: it failed to load when HappyView started"
+      }
+    >
+      {beyond.length > 0 ? (
+        <p className="font-mono">{beyond.join(", ")}</p>
+      ) : null}
+      <p>Its record scripts don&apos;t run until it loads.</p>
+      {canChange ? (
+        <Button variant="outline" size="sm" className="mt-2" onClick={onReload}>
+          {beyond.length > 0 ? "Review and reload" : "Reload"}
+        </Button>
+      ) : null}
+    </LifecycleNotice>
+  );
+}
+
 function BeyondConsentNotice({
   plugin,
   canChange,
@@ -186,7 +219,7 @@ function BeyondConsentNotice({
   onReview: () => void;
 }) {
   const beyond = plugin.beyond_consent;
-  if (beyond.length === 0) return null;
+  if (!plugin.loaded || beyond.length === 0) return null;
   return (
     <LifecycleNotice
       tone="warning"
@@ -262,7 +295,7 @@ export default function InstalledPlugin() {
   }, [load]);
 
   useEffect(() => {
-    if (!plugin) return;
+    if (!plugin?.loaded) return;
     let cancelled = false;
     void (async () => {
       try {
@@ -405,6 +438,7 @@ export default function InstalledPlugin() {
 
   const hasSettings =
     plugin !== null &&
+    plugin.loaded &&
     canChange &&
     (plugin.required_secrets.length > 0 ||
       managesHosts(plugin) ||
@@ -443,6 +477,13 @@ export default function InstalledPlugin() {
           </div>
         ) : (
           <>
+            {plugin ? (
+              <NotLoadedNotice
+                plugin={plugin}
+                canChange={canChange}
+                onReload={reload}
+              />
+            ) : null}
             {plugin ? <LifecycleNotices plugin={plugin} /> : null}
             {plugin ? (
               <BeyondConsentNotice
@@ -463,13 +504,16 @@ export default function InstalledPlugin() {
               actions={
                 canChange || canRemove ? (
                   <>
-                    {canChange && plugin?.update_available && followsProject ? (
+                    {canChange &&
+                    plugin?.loaded &&
+                    plugin.update_available &&
+                    followsProject ? (
                       <Button onClick={() => setUpdateOpen(true)}>
                         <ArrowUpCircle />
                         Update
                       </Button>
                     ) : null}
-                    {canChange && followsProject ? (
+                    {canChange && plugin?.loaded && followsProject ? (
                       <Button
                         variant="outline"
                         onClick={() => setChannelOpen(true)}
@@ -493,18 +537,20 @@ export default function InstalledPlugin() {
                           )}
                           Reload
                         </Button>
-                        <Button
-                          variant="outline"
-                          onClick={() =>
-                            void run("check", () => checkPluginUpdate(id))
-                          }
-                          disabled={busy !== null}
-                        >
-                          {busy === "check" ? (
-                            <Loader2 className="animate-spin" />
-                          ) : null}
-                          Check for update
-                        </Button>
+                        {plugin?.loaded ? (
+                          <Button
+                            variant="outline"
+                            onClick={() =>
+                              void run("check", () => checkPluginUpdate(id))
+                            }
+                            disabled={busy !== null}
+                          >
+                            {busy === "check" ? (
+                              <Loader2 className="animate-spin" />
+                            ) : null}
+                            Check for update
+                          </Button>
+                        ) : null}
                       </>
                     ) : null}
                     {canRemove ? (

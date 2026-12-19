@@ -1,15 +1,20 @@
 //! What an operator consents to when a plugin is installed, reloaded or
 //! updated: each capability it is granted, the collections each record-script
-//! capability reaches, and the lexicons it ships. A version that adds any of
-//! these is refused until a request accepts what it adds.
+//! capability reaches, the hosts `network:request` reaches, and the lexicons
+//! it ships. A version that adds any of these is refused until a request
+//! accepts what it adds.
 
 use std::collections::{BTreeMap, BTreeSet};
 
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 
+use crate::plugin::capabilities::PluginCapability;
 use crate::plugin::records::{ANY, HeldElsewhere, RecordScope};
 use crate::plugin::{LoadedPlugin, PluginManifest, PluginType};
+
+/// The capability whose reach is the manifest's `allowed_hosts`.
+const NETWORK_REQUEST: PluginCapability = PluginCapability::NetworkRequest;
 
 /// What a request accepts. An absent field accepts nothing.
 #[derive(Debug, Clone, Default, Deserialize)]
@@ -22,12 +27,16 @@ pub struct Accepted {
     /// The ids of the shipped lexicons accepted.
     #[serde(default)]
     pub accepted_lexicons: Vec<String>,
+    /// The hosts accepted for `network:request`.
+    #[serde(default)]
+    pub accepted_hosts: Vec<String>,
 }
 
 /// What installing a plugin grants it on this instance.
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize)]
 pub struct Grants {
-    /// Each capability, with the collections a record-script one reaches.
+    /// Each capability, with what it reaches: the collections of a
+    /// record-script one, or the hosts of `network:request`.
     pub capabilities: BTreeMap<String, BTreeSet<String>>,
     /// The ids of the lexicons it ships.
     pub lexicons: BTreeSet<String>,
@@ -56,6 +65,9 @@ impl Grants {
                 .or_default()
                 .insert(entry.clone());
         }
+        if let Some(hosts) = capabilities.get_mut(NETWORK_REQUEST.as_str()) {
+            hosts.extend(manifest.allowed_hosts.iter().cloned());
+        }
         let lexicons = manifest.lexicons.iter().filter_map(lexicon_id).collect();
         Self {
             capabilities,
@@ -70,14 +82,24 @@ impl Grants {
             accepted_collections: self
                 .capabilities
                 .iter()
+                .filter(|(c, _)| *c != NETWORK_REQUEST.as_str())
                 .map(|(c, cols)| (c.clone(), cols.iter().cloned().collect()))
                 .collect(),
             accepted_lexicons: self.lexicons.iter().cloned().collect(),
+            accepted_hosts: self.hosts().iter().cloned().collect(),
         }
     }
 
+    /// The hosts `network:request` reaches.
+    pub fn hosts(&self) -> BTreeSet<String> {
+        self.capabilities
+            .get(NETWORK_REQUEST.as_str())
+            .cloned()
+            .unwrap_or_default()
+    }
+
     /// What this grants that `accepted` does not accept, each as a refusal
-    /// names it: `capability`, `capability (collection, …)`, or
+    /// names it: `capability`, `capability (collection or host, …)`, or
     /// `lexicon <id>`.
     pub fn unaccepted(&self, accepted: &Accepted) -> Vec<String> {
         let names = accepted
@@ -85,12 +107,17 @@ impl Grants {
             .as_deref()
             .unwrap_or_default();
         let mut missing = Vec::new();
-        for (capability, collections) in &self.capabilities {
+        for (capability, reach) in &self.capabilities {
+            let accepted_reach = if capability == NETWORK_REQUEST.as_str() {
+                Some(&accepted.accepted_hosts)
+            } else {
+                accepted.accepted_collections.get(capability)
+            };
             let held = names
                 .contains(capability)
-                .then(|| accepted.accepted_collections.get(capability))
+                .then_some(accepted_reach)
                 .flatten();
-            let new: Vec<&str> = collections
+            let new: Vec<&str> = reach
                 .iter()
                 .filter(|c| !held.is_some_and(|h| h.contains(c)))
                 .map(String::as_str)
@@ -167,6 +194,8 @@ fn restrict(manifest: &mut PluginManifest, ceiling: &Grants) {
         .cloned()
         .collect();
     manifest.record_scripts = kept;
+    let hosts = ceiling.hosts();
+    manifest.allowed_hosts.retain(|h| hosts.contains(h));
 }
 
 #[cfg(test)]
@@ -194,6 +223,7 @@ mod tests {
                 named.iter().map(|s| s.to_string()).collect(),
             )]),
             accepted_lexicons: lexicons.iter().map(|s| s.to_string()).collect(),
+            accepted_hosts: Vec::new(),
         }
     }
 
@@ -334,6 +364,40 @@ mod tests {
             [format!("record_scripts:named ({OTHER})")]
         );
         assert_eq!(plugin.manifest.unwrap().record_scripts, [THING]);
+    }
+
+    #[test]
+    fn each_host_network_request_reaches_needs_accepting() {
+        let m = manifest(serde_json::json!({
+            "capabilities": ["network:request"],
+            "allowed_hosts": ["api.example.com", "*.cdn.example.com"],
+        }));
+        let g = Grants::of_manifest(&m, &HeldElsewhere::default());
+        assert!(g.unaccepted(&g.as_accepted()).is_empty());
+        let mut accepted = g.as_accepted();
+        accepted.accepted_hosts = vec!["api.example.com".into()];
+        assert_eq!(
+            g.unaccepted(&accepted),
+            ["network:request (*.cdn.example.com)"]
+        );
+        assert!(accepted.accepted_collections.is_empty());
+    }
+
+    #[test]
+    fn a_manifest_reaching_new_hosts_is_held_to_the_accepted_ones() {
+        let consented = manifest(serde_json::json!({
+            "capabilities": ["network:request"], "allowed_hosts": ["api.example.com"],
+        }));
+        let mut plugin = loaded(manifest(serde_json::json!({
+            "capabilities": ["network:request"],
+            "allowed_hosts": ["api.example.com", "elsewhere.example"],
+        })));
+
+        assert_eq!(
+            hold_to_consent(&mut plugin, &consented),
+            ["network:request (elsewhere.example)"]
+        );
+        assert_eq!(plugin.manifest.unwrap().allowed_hosts, ["api.example.com"]);
     }
 
     #[test]

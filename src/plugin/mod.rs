@@ -78,8 +78,8 @@ struct StoredPlugin {
 
 /// Holds `plugin` to the manifest stored when the operator last installed or
 /// reloaded it. A row without one predates record scripts and shipped
-/// lexicons, so its consent covered capabilities alone. One that doesn't
-/// read back grants nothing.
+/// lexicons, so its consent covered capabilities and hosts alone. One that
+/// doesn't read back grants nothing.
 fn hold_to_consent(plugin: &mut LoadedPlugin, stored: Option<&str>) -> Vec<String> {
     let Some(fetched) = plugin.manifest.clone() else {
         return Vec::new();
@@ -96,6 +96,7 @@ fn hold_to_consent(plugin: &mut LoadedPlugin, stored: Option<&str>) -> Vec<Strin
                 capabilities: Vec::new(),
                 record_scripts: Vec::new(),
                 lexicons: Vec::new(),
+                allowed_hosts: Vec::new(),
                 ..fetched
             }
         }
@@ -123,8 +124,9 @@ fn held_to_consent(mut plugin: LoadedPlugin, stored: Option<&str>) -> (LoadedPlu
 }
 
 /// Instantiates each plugin held to consent at boot. Its WASI imports the
-/// held manifest doesn't cover trap, and one that traps while instantiating
-/// can't run at all, so it is unloaded until a reload accepts what it needs.
+/// held manifest doesn't cover trap, and one that fails to start for any
+/// reason, a trap included, can't run at all, so it is unloaded until a
+/// reload accepts what it needs.
 pub async fn probe_held(state: &crate::AppState) {
     let held: Vec<String> = state
         .plugin_registry
@@ -136,16 +138,17 @@ pub async fn probe_held(state: &crate::AppState) {
         .collect();
     let executor = state.plugin_executor();
     for id in held {
-        let Err(ExecutionError::Instantiation(e)) = executor
+        let Err(e) = executor
             .instantiate(&id, "boot", HashMap::new(), serde_json::Value::Null)
             .await
         else {
             continue;
         };
+        let e = anyhow::Error::from(e);
         tracing::warn!(
             plugin_id = %id,
-            "plugin is installed but not loaded: it needs more than was accepted to start \
-             ({e:#}); its record scripts don't run until a reload accepts it"
+            "plugin is installed but not loaded: it failed to start held to what was \
+             accepted ({e:#}); its record scripts don't run until a reload accepts what it needs"
         );
         let beyond = state.plugin_registry.beyond_consent(&id);
         state.plugin_registry.remove(&id).await;
@@ -156,7 +159,58 @@ pub async fn probe_held(state: &crate::AppState) {
     }
 }
 
+const STORED_PLUGINS: &str = "SELECT id, source, url, sha256, manifest_url, manifest_blob_cid,
+        package_cid, manifest_cid, registry_did, registry_name, registry_channel, version_uri,
+        manifest
+     FROM happyview_plugins WHERE enabled = true";
+
 impl StoredPlugin {
+    /// The plugin this row installs, without its module.
+    fn unloaded(self) -> LoadedPlugin {
+        let manifest = self
+            .manifest
+            .as_deref()
+            .and_then(|m| serde_json::from_str::<PluginManifest>(m).ok());
+        let registry = self.registry_install().map(|install| {
+            Box::new(RegistryInstall {
+                version: manifest
+                    .as_ref()
+                    .map(|m| m.version.clone())
+                    .unwrap_or_default(),
+                ..install
+            })
+        });
+        let info = match &manifest {
+            Some(m) => m.clone().into(),
+            None => PluginInfo {
+                id: self.id.clone(),
+                name: self.id.clone(),
+                version: String::new(),
+                api_version: String::new(),
+                icon_url: None,
+                required_secrets: Vec::new(),
+                auth_type: "none".into(),
+                config_schema: None,
+            },
+        };
+        let source = match self.source.as_str() {
+            "file" => PluginSource::File {
+                path: self.url.unwrap_or_default().into(),
+            },
+            _ => PluginSource::Url {
+                url: self.url.unwrap_or_default(),
+                sha256: self.sha256,
+                registry,
+            },
+        };
+        LoadedPlugin {
+            info,
+            source,
+            wasm_bytes: Vec::new(),
+            manifest,
+        }
+    }
+
     /// The registry release this row was installed from, when it was
     /// fetched by CID. A row matched to a registry project but installed
     /// from a plain URL has no artifact CIDs and reloads from its URL.
@@ -533,20 +587,34 @@ impl PluginRegistry {
         removed
     }
 
+    /// Each plugin installed here but not loaded, as its row has it: its
+    /// source, and its stored manifest, which is what the operator last
+    /// accepted. It carries no module. One whose manifest doesn't read back
+    /// is named by its id alone.
+    pub async fn unloaded(&self) -> Result<Vec<LoadedPlugin>, String> {
+        let Some(db) = &self.db else {
+            return Ok(Vec::new());
+        };
+        let sql = adapt_sql(STORED_PLUGINS, self.db_backend);
+        let rows: Vec<StoredPlugin> = crate::db::query_as(&sql)
+            .fetch_all(db)
+            .await
+            .map_err(|e| format!("Failed to read plugins: {e}"))?;
+        let loaded = self.plugins.read().await;
+        Ok(rows
+            .into_iter()
+            .filter(|row| !loaded.contains_key(&row.id))
+            .map(StoredPlugin::unloaded)
+            .collect())
+    }
+
     /// Load all plugins from the database
     pub async fn load_from_db(&self, http: &reqwest::Client) -> Result<usize, String> {
         let Some(db) = &self.db else {
             return Err("No database configured".into());
         };
 
-        let sql = adapt_sql(
-            "SELECT id, source, url, sha256, manifest_url, manifest_blob_cid, package_cid,
-                    manifest_cid, registry_did, registry_name, registry_channel, version_uri,
-                    manifest
-             FROM happyview_plugins WHERE enabled = true",
-            self.db_backend,
-        );
-
+        let sql = adapt_sql(STORED_PLUGINS, self.db_backend);
         let rows: Vec<StoredPlugin> = crate::db::query_as(&sql)
             .fetch_all(db)
             .await
