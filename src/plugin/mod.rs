@@ -108,38 +108,51 @@ fn hold_to_consent(plugin: &mut LoadedPlugin, stored: Option<&str>) -> Vec<Strin
     consent::hold_to_consent(plugin, &consented)
 }
 
-/// `plugin` held to consent, with what its manifest asks beyond it. `None`
-/// when its module imports what the held manifest doesn't cover, such as
-/// WASI, which is linked by import rather than checked on each call: that
-/// version isn't loaded until a reload accepts it.
-fn held_to_consent(
-    mut plugin: LoadedPlugin,
-    stored: Option<&str>,
-) -> (Option<LoadedPlugin>, Vec<String>) {
+/// `plugin` held to consent, with what its manifest asks beyond it.
+fn held_to_consent(mut plugin: LoadedPlugin, stored: Option<&str>) -> (LoadedPlugin, Vec<String>) {
     let beyond = hold_to_consent(&mut plugin, stored);
-    if beyond.is_empty() {
-        return (Some(plugin), beyond);
-    }
-    let runnable = plugin
-        .manifest
-        .as_ref()
-        .is_none_or(|m| loader::validate_capabilities(m, &plugin.wasm_bytes).is_ok());
-    if runnable {
+    if !beyond.is_empty() {
         tracing::warn!(
             plugin_id = %plugin.info.id,
             beyond = ?beyond,
             "the plugin's manifest asks for more than was accepted; it runs without that \
              until a reload accepts it"
         );
-        (Some(plugin), beyond)
-    } else {
+    }
+    (plugin, beyond)
+}
+
+/// Instantiates each plugin held to consent at boot. Its WASI imports the
+/// held manifest doesn't cover trap, and one that traps while instantiating
+/// can't run at all, so it is unloaded until a reload accepts what it needs.
+pub async fn probe_held(state: &crate::AppState) {
+    let held: Vec<String> = state
+        .plugin_registry
+        .beyond_consent
+        .read()
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
+        .keys()
+        .cloned()
+        .collect();
+    let executor = state.plugin_executor();
+    for id in held {
+        let Err(ExecutionError::Instantiation(e)) = executor
+            .instantiate(&id, "boot", HashMap::new(), serde_json::Value::Null)
+            .await
+        else {
+            continue;
+        };
         tracing::warn!(
-            plugin_id = %plugin.info.id,
-            beyond = ?beyond,
-            "the plugin's module needs more than was accepted, so it isn't loaded until a \
-             reload accepts it"
+            plugin_id = %id,
+            "plugin is installed but not loaded: it needs more than was accepted to start \
+             ({e:#}); its record scripts don't run until a reload accepts it"
         );
-        (None, beyond)
+        let beyond = state.plugin_registry.beyond_consent(&id);
+        state.plugin_registry.remove(&id).await;
+        state
+            .plugin_registry
+            .beyond_consent_mut()
+            .insert(id, beyond);
     }
 }
 
@@ -585,7 +598,7 @@ impl PluginRegistry {
                                         if !beyond.is_empty() {
                                             beyond_consent.insert(id.clone(), beyond);
                                         }
-                                        plugins.extend(plugin);
+                                        plugins.push(plugin);
                                     }
                                     Err(e) => {
                                         tracing::error!(plugin_id = %id, error = %e, "Failed to load plugin WASM");

@@ -76,6 +76,7 @@ async fn restart_plugins(app: &TestApp) {
         .load_from_db(&app.state.http)
         .await
         .unwrap();
+    happyview::plugin::probe_held(&app.state).await;
     happyview::plugin::lexicons::sync_all(&app.state).await;
 }
 
@@ -824,29 +825,110 @@ async fn persisted() -> TestApp {
     .await
 }
 
+/// Has the module `serve` put at `/<id>/plugin.wasm` answer as `wat` from now
+/// on, as a publisher replacing it would.
+async fn edit_module(app: &TestApp, id: &str, wat: &str) {
+    Mock::given(method("GET"))
+        .and(path(format!("/{id}/plugin.wasm")))
+        .respond_with(
+            ResponseTemplate::new(200)
+                .set_body_raw(wat::parse_str(wat).unwrap(), "application/wasm"),
+        )
+        .with_priority(1)
+        .mount(&app.mock_server)
+        .await;
+}
+
+const RANDOM_GET: &str = "(import \"wasi_snapshot_preview1\" \"random_get\" \
+     (func $random_get (param i32 i32) (result i32)))";
+const MODULE_EXPORTS: &str = "(memory (export \"memory\") 1) \
+     (func (export \"alloc\") (param i32) (result i32) i32.const 8) \
+     (func (export \"dealloc\") (param i32 i32))";
+
+async fn dead_letters(app: &TestApp) -> Vec<(Option<String>, String)> {
+    happyview::db::query_as(&happyview::db::adapt_sql(
+        "SELECT plugin_id, error FROM happyview_dead_letter_scripts ORDER BY id",
+        app.state.db_backend,
+    ))
+    .fetch_all(&app.state.db)
+    .await
+    .unwrap()
+}
+
 #[tokio::test]
 #[serial]
-async fn a_url_plugins_module_needing_more_than_was_accepted_waits_unloaded() {
+async fn a_url_plugins_wasi_import_beyond_consent_traps() {
+    common::require_db!();
+    let app = persisted().await;
+    let shipped = json!({
+        "record_scripts": [RECORD], "capabilities": ["record_scripts:shipped"],
+    });
+    let url = serve(&app, "p", shipped, HANDLER).await;
+    install_accepting(&app, &url).await;
+
+    edit_manifest(
+        &app,
+        "p",
+        json!({
+            "record_scripts": [RECORD],
+            "capabilities": ["record_scripts:shipped", "wasi:random"],
+        }),
+    )
+    .await;
+    edit_module(
+        &app,
+        "p",
+        &format!(
+            "(module {RANDOM_GET} {MODULE_EXPORTS} \
+             (func (export \"handle_record\") (param i32 i32) (result i64) \
+               (drop (call $random_get (i32.const 0) (i32.const 4))) i64.const 0))"
+        ),
+    )
+    .await;
+    restart_plugins(&app).await;
+
+    assert!(app.state.plugin_registry.get("p").await.is_some());
+    let summary = &app.get_json("/admin/plugins").await["plugins"][0];
+    assert_eq!(summary["beyond_consent"], json!(["wasi:random"]));
+
+    let record = json!({ "text": "hi" });
+    happyview::lua::scripts::run_record_event_script(
+        &app.state,
+        happyview::lua::scripts::RecordEventPayload {
+            nsid: RECORD,
+            action: "create",
+            uri: &format!("at://did:plc:a/{RECORD}/1"),
+            did: "did:plc:a",
+            rkey: "1",
+            record: Some(&record),
+        },
+    )
+    .await;
+    let rows = dead_letters(&app).await;
+    assert_eq!(rows.len(), 1, "{rows:?}");
+    assert_eq!(rows[0].0.as_deref(), Some("p"));
+    assert!(rows[0].1.contains("wasi:random"), "{}", rows[0].1);
+}
+
+#[tokio::test]
+#[serial]
+async fn a_url_plugin_that_needs_more_to_start_waits_unloaded() {
     common::require_db!();
     let app = persisted().await;
     let url = serve(&app, "p", json!({}), "").await;
     install_accepting(&app, &url).await;
 
     edit_manifest(&app, "p", json!({ "capabilities": ["wasi:random"] })).await;
-    let wasm = wat::parse_str(
-        "(module (import \"wasi_snapshot_preview1\" \"random_get\" \
-         (func (param i32 i32) (result i32))) \
-         (memory (export \"memory\") 1) \
-         (func (export \"alloc\") (param i32) (result i32) i32.const 8) \
-         (func (export \"dealloc\") (param i32 i32)))",
+    edit_module(
+        &app,
+        "p",
+        &format!(
+            "(module {RANDOM_GET} {MODULE_EXPORTS} \
+             (func $init (drop (call $random_get (i32.const 0) (i32.const 4)))) \
+             (start $init))"
+        ),
     )
-    .unwrap();
-    Mock::given(method("GET"))
-        .and(path("/p/plugin.wasm"))
-        .respond_with(ResponseTemplate::new(200).set_body_raw(wasm, "application/wasm"))
-        .with_priority(1)
-        .mount(&app.mock_server)
-        .await;
+    .await;
     restart_plugins(&app).await;
 
     assert!(app.state.plugin_registry.get("p").await.is_none());

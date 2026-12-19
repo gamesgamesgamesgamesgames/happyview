@@ -1301,6 +1301,7 @@ async fn boot(
     tokio::spawn(crate::oauth::rotation::run_key_promotion(state.clone()));
     tokio::spawn(crate::spaces::handoff::watch::run(state.clone()));
 
+    crate::plugin::probe_held(&state).await;
     // Before ingest starts, so a plugin's collections are subscribed from the
     // first event.
     crate::plugin::lexicons::sync_all(&state).await;
