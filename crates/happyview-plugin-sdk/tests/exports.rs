@@ -116,6 +116,7 @@ const EXPECTED_ATPROTO_EXPORTS: &[&str] = &[
 
 const EXPECTED_ATPROTO_IMPORTS: &[&str] = &[
     "env::host_atproto_blob_download",
+    "env::host_atproto_resolve_did_doc",
     "env::host_atproto_resolve_service",
     "env::host_attest_sign",
     "env::host_attest_verify",

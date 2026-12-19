@@ -42,8 +42,8 @@ use crate::wire::{
 };
 #[cfg(target_arch = "wasm32")]
 use crate::wire::{
-    AtprotoResolveIdentity, AtprotoResolveService, BlobLookup, BlobPut, BlobStored,
-    JobShouldStopRequest, JobWaitRequest, LexiconGet, TestPdsWritesRequest,
+    AtprotoResolveDidDoc, AtprotoResolveIdentity, AtprotoResolveService, BlobLookup, BlobPut,
+    BlobStored, JobShouldStopRequest, JobWaitRequest, LexiconGet, TestPdsWritesRequest,
 };
 #[cfg(any(target_arch = "wasm32", test))]
 use crate::wire::{LibraryCallSettled, Response};
@@ -108,6 +108,7 @@ extern "C" {
     fn host_blob_stat(req_ptr: i32, req_len: i32) -> i64;
     fn host_atproto_resolve_service(req_ptr: i32, req_len: i32) -> i64;
     fn host_atproto_resolve_identity(req_ptr: i32, req_len: i32) -> i64;
+    fn host_atproto_resolve_did_doc(req_ptr: i32, req_len: i32) -> i64;
     fn host_atproto_blob_download(req_ptr: i32, req_len: i32) -> i64;
     fn host_labels_get(req_ptr: i32, req_len: i32) -> i64;
     fn host_attest_sign(req_ptr: i32, req_len: i32) -> i64;
@@ -722,6 +723,30 @@ pub fn atproto_resolve_identity(identifier: &str) -> Result<ResolvedIdentity, Pl
         call_spec(
             host_atproto_resolve_identity,
             &AtprotoResolveIdentity {
+                identifier: identifier.into(),
+            },
+        )
+    }
+    #[cfg(not(target_arch = "wasm32"))]
+    {
+        let _ = identifier;
+        Err(HostError::NotWasm.into())
+    }
+}
+
+/// Fetch the DID document a handle or a DID resolves to, as served. Needs
+/// `atproto:read`.
+///
+/// `Ok(None)` means there is no document: a malformed identifier, a handle
+/// that does not resolve, a method other than `plc` or `web`, or a document
+/// that is missing, invalid, or names another DID. A host that could not
+/// answer is an error. Nothing is cached.
+pub fn atproto_resolve_did_doc(identifier: &str) -> Result<Option<Value>, PluginError> {
+    #[cfg(target_arch = "wasm32")]
+    {
+        call_spec(
+            host_atproto_resolve_did_doc,
+            &AtprotoResolveDidDoc {
                 identifier: identifier.into(),
             },
         )

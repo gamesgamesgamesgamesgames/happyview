@@ -892,6 +892,14 @@ pub struct AtprotoResolveIdentity {
     pub identifier: String,
 }
 
+/// Fetch the DID document a handle or a DID resolves to. Needs
+/// `atproto:read`.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct AtprotoResolveDidDoc {
+    /// A handle, with or without a leading `@`, or a DID.
+    pub identifier: String,
+}
+
 /// What an identifier resolved to.
 ///
 /// `handle` is present only when the handle resolves to this DID *and* the
@@ -3643,6 +3651,19 @@ mod atproto_tests {
         assert_eq!(value["identifier"], "alice.test");
         assert_eq!(
             serde_json::from_value::<AtprotoResolveIdentity>(value).unwrap(),
+            spec
+        );
+    }
+
+    #[test]
+    fn atproto_resolve_did_doc_round_trips() {
+        let spec = AtprotoResolveDidDoc {
+            identifier: "did:plc:abc".to_string(),
+        };
+        let value = serde_json::to_value(&spec).unwrap();
+        assert_eq!(value, json!({"identifier": "did:plc:abc"}));
+        assert_eq!(
+            serde_json::from_value::<AtprotoResolveDidDoc>(value).unwrap(),
             spec
         );
     }

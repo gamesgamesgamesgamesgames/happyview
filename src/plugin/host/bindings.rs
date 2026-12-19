@@ -1151,6 +1151,15 @@ pub(crate) fn define_host_functions(
     )?;
 
     imports.define(
+        "host_atproto_resolve_did_doc",
+        |caller, (req_ptr, req_len): (i32, i32)| {
+            Box::pin(
+                async move { host_atproto_resolve_did_doc_impl(caller, req_ptr, req_len).await },
+            )
+        },
+    )?;
+
+    imports.define(
         "host_atproto_blob_download",
         |caller, (req_ptr, req_len): (i32, i32)| {
             Box::pin(async move { host_atproto_blob_download_impl(caller, req_ptr, req_len).await })
@@ -3125,6 +3134,46 @@ async fn host_atproto_resolve_identity_impl(
         .unwrap_or_default(),
         Err(e) => error_envelope("HOST_ERROR", e),
     };
+    write_guest_response(caller, &response).await
+}
+
+/// Host function: fetch the DID document a handle or a DID resolves to.
+async fn host_atproto_resolve_did_doc_impl(
+    caller: &mut wasmtime::Caller<'_, PluginState>,
+    req_ptr: i32,
+    req_len: i32,
+) -> i64 {
+    const IMPORT: &str = "host_atproto_resolve_did_doc";
+    if let Err(envelope) =
+        require_capability(caller.data(), requirement_for_import(IMPORT).unwrap())
+    {
+        return write_guest_response(caller, &envelope).await;
+    }
+    let Some(bytes) = read_guest_bytes(caller, req_ptr, req_len) else {
+        return 0;
+    };
+    let spec: happyview_plugin_sdk::wire::AtprotoResolveDidDoc =
+        match serde_json::from_slice(&bytes) {
+            Ok(s) => s,
+            Err(e) => return write_guest_response(caller, &error_envelope("BAD_INPUT", e)).await,
+        };
+    let Some(app_state) = caller.data().app_state.clone() else {
+        return write_guest_response(
+            caller,
+            &error_envelope(
+                "HOST_ERROR",
+                "this instance has no app state to resolve against",
+            ),
+        )
+        .await;
+    };
+    let response =
+        match super::resolve_did_doc(&app_state.http, &app_state.config.plc_url, &spec.identifier)
+            .await
+        {
+            Ok(doc) => serde_json::to_vec(&serde_json::json!({"ok": doc})).unwrap_or_default(),
+            Err(e) => atproto_error_envelope(e),
+        };
     write_guest_response(caller, &response).await
 }
 

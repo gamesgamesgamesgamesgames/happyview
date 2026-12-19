@@ -162,6 +162,15 @@ pub async fn resolve_labeler_endpoint(
 
 pub use happyview_provider::http::{did_doc_host, host_of};
 
+/// Where a DID's document is served: `did:web` at its domain's
+/// `.well-known/did.json`, anything else from the PLC directory.
+pub fn did_document_url(plc_url: &str, did: &str) -> String {
+    match did.strip_prefix("did:web:") {
+        Some(domain) => format!("https://{domain}/.well-known/did.json"),
+        None => format!("{}/{did}", plc_url.trim_end_matches('/')),
+    }
+}
+
 /// One attempt at fetching a DID document. Never sleeps and never retries —
 /// the caller decides what a failure means. Backfill defers; a user-facing
 /// lookup uses the retrying wrapper below.
@@ -176,11 +185,7 @@ pub async fn resolve_did_document_once(
         return Ok(crate::testing::identity::did_document(did));
     }
 
-    let url = if let Some(domain) = did.strip_prefix("did:web:") {
-        format!("https://{}/.well-known/did.json", domain)
-    } else {
-        format!("{}/{did}", plc_url.trim_end_matches('/'))
-    };
+    let url = did_document_url(plc_url, did);
 
     let resp = http
         .get(&url)
@@ -229,11 +234,7 @@ pub async fn resolve_did_document(
         return Ok(crate::testing::identity::did_document(did));
     }
 
-    let url = if let Some(domain) = did.strip_prefix("did:web:") {
-        format!("https://{}/.well-known/did.json", domain)
-    } else {
-        format!("{}/{did}", plc_url.trim_end_matches('/'))
-    };
+    let url = did_document_url(plc_url, did);
 
     let resp = {
         let max_retries = 5;
@@ -488,6 +489,22 @@ mod tests {
         assert_eq!(
             did_doc_host("https://plc.directory", "did:web:sub.example.com"),
             "sub.example.com"
+        );
+    }
+
+    #[test]
+    fn a_did_web_document_is_served_from_its_domain() {
+        assert_eq!(
+            did_document_url("https://plc.directory", "did:web:example.com"),
+            "https://example.com/.well-known/did.json"
+        );
+    }
+
+    #[test]
+    fn a_did_plc_document_is_served_by_the_directory() {
+        assert_eq!(
+            did_document_url("https://plc.directory/", "did:plc:abc123"),
+            "https://plc.directory/did:plc:abc123"
         );
     }
 }
