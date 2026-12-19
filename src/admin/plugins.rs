@@ -932,8 +932,9 @@ pub(super) async fn preview(
 
 /// Everything `plugin` would be granted here must be accepted: each
 /// capability, each collection a record-script capability reaches, each host
-/// `network:request` reaches, and each lexicon it ships. Used identically by `add` and `reload`, so an update
-/// can't widen what the operator agreed to without asking again.
+/// `network:request` reaches, and each lexicon it ships. Used identically by
+/// `add` and `reload`, so an update can't widen what the operator agreed to
+/// without asking again.
 ///
 /// An omitted field accepts nothing. A plugin that declares and ships nothing
 /// still installs with no fields, because there is then nothing to accept.
