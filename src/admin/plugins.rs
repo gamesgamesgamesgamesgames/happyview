@@ -628,13 +628,13 @@ pub(super) async fn list(
         Some(t) => state.plugin_registry.list_by_type(t).await,
         None => state.plugin_registry.list().await,
     };
-    let unloaded: Vec<LoadedPlugin> = state
+    let unloaded: Vec<(String, LoadedPlugin)> = state
         .plugin_registry
         .unloaded()
         .await
         .map_err(AppError::Internal)?
         .into_iter()
-        .filter(|p| plugin_type.is_none_or(|t| p.manifest.is_some() && p.plugin_type() == t))
+        .filter(|(_, p)| plugin_type.is_none_or(|t| p.manifest.is_some() && p.plugin_type() == t))
         .collect();
 
     let configured = configured_plugins(&state).await;
@@ -658,18 +658,19 @@ pub(super) async fn list(
             set_instance_fields(&state, &p, &held, &mut summary);
             summary
         })
-        .chain(unloaded.iter().map(|p| {
-            let row = rows.get(&p.info.id).cloned().unwrap_or_default();
+        .chain(unloaded.iter().map(|(id, p)| {
+            let row = rows.get(id).cloned().unwrap_or_default();
             let held = held_elsewhere(&state, p);
             let mut summary = summarize(
                 p,
                 &row,
-                entry_for(&row, &p.info.id, &official_guard),
+                entry_for(&row, id, &official_guard),
                 secrets_configured(p, &configured),
                 None,
                 &held,
             );
             set_instance_fields(&state, p, &held, &mut summary);
+            summary.id = id.clone();
             summary.loaded = false;
             summary
         }))
@@ -1436,7 +1437,7 @@ async fn unloaded_plugin(state: &AppState, plugin_id: &str) -> Result<LoadedPlug
         .await
         .map_err(AppError::Internal)?
         .into_iter()
-        .find(|p| p.info.id == plugin_id)
+        .find_map(|(id, p)| (id == plugin_id).then_some(p))
         .ok_or_else(|| AppError::NotFound(format!("Plugin '{plugin_id}' not found")))
 }
 

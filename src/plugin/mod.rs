@@ -587,11 +587,11 @@ impl PluginRegistry {
         removed
     }
 
-    /// Each plugin installed here but not loaded, as its row has it: its
-    /// source, and its stored manifest, which is what the operator last
-    /// accepted. It carries no module. One whose manifest doesn't read back
-    /// is named by its id alone.
-    pub async fn unloaded(&self) -> Result<Vec<LoadedPlugin>, String> {
+    /// Each plugin installed here but not loaded, by its row's id, as its
+    /// row has it: its source, and its stored manifest, which is what the
+    /// operator last accepted. It carries no module. One whose manifest
+    /// doesn't read back is named by its id alone.
+    pub async fn unloaded(&self) -> Result<Vec<(String, LoadedPlugin)>, String> {
         let Some(db) = &self.db else {
             return Ok(Vec::new());
         };
@@ -604,7 +604,7 @@ impl PluginRegistry {
         Ok(rows
             .into_iter()
             .filter(|row| !loaded.contains_key(&row.id))
-            .map(StoredPlugin::unloaded)
+            .map(|row| (row.id.clone(), row.unloaded()))
             .collect())
     }
 

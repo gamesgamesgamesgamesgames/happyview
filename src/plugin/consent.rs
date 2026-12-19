@@ -66,7 +66,7 @@ impl Grants {
                 .insert(entry.clone());
         }
         if let Some(hosts) = capabilities.get_mut(NETWORK_REQUEST.as_str()) {
-            hosts.extend(manifest.allowed_hosts.iter().cloned());
+            hosts.extend(manifest.allowed_hosts.iter().map(|h| host_key(h)));
         }
         let lexicons = manifest.lexicons.iter().filter_map(lexicon_id).collect();
         Self {
@@ -90,7 +90,7 @@ impl Grants {
         }
     }
 
-    /// The hosts `network:request` reaches.
+    /// The hosts `network:request` reaches, lowercased.
     pub fn hosts(&self) -> BTreeSet<String> {
         self.capabilities
             .get(NETWORK_REQUEST.as_str())
@@ -106,10 +106,15 @@ impl Grants {
             .accepted_capabilities
             .as_deref()
             .unwrap_or_default();
+        let accepted_hosts: Vec<String> = accepted
+            .accepted_hosts
+            .iter()
+            .map(|h| host_key(h))
+            .collect();
         let mut missing = Vec::new();
         for (capability, reach) in &self.capabilities {
             let accepted_reach = if capability == NETWORK_REQUEST.as_str() {
-                Some(&accepted.accepted_hosts)
+                Some(&accepted_hosts)
             } else {
                 accepted.accepted_collections.get(capability)
             };
@@ -195,7 +200,14 @@ fn restrict(manifest: &mut PluginManifest, ceiling: &Grants) {
         .collect();
     manifest.record_scripts = kept;
     let hosts = ceiling.hosts();
-    manifest.allowed_hosts.retain(|h| hosts.contains(h));
+    manifest
+        .allowed_hosts
+        .retain(|h| hosts.contains(&host_key(h)));
+}
+
+/// A host as consent compares it: lowercased, as requests are matched.
+fn host_key(host: &str) -> String {
+    host.to_ascii_lowercase()
 }
 
 #[cfg(test)]
@@ -381,6 +393,36 @@ mod tests {
             ["network:request (*.cdn.example.com)"]
         );
         assert!(accepted.accepted_collections.is_empty());
+    }
+
+    #[test]
+    fn a_host_differing_only_in_case_is_the_same_host() {
+        let accepted = Grants::of_manifest(
+            &manifest(serde_json::json!({
+                "capabilities": ["network:request"], "allowed_hosts": ["API.Example.com"],
+            })),
+            &HeldElsewhere::default(),
+        )
+        .as_accepted();
+        let next = Grants::of_manifest(
+            &manifest(serde_json::json!({
+                "capabilities": ["network:request"], "allowed_hosts": ["api.example.COM"],
+            })),
+            &HeldElsewhere::default(),
+        );
+        assert!(next.unaccepted(&accepted).is_empty());
+        let mut upper = accepted.clone();
+        upper.accepted_hosts = vec!["API.EXAMPLE.COM".into()];
+        assert!(next.unaccepted(&upper).is_empty());
+
+        let consented = manifest(serde_json::json!({
+            "capabilities": ["network:request"], "allowed_hosts": ["api.example.com"],
+        }));
+        let mut plugin = loaded(manifest(serde_json::json!({
+            "capabilities": ["network:request"], "allowed_hosts": ["API.example.com"],
+        })));
+        assert!(hold_to_consent(&mut plugin, &consented).is_empty());
+        assert_eq!(plugin.manifest.unwrap().allowed_hosts, ["API.example.com"]);
     }
 
     #[test]

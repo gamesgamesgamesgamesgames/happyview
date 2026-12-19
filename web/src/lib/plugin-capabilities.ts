@@ -26,14 +26,22 @@ export function newCapabilities(
   const held = new Map(
     visibleCapabilities(installed).map((c) => [
       c.name,
-      new Set([...(c.collections ?? []), ...(c.hosts ?? [])]),
+      {
+        collections: new Set(c.collections ?? []),
+        hosts: new Set((c.hosts ?? []).map((h) => h.toLowerCase())),
+      },
     ]),
   );
   return visibleCapabilities(next).flatMap((c) => {
     const reach = held.get(c.name);
     if (!reach) return [c];
-    const collections = (c.collections ?? []).filter((x) => !reach.has(x));
-    const hosts = (c.hosts ?? []).filter((x) => !reach.has(x));
+    const collections = (c.collections ?? []).filter(
+      (x) => !reach.collections.has(x),
+    );
+    // Hosts are matched lowercased, so a change of case asks nothing.
+    const hosts = (c.hosts ?? []).filter(
+      (x) => !reach.hosts.has(x.toLowerCase()),
+    );
     if (collections.length === 0 && hosts.length === 0) return [];
     return [
       {

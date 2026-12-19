@@ -199,7 +199,9 @@ function NotLoadedNotice({
       {beyond.length > 0 ? (
         <p className="font-mono">{beyond.join(", ")}</p>
       ) : null}
-      <p>Its record scripts don&apos;t run until it loads.</p>
+      {plugin.record_scripts.length > 0 ? (
+        <p>Its record scripts don&apos;t run until it loads.</p>
+      ) : null}
       {canChange ? (
         <Button variant="outline" size="sm" className="mt-2" onClick={onReload}>
           {beyond.length > 0 ? "Review and reload" : "Reload"}

@@ -166,7 +166,7 @@ describe("reloadInstalledPlugin", () => {
       ({
         declared: [{ ...cap("network:request"), hosts }],
       }) as unknown as CapabilityReport;
-    const plugin = installed(network(["api.example.com"]));
+    const plugin = installed(network(["API.example.com"]));
     const next = manifest(network(["api.example.com", "elsewhere.example"]));
     reload.mockRejectedValue(refused);
     preview.mockResolvedValue(next);
@@ -181,7 +181,7 @@ describe("reloadInstalledPlugin", () => {
       accepted_capabilities: ["network:request"],
       accepted_collections: {},
       accepted_lexicons: [],
-      accepted_hosts: ["api.example.com"],
+      accepted_hosts: ["API.example.com"],
     });
   });
 
