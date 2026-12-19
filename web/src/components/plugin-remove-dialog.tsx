@@ -19,7 +19,7 @@ import {
   removePlugin,
   type LexiconDisposal,
 } from "@/lib/api";
-import { defaultDisposals } from "@/lib/lexicon-disposal";
+import { defaultDisposals, everyChosen } from "@/lib/lexicon-disposal";
 import type { PluginSummary } from "@/types/plugins";
 
 interface PluginDialogProps {
@@ -103,7 +103,9 @@ function LexiconChoicesDialog({
   onClose: () => void;
   onDone: () => void;
 }) {
-  const [choices, setChoices] = useState<Record<string, LexiconDisposal>>({});
+  const [choices, setChoices] = useState<
+    Partial<Record<string, LexiconDisposal>>
+  >({});
   const [saving, setSaving] = useState(false);
   const [error, setError] = useState<string | null>(null);
   const ids = lexicons.join(",");
@@ -116,7 +118,10 @@ function LexiconChoicesDialog({
 
   if (!open) return null;
 
+  const chosen = everyChosen(lexicons, choices);
+
   const handleConfirm = async () => {
+    if (!everyChosen(lexicons, choices)) return;
     setSaving(true);
     setError(null);
     try {
@@ -150,7 +155,7 @@ function LexiconChoicesDialog({
               <code className="text-sm">{id}</code>
               <RadioGroup
                 className="flex gap-6"
-                value={choices[id]}
+                value={choices[id] ?? ""}
                 disabled={saving}
                 onValueChange={(value) =>
                   setChoices((current) => ({
@@ -196,7 +201,7 @@ function LexiconChoicesDialog({
           <Button
             variant={destructive ? "destructive" : "default"}
             onClick={handleConfirm}
-            disabled={saving}
+            disabled={saving || !chosen}
           >
             {saving && <Loader2 className="mr-2 h-4 w-4 animate-spin" />}
             {confirm}

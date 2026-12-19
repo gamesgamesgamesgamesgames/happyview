@@ -823,3 +823,39 @@ async fn persisted() -> TestApp {
     )
     .await
 }
+
+#[tokio::test]
+#[serial]
+async fn a_url_plugins_module_needing_more_than_was_accepted_waits_unloaded() {
+    common::require_db!();
+    let app = persisted().await;
+    let url = serve(&app, "p", json!({}), "").await;
+    install_accepting(&app, &url).await;
+
+    edit_manifest(&app, "p", json!({ "capabilities": ["wasi:random"] })).await;
+    let wasm = wat::parse_str(
+        "(module (import \"wasi_snapshot_preview1\" \"random_get\" \
+         (func (param i32 i32) (result i32))) \
+         (memory (export \"memory\") 1) \
+         (func (export \"alloc\") (param i32) (result i32) i32.const 8) \
+         (func (export \"dealloc\") (param i32 i32)))",
+    )
+    .unwrap();
+    Mock::given(method("GET"))
+        .and(path("/p/plugin.wasm"))
+        .respond_with(ResponseTemplate::new(200).set_body_raw(wasm, "application/wasm"))
+        .with_priority(1)
+        .mount(&app.mock_server)
+        .await;
+    restart_plugins(&app).await;
+
+    assert!(app.state.plugin_registry.get("p").await.is_none());
+    assert_eq!(
+        app.state.plugin_registry.beyond_consent("p"),
+        ["wasi:random"]
+    );
+    assert_eq!(
+        app.state.lexicons.plugin_owner(RECORD).as_deref(),
+        Some("p")
+    );
+}

@@ -78,20 +78,68 @@ struct StoredPlugin {
 
 /// Holds `plugin` to the manifest stored when the operator last installed or
 /// reloaded it. A row without one predates record scripts and shipped
-/// lexicons, so its consent covered capabilities alone.
+/// lexicons, so its consent covered capabilities alone. One that doesn't
+/// read back grants nothing.
 fn hold_to_consent(plugin: &mut LoadedPlugin, stored: Option<&str>) -> Vec<String> {
-    let consented = stored
-        .and_then(|m| serde_json::from_str::<PluginManifest>(m).ok())
-        .or_else(|| {
-            plugin.manifest.clone().map(|mut m| {
-                m.record_scripts.clear();
-                m.lexicons.clear();
-                m
-            })
-        });
-    match consented {
-        Some(consented) => consent::hold_to_consent(plugin, &consented),
-        None => Vec::new(),
+    let Some(fetched) = plugin.manifest.clone() else {
+        return Vec::new();
+    };
+    let consented = match stored.map(serde_json::from_str::<PluginManifest>) {
+        Some(Ok(consented)) => consented,
+        Some(Err(e)) => {
+            tracing::warn!(
+                plugin_id = %plugin.info.id,
+                "the plugin's stored manifest doesn't read back ({e}); it runs with nothing \
+                 granted until a reload"
+            );
+            PluginManifest {
+                capabilities: Vec::new(),
+                record_scripts: Vec::new(),
+                lexicons: Vec::new(),
+                ..fetched
+            }
+        }
+        None => PluginManifest {
+            record_scripts: Vec::new(),
+            lexicons: Vec::new(),
+            ..fetched
+        },
+    };
+    consent::hold_to_consent(plugin, &consented)
+}
+
+/// `plugin` held to consent, with what its manifest asks beyond it. `None`
+/// when its module imports what the held manifest doesn't cover, such as
+/// WASI, which is linked by import rather than checked on each call: that
+/// version isn't loaded until a reload accepts it.
+fn held_to_consent(
+    mut plugin: LoadedPlugin,
+    stored: Option<&str>,
+) -> (Option<LoadedPlugin>, Vec<String>) {
+    let beyond = hold_to_consent(&mut plugin, stored);
+    if beyond.is_empty() {
+        return (Some(plugin), beyond);
+    }
+    let runnable = plugin
+        .manifest
+        .as_ref()
+        .is_none_or(|m| loader::validate_capabilities(m, &plugin.wasm_bytes).is_ok());
+    if runnable {
+        tracing::warn!(
+            plugin_id = %plugin.info.id,
+            beyond = ?beyond,
+            "the plugin's manifest asks for more than was accepted; it runs without that \
+             until a reload accepts it"
+        );
+        (Some(plugin), beyond)
+    } else {
+        tracing::warn!(
+            plugin_id = %plugin.info.id,
+            beyond = ?beyond,
+            "the plugin's module needs more than was accepted, so it isn't loaded until a \
+             reload accepts it"
+        );
+        (None, beyond)
     }
 }
 
@@ -530,21 +578,14 @@ impl PluginRegistry {
                                 match loader::load_from_manifest(http, &preview, sha256.as_deref())
                                     .await
                                 {
-                                    Ok(mut plugin) => {
+                                    Ok(plugin) => {
                                         tracing::info!(plugin_id = %id, "Loaded plugin from DB");
-                                        let beyond =
-                                            hold_to_consent(&mut plugin, manifest.as_deref());
+                                        let (plugin, beyond) =
+                                            held_to_consent(plugin, manifest.as_deref());
                                         if !beyond.is_empty() {
-                                            tracing::warn!(
-                                                plugin_id = %id,
-                                                beyond = ?beyond,
-                                                "the plugin's manifest asks for more than was \
-                                                 accepted; it runs without that until a reload \
-                                                 accepts it"
-                                            );
                                             beyond_consent.insert(id.clone(), beyond);
                                         }
-                                        plugins.push(plugin);
+                                        plugins.extend(plugin);
                                     }
                                     Err(e) => {
                                         tracing::error!(plugin_id = %id, error = %e, "Failed to load plugin WASM");
@@ -808,6 +849,61 @@ impl PluginRegistry {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn url_plugin(manifest: serde_json::Value) -> LoadedPlugin {
+        let manifest: PluginManifest = serde_json::from_value(manifest).unwrap();
+        LoadedPlugin {
+            info: PluginInfo {
+                id: manifest.id.clone(),
+                name: manifest.name.clone(),
+                version: manifest.version.clone(),
+                api_version: manifest.api_version.clone(),
+                icon_url: None,
+                required_secrets: vec![],
+                auth_type: "none".into(),
+                config_schema: None,
+            },
+            source: PluginSource::File { path: "/p".into() },
+            wasm_bytes: Vec::new(),
+            manifest: Some(manifest),
+        }
+    }
+
+    fn thing_lexicon() -> serde_json::Value {
+        serde_json::json!({
+            "lexicon": 1, "id": "com.example.thing",
+            "defs": {"main": {"type": "record", "key": "tid", "record": {"type": "object", "properties": {}}}},
+        })
+    }
+
+    #[test]
+    fn a_stored_manifest_that_does_not_read_back_grants_nothing() {
+        let mut plugin = url_plugin(serde_json::json!({
+            "id": "p", "name": "p", "version": "1.0.0", "api_version": "2",
+            "plugin_type": "library", "capabilities": ["kv:read", "record_scripts:shipped"],
+            "lexicons": [thing_lexicon()], "record_scripts": ["com.example.thing"],
+        }));
+        let beyond = hold_to_consent(&mut plugin, Some("{not json"));
+        assert_eq!(beyond.len(), 3, "{beyond:?}");
+        let held = plugin.manifest.unwrap();
+        assert!(held.capabilities.is_empty());
+        assert!(held.record_scripts.is_empty());
+        assert!(held.lexicons.is_empty());
+    }
+
+    #[test]
+    fn a_row_without_a_stored_manifest_keeps_its_capabilities_alone() {
+        let mut plugin = url_plugin(serde_json::json!({
+            "id": "p", "name": "p", "version": "1.0.0", "api_version": "2",
+            "plugin_type": "library", "capabilities": ["kv:read", "record_scripts:shipped"],
+            "lexicons": [thing_lexicon()], "record_scripts": ["com.example.thing"],
+        }));
+        hold_to_consent(&mut plugin, None);
+        let held = plugin.manifest.unwrap();
+        assert_eq!(held.capabilities.len(), 2);
+        assert!(held.record_scripts.is_empty());
+        assert!(held.lexicons.is_empty());
+    }
 
     #[test]
     fn a_row_missing_its_record_columns_reloads_without_inventing_them() {
