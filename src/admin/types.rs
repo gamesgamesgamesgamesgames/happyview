@@ -371,6 +371,9 @@ pub(super) struct PluginSummary {
     pub(super) dropped_lexicons: Vec<String>,
     /// Every lexicon the plugin ships, and where each stands here.
     pub(super) shipped_lexicons: Vec<ShippedLexicon>,
+    /// What the manifest at the plugin's URL asked beyond the operator's
+    /// consent when it loaded, left out until a reload accepts it.
+    pub(super) beyond_consent: Vec<String>,
     /// The collections whose record events the plugin's own script hears
     /// before the operator's.
     pub(super) record_scripts: Vec<String>,

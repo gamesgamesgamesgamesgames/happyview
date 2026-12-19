@@ -498,6 +498,7 @@ fn summarize(
         lexicons: Vec::new(),
         dropped_lexicons: Vec::new(),
         shipped_lexicons: Vec::new(),
+        beyond_consent: Vec::new(),
         record_scripts: p.record_scripts().to_vec(),
         secrets_configured,
         loaded_at,
@@ -533,7 +534,7 @@ async fn summary_of(
         loaded_at,
         &held,
     );
-    set_lexicon_fields(state, p, &held, &mut summary);
+    set_instance_fields(state, p, &held, &mut summary);
     Ok(summary)
 }
 
@@ -542,8 +543,9 @@ fn held_elsewhere(state: &AppState, p: &LoadedPlugin) -> HeldElsewhere {
     HeldElsewhere::of(state, &p.info.id, p.manifest.as_ref())
 }
 
-/// What `summary` says about `p`'s lexicons on this instance.
-fn set_lexicon_fields(
+/// What `summary` says about `p` on this instance: its lexicons, and what its
+/// source asks beyond the operator's consent.
+fn set_instance_fields(
     state: &AppState,
     p: &LoadedPlugin,
     held: &HeldElsewhere,
@@ -556,6 +558,7 @@ fn set_lexicon_fields(
         .collect();
     summary.dropped_lexicons = plugin_lexicons::dropped(state, &p.info.id);
     summary.shipped_lexicons = shipped_lexicons(state, p, held, false);
+    summary.beyond_consent = state.plugin_registry.beyond_consent(&p.info.id);
 }
 
 /// Each lexicon `p` ships, and what installing it would do here. A record
@@ -629,7 +632,7 @@ pub(super) async fn list(
                 None, // Would need to track this in registry
                 &held,
             );
-            set_lexicon_fields(&state, &p, &held, &mut summary);
+            set_instance_fields(&state, &p, &held, &mut summary);
             summary
         })
         .collect();
@@ -1679,22 +1682,9 @@ pub(super) async fn reload(
         None => serde_json::json!({ "url": plugin_url(&reloaded) }),
     };
 
-    if let Reloaded::Url { url, .. } = &reloaded {
-        // Persist the (possibly new) URL so restarts pick it up
-        let persist_sql = adapt_sql(
-            "UPDATE happyview_plugins SET url = ?, sha256 = NULL WHERE id = ?",
-            state.db_backend,
-        );
-        crate::db::query(&persist_sql)
-            .bind(url)
-            .bind(&plugin_id)
-            .execute(&state.db)
-            .await
-            .map_err(|e| AppError::Internal(format!("Failed to persist plugin URL: {}", e)))?;
-    }
-
-    // Registered in place of the old one, which also persists it, registry
-    // columns included. A refusal leaves the old one running.
+    // Registered in place of the old one, which also persists it: its URL,
+    // sha256 and registry columns. A refusal leaves the old one, and its row,
+    // as they were.
     state
         .plugin_registry
         .install(plugin)
@@ -2158,7 +2148,7 @@ pub(super) async fn check_update(
     let configured = secrets_configured(&current, &configured_plugins(&state).await);
     let held = held_elsewhere(&state, &current);
     let mut summary = summarize(&current, &row, fresh.as_ref(), configured, None, &held);
-    set_lexicon_fields(&state, &current, &held, &mut summary);
+    set_instance_fields(&state, &current, &held, &mut summary);
     Ok(Json(summary))
 }
 

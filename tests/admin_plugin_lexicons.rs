@@ -24,17 +24,9 @@ fn query() -> Value {
 /// Serves a library at `/<id>/manifest.json` shipping `RECORD` and `QUERY`,
 /// with `extra` merged into its manifest and `exports` added to its module.
 async fn serve(app: &TestApp, id: &str, extra: Value, exports: &str) -> String {
-    let mut manifest = json!({
-        "id": id, "name": id, "version": "1.0.0", "api_version": "2",
-        "plugin_type": "library", "capabilities": [], "wasm_file": "plugin.wasm",
-        "lexicons": [record(), query()],
-    });
-    for (k, v) in extra.as_object().unwrap() {
-        manifest[k] = v.clone();
-    }
     Mock::given(method("GET"))
         .and(path(format!("/{id}/manifest.json")))
-        .respond_with(ResponseTemplate::new(200).set_body_json(manifest))
+        .respond_with(ResponseTemplate::new(200).set_body_json(manifest(id, extra)))
         .mount(&app.mock_server)
         .await;
     let wasm = wat::parse_str(format!(
@@ -49,6 +41,42 @@ async fn serve(app: &TestApp, id: &str, extra: Value, exports: &str) -> String {
         .mount(&app.mock_server)
         .await;
     format!("{}/{id}/manifest.json", app.mock_server.uri())
+}
+
+fn manifest(id: &str, extra: Value) -> Value {
+    let mut manifest = json!({
+        "id": id, "name": id, "version": "1.0.0", "api_version": "2",
+        "plugin_type": "library", "capabilities": [], "wasm_file": "plugin.wasm",
+        "lexicons": [record(), query()],
+    });
+    for (k, v) in extra.as_object().unwrap() {
+        manifest[k] = v.clone();
+    }
+    manifest
+}
+
+/// Has the manifest `serve` put at `/<id>/manifest.json` answer as `extra`
+/// makes it from now on, as a publisher editing it in place would.
+async fn edit_manifest(app: &TestApp, id: &str, extra: Value) {
+    Mock::given(method("GET"))
+        .and(path(format!("/{id}/manifest.json")))
+        .respond_with(ResponseTemplate::new(200).set_body_json(manifest(id, extra)))
+        .with_priority(1)
+        .mount(&app.mock_server)
+        .await;
+}
+
+/// Loads every installed plugin again as a restart does.
+async fn restart_plugins(app: &TestApp) {
+    for plugin in app.state.plugin_registry.list().await {
+        app.state.plugin_registry.remove(&plugin.info.id).await;
+    }
+    app.state
+        .plugin_registry
+        .load_from_db(&app.state.http)
+        .await
+        .unwrap();
+    happyview::plugin::lexicons::sync_all(&app.state).await;
 }
 
 /// A body adding `url` that accepts everything its preview shows, as the
@@ -635,4 +663,149 @@ async fn keeping_a_plugins_lexicon_needs_lexicons_create() {
     grant("lexicons:create").await;
     let (status, body) = app.delete_json(&keep).await;
     assert_eq!(status, 200, "{body}");
+}
+
+const OTHER: &str = "com.example.plugin.other";
+
+fn other() -> Value {
+    json!({
+        "lexicon": 1, "id": OTHER,
+        "defs": {"main": {"type": "record", "key": "tid", "record": {"type": "object", "properties": {}}}},
+    })
+}
+
+#[tokio::test]
+#[serial]
+async fn a_url_plugins_edited_manifest_waits_for_consent() {
+    common::require_db!();
+    let app = persisted().await;
+    let shipped = json!({
+        "record_scripts": [RECORD], "capabilities": ["record_scripts:shipped"],
+    });
+    let url = serve(&app, "p", shipped, HANDLER).await;
+    let accepted = install_accepting(&app, &url).await;
+
+    edit_manifest(
+        &app,
+        "p",
+        json!({
+            "record_scripts": ["*"],
+            "capabilities": ["record_scripts:shipped", "record_scripts:any"],
+            "lexicons": [record(), query(), other()],
+        }),
+    )
+    .await;
+    for _ in 0..2 {
+        restart_plugins(&app).await;
+
+        let plugin = app
+            .state
+            .plugin_registry
+            .get("p")
+            .await
+            .expect("still runs");
+        let manifest = plugin.manifest.as_ref().unwrap();
+        assert!(manifest.record_scripts.is_empty());
+        assert_eq!(
+            manifest.capabilities,
+            [happyview::plugin::capabilities::PluginCapability::RecordScriptsShipped]
+        );
+        assert!(app.state.lexicons.plugin_owner(OTHER).is_none());
+        assert_eq!(
+            app.state.lexicons.plugin_owner(RECORD).as_deref(),
+            Some("p")
+        );
+
+        let summary = &app.get_json("/admin/plugins").await["plugins"][0];
+        assert_eq!(
+            summary["beyond_consent"],
+            json!(["record_scripts:any", format!("lexicon {OTHER}")])
+        );
+    }
+
+    let mut reload = accepted;
+    reload["url"] = json!(url);
+    let (status, body) = app
+        .post_json_status("/admin/plugins/p/reload", reload)
+        .await;
+    assert_eq!(status, 400, "{body}");
+
+    let (status, body) = app
+        .post_json_status("/admin/plugins/p/reload", accepting_all(&app, &url).await)
+        .await;
+    assert_eq!(status, 200, "{body}");
+    assert_eq!(body["record_scripts"], json!(["*"]));
+    assert_eq!(body["beyond_consent"], json!([]));
+    assert_eq!(app.state.lexicons.plugin_owner(OTHER).as_deref(), Some("p"));
+}
+
+#[tokio::test]
+#[serial]
+async fn a_url_plugin_keeps_the_scripts_it_was_granted() {
+    common::require_db!();
+    let app = persisted().await;
+    let shipped = json!({
+        "record_scripts": [RECORD], "capabilities": ["record_scripts:shipped"],
+    });
+    let url = serve(&app, "p", shipped, HANDLER).await;
+    install_accepting(&app, &url).await;
+
+    edit_manifest(
+        &app,
+        "p",
+        json!({
+            "record_scripts": [RECORD, ELSEWHERE],
+            "capabilities": ["record_scripts:shipped", "record_scripts:named"],
+        }),
+    )
+    .await;
+    restart_plugins(&app).await;
+
+    let summary = &app.get_json("/admin/plugins").await["plugins"][0];
+    assert_eq!(summary["record_scripts"], json!([RECORD]));
+    assert_eq!(
+        summary["beyond_consent"],
+        json!([format!("record_scripts:named ({ELSEWHERE})")])
+    );
+}
+
+#[tokio::test]
+#[serial]
+async fn a_reload_that_fails_to_install_keeps_the_plugins_url() {
+    common::require_db!();
+    let app = persisted().await;
+    let url = serve(&app, "p", json!({ "lexicons": [] }), "").await;
+    install_accepting(&app, &url).await;
+    let q = serve(&app, "q", json!({ "lexicons": [] }), "").await;
+    install_accepting(&app, &q).await;
+
+    let clash = serve(
+        &app,
+        "p-clash",
+        json!({ "id": "p", "namespace": "q", "lexicons": [] }),
+        "",
+    )
+    .await;
+    let (status, body) = app
+        .post_json_status("/admin/plugins/p/reload", json!({ "url": clash }))
+        .await;
+    assert_eq!(status, 400, "{body}");
+
+    let sql = happyview::db::adapt_sql(
+        "SELECT url FROM happyview_plugins WHERE id = ?",
+        app.state.db_backend,
+    );
+    let stored: Option<String> = happyview::db::query_scalar(&sql)
+        .bind("p")
+        .fetch_one(&app.state.db)
+        .await
+        .unwrap();
+    assert!(stored.unwrap().contains("/p/"));
+}
+
+async fn persisted() -> TestApp {
+    TestApp::new_with_persisted_plugins(
+        happyview::plugin::official_registry::RegistryConfig::production(),
+    )
+    .await
 }

@@ -43,6 +43,7 @@ function registryInstall(overrides: Record<string, unknown> = {}) {
     dropped_lexicons: [],
     shipped_lexicons: [],
     record_scripts: [],
+    beyond_consent: [],
     secrets_configured: true,
     loaded_at: null,
     update_available: true,

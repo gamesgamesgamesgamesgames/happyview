@@ -121,6 +121,9 @@ export interface PluginSummary {
   shipped_lexicons: ShippedLexicon[];
   /** Collections whose record events the plugin's own script hears first. */
   record_scripts: string[];
+  /** What the manifest at the plugin's URL asks beyond what was accepted.
+   * The plugin runs without it until a reload accepts it. */
+  beyond_consent: string[];
   secrets_configured: boolean;
   loaded_at: string | null;
   update_available: boolean;

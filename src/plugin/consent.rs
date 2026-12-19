@@ -8,8 +8,8 @@ use std::collections::{BTreeMap, BTreeSet};
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 
-use crate::plugin::LoadedPlugin;
 use crate::plugin::records::{ANY, HeldElsewhere, RecordScope};
+use crate::plugin::{LoadedPlugin, PluginManifest, PluginType};
 
 /// What a request accepts. An absent field accepts nothing.
 #[derive(Debug, Clone, Default, Deserialize)]
@@ -35,30 +35,44 @@ pub struct Grants {
 
 impl Grants {
     pub fn of(plugin: &LoadedPlugin, held: &HeldElsewhere) -> Self {
-        let mut capabilities: BTreeMap<String, BTreeSet<String>> = plugin
-            .declared_capabilities()
+        plugin
+            .manifest
+            .as_ref()
+            .map(|m| Self::of_manifest(m, held))
+            .unwrap_or_default()
+    }
+
+    pub fn of_manifest(manifest: &PluginManifest, held: &HeldElsewhere) -> Self {
+        let mut capabilities: BTreeMap<String, BTreeSet<String>> = manifest
+            .capabilities
             .iter()
             .map(|c| (c.as_str().to_string(), BTreeSet::new()))
             .collect();
-        if let Some(manifest) = plugin.manifest.as_ref() {
-            for entry in plugin.record_scripts().iter().filter(|e| *e != ANY) {
-                let capability =
-                    RecordScope::of(manifest, entry, held).capability_in(&manifest.capabilities);
-                capabilities
-                    .entry(capability.as_str().to_string())
-                    .or_default()
-                    .insert(entry.clone());
-            }
+        for entry in record_scripts(manifest).iter().filter(|e| *e != ANY) {
+            let capability =
+                RecordScope::of(manifest, entry, held).capability_in(&manifest.capabilities);
+            capabilities
+                .entry(capability.as_str().to_string())
+                .or_default()
+                .insert(entry.clone());
         }
-        let lexicons = plugin
-            .lexicons()
-            .iter()
-            .filter_map(|l| l.get("id").and_then(Value::as_str))
-            .map(str::to_string)
-            .collect();
+        let lexicons = manifest.lexicons.iter().filter_map(lexicon_id).collect();
         Self {
             capabilities,
             lexicons,
+        }
+    }
+
+    /// The request that accepts exactly this.
+    pub fn as_accepted(&self) -> Accepted {
+        Accepted {
+            accepted_capabilities: Some(self.capability_names()),
+            accepted_collections: self
+                .capabilities
+                .iter()
+                .map(|(c, cols)| (c.clone(), cols.iter().cloned().collect()))
+                .collect(),
+            accepted_lexicons: self.lexicons.iter().cloned().collect(),
         }
     }
 
@@ -100,6 +114,59 @@ impl Grants {
     pub fn capability_names(&self) -> Vec<String> {
         self.capabilities.keys().cloned().collect()
     }
+}
+
+fn record_scripts(manifest: &PluginManifest) -> &[String] {
+    match manifest.plugin_type {
+        PluginType::Library => &manifest.record_scripts,
+        _ => &[],
+    }
+}
+
+fn lexicon_id(lexicon: &Value) -> Option<String> {
+    lexicon
+        .get("id")
+        .and_then(Value::as_str)
+        .map(str::to_string)
+}
+
+/// Holds a plugin fetched again from its URL to what the operator consented
+/// to, the manifest it was last installed or reloaded with. Anything the
+/// fetched manifest adds beyond that is left out until a reload accepts it,
+/// and returned as a refusal would name it.
+pub fn hold_to_consent(plugin: &mut LoadedPlugin, consented: &PluginManifest) -> Vec<String> {
+    let held = HeldElsewhere::default();
+    let ceiling = Grants::of_manifest(consented, &held);
+    let beyond = Grants::of(plugin, &held).unaccepted(&ceiling.as_accepted());
+    if let Some(manifest) = plugin.manifest.as_mut().filter(|_| !beyond.is_empty()) {
+        restrict(manifest, &ceiling);
+    }
+    beyond
+}
+
+fn restrict(manifest: &mut PluginManifest, ceiling: &Grants) {
+    manifest
+        .lexicons
+        .retain(|l| lexicon_id(l).is_some_and(|id| ceiling.lexicons.contains(&id)));
+    manifest
+        .capabilities
+        .retain(|c| ceiling.capabilities.contains_key(c.as_str()));
+    let held = HeldElsewhere::default();
+    let kept = manifest
+        .record_scripts
+        .iter()
+        .filter(|entry| {
+            let capability =
+                RecordScope::of(manifest, entry, &held).capability_in(&manifest.capabilities);
+            manifest.capabilities.contains(&capability)
+                && ceiling
+                    .capabilities
+                    .get(capability.as_str())
+                    .is_some_and(|c| *entry == ANY || c.contains(*entry))
+        })
+        .cloned()
+        .collect();
+    manifest.record_scripts = kept;
 }
 
 #[cfg(test)]
@@ -172,6 +239,114 @@ mod tests {
                 &[],
             )),
             ["lexicon com.x.shipped"]
+        );
+    }
+
+    const THING: &str = "com.example.plugin.thing";
+    const OTHER: &str = "com.example.plugin.other";
+
+    fn manifest(extra: Value) -> PluginManifest {
+        let mut m = serde_json::json!({
+            "id": "p", "name": "p", "version": "1.0.0", "api_version": "2",
+            "plugin_type": "library", "capabilities": ["kv:read"], "lexicons": [],
+        });
+        for (k, v) in extra.as_object().unwrap() {
+            m[k] = v.clone();
+        }
+        serde_json::from_value(m).unwrap()
+    }
+
+    fn record(id: &str) -> Value {
+        serde_json::json!({
+            "lexicon": 1, "id": id,
+            "defs": {"main": {"type": "record", "key": "tid", "record": {"type": "object", "properties": {}}}},
+        })
+    }
+
+    fn loaded(manifest: PluginManifest) -> LoadedPlugin {
+        LoadedPlugin {
+            info: crate::plugin::PluginInfo {
+                id: "p".into(),
+                name: "p".into(),
+                version: "1.0.0".into(),
+                api_version: "2".into(),
+                icon_url: None,
+                required_secrets: vec![],
+                auth_type: "none".into(),
+                config_schema: None,
+            },
+            source: crate::plugin::PluginSource::File { path: "/p".into() },
+            wasm_bytes: Vec::new(),
+            manifest: Some(manifest),
+        }
+    }
+
+    #[test]
+    fn a_manifest_within_consent_is_left_alone() {
+        let consented = manifest(serde_json::json!({
+            "capabilities": ["kv:read", "record_scripts:shipped"],
+            "lexicons": [record(THING)], "record_scripts": [THING],
+        }));
+        let mut plugin = loaded(consented.clone());
+        assert!(hold_to_consent(&mut plugin, &consented).is_empty());
+        assert_eq!(
+            Grants::of(&plugin, &HeldElsewhere::default()),
+            Grants::of_manifest(&consented, &HeldElsewhere::default())
+        );
+    }
+
+    #[test]
+    fn a_manifest_reaching_further_is_held_to_what_was_consented() {
+        let consented = manifest(serde_json::json!({
+            "capabilities": ["kv:read", "record_scripts:shipped"],
+            "lexicons": [record(THING)], "record_scripts": [THING],
+        }));
+        let mut plugin = loaded(manifest(serde_json::json!({
+            "capabilities": ["kv:read", "database:write", "record_scripts:any"],
+            "lexicons": [record(THING), record(OTHER)], "record_scripts": ["*"],
+        })));
+
+        assert_eq!(
+            hold_to_consent(&mut plugin, &consented),
+            [
+                "database:write",
+                "record_scripts:any",
+                &format!("lexicon {OTHER}")
+            ]
+        );
+        let held = plugin.manifest.as_ref().unwrap();
+        assert_eq!(held.capabilities, consented.capabilities[..1]);
+        assert!(held.record_scripts.is_empty());
+        assert_eq!(held.lexicons, [record(THING)]);
+    }
+
+    #[test]
+    fn a_consented_collection_keeps_its_script() {
+        let consented = manifest(serde_json::json!({
+            "capabilities": ["record_scripts:named"], "record_scripts": [THING],
+        }));
+        let mut plugin = loaded(manifest(serde_json::json!({
+            "capabilities": ["record_scripts:named"], "record_scripts": [THING, OTHER],
+        })));
+
+        assert_eq!(
+            hold_to_consent(&mut plugin, &consented),
+            [format!("record_scripts:named ({OTHER})")]
+        );
+        assert_eq!(plugin.manifest.unwrap().record_scripts, [THING]);
+    }
+
+    #[test]
+    fn a_stored_manifest_reads_back_as_it_was_granted() {
+        let m = manifest(serde_json::json!({
+            "capabilities": ["kv:read", "record_scripts:shipped"],
+            "lexicons": [record(THING)], "record_scripts": [THING],
+        }));
+        let stored: PluginManifest =
+            serde_json::from_str(&serde_json::to_string(&m).unwrap()).unwrap();
+        assert_eq!(
+            Grants::of_manifest(&stored, &HeldElsewhere::default()),
+            Grants::of_manifest(&m, &HeldElsewhere::default())
         );
     }
 }

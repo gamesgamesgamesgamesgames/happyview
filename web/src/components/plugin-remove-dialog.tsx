@@ -19,11 +19,14 @@ import {
   removePlugin,
   type LexiconDisposal,
 } from "@/lib/api";
+import { defaultDisposals } from "@/lib/lexicon-disposal";
 import type { PluginSummary } from "@/types/plugins";
 
 interface PluginDialogProps {
   plugin: PluginSummary | null;
   open: boolean;
+  /** Whether the operator may keep a lexicon, which needs `lexicons:create`. */
+  canKeep: boolean;
   onClose: () => void;
   onDone: () => void;
 }
@@ -32,6 +35,7 @@ interface PluginDialogProps {
 export function PluginRemoveDialog({
   plugin,
   open,
+  canKeep,
   onClose,
   onDone,
 }: PluginDialogProps) {
@@ -44,6 +48,7 @@ export function PluginRemoveDialog({
       description={`${plugin.name} installed these lexicons. Keep each one as your own, or remove it along with the records indexed under it.`}
       confirm="Remove plugin"
       destructive
+      canKeep={canKeep}
       onConfirm={(choices) => removePlugin(plugin.id, choices)}
       onClose={onClose}
       onDone={onDone}
@@ -55,6 +60,7 @@ export function PluginRemoveDialog({
 export function PluginDroppedLexiconsDialog({
   plugin,
   open,
+  canKeep,
   onClose,
   onDone,
 }: PluginDialogProps) {
@@ -66,6 +72,7 @@ export function PluginDroppedLexiconsDialog({
       title="Lexicons this version no longer ships"
       description={`Keep each one as your own, or remove it along with the records indexed under it. Until you choose, it stays in use and ${plugin.name} still holds it.`}
       confirm="Save"
+      canKeep={canKeep}
       onConfirm={(choices) => releaseDroppedLexicons(plugin.id, choices)}
       onClose={onClose}
       onDone={onDone}
@@ -80,6 +87,7 @@ function LexiconChoicesDialog({
   description,
   confirm,
   destructive,
+  canKeep,
   onConfirm,
   onClose,
   onDone,
@@ -90,6 +98,7 @@ function LexiconChoicesDialog({
   description: string;
   confirm: string;
   destructive?: boolean;
+  canKeep: boolean;
   onConfirm: (choices: Record<string, LexiconDisposal>) => Promise<unknown>;
   onClose: () => void;
   onDone: () => void;
@@ -101,16 +110,9 @@ function LexiconChoicesDialog({
 
   useEffect(() => {
     if (!open) return;
-    setChoices(
-      Object.fromEntries(
-        ids
-          .split(",")
-          .filter(Boolean)
-          .map((id) => [id, "keep" as const]),
-      ),
-    );
+    setChoices(defaultDisposals(ids.split(",").filter(Boolean), canKeep));
     setError(null);
-  }, [open, ids]);
+  }, [open, ids, canKeep]);
 
   if (!open) return null;
 
@@ -148,7 +150,7 @@ function LexiconChoicesDialog({
               <code className="text-sm">{id}</code>
               <RadioGroup
                 className="flex gap-6"
-                value={choices[id] ?? "keep"}
+                value={choices[id]}
                 disabled={saving}
                 onValueChange={(value) =>
                   setChoices((current) => ({
@@ -158,7 +160,11 @@ function LexiconChoicesDialog({
                 }
               >
                 <div className="flex items-center gap-2">
-                  <RadioGroupItem value="keep" id={`keep-${id}`} />
+                  <RadioGroupItem
+                    value="keep"
+                    id={`keep-${id}`}
+                    disabled={!canKeep}
+                  />
                   <Label htmlFor={`keep-${id}`}>Keep</Label>
                 </div>
                 <div className="flex items-center gap-2">
@@ -168,6 +174,11 @@ function LexiconChoicesDialog({
               </RadioGroup>
             </div>
           ))}
+          {canKeep ? null : (
+            <p className="text-sm text-muted-foreground">
+              Keeping a lexicon needs the lexicons:create permission.
+            </p>
+          )}
           {error ? (
             <p
               role="alert"

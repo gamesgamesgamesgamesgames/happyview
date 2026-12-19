@@ -73,6 +73,26 @@ struct StoredPlugin {
     registry_name: Option<String>,
     registry_channel: Option<String>,
     version_uri: Option<String>,
+    manifest: Option<String>,
+}
+
+/// Holds `plugin` to the manifest stored when the operator last installed or
+/// reloaded it. A row without one predates record scripts and shipped
+/// lexicons, so its consent covered capabilities alone.
+fn hold_to_consent(plugin: &mut LoadedPlugin, stored: Option<&str>) -> Vec<String> {
+    let consented = stored
+        .and_then(|m| serde_json::from_str::<PluginManifest>(m).ok())
+        .or_else(|| {
+            plugin.manifest.clone().map(|mut m| {
+                m.record_scripts.clear();
+                m.lexicons.clear();
+                m
+            })
+        });
+    match consented {
+        Some(consented) => consent::hold_to_consent(plugin, &consented),
+        None => Vec::new(),
+    }
 }
 
 impl StoredPlugin {
@@ -135,6 +155,9 @@ pub struct PluginRegistry {
     /// interleaves with another: a removal releasing a plugin's lexicons
     /// can't race a reload storing them again.
     changes: tokio::sync::Mutex<()>,
+    /// For a plugin loaded from its URL at boot, what the manifest there asks
+    /// beyond the operator's consent, left out until a reload accepts it.
+    beyond_consent: std::sync::RwLock<HashMap<String, Vec<String>>>,
 }
 
 impl Default for PluginRegistry {
@@ -149,6 +172,7 @@ impl Default for PluginRegistry {
             prepared: prepared::PreparedCache::default(),
             interpreter_generation: tokio::sync::watch::channel(0).0,
             changes: tokio::sync::Mutex::new(()),
+            beyond_consent: Default::default(),
         }
     }
 }
@@ -170,6 +194,7 @@ impl PluginRegistry {
             prepared: prepared::PreparedCache::default(),
             interpreter_generation: tokio::sync::watch::channel(0).0,
             changes: tokio::sync::Mutex::new(()),
+            beyond_consent: Default::default(),
         }
     }
 
@@ -280,6 +305,7 @@ impl PluginRegistry {
 
     pub async fn register(&self, plugin: LoadedPlugin) {
         let id = plugin.info.id.clone();
+        self.beyond_consent_mut().remove(&id);
         self.invalidate_api_surface(&id).await;
         self.evict_module(&id);
 
@@ -406,6 +432,23 @@ impl PluginRegistry {
         self.changes.lock().await
     }
 
+    /// What the manifest at a plugin's URL asked beyond the operator's
+    /// consent when it was loaded at boot.
+    pub fn beyond_consent(&self, id: &str) -> Vec<String> {
+        self.beyond_consent
+            .read()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .get(id)
+            .cloned()
+            .unwrap_or_default()
+    }
+
+    fn beyond_consent_mut(&self) -> std::sync::RwLockWriteGuard<'_, HashMap<String, Vec<String>>> {
+        self.beyond_consent
+            .write()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+    }
+
     pub async fn get(&self, id: &str) -> Option<Arc<LoadedPlugin>> {
         self.plugins.read().await.get(id).cloned()
     }
@@ -415,6 +458,7 @@ impl PluginRegistry {
     }
 
     pub async fn remove(&self, id: &str) -> Option<Arc<LoadedPlugin>> {
+        self.beyond_consent_mut().remove(id);
         self.invalidate_api_surface(id).await;
         self.evict_module(id);
         let mut plugins = self.plugins.write().await;
@@ -436,7 +480,8 @@ impl PluginRegistry {
 
         let sql = adapt_sql(
             "SELECT id, source, url, sha256, manifest_url, manifest_blob_cid, package_cid,
-                    manifest_cid, registry_did, registry_name, registry_channel, version_uri
+                    manifest_cid, registry_did, registry_name, registry_channel, version_uri,
+                    manifest
              FROM happyview_plugins WHERE enabled = true",
             self.db_backend,
         );
@@ -447,6 +492,7 @@ impl PluginRegistry {
             .map_err(|e| format!("Failed to load plugins from DB: {}", e))?;
 
         let mut plugins = Vec::new();
+        let mut beyond_consent = HashMap::new();
 
         let installed: Vec<String> = rows.iter().map(|r| r.id.clone()).collect();
         for row in rows {
@@ -456,6 +502,7 @@ impl PluginRegistry {
                 source,
                 url,
                 sha256,
+                manifest,
                 ..
             } = row;
             // Skip if already loaded
@@ -483,8 +530,20 @@ impl PluginRegistry {
                                 match loader::load_from_manifest(http, &preview, sha256.as_deref())
                                     .await
                                 {
-                                    Ok(plugin) => {
+                                    Ok(mut plugin) => {
                                         tracing::info!(plugin_id = %id, "Loaded plugin from DB");
+                                        let beyond =
+                                            hold_to_consent(&mut plugin, manifest.as_deref());
+                                        if !beyond.is_empty() {
+                                            tracing::warn!(
+                                                plugin_id = %id,
+                                                beyond = ?beyond,
+                                                "the plugin's manifest asks for more than was \
+                                                 accepted; it runs without that until a reload \
+                                                 accepts it"
+                                            );
+                                            beyond_consent.insert(id.clone(), beyond);
+                                        }
                                         plugins.push(plugin);
                                     }
                                     Err(e) => {
@@ -520,6 +579,7 @@ impl PluginRegistry {
 
         let count = plugins.len();
         let failures = self.register_all(plugins).await;
+        self.beyond_consent_mut().extend(beyond_consent);
         for (id, err) in &failures {
             tracing::error!(plugin_id = %id, error = %err, "Failed to install plugin from DB");
         }
@@ -764,6 +824,7 @@ mod tests {
             registry_name: Some("p".into()),
             registry_channel: None,
             version_uri: None,
+            manifest: None,
         };
         let install = row.registry_install().expect("still reloadable by CID");
         assert_eq!(install.version_uri, None);

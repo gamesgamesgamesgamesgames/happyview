@@ -60,6 +60,9 @@ function attention(plugin: PluginSummary): {
   } else if (plugin.update_available) {
     flags.push({ kind: "update", label: "Update available" });
   }
+  if (plugin.beyond_consent.length > 0) {
+    flags.push({ kind: "update", label: "Update needs consent" });
+  }
   return {
     needs: flags.length > 0,
     label: flags.length > 0 ? flags.map((f) => f.label).join(", ") : null,
