@@ -51,6 +51,8 @@ pub enum PluginCapability {
     CallerWrite,
     #[serde(rename = "caller:call")]
     CallerCall,
+    #[serde(rename = "caller:proxy")]
+    CallerProxy,
     #[serde(rename = "records:write")]
     RecordsWrite,
     #[serde(rename = "blobs:read")]
@@ -109,6 +111,7 @@ impl PluginCapability {
             CallerEmail,
             CallerWrite,
             CallerCall,
+            CallerProxy,
             RecordsWrite,
             BlobsRead,
             BlobsWrite,
@@ -148,6 +151,7 @@ impl PluginCapability {
             CallerEmail => "caller:email",
             CallerWrite => "caller:write",
             CallerCall => "caller:call",
+            CallerProxy => "caller:proxy",
             RecordsWrite => "records:write",
             BlobsRead => "blobs:read",
             BlobsWrite => "blobs:write",
@@ -201,7 +205,7 @@ impl PluginCapability {
             | SpacesRead
             | SpacesWrite
             | RecordScriptsNamed => Risk::High,
-            DatabaseWrite | CallerCall | RecordScriptsAny => Risk::Critical,
+            DatabaseWrite | CallerCall | CallerProxy | RecordScriptsAny => Risk::Critical,
         }
     }
 
@@ -245,6 +249,9 @@ impl PluginCapability {
             }
             CallerCall => {
                 "Call any XRPC procedure as the user, including ones that change their account. A procedure this instance does not serve is forwarded to the NSID's authority without the user's credentials."
+            }
+            CallerProxy => {
+                "Have the user's PDS call any service the plugin names, as the user. The service accepts each call as the user's own request, and can act on it with whatever that service lets the user do."
             }
             RecordsWrite => {
                 "Write to this instance's record index directly, bypassing the network. This can replace the body of a record that arrived from the network while its CID and indexed time stay as the network set them."
@@ -422,6 +429,10 @@ const IMPORT_REQUIREMENTS: &[Requirement] = &[
     Requirement {
         import: "host_caller_xrpc_procedure",
         any_of: &[PluginCapability::CallerCall],
+    },
+    Requirement {
+        import: "host_caller_pds_procedure",
+        any_of: &[PluginCapability::CallerProxy],
     },
     Requirement {
         import: "host_records_index_put",
@@ -933,6 +944,7 @@ mod tests {
             "host_caller_get_session",
             "host_caller_get_email",
             "host_caller_xrpc_procedure",
+            "host_caller_pds_procedure",
             "host_blob_put",
             "host_blob_get",
             "host_blob_stat",
@@ -1037,6 +1049,7 @@ mod tests {
             ("host_caller_delete_record", PluginCapability::CallerWrite),
             ("host_caller_upload_blob", PluginCapability::CallerWrite),
             ("host_caller_xrpc_procedure", PluginCapability::CallerCall),
+            ("host_caller_pds_procedure", PluginCapability::CallerProxy),
             ("host_records_index_put", PluginCapability::RecordsWrite),
             ("host_records_index_delete", PluginCapability::RecordsWrite),
         ] {
@@ -1225,6 +1238,26 @@ mod tests {
         assert_eq!(PluginCapability::RecordsWrite.risk(), Risk::High);
         assert!(PluginCapability::CallerRead.risk() < PluginCapability::CallerWrite.risk());
         assert!(PluginCapability::CallerWrite.risk() < PluginCapability::CallerCall.risk());
+    }
+
+    /// Calls to another service through the user's PDS reach beyond any
+    /// procedure `caller:call` covers, so they sit behind their own
+    /// capability, and a plugin that starts making them asks for a new
+    /// consent.
+    #[test]
+    fn calls_through_the_users_pds_need_their_own_consent() {
+        let proxy = PluginCapability::CallerProxy;
+        assert_eq!(proxy.risk(), Risk::Critical);
+        assert!(proxy.description().contains("any service the plugin names"));
+        assert!(!PluginCapability::CallerCall.description().contains("PDS"));
+        assert_eq!(
+            requirement_for_import("host_caller_pds_procedure").map(|r| r.any_of),
+            Some(&[PluginCapability::CallerProxy][..])
+        );
+        assert_eq!(
+            requirement_for_import("host_caller_xrpc_procedure").map(|r| r.any_of),
+            Some(&[PluginCapability::CallerCall][..])
+        );
     }
 
     /// The account's email address is personal data `caller:read` never
@@ -1596,6 +1629,7 @@ mod tests {
             ("caller:email", PluginCapability::CallerEmail),
             ("caller:write", PluginCapability::CallerWrite),
             ("caller:call", PluginCapability::CallerCall),
+            ("caller:proxy", PluginCapability::CallerProxy),
             ("records:write", PluginCapability::RecordsWrite),
         ] {
             assert_eq!(PluginCapability::parse_str(name), Some(cap));

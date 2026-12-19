@@ -29,11 +29,8 @@ pub async fn http_request(
     req: HttpRequest,
     follow_redirects: bool,
 ) -> Result<HttpResponse, HttpError> {
-    // Check request count limit
-    usage.http_requests += 1;
-    if usage.http_requests > MAX_HTTP_REQUESTS {
-        return Err(HttpError::TooManyRequests(usage.http_requests));
-    }
+    let sent = req.body.as_ref().map_or(0, |body| body.len() as u64);
+    let limit = charge(usage, sent)?;
 
     // Build request
     let method = req.method.parse().unwrap_or(reqwest::Method::GET);
@@ -56,29 +53,13 @@ pub async fn http_request(
     }
 
     if let Some(body) = req.body {
-        usage.http_bytes_transferred += body.len() as u64;
         builder = builder.body(body);
     }
 
-    // Check transfer limit before sending
-    if usage.http_bytes_transferred > MAX_HTTP_TOTAL_TRANSFER {
-        return Err(HttpError::TransferLimitExceeded(
-            usage.http_bytes_transferred,
-        ));
-    }
-
-    let limit = read_limit(usage.http_bytes_transferred);
     let read = send_bounded(builder, limit, MAX_HTTP_REQUEST_DURATION).await;
     let (status, headers, body) = match read {
         Ok(response) => response,
-        Err(BoundedError::Over(read)) => {
-            usage.http_bytes_transferred += read;
-            return Err(if limit < MAX_HTTP_RESPONSE_SIZE {
-                HttpError::TransferLimitExceeded(usage.http_bytes_transferred)
-            } else {
-                HttpError::ResponseTooLarge(read)
-            });
-        }
+        Err(BoundedError::Over(read)) => return Err(over_limit(usage, limit, read)),
         Err(BoundedError::TimedOut(after)) => return Err(HttpError::TimedOut(after)),
         Err(BoundedError::Failed(e)) => return Err(HttpError::RequestFailed(e)),
     };
@@ -89,6 +70,32 @@ pub async fn http_request(
         headers,
         body,
     })
+}
+
+/// Charge the run one request that sends `sent` bytes, and answer how much
+/// of its response it may read.
+pub(crate) fn charge(usage: &mut ResourceUsage, sent: u64) -> Result<u64, HttpError> {
+    usage.http_requests += 1;
+    if usage.http_requests > MAX_HTTP_REQUESTS {
+        return Err(HttpError::TooManyRequests(usage.http_requests));
+    }
+    usage.http_bytes_transferred += sent;
+    if usage.http_bytes_transferred > MAX_HTTP_TOTAL_TRANSFER {
+        return Err(HttpError::TransferLimitExceeded(
+            usage.http_bytes_transferred,
+        ));
+    }
+    Ok(read_limit(usage.http_bytes_transferred))
+}
+
+/// The error for a response refused at `limit` after `read` bytes.
+pub(crate) fn over_limit(usage: &mut ResourceUsage, limit: u64, read: u64) -> HttpError {
+    usage.http_bytes_transferred += read;
+    if limit < MAX_HTTP_RESPONSE_SIZE {
+        HttpError::TransferLimitExceeded(usage.http_bytes_transferred)
+    } else {
+        HttpError::ResponseTooLarge(read)
+    }
 }
 
 /// How much of a response a run that has already moved `transferred` bytes

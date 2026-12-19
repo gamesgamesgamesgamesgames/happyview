@@ -94,6 +94,7 @@ const EXPECTED_CALLER_IMPORTS: &[&str] = &[
     "env::host_caller_delete_record",
     "env::host_caller_get_email",
     "env::host_caller_get_session",
+    "env::host_caller_pds_procedure",
     "env::host_caller_put_record",
     "env::host_caller_upload_blob",
     "env::host_caller_xrpc_procedure",

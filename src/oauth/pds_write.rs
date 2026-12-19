@@ -131,8 +131,7 @@ impl BufferedResponse {
     async fn read(resp: reqwest::Response) -> Result<Self, AppError> {
         let status = resp.status();
         let headers = resp.headers().clone();
-        let body = resp
-            .bytes()
+        let body = crate::http_retry::read_body(resp)
             .await
             .map_err(|e| AppError::Internal(format!("failed to read PDS response: {e}")))?;
         Ok(Self {
