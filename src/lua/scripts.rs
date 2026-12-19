@@ -51,7 +51,7 @@ const MAX_ATTEMPTS: u32 = 4;
 
 /// A test run reports a script's failure rather than waiting out seven
 /// seconds of backoff for a failure retrying cannot change.
-fn attempts(state: &AppState) -> u32 {
+pub(crate) fn attempts(state: &AppState) -> u32 {
     if state.test.is_some() {
         1
     } else {
@@ -295,11 +295,39 @@ pub enum RecordHookOutcome {
     Skip,
 }
 
-/// Run the record-event script (if any) for a given event.
+/// Run the record scripts for a given event: the plugins' first, then the
+/// operator's.
 ///
 /// Failure mode is fail-open: a script that exhausts its retry budget is
-/// dead-lettered and the event proceeds as if no script had run.
+/// dead-lettered and the event proceeds as if that script had not run.
 pub async fn run_record_event_script(
+    state: &AppState,
+    payload: RecordEventPayload<'_>,
+) -> RecordHookOutcome {
+    match crate::plugin::records::run(state, payload).await {
+        RecordHookOutcome::Skip => RecordHookOutcome::Skip,
+        RecordHookOutcome::Proceed => run_operator_record_script(state, payload).await,
+        RecordHookOutcome::Replace(record) => {
+            let payload = RecordEventPayload {
+                record: Some(&record),
+                ..payload
+            };
+            let outcome = run_operator_record_script(state, payload).await;
+            after_replace(record, outcome)
+        }
+    }
+}
+
+/// The operator's outcome for a body a plugin's script replaced, which
+/// stands unless the operator's script changes it again.
+fn after_replace(record: Value, operator: RecordHookOutcome) -> RecordHookOutcome {
+    match operator {
+        RecordHookOutcome::Proceed => RecordHookOutcome::Replace(record),
+        other => other,
+    }
+}
+
+async fn run_operator_record_script(
     state: &AppState,
     payload: RecordEventPayload<'_>,
 ) -> RecordHookOutcome {
@@ -331,7 +359,7 @@ pub async fn run_record_event_script(
         dead_letter(
             state,
             &DeadLetterEntry {
-                script: &resolved,
+                source: DeadLetterSource::Script(&resolved),
                 host_kind: "record",
                 host_id: &host_id,
                 payload: &event_payload,
@@ -390,7 +418,7 @@ pub async fn run_record_event_script(
     dead_letter(
         state,
         &DeadLetterEntry {
-            script: &resolved,
+            source: DeadLetterSource::Script(&resolved),
             host_kind: "record",
             host_id: &host_id,
             payload: &event_payload,
@@ -414,6 +442,67 @@ pub async fn run_record_event_script(
 /// is an `Err` rather than a fail-open `Proceed`, and nothing is
 /// dead-lettered, since the caller decides what a failure means.
 pub async fn run_record_event_script_strict(
+    state: &AppState,
+    payload: RecordEventPayload<'_>,
+) -> Result<RecordHookOutcome, String> {
+    let from_plugins = crate::plugin::records::run_strict(state, payload)
+        .await
+        .map_err(|failed| failed.to_string())?;
+    match from_plugins {
+        RecordHookOutcome::Skip => Ok(RecordHookOutcome::Skip),
+        RecordHookOutcome::Proceed => run_operator_record_script_strict(state, payload).await,
+        RecordHookOutcome::Replace(record) => {
+            let payload = RecordEventPayload {
+                record: Some(&record),
+                ..payload
+            };
+            let outcome = run_operator_record_script_strict(state, payload).await?;
+            Ok(after_replace(record, outcome))
+        }
+    }
+}
+
+/// A plugin dead letter's retry: the plugins' scripts from `plugin_id`'s
+/// on, then the operator's, each run once. A failure is an `Err`, and
+/// nothing is dead-lettered again.
+pub async fn retry_record_chain_from(
+    state: &AppState,
+    plugin_id: &str,
+    payload: RecordEventPayload<'_>,
+) -> Result<RecordHookOutcome, String> {
+    let from_plugins = crate::plugin::records::resume_from(state, plugin_id, payload)
+        .await
+        .map_err(|failed| failed.to_string())?;
+    match from_plugins {
+        RecordHookOutcome::Skip => Ok(RecordHookOutcome::Skip),
+        RecordHookOutcome::Proceed => run_operator_record_script_once(state, payload).await,
+        RecordHookOutcome::Replace(record) => {
+            let payload = RecordEventPayload {
+                record: Some(&record),
+                ..payload
+            };
+            let outcome = run_operator_record_script_once(state, payload).await?;
+            Ok(after_replace(record, outcome))
+        }
+    }
+}
+
+async fn run_operator_record_script_once(
+    state: &AppState,
+    payload: RecordEventPayload<'_>,
+) -> Result<RecordHookOutcome, String> {
+    let project = state.project.load_full();
+    match state
+        .scripts
+        .resolve_record_event_in(&project, payload.nsid, payload.action)
+        .await
+    {
+        Some(resolved) => run_record_event_once(state, &resolved, payload).await,
+        None => Ok(RecordHookOutcome::Proceed),
+    }
+}
+
+async fn run_operator_record_script_strict(
     state: &AppState,
     payload: RecordEventPayload<'_>,
 ) -> Result<RecordHookOutcome, String> {
@@ -536,7 +625,7 @@ pub async fn run_repo_event_script(
             dead_letter(
                 state,
                 &DeadLetterEntry {
-                    script: resolved,
+                    source: DeadLetterSource::Script(resolved),
                     host_kind: REPO_EVENT_HOST_KIND,
                     host_id: did,
                     payload: input,
@@ -709,7 +798,7 @@ pub async fn run_label_applied_script(
         dead_letter(
             state,
             &DeadLetterEntry {
-                script: &resolved,
+                source: DeadLetterSource::Script(&resolved),
                 host_kind: "label",
                 host_id: &host_id,
                 payload: &payload,
@@ -773,7 +862,7 @@ pub async fn run_label_applied_script(
     dead_letter(
         state,
         &DeadLetterEntry {
-            script: &resolved,
+            source: DeadLetterSource::Script(&resolved),
             host_kind: "label",
             host_id: &host_id,
             payload: &payload,
@@ -875,17 +964,40 @@ fn extract_bool(v: &Value, key: &str) -> Option<bool> {
 // Helpers
 // ---------------------------------------------------------------------------
 
-struct DeadLetterEntry<'a> {
-    script: &'a ResolvedScript,
-    host_kind: &'a str,
-    host_id: &'a str,
-    payload: &'a Value,
-    error: &'a str,
+/// Whose run failed: an operator's script, or a plugin's record script.
+pub(crate) enum DeadLetterSource<'a> {
+    Script(&'a ResolvedScript),
+    Plugin(&'a str),
+}
+
+impl DeadLetterSource<'_> {
+    /// The row's `script_ref`: a trigger id, or `plugin:<id>`.
+    fn script_ref(&self) -> String {
+        match self {
+            Self::Script(script) => script.id.clone(),
+            Self::Plugin(id) => format!("plugin:{id}"),
+        }
+    }
+
+    fn plugin_id(&self) -> Option<&str> {
+        match self {
+            Self::Script(_) => None,
+            Self::Plugin(id) => Some(id),
+        }
+    }
+}
+
+pub(crate) struct DeadLetterEntry<'a> {
+    pub source: DeadLetterSource<'a>,
+    pub host_kind: &'a str,
+    pub host_id: &'a str,
+    pub payload: &'a Value,
+    pub error: &'a str,
     /// How many runs it took to get here. A retry budget that was spent
     /// reports the whole budget; a failure no retry could have changed
     /// reports the one attempt it was worth.
-    attempts: u32,
-    collection: Option<&'a str>,
+    pub attempts: u32,
+    pub collection: Option<&'a str>,
 }
 
 /// The trigger a resolved row's run carries, read from the kind the row was
@@ -920,11 +1032,20 @@ async fn no_interpreter_for(state: &AppState, script: &ResolvedScript) -> bool {
 /// Record a failed run where an operator reads it: the row they retry from
 /// and the event their feed shows. One call because they describe one failure
 /// and a run that wrote only one of them would be a half-told story.
-async fn dead_letter(state: &AppState, entry: &DeadLetterEntry<'_>, subject: &str) {
+pub(crate) async fn dead_letter(state: &AppState, entry: &DeadLetterEntry<'_>, subject: &str) {
     if let Some(test) = &state.test {
         test.note_script_failure(entry.error);
     }
     write_dead_letter(state, entry).await;
+    let mut detail = serde_json::json!({
+        "host_kind": entry.host_kind,
+        "host_id": entry.host_id,
+        "trigger": entry.source.script_ref(),
+        "error": entry.error,
+    });
+    if let Some(plugin) = entry.source.plugin_id() {
+        detail["plugin"] = plugin.into();
+    }
     log_event(
         &state.db,
         EventLog {
@@ -932,12 +1053,7 @@ async fn dead_letter(state: &AppState, entry: &DeadLetterEntry<'_>, subject: &st
             severity: Severity::Error,
             actor_did: None,
             subject: Some(subject.to_string()),
-            detail: serde_json::json!({
-                "host_kind": entry.host_kind,
-                "host_id": entry.host_id,
-                "trigger": entry.script.id,
-                "error": entry.error,
-            }),
+            detail,
         },
         state.db_backend,
     )
@@ -948,12 +1064,12 @@ async fn write_dead_letter(state: &AppState, entry: &DeadLetterEntry<'_>) {
     let payload_str = serde_json::to_string(entry.payload).unwrap_or_else(|_| "{}".to_string());
     let sql = adapt_sql(
         "INSERT INTO happyview_dead_letter_scripts
-            (script_ref, host_kind, host_id, payload, error, attempts, created_at, collection)
-         VALUES (?, ?, ?, ?, ?, ?, ?, ?)",
+            (script_ref, host_kind, host_id, payload, error, attempts, created_at, collection, plugin_id)
+         VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)",
         state.db_backend,
     );
     if let Err(e) = crate::db::query(&sql)
-        .bind(entry.script.id.as_str())
+        .bind(entry.source.script_ref())
         .bind(entry.host_kind)
         .bind(entry.host_id)
         .bind(&payload_str)
@@ -961,13 +1077,14 @@ async fn write_dead_letter(state: &AppState, entry: &DeadLetterEntry<'_>) {
         .bind(entry.attempts as i64)
         .bind(now_rfc3339())
         .bind(entry.collection)
+        .bind(entry.source.plugin_id())
         .execute(&state.db)
         .await
     {
         tracing::error!(
             host_kind = entry.host_kind,
             host_id = entry.host_id,
-            trigger = %entry.script.id,
+            trigger = %entry.source.script_ref(),
             "failed to write dead_letter_scripts: {e}"
         );
     }

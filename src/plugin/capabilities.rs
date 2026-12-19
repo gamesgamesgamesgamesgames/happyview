@@ -7,6 +7,7 @@ use std::collections::HashSet;
 use serde::{Deserialize, Serialize};
 
 use crate::plugin::LoadedPlugin;
+use crate::plugin::records::{HeldElsewhere, RecordScope};
 
 /// How much an operator is trusting a plugin with. Drives the consent UI.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
@@ -82,6 +83,12 @@ pub enum PluginCapability {
     ScriptHost,
     #[serde(rename = "script:test")]
     ScriptTest,
+    #[serde(rename = "record_scripts:shipped")]
+    RecordScriptsShipped,
+    #[serde(rename = "record_scripts:named")]
+    RecordScriptsNamed,
+    #[serde(rename = "record_scripts:any")]
+    RecordScriptsAny,
 }
 
 impl PluginCapability {
@@ -118,6 +125,9 @@ impl PluginCapability {
             WasiStdio,
             ScriptHost,
             ScriptTest,
+            RecordScriptsShipped,
+            RecordScriptsNamed,
+            RecordScriptsAny,
         ]
     }
 
@@ -154,6 +164,9 @@ impl PluginCapability {
             WasiStdio => "wasi:stdio",
             ScriptHost => "script:host",
             ScriptTest => "script:test",
+            RecordScriptsShipped => "record_scripts:shipped",
+            RecordScriptsNamed => "record_scripts:named",
+            RecordScriptsAny => "record_scripts:any",
         }
     }
 
@@ -175,7 +188,8 @@ impl PluginCapability {
             | CallerRead
             | AtprotoRead
             | JobsCreate
-            | WasiStdio => Risk::Medium,
+            | WasiStdio
+            | RecordScriptsShipped => Risk::Medium,
             NetworkRequestUnrestricted
             | DatabaseRead
             | CallerEmail
@@ -185,8 +199,9 @@ impl PluginCapability {
             | LinkedReposUse
             | JobsReadAny
             | SpacesRead
-            | SpacesWrite => Risk::High,
-            DatabaseWrite | CallerCall => Risk::Critical,
+            | SpacesWrite
+            | RecordScriptsNamed => Risk::High,
+            DatabaseWrite | CallerCall | RecordScriptsAny => Risk::Critical,
         }
     }
 
@@ -270,6 +285,15 @@ impl PluginCapability {
             }
             ScriptTest => {
                 "Fire this project's triggers, mock its libraries and record results, only while the test command runs one of its test files."
+            }
+            RecordScriptsShipped => {
+                "Run its own script on records in the collections whose lexicons it installs, before yours. It can change or drop those records before they are stored."
+            }
+            RecordScriptsNamed => {
+                "Run its own script on records in the collections it names, before yours, once you install their lexicons. It can change or drop those records before they are stored."
+            }
+            RecordScriptsAny => {
+                "Run its own script on every record this instance indexes, in any collection, before yours. It can change or drop any record before it is stored."
             }
         }
     }
@@ -789,6 +813,10 @@ pub struct CapabilityEntry {
     pub name: String,
     pub risk: Risk,
     pub description: String,
+    /// For a record-script capability: the collections the plugin's script
+    /// covers under it.
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub collections: Vec<String>,
 }
 
 impl From<PluginCapability> for CapabilityEntry {
@@ -797,7 +825,26 @@ impl From<PluginCapability> for CapabilityEntry {
             name: c.as_str().into(),
             risk: c.risk(),
             description: c.description().into(),
+            collections: Vec::new(),
         }
+    }
+}
+
+impl CapabilityEntry {
+    fn of(plugin: &LoadedPlugin, c: PluginCapability, held: &HeldElsewhere) -> Self {
+        let mut entry = Self::from(c);
+        if let Some(manifest) = plugin.manifest.as_ref() {
+            entry.collections = plugin
+                .record_scripts()
+                .iter()
+                .filter(|e| e.as_str() != crate::plugin::records::ANY)
+                .filter(|e| {
+                    RecordScope::of(manifest, e, held).capability_in(&manifest.capabilities) == c
+                })
+                .cloned()
+                .collect();
+        }
+        entry
     }
 }
 
@@ -811,7 +858,9 @@ pub struct CapabilityReport {
     pub undeclared: Vec<String>,
 }
 
-pub fn report(plugin: &LoadedPlugin) -> Result<CapabilityReport, String> {
+/// `plugin`'s capability report on an instance where `held` are another
+/// source's lexicons.
+pub fn report(plugin: &LoadedPlugin, held: &HeldElsewhere) -> Result<CapabilityReport, String> {
     let requirements = analyze_imports(&plugin.wasm_bytes)?;
     let declared = plugin.declared_capabilities();
     let required = minimal_set(&requirements);
@@ -822,7 +871,10 @@ pub fn report(plugin: &LoadedPlugin) -> Result<CapabilityReport, String> {
         .map(|r| r.any_of[0].as_str().to_string())
         .collect();
     Ok(CapabilityReport {
-        declared: declared.iter().copied().map(Into::into).collect(),
+        declared: declared
+            .iter()
+            .map(|c| CapabilityEntry::of(plugin, *c, held))
+            .collect(),
         required_by_imports: required.into_iter().map(Into::into).collect(),
         undeclared,
     })
@@ -1076,7 +1128,7 @@ mod tests {
             wasm_bytes: module_importing(&["host_kv_get", "host_db_execute"]),
             manifest: Some(manifest),
         };
-        let report = report(&plugin).unwrap();
+        let report = report(&plugin, &HeldElsewhere::default()).unwrap();
         assert_eq!(report.declared.len(), 1);
         assert_eq!(report.declared[0].name, "kv:read");
         assert_eq!(report.required_by_imports.len(), 2);

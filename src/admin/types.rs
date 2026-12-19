@@ -26,6 +26,16 @@ pub(super) struct LexiconSummary {
     /// is refused: the file would restore it at the next boot.
     pub(super) declared: bool,
     pub(super) authority_did: Option<String>,
+    /// The plugin that installed it, while it owns it.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub(super) plugin_id: Option<String>,
+    /// When the plugin stopped shipping it. It stays in use, and the
+    /// plugin's, until the operator keeps or removes it.
+    #[serde(
+        skip_serializing_if = "Option::is_none",
+        serialize_with = "crate::db::serialize_timestamp_opt"
+    )]
+    pub(super) plugin_dropped_at: Option<String>,
     #[serde(serialize_with = "crate::db::serialize_timestamp_opt")]
     pub(super) last_fetched_at: Option<String>,
     /// `None` for a project lexicon, which has no row.
@@ -83,6 +93,8 @@ impl From<crate::catalog::LexiconListing> for LexiconSummary {
             shadows_stored: l.shadows_stored,
             declared: false,
             authority_did: l.authority_did,
+            plugin_id: l.plugin_id,
+            plugin_dropped_at: l.plugin_dropped_at,
             last_fetched_at: l.last_fetched_at,
             created_at: l.created_at,
             updated_at: l.updated_at,
@@ -351,6 +363,20 @@ pub(super) struct PluginSummary {
     pub(super) required_secrets: Vec<SecretDefinition>,
     /// The hooks the operator may implement as scripts.
     pub(super) hooks: Vec<crate::plugin::hooks::HookDefinition>,
+    /// The lexicons the plugin installed and still owns. Removing the plugin
+    /// asks what to do with each.
+    pub(super) lexicons: Vec<String>,
+    /// Lexicons the plugin installed and no longer ships. Each stays in use
+    /// until the operator keeps or removes it.
+    pub(super) dropped_lexicons: Vec<String>,
+    /// Every lexicon the plugin ships, and where each stands here.
+    pub(super) shipped_lexicons: Vec<ShippedLexicon>,
+    /// What the manifest at the plugin's URL asked beyond the operator's
+    /// consent when it loaded, left out until a reload accepts it.
+    pub(super) beyond_consent: Vec<String>,
+    /// The collections whose record events the plugin's own script hears
+    /// before the operator's.
+    pub(super) record_scripts: Vec<String>,
     /// Whether all required secrets have been configured
     pub(super) secrets_configured: bool,
     #[serde(serialize_with = "crate::db::serialize_timestamp_opt")]
@@ -412,6 +438,32 @@ pub(super) struct ListPluginsQuery {
 pub(super) struct RemovePluginQuery {
     #[serde(default)]
     pub(super) force: bool,
+    #[serde(default)]
+    pub(super) keep_lexicons: Option<String>,
+    #[serde(default)]
+    pub(super) remove_lexicons: Option<String>,
+}
+
+impl RemovePluginQuery {
+    pub(super) fn lexicons(&self) -> LexiconDisposalQuery {
+        LexiconDisposalQuery {
+            keep_lexicons: self.keep_lexicons.clone(),
+            remove_lexicons: self.remove_lexicons.clone(),
+        }
+    }
+}
+
+/// A keep-or-remove choice for lexicons a plugin owns, as query params.
+#[derive(Deserialize, Default)]
+pub(super) struct LexiconDisposalQuery {
+    /// Comma-separated ids of lexicons the plugin owns to keep as the
+    /// operator's own.
+    #[serde(default)]
+    pub(super) keep_lexicons: Option<String>,
+    /// Comma-separated ids of lexicons the plugin owns to remove, with the
+    /// records indexed under them.
+    #[serde(default)]
+    pub(super) remove_lexicons: Option<String>,
 }
 
 #[derive(Serialize)]
@@ -456,8 +508,8 @@ pub(super) struct ReloadPluginBody {
     /// channel's, or a pinned version.
     #[serde(default)]
     pub(super) registry: Option<RegistrySelector>,
-    #[serde(default)]
-    pub(super) accepted_capabilities: Option<Vec<String>>,
+    #[serde(flatten)]
+    pub(super) accepted: crate::plugin::consent::Accepted,
 }
 
 /// Which version of a project: a channel to follow or a version to pin. At
@@ -509,8 +561,8 @@ pub(super) struct AddPluginBody {
     #[serde(default)]
     pub(super) registry: Option<RegistryProjectRef>,
     pub(super) sha256: Option<String>,
-    #[serde(default)]
-    pub(super) accepted_capabilities: Option<Vec<String>>,
+    #[serde(flatten)]
+    pub(super) accepted: crate::plugin::consent::Accepted,
 }
 
 #[derive(Deserialize)]
@@ -559,9 +611,35 @@ pub(super) struct PluginPreviewResponse {
     #[serde(default)]
     pub(super) allowed_hosts: Vec<String>,
     pub(super) capabilities: crate::plugin::capabilities::CapabilityReport,
+    /// Every lexicon the plugin ships, and what installing it would do here.
+    pub(super) lexicons: Vec<ShippedLexicon>,
     pub(super) sha256: String,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub(super) registry: Option<PreviewRegistry>,
+}
+
+/// A lexicon a plugin ships.
+#[derive(Serialize, Debug, Clone, PartialEq, Eq)]
+pub(super) struct ShippedLexicon {
+    pub(super) id: String,
+    /// The main definition's type, such as `record` or `query`.
+    pub(super) lexicon_type: Option<String>,
+    pub(super) status: ShippedStatus,
+    /// A record lexicon the install adds, which is indexed.
+    pub(super) indexes: bool,
+    /// One of those the install also backfills from the network.
+    pub(super) backfills: bool,
+}
+
+#[derive(Serialize, Debug, Clone, Copy, PartialEq, Eq)]
+#[serde(rename_all = "snake_case")]
+pub(super) enum ShippedStatus {
+    /// The install adds it, owned by the plugin.
+    Adds,
+    /// The plugin already owns it.
+    Owned,
+    /// Another source here holds it, and keeps it.
+    HeldElsewhere,
 }
 
 #[derive(Serialize)]

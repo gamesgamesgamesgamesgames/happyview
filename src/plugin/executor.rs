@@ -24,6 +24,7 @@ use crate::plugin::{
     ScriptExecuteInput, ScriptExecuteOutput, ScriptExecuteReport, ScriptKind, ScriptValidateInput,
     ScriptValidateOutput, TokenSet,
 };
+use happyview_plugin_sdk::wire::{RecordDecision, RecordScriptEvent};
 use std::collections::{HashMap, HashSet};
 use std::sync::Arc;
 use thiserror::Error;
@@ -523,7 +524,19 @@ fn typed(
     })
 }
 
+/// What a WASI import traps with when the plugin lacks its capability.
+#[derive(Debug, Clone, Error)]
+#[error("plugin '{plugin_id}' lacks the {needs} capability for {import}")]
+struct LacksCapability {
+    plugin_id: String,
+    needs: String,
+    import: String,
+}
+
 fn classify_error(state: &PluginState, e: wasmtime::Error) -> ExecutionError {
+    if let Some(lacks) = e.downcast_ref::<LacksCapability>() {
+        return ExecutionError::Trap(wasmtime::Error::msg(lacks.to_string()));
+    }
     match e.downcast_ref::<wasmtime::Trap>() {
         Some(wasmtime::Trap::Interrupt) | Some(wasmtime::Trap::OutOfFuel) => {
             return ExecutionError::Timeout;
@@ -783,6 +796,24 @@ impl PluginExecutor {
                 .unwrap_or(Err(ExecutionError::Timeout)),
             None => call.await,
         }
+    }
+
+    /// Run library `lib_id`'s record script on `event`. It acts for no caller.
+    pub async fn run_record_script(
+        &self,
+        lib_id: &str,
+        event: &RecordScriptEvent,
+    ) -> Result<RecordDecision, ExecutionError> {
+        let input = serde_json::to_value(event)
+            .map_err(|e| ExecutionError::InvalidResponse(e.to_string()))?;
+        let mut inst = self
+            .instantiate_library(lib_id, &LibraryCallContext::default(), None, 0)
+            .await?;
+        let decision = inst
+            .call_plugin_function(crate::plugin::records::EXPORT, &input)
+            .await?;
+        inst.settle_pending_calls(self.script_wall_clock()).await;
+        Ok(decision)
     }
 
     /// Run a script through interpreter `plugin_id`.
@@ -1335,6 +1366,49 @@ impl PluginExecutor {
         Ok(Arc::clone(cell.get_or_init(|| built)))
     }
 
+    /// [`Self::linker_for`]'s linker, unless `plugin` imports WASI functions
+    /// its capabilities don't cover. That happens only to a plugin held to
+    /// what the operator accepted, and it gets a linker of its own in which
+    /// each of those imports traps.
+    fn linker_for_plugin(
+        &self,
+        plugin: &LoadedPlugin,
+        module: &wasmtime::Module,
+    ) -> Result<Arc<Linker<PluginState>>, ExecutionError> {
+        let held: HashSet<PluginCapability> = Self::effective_capabilities(plugin)?;
+        let uncovered: Vec<_> = module
+            .imports()
+            .filter(|import| import.module() == capabilities::WASI_MODULE)
+            .filter_map(|import| {
+                let requirement = capabilities::requirement_for_wasi_import(import.name())?;
+                let wasmtime::ExternType::Func(ty) = import.ty() else {
+                    return None;
+                };
+                (!requirement.any_of.iter().any(|c| held.contains(c)))
+                    .then(|| (import.name().to_string(), ty, requirement))
+            })
+            .collect();
+        if uncovered.is_empty() {
+            return self.linker_for(module);
+        }
+        let mut linker = self.new_linker(true)?;
+        linker.allow_shadowing(true);
+        for (name, ty, requirement) in uncovered {
+            let needs: Vec<&str> = requirement.any_of.iter().map(|c| c.as_str()).collect();
+            let lacks = LacksCapability {
+                plugin_id: plugin.info.id.clone(),
+                needs: needs.join(" or "),
+                import: name.clone(),
+            };
+            linker
+                .func_new(capabilities::WASI_MODULE, &name, ty, move |_, _, _| {
+                    Err(wasmtime::Error::new(lacks.clone()))
+                })
+                .map_err(|e| ExecutionError::Instantiation(e.into()))?;
+        }
+        Ok(Arc::new(linker))
+    }
+
     /// The store state for one instance of `plugin`.
     async fn build_state(
         &self,
@@ -1443,7 +1517,7 @@ impl PluginExecutor {
             .map_err(ExecutionError::Instantiation)?;
 
         let linking = std::time::Instant::now();
-        let linker = self.linker_for(&module)?;
+        let linker = self.linker_for_plugin(plugin, &module)?;
         let link = linking.elapsed();
         let state = self.build_state(plugin, scope, secrets, config).await?;
 

@@ -21,6 +21,7 @@ import {
 import type { LexiconDetail, LexiconSummary } from "@/types/lexicons";
 import type { Script, TriggerKind } from "@/types/scripts";
 import { BackfillHint } from "@/components/backfill-hint";
+import { LifecycleNotice } from "@/components/plugin-lifecycle";
 import { SiteHeader } from "@/components/site-header";
 import { EditedSinceDeploy } from "@/components/project/edited-since-deploy";
 import { Badge } from "@/components/ui/badge";
@@ -176,7 +177,8 @@ export default function LexiconDetailPage() {
   // A file on the instance's own disk owns this lexicon: it changes by
   // editing that file. A deployed project's lexicons are edited here.
   const locked = lexicon.locked;
-  const readOnly = isNetwork || locked;
+  const pluginId = lexicon.layer === "plugin" ? lexicon.plugin_id : undefined;
+  const readOnly = isNetwork || locked || pluginId !== undefined;
 
   // Triggers that target this lexicon's id, given its type.
   //
@@ -209,6 +211,24 @@ export default function LexiconDetailPage() {
           <div className="empty:hidden mb-4">
             <BackfillHint />
           </div>
+
+          {pluginId && lexicon.plugin_dropped_at ? (
+            <div className="mb-4">
+              <LifecycleNotice
+                tone="warning"
+                title={`The ${pluginId} plugin no longer ships this lexicon`}
+              >
+                It stays in use until you keep or remove it on the{" "}
+                <Link
+                  href={`/dashboard/settings/plugins/${encodeURIComponent(pluginId)}`}
+                  className="underline"
+                >
+                  plugin&apos;s page
+                </Link>
+                .
+              </LifecycleNotice>
+            </div>
+          ) : null}
 
           {/* Metadata */}
           <div className="grid grid-cols-2 gap-x-8 gap-y-3 sm:grid-cols-3 lg:grid-cols-4">
@@ -370,6 +390,11 @@ export default function LexiconDetailPage() {
             <p className="text-muted-foreground text-sm self-center">
               Defined by <span className="font-mono">{projectPath}</span>. Edit
               that file to change this lexicon.
+            </p>
+          ) : pluginId && lexicon.plugin_dropped_at ? null : pluginId ? (
+            <p className="text-muted-foreground text-sm self-center">
+              Installed by the <span className="font-mono">{pluginId}</span>{" "}
+              plugin. Remove the plugin to delete it.
             </p>
           ) : lexicon.declared ? (
             <p className="text-muted-foreground text-sm self-center">

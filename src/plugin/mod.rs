@@ -2,16 +2,19 @@ pub mod attestation;
 pub mod caller;
 pub mod capabilities;
 pub mod config;
+pub mod consent;
 pub mod encryption;
 pub mod executor;
 pub mod graph;
 pub mod hooks;
 pub mod host;
+pub mod lexicons;
 pub mod library;
 pub mod loader;
 pub mod memory;
 pub mod official_registry;
 pub mod prepared;
+pub mod records;
 pub mod registry_source;
 mod runtime;
 pub mod secrets;
@@ -70,6 +73,87 @@ struct StoredPlugin {
     registry_name: Option<String>,
     registry_channel: Option<String>,
     version_uri: Option<String>,
+    manifest: Option<String>,
+}
+
+/// Holds `plugin` to the manifest stored when the operator last installed or
+/// reloaded it. A row without one predates record scripts and shipped
+/// lexicons, so its consent covered capabilities alone. One that doesn't
+/// read back grants nothing.
+fn hold_to_consent(plugin: &mut LoadedPlugin, stored: Option<&str>) -> Vec<String> {
+    let Some(fetched) = plugin.manifest.clone() else {
+        return Vec::new();
+    };
+    let consented = match stored.map(serde_json::from_str::<PluginManifest>) {
+        Some(Ok(consented)) => consented,
+        Some(Err(e)) => {
+            tracing::warn!(
+                plugin_id = %plugin.info.id,
+                "the plugin's stored manifest doesn't read back ({e}); it runs with nothing \
+                 granted until a reload"
+            );
+            PluginManifest {
+                capabilities: Vec::new(),
+                record_scripts: Vec::new(),
+                lexicons: Vec::new(),
+                ..fetched
+            }
+        }
+        None => PluginManifest {
+            record_scripts: Vec::new(),
+            lexicons: Vec::new(),
+            ..fetched
+        },
+    };
+    consent::hold_to_consent(plugin, &consented)
+}
+
+/// `plugin` held to consent, with what its manifest asks beyond it.
+fn held_to_consent(mut plugin: LoadedPlugin, stored: Option<&str>) -> (LoadedPlugin, Vec<String>) {
+    let beyond = hold_to_consent(&mut plugin, stored);
+    if !beyond.is_empty() {
+        tracing::warn!(
+            plugin_id = %plugin.info.id,
+            beyond = ?beyond,
+            "the plugin's manifest asks for more than was accepted; it runs without that \
+             until a reload accepts it"
+        );
+    }
+    (plugin, beyond)
+}
+
+/// Instantiates each plugin held to consent at boot. Its WASI imports the
+/// held manifest doesn't cover trap, and one that traps while instantiating
+/// can't run at all, so it is unloaded until a reload accepts what it needs.
+pub async fn probe_held(state: &crate::AppState) {
+    let held: Vec<String> = state
+        .plugin_registry
+        .beyond_consent
+        .read()
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
+        .keys()
+        .cloned()
+        .collect();
+    let executor = state.plugin_executor();
+    for id in held {
+        let Err(ExecutionError::Instantiation(e)) = executor
+            .instantiate(&id, "boot", HashMap::new(), serde_json::Value::Null)
+            .await
+        else {
+            continue;
+        };
+        tracing::warn!(
+            plugin_id = %id,
+            "plugin is installed but not loaded: it needs more than was accepted to start \
+             ({e:#}); its record scripts don't run until a reload accepts it"
+        );
+        let beyond = state.plugin_registry.beyond_consent(&id);
+        state.plugin_registry.remove(&id).await;
+        state
+            .plugin_registry
+            .beyond_consent_mut()
+            .insert(id, beyond);
+    }
 }
 
 impl StoredPlugin {
@@ -128,6 +212,13 @@ pub struct PluginRegistry {
     /// Bumped whenever an interpreter registers or leaves, so a project
     /// snapshot whose artifacts it made can be rebuilt.
     interpreter_generation: tokio::sync::watch::Sender<u64>,
+    /// Held across an admin install, reload or removal, so one never
+    /// interleaves with another: a removal releasing a plugin's lexicons
+    /// can't race a reload storing them again.
+    changes: tokio::sync::Mutex<()>,
+    /// For a plugin loaded from its URL at boot, what the manifest there asks
+    /// beyond the operator's consent, left out until a reload accepts it.
+    beyond_consent: std::sync::RwLock<HashMap<String, Vec<String>>>,
 }
 
 impl Default for PluginRegistry {
@@ -141,6 +232,8 @@ impl Default for PluginRegistry {
             stamps: std::sync::RwLock::new(HashMap::new()),
             prepared: prepared::PreparedCache::default(),
             interpreter_generation: tokio::sync::watch::channel(0).0,
+            changes: tokio::sync::Mutex::new(()),
+            beyond_consent: Default::default(),
         }
     }
 }
@@ -161,6 +254,8 @@ impl PluginRegistry {
             stamps: std::sync::RwLock::new(HashMap::new()),
             prepared: prepared::PreparedCache::default(),
             interpreter_generation: tokio::sync::watch::channel(0).0,
+            changes: tokio::sync::Mutex::new(()),
+            beyond_consent: Default::default(),
         }
     }
 
@@ -271,6 +366,7 @@ impl PluginRegistry {
 
     pub async fn register(&self, plugin: LoadedPlugin) {
         let id = plugin.info.id.clone();
+        self.beyond_consent_mut().remove(&id);
         self.invalidate_api_surface(&id).await;
         self.evict_module(&id);
 
@@ -391,6 +487,29 @@ impl PluginRegistry {
         Ok(())
     }
 
+    /// Wait for any other admin change to plugins to finish, and hold off
+    /// the next until the guard drops.
+    pub async fn lock_changes(&self) -> tokio::sync::MutexGuard<'_, ()> {
+        self.changes.lock().await
+    }
+
+    /// What the manifest at a plugin's URL asked beyond the operator's
+    /// consent when it was loaded at boot.
+    pub fn beyond_consent(&self, id: &str) -> Vec<String> {
+        self.beyond_consent
+            .read()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .get(id)
+            .cloned()
+            .unwrap_or_default()
+    }
+
+    fn beyond_consent_mut(&self) -> std::sync::RwLockWriteGuard<'_, HashMap<String, Vec<String>>> {
+        self.beyond_consent
+            .write()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+    }
+
     pub async fn get(&self, id: &str) -> Option<Arc<LoadedPlugin>> {
         self.plugins.read().await.get(id).cloned()
     }
@@ -400,6 +519,7 @@ impl PluginRegistry {
     }
 
     pub async fn remove(&self, id: &str) -> Option<Arc<LoadedPlugin>> {
+        self.beyond_consent_mut().remove(id);
         self.invalidate_api_surface(id).await;
         self.evict_module(id);
         let mut plugins = self.plugins.write().await;
@@ -421,7 +541,8 @@ impl PluginRegistry {
 
         let sql = adapt_sql(
             "SELECT id, source, url, sha256, manifest_url, manifest_blob_cid, package_cid,
-                    manifest_cid, registry_did, registry_name, registry_channel, version_uri
+                    manifest_cid, registry_did, registry_name, registry_channel, version_uri,
+                    manifest
              FROM happyview_plugins WHERE enabled = true",
             self.db_backend,
         );
@@ -432,7 +553,9 @@ impl PluginRegistry {
             .map_err(|e| format!("Failed to load plugins from DB: {}", e))?;
 
         let mut plugins = Vec::new();
+        let mut beyond_consent = HashMap::new();
 
+        let installed: Vec<String> = rows.iter().map(|r| r.id.clone()).collect();
         for row in rows {
             let registry = row.registry_install();
             let StoredPlugin {
@@ -440,6 +563,7 @@ impl PluginRegistry {
                 source,
                 url,
                 sha256,
+                manifest,
                 ..
             } = row;
             // Skip if already loaded
@@ -469,6 +593,11 @@ impl PluginRegistry {
                                 {
                                     Ok(plugin) => {
                                         tracing::info!(plugin_id = %id, "Loaded plugin from DB");
+                                        let (plugin, beyond) =
+                                            held_to_consent(plugin, manifest.as_deref());
+                                        if !beyond.is_empty() {
+                                            beyond_consent.insert(id.clone(), beyond);
+                                        }
                                         plugins.push(plugin);
                                     }
                                     Err(e) => {
@@ -504,8 +633,17 @@ impl PluginRegistry {
 
         let count = plugins.len();
         let failures = self.register_all(plugins).await;
+        self.beyond_consent_mut().extend(beyond_consent);
         for (id, err) in &failures {
             tracing::error!(plugin_id = %id, error = %err, "Failed to install plugin from DB");
+        }
+        let loaded = self.plugins.read().await;
+        for id in installed.iter().filter(|id| !loaded.contains_key(*id)) {
+            tracing::warn!(
+                plugin_id = %id,
+                "plugin is installed but not loaded: its record scripts don't run, so records \
+                 they would see are stored without them until it loads"
+            );
         }
         Ok(count - failures.len())
     }
@@ -595,6 +733,16 @@ impl PluginRegistry {
     /// case dependents are removed too. Returns the ids removed, dependents
     /// first; empty when `id` was not installed.
     pub async fn uninstall(&self, id: &str, force: bool) -> Result<Vec<String>, GraphError> {
+        let ids = self.removal_order(id, force).await?;
+        for id in &ids {
+            self.remove(id).await;
+        }
+        Ok(ids)
+    }
+
+    /// The ids [`uninstall`](Self::uninstall) would remove, dependents
+    /// first, without removing them.
+    pub async fn removal_order(&self, id: &str, force: bool) -> Result<Vec<String>, GraphError> {
         if self.get(id).await.is_none() {
             return Ok(Vec::new());
         }
@@ -606,9 +754,6 @@ impl PluginRegistry {
             Vec::new()
         };
         ids.push(id.to_string());
-        for id in &ids {
-            self.remove(id).await;
-        }
         Ok(ids)
     }
 
@@ -664,6 +809,20 @@ impl PluginRegistry {
         failures
     }
 
+    /// The libraries running a record script for `collection`, by id.
+    pub async fn record_scripts_for(&self, collection: &str) -> Vec<Arc<LoadedPlugin>> {
+        let mut out: Vec<Arc<LoadedPlugin>> = self
+            .plugins
+            .read()
+            .await
+            .values()
+            .filter(|p| records::covers(p.record_scripts(), collection))
+            .cloned()
+            .collect();
+        out.sort_by(|a, b| a.info.id.cmp(&b.info.id));
+        out
+    }
+
     pub async fn list_by_type(&self, plugin_type: PluginType) -> Vec<Arc<LoadedPlugin>> {
         self.plugins
             .read()
@@ -704,6 +863,61 @@ impl PluginRegistry {
 mod tests {
     use super::*;
 
+    fn url_plugin(manifest: serde_json::Value) -> LoadedPlugin {
+        let manifest: PluginManifest = serde_json::from_value(manifest).unwrap();
+        LoadedPlugin {
+            info: PluginInfo {
+                id: manifest.id.clone(),
+                name: manifest.name.clone(),
+                version: manifest.version.clone(),
+                api_version: manifest.api_version.clone(),
+                icon_url: None,
+                required_secrets: vec![],
+                auth_type: "none".into(),
+                config_schema: None,
+            },
+            source: PluginSource::File { path: "/p".into() },
+            wasm_bytes: Vec::new(),
+            manifest: Some(manifest),
+        }
+    }
+
+    fn thing_lexicon() -> serde_json::Value {
+        serde_json::json!({
+            "lexicon": 1, "id": "com.example.thing",
+            "defs": {"main": {"type": "record", "key": "tid", "record": {"type": "object", "properties": {}}}},
+        })
+    }
+
+    #[test]
+    fn a_stored_manifest_that_does_not_read_back_grants_nothing() {
+        let mut plugin = url_plugin(serde_json::json!({
+            "id": "p", "name": "p", "version": "1.0.0", "api_version": "2",
+            "plugin_type": "library", "capabilities": ["kv:read", "record_scripts:shipped"],
+            "lexicons": [thing_lexicon()], "record_scripts": ["com.example.thing"],
+        }));
+        let beyond = hold_to_consent(&mut plugin, Some("{not json"));
+        assert_eq!(beyond.len(), 3, "{beyond:?}");
+        let held = plugin.manifest.unwrap();
+        assert!(held.capabilities.is_empty());
+        assert!(held.record_scripts.is_empty());
+        assert!(held.lexicons.is_empty());
+    }
+
+    #[test]
+    fn a_row_without_a_stored_manifest_keeps_its_capabilities_alone() {
+        let mut plugin = url_plugin(serde_json::json!({
+            "id": "p", "name": "p", "version": "1.0.0", "api_version": "2",
+            "plugin_type": "library", "capabilities": ["kv:read", "record_scripts:shipped"],
+            "lexicons": [thing_lexicon()], "record_scripts": ["com.example.thing"],
+        }));
+        hold_to_consent(&mut plugin, None);
+        let held = plugin.manifest.unwrap();
+        assert_eq!(held.capabilities.len(), 2);
+        assert!(held.record_scripts.is_empty());
+        assert!(held.lexicons.is_empty());
+    }
+
     #[test]
     fn a_row_missing_its_record_columns_reloads_without_inventing_them() {
         let row = StoredPlugin {
@@ -719,6 +933,7 @@ mod tests {
             registry_name: Some("p".into()),
             registry_channel: None,
             version_uri: None,
+            manifest: None,
         };
         let install = row.registry_install().expect("still reloadable by CID");
         assert_eq!(install.version_uri, None);

@@ -1564,6 +1564,7 @@ import type {
   PluginType,
   PluginDependency,
   CapabilityReport,
+  ShippedLexicon,
   LifecycleState,
 } from "@/types/plugins";
 export type {
@@ -1644,26 +1645,60 @@ export function previewedVersion(preview: PluginPreview): string {
 export type PluginOrigin =
   { url: string; sha256?: string } | { registry: RegistryProjectRef };
 
-export function addPlugin(
-  body: PluginOrigin & { accepted_capabilities?: string[] },
-) {
+/** What a request consents to: each capability, the collections each
+ * record-script capability reaches, and each lexicon the plugin ships. */
+export interface Acceptance {
+  accepted_capabilities: string[];
+  accepted_collections: Record<string, string[]>;
+  accepted_lexicons: string[];
+}
+
+export function addPlugin(body: PluginOrigin & Partial<Acceptance>) {
   return apiFetch<PluginSummary>("/admin/plugins", {
     method: "POST",
     body: JSON.stringify(body),
   });
 }
 
-export function removePlugin(id: string) {
-  return apiFetch(`/admin/plugins/${encodeURIComponent(id)}`, {
-    method: "DELETE",
-  });
+export type LexiconDisposal = "keep" | "remove";
+
+function disposalQuery(lexicons: Record<string, LexiconDisposal>): string {
+  const params = new URLSearchParams();
+  for (const disposal of ["keep", "remove"] as const) {
+    const ids = Object.keys(lexicons).filter((l) => lexicons[l] === disposal);
+    if (ids.length > 0) params.set(`${disposal}_lexicons`, ids.join(","));
+  }
+  return params.size > 0 ? `?${params}` : "";
+}
+
+/** `lexicons` says, for each lexicon the plugin installed, whether it stays
+ * as the operator's own or goes with its indexed records. */
+export function removePlugin(
+  id: string,
+  lexicons: Record<string, LexiconDisposal> = {},
+) {
+  return apiFetch(
+    `/admin/plugins/${encodeURIComponent(id)}${disposalQuery(lexicons)}`,
+    { method: "DELETE" },
+  );
+}
+
+/** Keeps or removes lexicons the plugin no longer ships. */
+export function releaseDroppedLexicons(
+  id: string,
+  lexicons: Record<string, LexiconDisposal>,
+) {
+  return apiFetch(
+    `/admin/plugins/${encodeURIComponent(id)}/dropped-lexicons${disposalQuery(lexicons)}`,
+    { method: "POST" },
+  );
 }
 
 export function reloadPlugin(
   id: string,
   body?:
-    | { url?: string; accepted_capabilities?: string[] }
-    | { registry: RegistrySelector; accepted_capabilities?: string[] },
+    | ({ url?: string } & Partial<Acceptance>)
+    | ({ registry: RegistrySelector } & Partial<Acceptance>),
 ) {
   return apiFetch<PluginSummary>(
     `/admin/plugins/${encodeURIComponent(id)}/reload`,
@@ -1788,6 +1823,8 @@ export interface PluginPreview {
   dependencies: PluginDependency[];
   allowed_hosts: string[];
   capabilities: CapabilityReport;
+  /** Every lexicon the plugin ships, and what installing it would do here. */
+  lexicons: ShippedLexicon[];
   sha256: string;
   /** The registry version a registry preview resolved to. */
   registry?: PreviewRegistry;

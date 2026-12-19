@@ -633,6 +633,30 @@ pub(crate) async fn apply_retry(
     Ok(apply_record(state, ev, Hook::Given(hook)).await)
 }
 
+/// A plugin dead letter's retry: run the record scripts again from the
+/// plugin that failed, then apply the event with what they returned.
+pub(crate) async fn apply_plugin_retry(
+    state: &AppState,
+    plugin_id: &str,
+    ev: &RecordEvent,
+) -> Result<IngestOutcome, String> {
+    let uri = ev.key.uri();
+    let hook = crate::lua::scripts::retry_record_chain_from(
+        state,
+        plugin_id,
+        RecordEventPayload {
+            nsid: &ev.key.collection,
+            action: ev.action.as_str(),
+            uri: &uri,
+            did: &ev.key.did,
+            rkey: &ev.key.rkey,
+            record: ev.body.as_ref(),
+        },
+    )
+    .await?;
+    Ok(apply_record(state, ev, Hook::Given(hook)).await)
+}
+
 /// Whether `collection` is an indexed record lexicon. A record lexicon
 /// installed unindexed is known but not ingested, so its events are skipped
 /// like an unknown collection's.

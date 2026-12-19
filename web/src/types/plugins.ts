@@ -10,6 +10,22 @@ export interface CapabilityEntry {
   name: string;
   risk: CapabilityRisk;
   description: string;
+  /** For a record-script capability, the collections it covers. */
+  collections?: string[];
+}
+
+/** A lexicon a plugin ships, and what installing it does here. */
+export interface ShippedLexicon {
+  id: string;
+  /** The main definition's type, such as `record` or `query`. */
+  lexicon_type: string | null;
+  /** `adds`: the install adds it, owned by the plugin. `owned`: the plugin
+   * already owns it. `held_elsewhere`: another source here keeps it. */
+  status: "adds" | "owned" | "held_elsewhere";
+  /** A record lexicon the install adds, which is indexed. */
+  indexes: boolean;
+  /** One of those the install also backfills from the network. */
+  backfills: boolean;
 }
 
 export interface CapabilityReport {
@@ -97,6 +113,17 @@ export interface PluginSummary {
   required_secrets: SecretDefinition[];
   /** Hooks the operator may implement as `hook:<plugin>/<name>` scripts. */
   hooks?: { name: string; description?: string | null }[];
+  /** Lexicons the plugin installed and still owns. */
+  lexicons: string[];
+  /** Lexicons it installed and no longer ships, waiting for a keep or remove. */
+  dropped_lexicons: string[];
+  /** Every lexicon the plugin ships, and where each stands here. */
+  shipped_lexicons: ShippedLexicon[];
+  /** Collections whose record events the plugin's own script hears first. */
+  record_scripts: string[];
+  /** What the manifest at the plugin's URL asks beyond what was accepted.
+   * The plugin runs without it until a reload accepts it. */
+  beyond_consent: string[];
   secrets_configured: boolean;
   loaded_at: string | null;
   update_available: boolean;

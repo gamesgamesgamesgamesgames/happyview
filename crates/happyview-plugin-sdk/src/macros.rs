@@ -71,6 +71,11 @@ macro_rules! export_abi {
 /// context to the handler, and wraps whatever comes back. Input it cannot parse
 /// becomes a `BAD_INPUT` error envelope — it never panics and never traps.
 ///
+/// A library that runs record scripts for the collections its manifest lists
+/// under `record_scripts` adds `record: handler`, a `fn(&RecordScriptEvent) ->
+/// Result<RecordDecision, PluginError>`, which becomes the `handle_record`
+/// export.
+///
 /// ```ignore
 /// happyview_plugin_sdk::library_plugin! {
 ///     info: PluginInfo::new("http", "HTTP Client", "1.0.0"),
@@ -85,6 +90,22 @@ macro_rules! export_abi {
 /// ```
 #[macro_export]
 macro_rules! library_plugin {
+    (
+        info: $info:expr,
+        surface: $surface:expr,
+        call: $call:expr,
+        record: $record:expr $(,)?
+    ) => {
+        $crate::library_plugin!(info: $info, surface: $surface, call: $call);
+
+        #[cfg_attr(target_arch = "wasm32", no_mangle)]
+        pub extern "C" fn handle_record(ptr: u32, len: u32) -> i64 {
+            let handler: fn(
+                &$crate::RecordScriptEvent,
+            ) -> core::result::Result<$crate::RecordDecision, $crate::PluginError> = $record;
+            $crate::abi::dispatch_input(ptr, len, handler)
+        }
+    };
     (info: $info:expr, surface: $surface:expr, call: $call:expr $(,)?) => {
         $crate::export_abi!();
 
@@ -363,5 +384,41 @@ mod interpreter_macro_with_declarations {
         assert_eq!(execute(0, 0), 0);
         assert_eq!(validate(0, 0), 0);
         assert_eq!(get_declarations(0, 0), 0);
+    }
+}
+
+#[cfg(test)]
+mod library_macro_with_record {
+    use crate::{
+        ApiSurface, CallContext, PluginError, PluginInfo, RecordDecision, RecordScriptEvent, Value,
+    };
+
+    crate::library_plugin! {
+        info: PluginInfo::new("fixture", "Fixture", "1.0.0"),
+        surface: surface,
+        call: dispatch,
+        record: record,
+    }
+
+    fn surface() -> ApiSurface {
+        ApiSurface::new("fixture")
+    }
+
+    fn dispatch(_: &str, _: &[Value], _: &CallContext) -> Result<Value, PluginError> {
+        Ok(Value::Null)
+    }
+
+    fn record(_: &RecordScriptEvent) -> Result<RecordDecision, PluginError> {
+        Ok(RecordDecision::Proceed)
+    }
+
+    #[test]
+    fn the_record_arm_adds_handle_record() {
+        assert_eq!(alloc(16), 0);
+        dealloc(0, 0);
+        assert_eq!(plugin_info(), 0);
+        assert_eq!(get_api_surface(), 0);
+        assert_eq!(call(0, 0), 0);
+        assert_eq!(handle_record(0, 0), 0);
     }
 }

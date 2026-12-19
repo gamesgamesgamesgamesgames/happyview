@@ -1,13 +1,19 @@
 import { Badge } from "@/components/ui/badge";
 import { Checkbox } from "@/components/ui/checkbox";
-import type { CapabilityEntry, CapabilityRisk } from "@/types/plugins";
+import type {
+  CapabilityEntry,
+  CapabilityRisk,
+  ShippedLexicon,
+} from "@/types/plugins";
 
 import {
+  acceptance,
   newCapabilities,
+  newLexicons,
   visibleCapabilities,
 } from "@/lib/plugin-capabilities";
 
-export { newCapabilities, visibleCapabilities };
+export { acceptance, newCapabilities, newLexicons, visibleCapabilities };
 
 const RISK_LABEL: Record<CapabilityRisk, string> = {
   low: "Low risk",
@@ -62,6 +68,11 @@ export function PluginCapabilities({
                 Hosts: {allowedHosts.join(", ")}
               </p>
             )}
+          {entry.collections && entry.collections.length > 0 && (
+            <p className="text-xs text-muted-foreground">
+              Collections: {entry.collections.join(", ")}
+            </p>
+          )}
           {entry.name === "network:request:defined" && (
             <p className="text-xs text-muted-foreground">
               {allowedHosts && allowedHosts.length > 0
@@ -75,14 +86,60 @@ export function PluginCapabilities({
   );
 }
 
+function lexiconBadge(lexicon: ShippedLexicon): string | null {
+  switch (lexicon.status) {
+    case "held_elsewhere":
+      return "Already on this instance";
+    case "owned":
+      return "Installed";
+    case "adds":
+      if (lexicon.backfills) return "Indexed and backfilled";
+      return lexicon.indexes ? "Indexed" : null;
+  }
+}
+
+/** The lexicons a plugin ships, and what installing each does here. */
+export function PluginLexicons({ lexicons }: { lexicons: ShippedLexicon[] }) {
+  if (lexicons.length === 0) return null;
+  return (
+    <div className="flex flex-col gap-2">
+      <h3 className="text-sm font-medium">Lexicons</h3>
+      <ul className="space-y-2">
+        {lexicons.map((lexicon) => {
+          const badge = lexiconBadge(lexicon);
+          return (
+            <li
+              key={lexicon.id}
+              className="flex flex-wrap items-center gap-2 rounded-md border p-2"
+            >
+              <code className="text-xs">{lexicon.id}</code>
+              {lexicon.lexicon_type && (
+                <span className="text-xs text-muted-foreground">
+                  {lexicon.lexicon_type}
+                </span>
+              )}
+              {badge && (
+                <Badge variant={lexicon.backfills ? "default" : "outline"}>
+                  {badge}
+                </Badge>
+              )}
+            </li>
+          );
+        })}
+      </ul>
+    </div>
+  );
+}
+
 /**
  * Asks for consent to what a new version adds. The reload names everything
- * the new version declares, so the server grants no more than was shown
- * here; with nothing new there is nothing to ask.
+ * the new version declares and ships, so the server grants no more than was
+ * shown here; with nothing new there is nothing to ask.
  */
 export function CapabilityConsent({
   id,
   entries,
+  lexicons = [],
   allowedHosts,
   accepted,
   onAcceptedChange,
@@ -90,18 +147,22 @@ export function CapabilityConsent({
 }: {
   id: string;
   entries: CapabilityEntry[];
+  lexicons?: ShippedLexicon[];
   allowedHosts?: string[];
   accepted: boolean;
   onAcceptedChange: (accepted: boolean) => void;
   disabled?: boolean;
 }) {
-  if (entries.length === 0) return null;
+  if (entries.length === 0 && lexicons.length === 0) return null;
   return (
     <div className="flex flex-col gap-3 rounded-lg border p-4">
       <p className="text-sm font-medium">
         This version asks for new permissions
       </p>
-      <PluginCapabilities entries={entries} allowedHosts={allowedHosts} />
+      {entries.length > 0 && (
+        <PluginCapabilities entries={entries} allowedHosts={allowedHosts} />
+      )}
+      <PluginLexicons lexicons={lexicons} />
       <label htmlFor={id} className="flex items-center gap-2 text-sm">
         <Checkbox
           id={id}

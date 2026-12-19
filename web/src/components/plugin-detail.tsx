@@ -11,9 +11,11 @@ import type {
   PluginSections,
   ReleaseEntry,
   SecretDefinition,
+  ShippedLexicon,
 } from "@/types/plugins";
 import {
   PluginCapabilities,
+  PluginLexicons,
   visibleCapabilities,
 } from "@/components/plugin-capabilities";
 import { ReleaseStateBadge } from "@/components/plugin-lifecycle";
@@ -46,6 +48,8 @@ export type PluginView = {
   type: PluginType;
   namespace: string | null;
   capabilities: CapabilityReport;
+  /** Every lexicon the plugin ships, and what installing it does here. */
+  lexicons: ShippedLexicon[];
   dependencies: PluginDependency[];
   allowedHosts: string[];
   requiredSecrets: SecretDefinition[];
@@ -352,6 +356,7 @@ export function PluginDetail({
             entries={capabilities}
             allowedHosts={plugin.allowedHosts}
           />
+          <PluginLexicons lexicons={plugin.lexicons} />
           {plugin.sections.security ? (
             <div className="flex flex-col gap-2 pt-2">
               <h3 className="text-sm font-medium">From the publisher</h3>

@@ -23,7 +23,6 @@ import {
   updatePluginAllowedHosts,
   updatePluginSecrets,
   updatePluginSettings,
-  type PluginPreview,
   type PluginSettingDefinition,
 } from "@/lib/api";
 import { PluginSettingsForm } from "@/components/plugin-settings-form";
@@ -32,13 +31,17 @@ import {
   valuesFromDraft,
   type SettingDraft,
 } from "@/lib/plugin-settings";
-import type { CapabilityEntry, PluginSummary } from "@/types/plugins";
-import { reloadInstalledPlugin } from "@/lib/plugin-reload";
+import type { PluginSummary } from "@/types/plugins";
+import { reloadInstalledPlugin, type ReloadOutcome } from "@/lib/plugin-reload";
 import { visibleCapabilities } from "@/components/plugin-capabilities";
 import { PluginDetail, type PluginView } from "@/components/plugin-detail";
 import { PluginUpdateDialog } from "@/components/plugin-update-dialog";
 import { PluginChannelDialog } from "@/components/plugin-channel-dialog";
 import { PluginReloadConsentDialog } from "@/components/plugin-reload-consent-dialog";
+import {
+  PluginDroppedLexiconsDialog,
+  PluginRemoveDialog,
+} from "@/components/plugin-remove-dialog";
 import {
   LifecycleNotice,
   channelsFor,
@@ -139,6 +142,67 @@ function LifecycleNotices({ plugin }: { plugin: PluginSummary }) {
   ) : null;
 }
 
+function DroppedLexiconsNotice({
+  plugin,
+  canChange,
+  onChoose,
+}: {
+  plugin: PluginSummary;
+  canChange: boolean;
+  onChoose: () => void;
+}) {
+  const dropped = plugin.dropped_lexicons;
+  if (dropped.length === 0) return null;
+  return (
+    <LifecycleNotice
+      tone="warning"
+      title={
+        dropped.length === 1
+          ? "This version no longer ships a lexicon it installed"
+          : `This version no longer ships ${dropped.length} lexicons it installed`
+      }
+    >
+      <p className="font-mono">{dropped.join(", ")}</p>
+      <p>
+        {dropped.length === 1 ? "It stays" : "They stay"} in use until you keep
+        or remove {dropped.length === 1 ? "it" : "them"}.
+      </p>
+      {canChange ? (
+        <Button variant="outline" size="sm" className="mt-2" onClick={onChoose}>
+          Keep or remove
+        </Button>
+      ) : null}
+    </LifecycleNotice>
+  );
+}
+
+function BeyondConsentNotice({
+  plugin,
+  canChange,
+  onReview,
+}: {
+  plugin: PluginSummary;
+  canChange: boolean;
+  onReview: () => void;
+}) {
+  const beyond = plugin.beyond_consent;
+  if (beyond.length === 0) return null;
+  return (
+    <LifecycleNotice
+      tone="warning"
+      title="Its manifest now asks for more than you accepted"
+    >
+      <p className="font-mono">{beyond.join(", ")}</p>
+      <p>It runs without these until you reload it and accept them.</p>
+      {canChange ? (
+        <Button variant="outline" size="sm" className="mt-2" onClick={onReview}>
+          Review and reload
+        </Button>
+      ) : null}
+    </LifecycleNotice>
+  );
+}
+
 /** Only `network:request:defined` has a host list the operator may set. */
 function managesHosts(plugin: PluginSummary): boolean {
   return visibleCapabilities(plugin.capabilities).some(
@@ -169,15 +233,18 @@ export default function InstalledPlugin() {
   const [saving, setSaving] = useState(false);
   const [updateOpen, setUpdateOpen] = useState(false);
   const [channelOpen, setChannelOpen] = useState(false);
-  const [reloadConsent, setReloadConsent] = useState<{
-    preview: PluginPreview;
-    added: CapabilityEntry[];
-  } | null>(null);
+  const [removeOpen, setRemoveOpen] = useState(false);
+  const [droppedOpen, setDroppedOpen] = useState(false);
+  const [reloadConsent, setReloadConsent] = useState<Extract<
+    ReloadOutcome,
+    { kind: "consent" }
+  > | null>(null);
 
   // The permissions the admin API checks: every change but removal is
   // `plugins:create`.
   const canChange = hasPermission("plugins:create");
   const canRemove = hasPermission("plugins:delete");
+  const canKeepLexicons = hasPermission("lexicons:create");
 
   const load = useCallback(async () => {
     try {
@@ -246,6 +313,7 @@ export default function InstalledPlugin() {
       type: plugin.plugin_type,
       namespace: plugin.namespace,
       capabilities: plugin.capabilities,
+      lexicons: plugin.shipped_lexicons,
       dependencies: plugin.dependencies,
       allowedHosts: plugin.allowed_hosts,
       requiredSecrets: plugin.required_secrets,
@@ -286,6 +354,14 @@ export default function InstalledPlugin() {
     } finally {
       setBusy(null);
     }
+  }
+
+  function reload() {
+    void run("reload", async () => {
+      if (!plugin) return;
+      const outcome = await reloadInstalledPlugin(plugin);
+      if (outcome.kind === "consent") setReloadConsent(outcome);
+    });
   }
 
   async function saveSettings() {
@@ -368,6 +444,20 @@ export default function InstalledPlugin() {
         ) : (
           <>
             {plugin ? <LifecycleNotices plugin={plugin} /> : null}
+            {plugin ? (
+              <BeyondConsentNotice
+                plugin={plugin}
+                canChange={canChange}
+                onReview={reload}
+              />
+            ) : null}
+            {plugin ? (
+              <DroppedLexiconsNotice
+                plugin={plugin}
+                canChange={canChange}
+                onChoose={() => setDroppedOpen(true)}
+              />
+            ) : null}
             <PluginDetail
               plugin={view}
               actions={
@@ -393,16 +483,7 @@ export default function InstalledPlugin() {
                       <>
                         <Button
                           variant="outline"
-                          onClick={() =>
-                            void run("reload", async () => {
-                              if (!plugin) return;
-                              const outcome =
-                                await reloadInstalledPlugin(plugin);
-                              if (outcome.kind === "consent") {
-                                setReloadConsent(outcome);
-                              }
-                            })
-                          }
+                          onClick={reload}
                           disabled={busy !== null}
                         >
                           {busy === "reload" ? (
@@ -430,7 +511,10 @@ export default function InstalledPlugin() {
                       <Button
                         variant="destructive"
                         onClick={() =>
-                          void run("remove", () => removePlugin(id))
+                          plugin?.lexicons.length ||
+                          plugin?.dropped_lexicons.length
+                            ? setRemoveOpen(true)
+                            : void run("remove", () => removePlugin(id))
                         }
                         disabled={busy !== null}
                       >
@@ -539,6 +623,23 @@ export default function InstalledPlugin() {
         />
       ) : null}
 
+      <PluginRemoveDialog
+        plugin={plugin}
+        open={removeOpen}
+        canKeep={canKeepLexicons}
+        onClose={() => setRemoveOpen(false)}
+        onDone={() => router.push("/dashboard/settings/plugins")}
+      />
+      <PluginDroppedLexiconsDialog
+        plugin={plugin}
+        open={droppedOpen}
+        canKeep={canKeepLexicons}
+        onClose={() => setDroppedOpen(false)}
+        onDone={() => {
+          setDroppedOpen(false);
+          void load();
+        }}
+      />
       <PluginReloadConsentDialog
         plugin={plugin}
         consent={reloadConsent}

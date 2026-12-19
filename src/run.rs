@@ -1301,6 +1301,11 @@ async fn boot(
     tokio::spawn(crate::oauth::rotation::run_key_promotion(state.clone()));
     tokio::spawn(crate::spaces::handoff::watch::run(state.clone()));
 
+    crate::plugin::probe_held(&state).await;
+    // Before ingest starts, so a plugin's collections are subscribed from the
+    // first event.
+    crate::plugin::lexicons::sync_all(&state).await;
+
     // Where `jetstream::spawn` stood: live ingest starts after the project
     // is installed and before anything else is spawned. Paused, the source
     // only takes its host, so every cursor stays where the last run left it.

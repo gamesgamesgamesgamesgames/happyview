@@ -373,6 +373,10 @@ pub fn admin_routes(state: AppState) -> Router<AppState> {
         .route("/plugins/official", get(plugins::list_official))
         .route("/plugins/{id}", delete(plugins::remove))
         .route("/plugins/{id}/reload", post(plugins::reload))
+        .route(
+            "/plugins/{id}/dropped-lexicons",
+            post(plugins::release_dropped),
+        )
         .route("/plugins/{id}/check-update", post(plugins::check_update))
         .route(
             "/plugins/{id}/secrets",

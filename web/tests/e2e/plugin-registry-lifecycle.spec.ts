@@ -39,6 +39,11 @@ function registryInstall(overrides: Record<string, unknown> = {}) {
     enabled: true,
     auth_type: "none",
     required_secrets: [],
+    lexicons: [],
+    dropped_lexicons: [],
+    shipped_lexicons: [],
+    record_scripts: [],
+    beyond_consent: [],
     secrets_configured: true,
     loaded_at: null,
     update_available: true,
@@ -93,6 +98,7 @@ function previewOf(
     dependencies: [],
     allowed_hosts: [],
     capabilities: { declared, required_by_imports: [], undeclared: [] },
+    lexicons: [],
     sha256: "a".repeat(64),
     ...(registry ? { registry } : {}),
   };
@@ -174,6 +180,8 @@ test("the update dialog moves a registry install along its channel", async ({
       {
         registry: { expected_version: "1.1.0" },
         accepted_capabilities: [UNRESTRICTED.name],
+        accepted_collections: {},
+        accepted_lexicons: [],
       },
     ]);
   expect(JSON.stringify(previewed)).not.toContain("did:plc:stranger");
@@ -214,7 +222,12 @@ test("an update refused because the channel moved says so", async ({
 
   await expect(dialog.getByText("the channel moved")).toBeVisible();
   expect(reloaded).toEqual([
-    { registry: { expected_version: "1.1.0" }, accepted_capabilities: [] },
+    {
+      registry: { expected_version: "1.1.0" },
+      accepted_capabilities: [],
+      accepted_collections: {},
+      accepted_lexicons: [],
+    },
   ]);
 });
 
@@ -330,6 +343,8 @@ test("switch channel reloads the plugin onto the chosen channel", async ({
       {
         registry: { channel: "beta", expected_version: "1.1.0-beta.1" },
         accepted_capabilities: [],
+        accepted_collections: {},
+        accepted_lexicons: [],
       },
     ]);
   expect(previewed).toEqual([
@@ -473,6 +488,7 @@ test("the catalogue installs by project and channel", async ({ page }) => {
         dependencies: [],
         allowed_hosts: [],
         capabilities: { declared: [], required_by_imports: [], undeclared: [] },
+        lexicons: [],
         sha256: "a".repeat(64),
         registry: {
           did: OFFICIAL_DID,
@@ -514,6 +530,8 @@ test("the catalogue installs by project and channel", async ({ page }) => {
           expected_version: "1.0.0",
         },
         accepted_capabilities: [],
+        accepted_collections: {},
+        accepted_lexicons: [],
       },
     ]);
 });

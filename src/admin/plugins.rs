@@ -11,12 +11,15 @@ use crate::db::{adapt_sql, now_rfc3339};
 use crate::error::AppError;
 use crate::event_log::{EventLog, Severity, log_event};
 use crate::plugin::capabilities;
+use crate::plugin::consent::{Accepted, Grants};
 use crate::plugin::encryption::encrypt;
 use crate::plugin::graph::GraphError;
+use crate::plugin::lexicons as plugin_lexicons;
 use crate::plugin::loader;
 use crate::plugin::official_registry::{
     CatalogueEntry, OFFICIAL_PUBLISHER_DID, OfficialRegistryState, ReleaseEntry,
 };
+use crate::plugin::records::HeldElsewhere;
 use crate::plugin::registry_source::{LATEST, RegistrySource, TRACKS, VersionView};
 use crate::plugin::{LoadedPlugin, PluginSource, PluginType, RegistryInstall};
 
@@ -358,10 +361,11 @@ fn entry_for<'a>(
 use super::auth::UserAuth;
 use super::permissions::Permission;
 use super::types::{
-    AddPluginBody, ListPluginsQuery, PluginAllowedHostsResponse, PluginPreviewResponse,
-    PluginSecretsResponse, PluginSettingsResponse, PluginSummary, PluginsListResponse,
-    PreviewPluginBody, PreviewRegistry, RegistrySelector, RemovePluginQuery,
-    UpdatePluginAllowedHostsBody, UpdatePluginSecretsBody, UpdatePluginSettingsBody,
+    AddPluginBody, LexiconDisposalQuery, ListPluginsQuery, PluginAllowedHostsResponse,
+    PluginPreviewResponse, PluginSecretsResponse, PluginSettingsResponse, PluginSummary,
+    PluginsListResponse, PreviewPluginBody, PreviewRegistry, RegistrySelector, RemovePluginQuery,
+    ShippedLexicon, ShippedStatus, UpdatePluginAllowedHostsBody, UpdatePluginSecretsBody,
+    UpdatePluginSettingsBody,
 };
 
 /// The type/namespace/dependency/host/capability fields shared by every
@@ -390,8 +394,8 @@ fn presentation_fields(p: &LoadedPlugin) -> PresentationFields {
     }
 }
 
-fn capability_fields(p: &LoadedPlugin) -> CapabilityFields {
-    let report = capabilities::report(p).unwrap_or_else(|e| capabilities::CapabilityReport {
+fn capability_fields(p: &LoadedPlugin, held: &HeldElsewhere) -> CapabilityFields {
+    let report = capabilities::report(p, held).unwrap_or_else(|e| capabilities::CapabilityReport {
         declared: Vec::new(),
         required_by_imports: Vec::new(),
         undeclared: vec![e],
@@ -460,6 +464,7 @@ fn summarize(
     entry: Option<&CatalogueEntry>,
     secrets_configured: bool,
     loaded_at: Option<String>,
+    held: &HeldElsewhere,
 ) -> PluginSummary {
     let (source, url, sha256) = match &p.source {
         PluginSource::File { path } => ("file".to_string(), Some(path.display().to_string()), None),
@@ -474,7 +479,7 @@ fn summarize(
         row.follows(),
         entry,
     );
-    let cap_fields = capability_fields(p);
+    let cap_fields = capability_fields(p, held);
     let pres = presentation_fields(p);
     PluginSummary {
         id: p.info.id.clone(),
@@ -490,6 +495,11 @@ fn summarize(
         auth_type: p.info.auth_type.clone(),
         required_secrets: required_secrets(p),
         hooks: p.hooks().to_vec(),
+        lexicons: Vec::new(),
+        dropped_lexicons: Vec::new(),
+        shipped_lexicons: Vec::new(),
+        beyond_consent: Vec::new(),
+        record_scripts: p.record_scripts().to_vec(),
         secrets_configured,
         loaded_at,
         update_available: update.update_available,
@@ -515,13 +525,76 @@ async fn summary_of(
     let row = installed_row(state, &p.info.id).await?;
     let configured = secrets_configured(p, &configured_plugins(state).await);
     let guard = state.official_registry.read().await;
-    Ok(summarize(
+    let held = held_elsewhere(state, p);
+    let mut summary = summarize(
         p,
         &row,
         entry_for(&row, &p.info.id, &guard),
         configured,
         loaded_at,
-    ))
+        &held,
+    );
+    set_instance_fields(state, p, &held, &mut summary);
+    Ok(summary)
+}
+
+/// The lexicons `p` ships that another source here already holds.
+fn held_elsewhere(state: &AppState, p: &LoadedPlugin) -> HeldElsewhere {
+    HeldElsewhere::of(state, &p.info.id, p.manifest.as_ref())
+}
+
+/// What `summary` says about `p` on this instance: its lexicons, and what its
+/// source asks beyond the operator's consent.
+fn set_instance_fields(
+    state: &AppState,
+    p: &LoadedPlugin,
+    held: &HeldElsewhere,
+    summary: &mut PluginSummary,
+) {
+    summary.lexicons = shipped_lexicons(state, p, held, false)
+        .into_iter()
+        .filter(|l| l.status == ShippedStatus::Owned)
+        .map(|l| l.id)
+        .collect();
+    summary.dropped_lexicons = plugin_lexicons::dropped(state, &p.info.id);
+    summary.shipped_lexicons = shipped_lexicons(state, p, held, false);
+    summary.beyond_consent = state.plugin_registry.beyond_consent(&p.info.id);
+}
+
+/// Each lexicon `p` ships, and what installing it would do here. A record
+/// lexicon the install adds is indexed, and backfilled when `backfills`.
+fn shipped_lexicons(
+    state: &AppState,
+    p: &LoadedPlugin,
+    held: &HeldElsewhere,
+    backfills: bool,
+) -> Vec<ShippedLexicon> {
+    p.lexicons()
+        .iter()
+        .filter_map(|l| {
+            let id = l.get("id").and_then(serde_json::Value::as_str)?;
+            let lexicon_type = l
+                .pointer("/defs/main/type")
+                .and_then(serde_json::Value::as_str)
+                .map(str::to_string);
+            let status = if held.contains(id) {
+                ShippedStatus::HeldElsewhere
+            } else if state.lexicons.plugin_owner(id).as_deref() == Some(p.info.id.as_str()) {
+                ShippedStatus::Owned
+            } else {
+                ShippedStatus::Adds
+            };
+            let indexes =
+                status == ShippedStatus::Adds && lexicon_type.as_deref() == Some("record");
+            Some(ShippedLexicon {
+                id: id.to_string(),
+                lexicon_type,
+                status,
+                indexes,
+                backfills: indexes && backfills,
+            })
+        })
+        .collect()
 }
 
 /// GET /admin/plugins - list all loaded plugins, optionally filtered by
@@ -550,13 +623,17 @@ pub(super) async fn list(
         .into_iter()
         .map(|p| {
             let row = rows.get(&p.info.id).cloned().unwrap_or_default();
-            summarize(
+            let held = held_elsewhere(&state, &p);
+            let mut summary = summarize(
                 &p,
                 &row,
                 entry_for(&row, &p.info.id, &official_guard),
                 secrets_configured(&p, &configured),
                 None, // Would need to track this in registry
-            )
+                &held,
+            );
+            set_instance_fields(&state, &p, &held, &mut summary);
+            summary
         })
         .collect();
 
@@ -777,9 +854,12 @@ pub(super) async fn preview(
         .await
         .map_err(|e| AppError::BadRequest(e.to_string()))?;
 
-    let cap_fields = capability_fields(&plugin);
+    let held = held_elsewhere(&state, &plugin);
+    check_record_scripts_here(&plugin, &held)?;
+    let cap_fields = capability_fields(&plugin, &held);
     let pres = presentation_fields(&plugin);
     let sha256 = hex::encode(Sha256::digest(&plugin.wasm_bytes));
+    let lexicons = shipped_lexicons(&state, &plugin, &held, auth.has(Permission::BackfillCreate));
 
     Ok(Json(PluginPreviewResponse {
         id: preview.manifest.id,
@@ -806,46 +886,63 @@ pub(super) async fn preview(
         dependencies: cap_fields.dependencies,
         allowed_hosts: cap_fields.allowed_hosts,
         capabilities: cap_fields.capabilities,
+        lexicons,
         sha256,
         registry,
     }))
 }
 
-/// Every capability `plugin` would actually be granted must be covered by
-/// `accepted` — used identically by `add` and `reload`, so a reload can't
-/// silently bring in an import the operator never consented to. Returns the
-/// sorted, deduped capability names, for the event log detail.
+/// Everything `plugin` would be granted here must be accepted: each
+/// capability, each collection a record-script capability reaches, and each
+/// lexicon it ships. Used identically by `add` and `reload`, so an update
+/// can't widen what the operator agreed to without asking again.
 ///
-/// **An omitted `accepted_capabilities` accepts nothing**, rather than
-/// skipping the check as it once did. Consent was opt-in on the wire: leaving
-/// the field out of the body installed the plugin with every capability it
-/// declared, `caller:email` and `database:write` included, and the event log
-/// then recorded no capabilities for an install that had granted them all.
-/// The consent dialog is the dashboard's, so the server cannot tell a caller
-/// who consented from one who never asked — all it can do is refuse the ones
-/// that did not say. A plugin declaring no capabilities still installs with
-/// the field absent, because there is then nothing to accept.
-fn check_capability_consent(
+/// An omitted field accepts nothing. A plugin that declares and ships nothing
+/// still installs with no fields, because there is then nothing to accept.
+fn check_consent(
     plugin: &LoadedPlugin,
-    accepted: &Option<Vec<String>>,
-) -> Result<Vec<String>, AppError> {
-    let accepted: &[String] = accepted.as_deref().unwrap_or(&[]);
-    let effective = capabilities::effective_set(plugin).map_err(AppError::BadRequest)?;
-    let missing: Vec<&str> = effective
-        .iter()
-        .map(|c| c.as_str())
-        .filter(|name| !accepted.iter().any(|a| a == name))
-        .collect();
+    held: &HeldElsewhere,
+    accepted: &Accepted,
+) -> Result<Grants, AppError> {
+    let grants = Grants::of(plugin, held);
+    let missing = grants.unaccepted(accepted);
     if !missing.is_empty() {
         return Err(AppError::BadRequest(format!(
-            "capability consent missing: {}",
+            "{CONSENT_MISSING}: {}",
             missing.join(", ")
         )));
     }
-    let mut names: Vec<String> = effective.iter().map(|c| c.as_str().to_string()).collect();
-    names.sort();
-    names.dedup();
-    Ok(names)
+    Ok(grants)
+}
+
+/// How a refusal for missing consent begins.
+const CONSENT_MISSING: &str = "capability consent missing";
+
+/// A record script for a lexicon another source here holds is a named one,
+/// so it needs `record_scripts:named` whatever the manifest ships.
+fn check_record_scripts_here(plugin: &LoadedPlugin, held: &HeldElsewhere) -> Result<(), AppError> {
+    match plugin.manifest.as_ref() {
+        Some(manifest) => {
+            crate::plugin::records::validate(manifest, held).map_err(AppError::BadRequest)
+        }
+        None => Ok(()),
+    }
+}
+
+/// What the event log records of what an install granted.
+fn log_grants(detail: &mut serde_json::Value, grants: &Grants) {
+    detail["capabilities"] = serde_json::json!(grants.capability_names());
+    let collections: std::collections::BTreeMap<_, _> = grants
+        .capabilities
+        .iter()
+        .filter(|(_, collections)| !collections.is_empty())
+        .collect();
+    if !collections.is_empty() {
+        detail["collections"] = serde_json::json!(collections);
+    }
+    if !grants.lexicons.is_empty() {
+        detail["shipped_lexicons"] = serde_json::json!(grants.lexicons);
+    }
 }
 
 /// The registry release a loaded plugin was fetched from, if it was.
@@ -897,9 +994,12 @@ pub(super) async fn add(
         Install {
             origin: origin(&body.url, &body.registry)?,
             sha256: body.sha256.as_deref(),
-            consent: Consent::Accepted(body.accepted_capabilities.as_deref()),
+            consent: Consent::Accepted(&body.accepted),
             actor_did: Some(&auth.did),
             if_absent: false,
+            backfill_as: auth
+                .has(Permission::BackfillCreate)
+                .then_some(auth.did.as_str()),
         },
     )
     .await?;
@@ -913,8 +1013,8 @@ pub(super) async fn add(
 
 /// Who consented to the capabilities an install grants.
 pub(super) enum Consent<'a> {
-    /// The installer listed what they accept, or (`None`) didn't check.
-    Accepted(Option<&'a [String]>),
+    /// What the installer accepted.
+    Accepted(&'a Accepted),
     /// The operator, by naming the plugin in configuration: every capability
     /// its manifest declares is accepted, as an admin accepting all of them
     /// in the install dialog would.
@@ -932,6 +1032,9 @@ pub(super) struct Install<'a> {
     /// Leave a plugin already installed under the same id alone, rather
     /// than replacing it.
     pub(super) if_absent: bool,
+    /// Who the backfill of a record lexicon the plugin adds runs as; `None`
+    /// starts none.
+    pub(super) backfill_as: Option<&'a str>,
 }
 
 pub(super) enum Installed {
@@ -948,6 +1051,7 @@ pub(super) async fn install(state: &AppState, req: Install<'_>) -> Result<Instal
         consent,
         actor_did,
         if_absent,
+        backfill_as,
     } = req;
     if matches!(origin, Origin::Registry(_)) && sha256.is_some() {
         return Err(AppError::BadRequest(
@@ -980,31 +1084,27 @@ pub(super) async fn install(state: &AppState, req: Install<'_>) -> Result<Instal
         }
     };
 
+    let _changes = state.plugin_registry.lock_changes().await;
     if if_absent && state.plugin_registry.get(&plugin.info.id).await.is_some() {
         return Ok(Installed::AlreadyInstalled(plugin.info.id.clone()));
     }
 
-    // If the caller told us which capabilities they consent to, every
-    // capability the plugin would actually be granted must be covered. The
-    // operator's consent is to everything the manifest declares.
-    let accepted = match consent {
-        Consent::Accepted(accepted) => accepted.map(<[String]>::to_vec),
-        Consent::Operator => Some(
-            capabilities::effective_set(&plugin)
-                .map_err(AppError::BadRequest)?
-                .iter()
-                .map(|c| c.as_str().to_string())
-                .collect(),
-        ),
+    // Everything the plugin would be granted here must be accepted. The
+    // operator's consent is to everything the manifest declares and ships.
+    let held = held_elsewhere(state, &plugin);
+    check_record_scripts_here(&plugin, &held)?;
+    let grants = match consent {
+        Consent::Accepted(accepted) => check_consent(&plugin, &held, accepted)?,
+        Consent::Operator => {
+            let grants = Grants::of(&plugin, &held);
+            tracing::info!(
+                plugin = %plugin.info.id,
+                capabilities = %grants.capability_names().join(", "),
+                "granting a default plugin every capability its manifest declares"
+            );
+            grants
+        }
     };
-    let consented_capabilities = check_capability_consent(&plugin, &accepted)?;
-    if let Consent::Operator = consent {
-        tracing::info!(
-            plugin = %plugin.info.id,
-            capabilities = %consented_capabilities.join(", "),
-            "granting a default plugin every capability its manifest declares"
-        );
-    }
 
     let plugin_id = plugin.info.id.clone();
     let registry_publisher = registry_install_of(&plugin).map(|r| r.did.clone());
@@ -1017,6 +1117,7 @@ pub(super) async fn install(state: &AppState, req: Install<'_>) -> Result<Instal
         .install(plugin)
         .await
         .map_err(|e| AppError::BadRequest(e.to_string()))?;
+    let synced = store_lexicons(state, &plugin_id, backfill_as).await?;
 
     match origin {
         Origin::Url(_) => {
@@ -1051,7 +1152,10 @@ pub(super) async fn install(state: &AppState, req: Install<'_>) -> Result<Instal
         summary.sha256 = sha256.map(String::from);
     }
 
-    detail["capabilities"] = serde_json::json!(consented_capabilities);
+    log_grants(&mut detail, &grants);
+    if synced.changed() || !synced.held_elsewhere.is_empty() || !synced.dropped.is_empty() {
+        detail["lexicons"] = serde_json::json!(synced);
+    }
 
     log_event(
         &state.db,
@@ -1069,6 +1173,64 @@ pub(super) async fn install(state: &AppState, req: Install<'_>) -> Result<Instal
     Ok(Installed::Added(Box::new(summary)))
 }
 
+/// Store `plugin_id`'s lexicons, and backfill each record collection it
+/// adds as `backfill_as`.
+async fn store_lexicons(
+    state: &AppState,
+    plugin_id: &str,
+    backfill_as: Option<&str>,
+) -> Result<plugin_lexicons::Synced, AppError> {
+    let Some(plugin) = state.plugin_registry.get(plugin_id).await else {
+        return Ok(plugin_lexicons::Synced::default());
+    };
+    let synced = plugin_lexicons::sync(state, &plugin).await?;
+    let Some(actor) = backfill_as else {
+        return Ok(synced);
+    };
+    for id in &synced.added {
+        let is_record = state
+            .lexicons
+            .get(id)
+            .await
+            .is_some_and(|l| l.lexicon_type == crate::lexicon::LexiconType::Record);
+        if !is_record || !state.lexicons.is_indexed(id) {
+            continue;
+        }
+        if let Err(e) = state.start_automatic_backfill(id.clone(), actor).await {
+            tracing::warn!(plugin = %plugin_id, lexicon = %id, "failed to start backfill for a plugin's lexicon: {e}");
+        }
+    }
+    Ok(synced)
+}
+
+/// The keep and remove lists of a plugin removal, as one choice per id.
+fn disposals_of(q: &LexiconDisposalQuery) -> Result<plugin_lexicons::Disposals, AppError> {
+    let ids = |list: &Option<String>| -> Vec<String> {
+        list.as_deref()
+            .unwrap_or_default()
+            .split(',')
+            .map(str::trim)
+            .filter(|id| !id.is_empty())
+            .map(str::to_string)
+            .collect()
+    };
+    let mut disposals = plugin_lexicons::Disposals::new();
+    for id in ids(&q.keep_lexicons) {
+        disposals.insert(id, plugin_lexicons::Disposal::Keep);
+    }
+    for id in ids(&q.remove_lexicons) {
+        if disposals
+            .insert(id.clone(), plugin_lexicons::Disposal::Remove)
+            .is_some()
+        {
+            return Err(AppError::BadRequest(format!(
+                "'{id}' is in both keep_lexicons and remove_lexicons"
+            )));
+        }
+    }
+    Ok(disposals)
+}
+
 /// DELETE /admin/plugins/{id} - remove a plugin
 pub(super) async fn remove(
     State(state): State<AppState>,
@@ -1077,16 +1239,27 @@ pub(super) async fn remove(
     Query(q): Query<RemovePluginQuery>,
 ) -> Result<axum::response::Response, AppError> {
     auth.require(Permission::PluginsDelete).await?;
+    let disposals = disposals_of(&q.lexicons())?;
+    let _changes = state.plugin_registry.lock_changes().await;
 
-    // Validate against the dependency graph (unless forced) and remove from
-    // the registry. `removed` is dependents-first: for a forced cascade,
-    // everything that depended on `plugin_id` comes out before it does.
-    let removed = match state.plugin_registry.uninstall(&plugin_id, q.force).await {
+    // Every lexicon the removed plugins own needs a choice before anything
+    // is removed. `order` is dependents-first: for a forced cascade,
+    // everything that depended on `plugin_id` comes out before it does. A
+    // plugin that didn't load has nothing depending on it and comes out
+    // alone.
+    let order = match state
+        .plugin_registry
+        .removal_order(&plugin_id, q.force)
+        .await
+    {
         Ok(ids) if ids.is_empty() => {
-            return Err(AppError::NotFound(format!(
-                "Plugin '{}' not found",
-                plugin_id
-            )));
+            if !installed_unloaded(&state, &plugin_id).await? {
+                return Err(AppError::NotFound(format!(
+                    "Plugin '{}' not found",
+                    plugin_id
+                )));
+            }
+            vec![plugin_id.clone()]
         }
         Ok(ids) => ids,
         Err(GraphError::HasDependents { dependents, .. }) => {
@@ -1104,6 +1277,48 @@ pub(super) async fn remove(
         }
         Err(e) => return Err(AppError::BadRequest(e.to_string())),
     };
+    let mut undecided = Vec::new();
+    for id in &order {
+        undecided.extend(plugin_lexicons::undecided(&state, id, &disposals).await?);
+    }
+    if !undecided.is_empty() {
+        return Ok((
+            StatusCode::CONFLICT,
+            Json(serde_json::json!({
+                "error": format!(
+                    "say whether to keep or remove each lexicon the plugin installed: {}",
+                    undecided.join(", ")
+                ),
+                "lexicons": undecided,
+            })),
+        )
+            .into_response());
+    }
+    require_disposal_permissions(&auth, &disposals).await?;
+
+    // Unloaded first, so nothing runs as the plugins while their lexicons
+    // go. Should a release fail after this, the rows stay, and the plugins
+    // load again at boot owning what they still own, to be removed again.
+    let mut removed = state
+        .plugin_registry
+        .uninstall(&plugin_id, q.force)
+        .await
+        .map_err(|e| AppError::BadRequest(e.to_string()))?;
+    if removed.is_empty() {
+        removed = order;
+    }
+
+    let mut outcome = ReleaseOutcome::default();
+    for id in &removed {
+        let released = plugin_lexicons::release(&state, id, &disposals).await?;
+        outcome.add(&state, &auth, released).await?;
+    }
+    let ReleaseOutcome {
+        kept,
+        removed: removed_lexicons,
+        jobs,
+        warnings,
+    } = outcome;
 
     // Remove each id from the database and log one event per id.
     for id in &removed {
@@ -1131,15 +1346,177 @@ pub(super) async fn remove(
         .await;
     }
 
-    if removed == [plugin_id] {
+    let touched_lexicons = !(kept.is_empty() && removed_lexicons.is_empty());
+    if touched_lexicons {
+        log_event(
+            &state.db,
+            EventLog {
+                event_type: "plugin.lexicons_released".to_string(),
+                severity: Severity::Info,
+                actor_did: Some(auth.did.clone()),
+                subject: Some(plugin_id.clone()),
+                detail: serde_json::json!({
+                    "kept": kept,
+                    "removed": removed_lexicons,
+                    "delete_records_jobs": jobs,
+                }),
+            },
+            state.db_backend,
+        )
+        .await;
+    }
+
+    if removed == [plugin_id] && !touched_lexicons {
         Ok(StatusCode::NO_CONTENT.into_response())
     } else {
         Ok((
             StatusCode::OK,
-            Json(serde_json::json!({ "removed": removed })),
+            Json(serde_json::json!({
+                "removed": removed,
+                "lexicons": { "kept": kept, "removed": removed_lexicons },
+                "delete_records_jobs": jobs,
+                "warnings": warnings,
+            })),
         )
             .into_response())
     }
+}
+
+/// Whether `plugin_id` is installed though not loaded: its row is there, or
+/// it still owns lexicons.
+async fn installed_unloaded(state: &AppState, plugin_id: &str) -> Result<bool, AppError> {
+    let sql = adapt_sql(
+        "SELECT id FROM happyview_plugins WHERE id = ?",
+        state.db_backend,
+    );
+    let row: Option<(String,)> = crate::db::query_as(&sql)
+        .bind(plugin_id)
+        .fetch_optional(&state.db)
+        .await
+        .map_err(|e| AppError::Internal(format!("Failed to read plugin: {e}")))?;
+    Ok(row.is_some()
+        || !state
+            .lexicons
+            .owned_by_plugin(&state.db, state.db_backend, plugin_id)
+            .await?
+            .is_empty())
+}
+
+/// Keeping a lexicon makes it the operator's, as creating one would.
+/// Removing one removes its records, so it needs the permissions deleting
+/// those would.
+async fn require_disposal_permissions(
+    auth: &UserAuth,
+    disposals: &plugin_lexicons::Disposals,
+) -> Result<(), AppError> {
+    if disposals
+        .values()
+        .any(|d| *d == plugin_lexicons::Disposal::Keep)
+    {
+        auth.require(Permission::LexiconsCreate).await?;
+    }
+    if disposals
+        .values()
+        .any(|d| *d == plugin_lexicons::Disposal::Remove)
+    {
+        auth.require(Permission::LexiconsDelete).await?;
+        auth.require(Permission::RecordsDeleteCollection).await?;
+        auth.require(Permission::RecordsDelete).await?;
+    }
+    Ok(())
+}
+
+/// What releasing a plugin's lexicons did, with a job deleting the records
+/// of each removed collection.
+#[derive(Default)]
+struct ReleaseOutcome {
+    kept: Vec<String>,
+    removed: Vec<String>,
+    jobs: Vec<serde_json::Value>,
+    warnings: Vec<String>,
+}
+
+impl ReleaseOutcome {
+    async fn add(
+        &mut self,
+        state: &AppState,
+        auth: &UserAuth,
+        released: plugin_lexicons::Released,
+    ) -> Result<(), AppError> {
+        self.kept.extend(released.kept);
+        self.removed.extend(released.removed);
+        for collection in released.collections {
+            if let Some(reason) = super::lexicons::records_not_locally_deletable(state, &collection)
+            {
+                self.warnings.push(reason);
+                continue;
+            }
+            let job_id = crate::jobs::db::create_job(
+                state,
+                "happyview.delete-collection",
+                &serde_json::json!({ "collection": collection }),
+                &auth.did,
+                false,
+                None,
+                None,
+            )
+            .await?;
+            self.jobs
+                .push(serde_json::json!({ "collection": collection, "job_id": job_id }));
+        }
+        Ok(())
+    }
+}
+
+/// POST /admin/plugins/{id}/dropped-lexicons - keep or remove lexicons the
+/// plugin stopped shipping. Any it does not name stay waiting.
+pub(super) async fn release_dropped(
+    State(state): State<AppState>,
+    auth: UserAuth,
+    Path(plugin_id): Path<String>,
+    Query(q): Query<LexiconDisposalQuery>,
+) -> Result<Json<serde_json::Value>, AppError> {
+    auth.require(Permission::PluginsCreate).await?;
+    let disposals = disposals_of(&q)?;
+    if disposals.is_empty() {
+        return Err(AppError::BadRequest(
+            "name at least one lexicon in keep_lexicons or remove_lexicons".into(),
+        ));
+    }
+    let _changes = state.plugin_registry.lock_changes().await;
+    if state.plugin_registry.get(&plugin_id).await.is_none()
+        && !installed_unloaded(&state, &plugin_id).await?
+    {
+        return Err(AppError::NotFound(format!(
+            "Plugin '{plugin_id}' not found"
+        )));
+    }
+    require_disposal_permissions(&auth, &disposals).await?;
+    let released = plugin_lexicons::release_dropped(&state, &plugin_id, &disposals).await?;
+    let mut outcome = ReleaseOutcome::default();
+    outcome.add(&state, &auth, released).await?;
+    log_event(
+        &state.db,
+        EventLog {
+            event_type: "plugin.lexicons_released".to_string(),
+            severity: Severity::Info,
+            actor_did: Some(auth.did.clone()),
+            subject: Some(plugin_id.clone()),
+            detail: serde_json::json!({
+                "kept": outcome.kept,
+                "removed": outcome.removed,
+                "delete_records_jobs": outcome.jobs,
+            }),
+        },
+        state.db_backend,
+    )
+    .await;
+    Ok(Json(serde_json::json!({
+        "lexicons": { "kept": outcome.kept, "removed": outcome.removed },
+        "dropped_lexicons": plugin_lexicons::dropped(&state, &plugin_id),
+        "delete_records_jobs": outcome.jobs,
+        "warnings": outcome.warnings,
+    })))
 }
 
 /// POST /admin/plugins/{id}/reload - reload a plugin from its source. A
@@ -1171,7 +1548,10 @@ pub(super) async fn reload(
     };
 
     let body = body.map(|Json(b)| b);
-    let accepted_capabilities = body.as_ref().and_then(|b| b.accepted_capabilities.clone());
+    let accepted = body
+        .as_ref()
+        .map(|b| b.accepted.clone())
+        .unwrap_or_default();
     let selector = body.as_ref().and_then(|b| b.registry.clone());
     let new_url = body.as_ref().and_then(|b| b.url.clone());
     let row = installed_row(&state, &plugin_id).await?;
@@ -1280,7 +1660,21 @@ pub(super) async fn reload(
     // version untouched rather than uninstalling it and then failing to
     // reinstall. A surface that does not parse is refused at the same point
     // for the same reason.
-    let consented_capabilities = check_capability_consent(&plugin, &accepted_capabilities)?;
+    if plugin.info.id != plugin_id {
+        return Err(AppError::BadRequest(format!(
+            "the source now holds the plugin '{}', not '{plugin_id}'; add it as a new plugin",
+            plugin.info.id
+        )));
+    }
+    let _changes = state.plugin_registry.lock_changes().await;
+    if state.plugin_registry.get(&plugin_id).await.is_none() {
+        return Err(AppError::NotFound(format!(
+            "Plugin '{plugin_id}' was removed while it reloaded"
+        )));
+    }
+    let held = held_elsewhere(&state, &plugin);
+    check_record_scripts_here(&plugin, &held)?;
+    let grants = check_consent(&plugin, &held, &accepted)?;
     refuse_a_bad_surface(&state, &plugin).await?;
     let registry_publisher = registry_install_of(&plugin).map(|r| r.did.clone());
     let mut detail = match registry_install_of(&plugin) {
@@ -1288,30 +1682,22 @@ pub(super) async fn reload(
         None => serde_json::json!({ "url": plugin_url(&reloaded) }),
     };
 
-    // Remove old plugin
-    state.plugin_registry.remove(&plugin_id).await;
-
-    if let Reloaded::Url { url, .. } = &reloaded {
-        // Persist the (possibly new) URL so restarts pick it up
-        let persist_sql = adapt_sql(
-            "UPDATE happyview_plugins SET url = ?, sha256 = NULL WHERE id = ?",
-            state.db_backend,
-        );
-        crate::db::query(&persist_sql)
-            .bind(url)
-            .bind(&plugin_id)
-            .execute(&state.db)
-            .await
-            .map_err(|e| AppError::Internal(format!("Failed to persist plugin URL: {}", e)))?;
-    }
-
-    // Validate against the dependency graph and register the reloaded plugin
-    // (which also persists it, registry columns included).
+    // Registered in place of the old one, which also persists it: its URL,
+    // sha256 and registry columns. A refusal leaves the old one, and its row,
+    // as they were.
     state
         .plugin_registry
         .install(plugin)
         .await
         .map_err(|e| AppError::BadRequest(e.to_string()))?;
+
+    let synced = store_lexicons(
+        &state,
+        &plugin_id,
+        auth.has(Permission::BackfillCreate)
+            .then_some(auth.did.as_str()),
+    )
+    .await?;
 
     match &reloaded {
         // A new URL is no publisher's and no registry project's (the guard
@@ -1331,7 +1717,10 @@ pub(super) async fn reload(
         }
     }
 
-    detail["capabilities"] = serde_json::json!(consented_capabilities);
+    log_grants(&mut detail, &grants);
+    if synced.changed() || !synced.held_elsewhere.is_empty() || !synced.dropped.is_empty() {
+        detail["lexicons"] = serde_json::json!(synced);
+    }
 
     log_event(
         &state.db,
@@ -1757,13 +2146,10 @@ pub(super) async fn check_update(
         .await
         .ok_or_else(|| AppError::NotFound(format!("Plugin '{}' not found", plugin_id)))?;
     let configured = secrets_configured(&current, &configured_plugins(&state).await);
-    Ok(Json(summarize(
-        &current,
-        &row,
-        fresh.as_ref(),
-        configured,
-        None,
-    )))
+    let held = held_elsewhere(&state, &current);
+    let mut summary = summarize(&current, &row, fresh.as_ref(), configured, None, &held);
+    set_instance_fields(&state, &current, &held, &mut summary);
+    Ok(Json(summary))
 }
 
 /// GET /admin/plugins/official — list plugins from the official registry cache

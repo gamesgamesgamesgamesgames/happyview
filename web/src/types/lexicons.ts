@@ -9,12 +9,15 @@ export interface LexiconSummary {
   indexed: boolean;
   source: string;
   authority_did: string | null;
+  /** The plugin that installed it, while it owns it. */
+  plugin_id?: string;
+  plugin_dropped_at?: string;
   last_fetched_at: string | null;
   /** `null` for a project lexicon, which has no stored row. */
   created_at: string | null;
   updated_at: string | null;
   /** `"project"` when a file in the instance's project defines this lexicon. */
-  layer: "project" | "manual" | "network";
+  layer: "project" | "manual" | "network" | "plugin";
   /** Project-relative file path, for a project lexicon only. */
   path: string | null;
   /** A stored lexicon sits under this project file and answers again if it is removed. */

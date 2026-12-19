@@ -94,6 +94,9 @@ pub struct DeadLetterSummary {
     pub created_at: chrono::DateTime<chrono::Utc>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub resolved_at: Option<chrono::DateTime<chrono::Utc>>,
+    /// The plugin whose record script failed, for a plugin's dead letter.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub plugin_id: Option<String>,
 }
 
 #[derive(Serialize)]
@@ -140,6 +143,8 @@ struct DeadLetterRow {
     /// was given. Only scripts-table rows carry them.
     script_ref: String,
     payload: Value,
+    /// The plugin whose record script failed, for a plugin's dead letter.
+    plugin_id: Option<String>,
 }
 
 // ---------------------------------------------------------------------------
@@ -436,6 +441,7 @@ async fn list_legacy(
     Ok(rows
         .into_iter()
         .map(|row| DeadLetterSummary {
+            plugin_id: None,
             id: row.0,
             lexicon_id: row.1,
             uri: row.2,
@@ -584,7 +590,12 @@ fn summary_from_scripts_row(row: &ScriptsDeadLetterRow) -> DeadLetterSummary {
         ),
     };
 
+    let plugin_id = (host_kind == "record")
+        .then(|| payload_v.get("plugin").and_then(Value::as_str))
+        .flatten()
+        .map(str::to_string);
     DeadLetterSummary {
+        plugin_id,
         id: id.clone(),
         lexicon_id,
         uri: s("uri"),
@@ -629,6 +640,7 @@ async fn detail_legacy(state: &AppState, id: &str) -> Result<DeadLetterDetail, A
         .ok_or_else(|| AppError::NotFound(format!("dead letter {id} not found")))?;
 
     let summary = DeadLetterSummary {
+        plugin_id: None,
         id: row.0,
         lexicon_id: row.1,
         uri: row.2,
@@ -748,17 +760,18 @@ async fn fetch_dead_letter_for_action(
                 record: row.7,
                 script_ref: String::new(),
                 payload: Value::Null,
+                plugin_id: None,
             })
         }
         DeadLetterSource::Scripts => {
             let backend = state.db_backend;
             let id_int: i64 = id.parse().unwrap_or_default();
             let sql = adapt_sql(
-                "SELECT id, host_kind, payload, script_ref FROM happyview_dead_letter_scripts
+                "SELECT id, host_kind, payload, script_ref, plugin_id FROM happyview_dead_letter_scripts
                  WHERE id = ? AND resolved_at IS NULL",
                 backend,
             );
-            let row: (i64, String, String, String) = crate::db::query_as(&sql)
+            let row: (i64, String, String, String, Option<String>) = crate::db::query_as(&sql)
                 .bind(id_int)
                 .fetch_optional(&state.db)
                 .await
@@ -792,6 +805,7 @@ async fn fetch_dead_letter_for_action(
                 record,
                 script_ref: row.3.clone(),
                 payload: payload_v.clone(),
+                plugin_id: row.4,
             })
         }
     }
@@ -922,18 +936,6 @@ async fn retry_single(state: &AppState, id: &str) -> Result<(), AppError> {
         return retry_repo_event(state, &dl).await;
     }
 
-    let project = state.project.load_full();
-    let resolved = state
-        .scripts
-        .resolve_record_event_in(&project, &dl.collection, &dl.action)
-        .await
-        .ok_or_else(|| {
-            AppError::NotFound(format!(
-                "no script bound for record.{}:{} (or record.index:{})",
-                dl.action, dl.collection, dl.collection
-            ))
-        })?;
-
     let record: Option<Value> = dl
         .record
         .as_deref()
@@ -964,8 +966,26 @@ async fn retry_single(state: &AppState, id: &str) -> Result<(), AppError> {
     };
 
     // The script runs once; what it returns is applied, as the original
-    // event would have been had it succeeded.
-    match crate::ingest::apply_retry(state, &resolved, &event).await {
+    // event would have been had it succeeded. A plugin's dead letter runs
+    // the chain again from that plugin's script on.
+    let applied = match &dl.plugin_id {
+        Some(plugin_id) => crate::ingest::apply_plugin_retry(state, plugin_id, &event).await,
+        None => {
+            let project = state.project.load_full();
+            let resolved = state
+                .scripts
+                .resolve_record_event_in(&project, &dl.collection, &dl.action)
+                .await
+                .ok_or_else(|| {
+                    AppError::NotFound(format!(
+                        "no script bound for record.{}:{} (or record.index:{})",
+                        dl.action, dl.collection, dl.collection
+                    ))
+                })?;
+            crate::ingest::apply_retry(state, &resolved, &event).await
+        }
+    };
+    match applied {
         Ok(
             crate::ingest::IngestOutcome::Matched
             | crate::ingest::IngestOutcome::Skipped
