@@ -132,7 +132,7 @@ webpki-roots = "1.0"
 zstd = "0.14.3"
 # Wasmtime's defaults less `cache`, which pulls a zstd with open advisories and
 # which nothing uses: compiled modules are cached by `WasmRuntime::module_for`.
-wasmtime = { version = ">=50.0.4, <51", default-features = false, features = [
+wasmtime = { version = ">=50.0.5, <51", default-features = false, features = [
     "anyhow",
     "async",
     "backtrace",
@@ -158,7 +158,7 @@ wasmtime = { version = ">=50.0.4, <51", default-features = false, features = [
     "compile-time-builtins",
     "wit-parser",
 ] }
-wasmtime-wasi = { version = ">=50.0.4, <51", default-features = false, features = ["p1"] }
+wasmtime-wasi = { version = ">=50.0.5, <51", default-features = false, features = ["p1"] }
 regex = "1.12.3"
 unicode-segmentation = "1.12"
 semver = "1.0"
