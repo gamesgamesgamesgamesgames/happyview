@@ -573,24 +573,38 @@ async fn a_plugin_that_did_not_load_can_still_release_what_it_dropped() {
 #[serial]
 async fn a_lexicon_whose_plugin_is_gone_becomes_the_operators() {
     common::require_db!();
-    let app = TestApp::new().await;
+    let app = persisted().await;
     let url = serve(&app, "p", json!({}), "").await;
     install_accepting(&app, &url).await;
+    let owner = |app: &TestApp| [RECORD, QUERY].map(|id| app.state.lexicons.plugin_owner(id));
+    let run = |sql: &'static str| {
+        let app = &app;
+        async move {
+            let sql = happyview::db::adapt_sql(sql, app.state.db_backend);
+            happyview::db::query(&sql)
+                .bind("p")
+                .execute(&app.state.db)
+                .await
+                .unwrap();
+        }
+    };
+
+    // Installed but not loaded, as after a failed load at boot.
     app.state.plugin_registry.remove("p").await;
-    let sql = happyview::db::adapt_sql(
-        "DELETE FROM happyview_plugins WHERE id = ?",
-        app.state.db_backend,
-    );
-    happyview::db::query(&sql)
-        .bind("p")
-        .execute(&app.state.db)
-        .await
-        .unwrap();
-
     happyview::plugin::lexicons::sync_all(&app.state).await;
+    assert_eq!(owner(&app), [Some("p".to_string()), Some("p".to_string())]);
 
-    let lexicon = app.get_json(&format!("/admin/lexicons/{RECORD}")).await;
-    assert_eq!(lexicon["layer"], "manual");
+    run("UPDATE happyview_plugins SET enabled = FALSE WHERE id = ?").await;
+    happyview::plugin::lexicons::sync_all(&app.state).await;
+    assert_eq!(owner(&app), [Some("p".to_string()), Some("p".to_string())]);
+
+    run("DELETE FROM happyview_plugins WHERE id = ?").await;
+    happyview::plugin::lexicons::sync_all(&app.state).await;
+    assert_eq!(owner(&app), [None, None]);
+    for id in [RECORD, QUERY] {
+        let lexicon = app.get_json(&format!("/admin/lexicons/{id}")).await;
+        assert_eq!(lexicon["layer"], "manual", "{id}");
+    }
     let (status, _) = app.delete_json(&format!("/admin/lexicons/{RECORD}")).await;
     assert_eq!(status, 204);
 }
