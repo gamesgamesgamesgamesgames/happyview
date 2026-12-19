@@ -574,8 +574,7 @@ pub async fn pds_procedure(
     );
     let (status, bytes) = match tokio::time::timeout(within, exchange).await {
         Ok(Ok(answer)) => answer,
-        Ok(Err(ProxiedError::TooLarge)) => {
-            let read = limit.saturating_add(1);
+        Ok(Err(ProxiedError::TooLarge(read))) => {
             return Err(limit_failure(super::http::over_limit(usage, limit, read)));
         }
         Ok(Err(ProxiedError::Failed(e))) => return Err(pds_failure(e)),

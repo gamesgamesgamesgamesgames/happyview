@@ -92,8 +92,8 @@ impl PdsAuth {
     }
 
     /// POST JSON to the user's own PDS with `atproto-proxy: proxy`, for the PDS
-    /// to relay with service auth, and read the answer's status and body. A
-    /// body over `limit` bytes is refused as it arrives, never read whole.
+    /// to relay with service auth, and read the answer's status and body. An
+    /// answer over `limit` bytes is refused; see [`held_to`] for how.
     ///
     /// Unlike [`post_json_with_headers`](Self::post_json_with_headers), this
     /// never configures the session it is given: the OAuth path sends from a
@@ -132,10 +132,7 @@ impl PdsAuth {
                 .map_err(|e| AppError::Internal(format!("failed to read PDS response: {e}")))?;
             Ok((status, bytes))
         };
-        match crate::http_retry::body_limited(limit, exchange).await {
-            (_, true) => Err(ProxiedError::TooLarge),
-            (answer, false) => answer.map_err(ProxiedError::Failed),
-        }
+        held_to(limit, exchange).await
     }
 
     /// The scopes this session was granted, when they are knowable.
@@ -211,9 +208,32 @@ impl PdsAuth {
 /// Why [`PdsAuth::post_json_via_proxy`] has no answer.
 #[derive(Debug)]
 pub(crate) enum ProxiedError {
-    /// The answer's body passed the limit.
-    TooLarge,
+    /// The answer's body passed the limit, after this many bytes.
+    TooLarge(u64),
     Failed(AppError),
+}
+
+/// The least every read inside a proxied call may take, whatever is left of
+/// the run's budget. A session can refresh its token on the way, and a
+/// refresh cut short after the server rotated the token would sign the user
+/// out.
+const PROXIED_READ_FLOOR: usize = 64 * 1024;
+
+/// Run `exchange` with each body it reads held to `limit`, or to
+/// [`PROXIED_READ_FLOOR`] when that is more, then hold the answer itself to
+/// `limit`.
+async fn held_to(
+    limit: usize,
+    exchange: impl std::future::Future<Output = Result<(u16, Bytes), AppError>>,
+) -> Result<(u16, Bytes), ProxiedError> {
+    let scope = limit.max(PROXIED_READ_FLOOR);
+    match crate::http_retry::body_limited(scope, exchange).await {
+        (_, true) => Err(ProxiedError::TooLarge(scope as u64 + 1)),
+        (Ok((_, bytes)), false) if bytes.len() > limit => {
+            Err(ProxiedError::TooLarge(bytes.len() as u64))
+        }
+        (answer, false) => answer.map_err(ProxiedError::Failed),
+    }
 }
 
 /// GET an XRPC endpoint using the OAuth session.
@@ -762,6 +782,45 @@ pub(crate) async fn pds_post_blob(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// With only a little of the run's budget left, a token refresh made on
+    /// the way still reads its whole answer, and the call's own answer is
+    /// still held to what is left.
+    #[tokio::test]
+    async fn a_proxied_call_with_little_budget_left_can_still_refresh() {
+        let server = wiremock::MockServer::start().await;
+        for (route, len) in [
+            ("/token", 32 * 1024),
+            ("/small", 1024),
+            ("/large", 8 * 1024),
+        ] {
+            wiremock::Mock::given(wiremock::matchers::path(route))
+                .respond_with(wiremock::ResponseTemplate::new(200).set_body_bytes(vec![7u8; len]))
+                .mount(&server)
+                .await;
+        }
+        let exchange = |route: &'static str| {
+            let server = server.uri();
+            async move {
+                let read = |path: String| async move {
+                    let response = reqwest::get(path).await.unwrap();
+                    crate::http_retry::read_body(response)
+                        .await
+                        .map_err(|e| AppError::Internal(e.to_string()))
+                };
+                let refreshed = read(format!("{server}/token")).await?;
+                assert_eq!(refreshed.len(), 32 * 1024);
+                Ok((200, read(format!("{server}{route}")).await?))
+            }
+        };
+
+        let (_, small) = held_to(4096, exchange("/small")).await.unwrap();
+        assert_eq!(small.len(), 1024);
+        assert!(matches!(
+            held_to(4096, exchange("/large")).await,
+            Err(ProxiedError::TooLarge(8192))
+        ));
+    }
 
     fn relayed(content_type: Option<&str>, disposition: Option<&str>) -> axum::http::HeaderMap {
         let mut headers = axum::http::HeaderMap::new();
