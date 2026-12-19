@@ -383,6 +383,22 @@ pub(crate) fn define_host_functions(
         },
     )?;
 
+    imports.define(
+        "host_caller_pds_procedure",
+        |caller, (req_ptr, req_len): (i32, i32)| {
+            Box::pin(async move {
+                host_caller_impl(
+                    caller,
+                    "host_caller_pds_procedure",
+                    req_ptr,
+                    req_len,
+                    |session, spec| async move { super::pds_procedure(&session, spec).await },
+                )
+                .await
+            })
+        },
+    )?;
+
     // Async functions - writing to a linked repo and enqueuing jobs
     imports.define(
         "host_linked_repos_list",

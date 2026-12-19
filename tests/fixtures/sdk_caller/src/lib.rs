@@ -1,13 +1,13 @@
-//! Pins the nine caller-acting and local-index host imports: one pass-through
+//! Pins the caller-acting and local-index host imports: one pass-through
 //! function per SDK wrapper, each taking a single spec argument.
 
 #![cfg_attr(target_arch = "wasm32", no_std)]
 
 use happyview_plugin_sdk::host;
 use happyview_plugin_sdk::{
-    library_plugin, ApiExport, ApiSurface, CallContext, CallerBlobUpload, CallerRecordCreate,
-    CallerRecordDelete, CallerRecordPut, CallerXrpcProcedure, CallerXrpcQuery, IndexDelete,
-    IndexPut, PluginError, PluginInfo, Value,
+    library_plugin, ApiExport, ApiSurface, CallContext, CallerBlobUpload, CallerPdsProcedure,
+    CallerRecordCreate, CallerRecordDelete, CallerRecordPut, CallerXrpcProcedure, CallerXrpcQuery,
+    IndexDelete, IndexPut, PluginError, PluginInfo, Value,
 };
 
 library_plugin! {
@@ -27,6 +27,7 @@ fn surface() -> ApiSurface {
             "get_session",
             "get_email",
             "xrpc_procedure",
+            "pds_procedure",
             "index_put",
             "index_delete",
             "lexicon_get",
@@ -62,6 +63,7 @@ fn dispatch(function: &str, args: &[Value], _ctx: &CallContext) -> Result<Value,
         "get_session" => serde_json::to_value(host::caller_get_session()?).map_err(PluginError::from),
         "get_email" => serde_json::to_value(host::caller_get_email()?).map_err(PluginError::from),
         "xrpc_procedure" => host::caller_xrpc_procedure(&one::<CallerXrpcProcedure>(args)?),
+        "pds_procedure" => host::caller_pds_procedure(&one::<CallerPdsProcedure>(args)?),
         "index_put" => serde_json::to_value(host::records_index_put(&one::<IndexPut>(args)?)?)
             .map_err(PluginError::from),
         "index_delete" => Ok(Value::from(host::records_index_delete(

@@ -244,7 +244,7 @@ impl PluginCapability {
                 "Create, update and delete records in the user's own repository and upload blobs to it."
             }
             CallerCall => {
-                "Call any XRPC procedure as the user, including ones that change their account. A procedure this instance does not serve is forwarded to the NSID's authority without the user's credentials."
+                "Call any XRPC procedure as the user, including ones that change their account. A procedure this instance does not serve is forwarded to the NSID's authority without the user's credentials. A procedure can also go through the user's own PDS to a service the plugin names, which the PDS authenticates to as the user."
             }
             RecordsWrite => {
                 "Write to this instance's record index directly, bypassing the network. This can replace the body of a record that arrived from the network while its CID and indexed time stay as the network set them."
@@ -421,6 +421,10 @@ const IMPORT_REQUIREMENTS: &[Requirement] = &[
     },
     Requirement {
         import: "host_caller_xrpc_procedure",
+        any_of: &[PluginCapability::CallerCall],
+    },
+    Requirement {
+        import: "host_caller_pds_procedure",
         any_of: &[PluginCapability::CallerCall],
     },
     Requirement {
@@ -933,6 +937,7 @@ mod tests {
             "host_caller_get_session",
             "host_caller_get_email",
             "host_caller_xrpc_procedure",
+            "host_caller_pds_procedure",
             "host_blob_put",
             "host_blob_get",
             "host_blob_stat",
@@ -1037,6 +1042,7 @@ mod tests {
             ("host_caller_delete_record", PluginCapability::CallerWrite),
             ("host_caller_upload_blob", PluginCapability::CallerWrite),
             ("host_caller_xrpc_procedure", PluginCapability::CallerCall),
+            ("host_caller_pds_procedure", PluginCapability::CallerCall),
             ("host_records_index_put", PluginCapability::RecordsWrite),
             ("host_records_index_delete", PluginCapability::RecordsWrite),
         ] {

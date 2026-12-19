@@ -91,6 +91,40 @@ impl PdsAuth {
         }
     }
 
+    /// POST JSON to the user's own PDS with `atproto-proxy: proxy`, for the PDS
+    /// to relay with service auth.
+    ///
+    /// Unlike [`post_json_with_headers`](Self::post_json_with_headers), this
+    /// never configures the session it is given: the OAuth path sends from a
+    /// copy carrying the proxy, so a session shared across a script run's
+    /// calls keeps going to the PDS itself.
+    pub async fn post_json_via_proxy(
+        &self,
+        state: &AppState,
+        user_did: &str,
+        xrpc_method: &str,
+        body: &Value,
+        proxy: &str,
+    ) -> Result<reqwest::Response, AppError> {
+        use atrium_api::agent::CloneWithProxy;
+
+        match self {
+            PdsAuth::OAuth(session) => {
+                let (did, service) = parse_proxy_header(proxy)?;
+                let proxied = session.clone_with_proxy(did, service);
+                pds_post_json_raw(state, &proxied, xrpc_method, body).await
+            }
+            PdsAuth::Dpop { .. } => {
+                let headers = [("atproto-proxy".to_string(), proxy.to_string())];
+                self.post_json_with_headers(state, user_did, xrpc_method, body, &headers)
+                    .await
+            }
+            PdsAuth::Fake(_) => Ok(crate::testing::fake_pds::to_response(Err(
+                crate::testing::FakePdsError::not_served(xrpc_method),
+            ))),
+        }
+    }
+
     /// The scopes this session was granted, when they are knowable.
     ///
     /// `None` means "not knowable here", not "no scopes". The DPoP path stores

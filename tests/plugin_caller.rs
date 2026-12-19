@@ -1598,3 +1598,162 @@ async fn a_local_procedure_keeping_to_its_lexicon_reaches_the_script() {
     assert_eq!(status, StatusCode::OK, "{body}");
     assert_eq!(body["input"]["text"], "hi");
 }
+
+const JOIN: &str = "com.example.group.requestJoin";
+const GROUPS: &str = "did:web:groups.example#example_group";
+
+fn join(proxy: &str) -> Value {
+    json!({ "method": JOIN, "input": { "group": "g1" }, "proxy": proxy })
+}
+
+async fn grant_scopes(app: &TestApp, user_did: &str, scopes: &str) {
+    let sql = happyview::db::adapt_sql(
+        "UPDATE happyview_dpop_sessions SET scopes = ? WHERE user_did = ?",
+        app.state.db_backend,
+    );
+    happyview::db::query(&sql)
+        .bind(scopes)
+        .bind(user_did)
+        .execute(&app.state.db)
+        .await
+        .expect("failed to update session scopes");
+}
+
+async fn pds_procedure_message(
+    app: &TestApp,
+    (client_key, dpop_key, access_token): &(String, Value, String),
+    spec: Value,
+) -> String {
+    let resp = dpop_post(
+        app,
+        &format!("/xrpc/{CREATE_GAME}"),
+        &call("pds_procedure", spec),
+        client_key,
+        dpop_key,
+        access_token,
+    )
+    .await;
+    let body = response_json(resp).await;
+    body["message"].as_str().unwrap_or_default().to_string()
+}
+
+/// The procedure arrives at the caller's own PDS, under their session, with
+/// the proxy for that PDS to relay it to.
+#[tokio::test]
+#[serial]
+async fn a_pds_procedure_reaches_the_callers_pds_with_the_proxy() {
+    common::require_db!();
+    let app = TestApp::new_with_encryption().await;
+    const DID: &str = "did:plc:sdkcallerpdsproc";
+    let (client_key, dpop_key, access_token) = session_caller(&app, DID).await;
+    grant_scopes(&app, DID, &format!("atproto rpc:{JOIN}?aud=*")).await;
+
+    Mock::given(method("POST"))
+        .and(path(format!("/pds/{DID}/xrpc/{JOIN}")))
+        .and(header(
+            "authorization",
+            format!("DPoP {access_token}").as_str(),
+        ))
+        .and(header("atproto-proxy", GROUPS))
+        .and(body_partial_json(json!({ "group": "g1" })))
+        .respond_with(ResponseTemplate::new(200).set_body_json(json!({ "status": "pending" })))
+        .expect(1)
+        .mount(&app.mock_server)
+        .await;
+
+    let resp = dpop_post(
+        &app,
+        &format!("/xrpc/{CREATE_GAME}"),
+        &call("pds_procedure", join(GROUPS)),
+        &client_key,
+        &dpop_key,
+        &access_token,
+    )
+    .await;
+    let status = resp.status();
+    let body = response_json(resp).await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    assert_eq!(body, json!({ "status": "pending" }));
+}
+
+/// A session without `rpc:<method>` for the proxy's service is refused
+/// here, naming the scope it needs, and nothing reaches the PDS.
+#[tokio::test]
+#[serial]
+async fn a_pds_procedure_without_its_rpc_scope_is_refused() {
+    common::require_db!();
+    let app = TestApp::new_with_encryption().await;
+    const DID: &str = "did:plc:sdkcallerpdsscope";
+    let session = session_caller(&app, DID).await;
+
+    Mock::given(path(format!("/pds/{DID}/xrpc/{JOIN}")))
+        .respond_with(ResponseTemplate::new(200).set_body_json(json!({})))
+        .expect(0)
+        .mount(&app.mock_server)
+        .await;
+
+    for scopes in [
+        "atproto".to_string(),
+        format!("atproto rpc:{JOIN}?aud=did:web:other.example%23example_group"),
+        "atproto rpc:com.example.group.leave?aud=*".to_string(),
+    ] {
+        grant_scopes(&app, DID, &scopes).await;
+        let message = pds_procedure_message(&app, &session, join(GROUPS)).await;
+        assert!(message.contains("NO_SESSION"), "{scopes}: {message}");
+        assert!(
+            message.contains(&format!("rpc:{JOIN}?aud={GROUPS}")),
+            "{scopes}: {message}"
+        );
+    }
+}
+
+/// A proxy that isn't `<did>#<service id>` is refused before anything is
+/// sent.
+#[tokio::test]
+#[serial]
+async fn a_pds_procedure_with_a_bad_proxy_sends_nothing() {
+    common::require_db!();
+    let app = TestApp::new_with_encryption().await;
+    const DID: &str = "did:plc:sdkcallerpdsproxy";
+    let session = session_caller(&app, DID).await;
+    grant_scopes(&app, DID, &format!("atproto rpc:{JOIN}?aud=*")).await;
+
+    Mock::given(path(format!("/pds/{DID}/xrpc/{JOIN}")))
+        .respond_with(ResponseTemplate::new(200).set_body_json(json!({})))
+        .expect(0)
+        .mount(&app.mock_server)
+        .await;
+
+    for proxy in [
+        "did:web:groups.example",
+        "https://elsewhere.example#example_group",
+        "did:web:groups.example#a#b",
+    ] {
+        let message = pds_procedure_message(&app, &session, join(proxy)).await;
+        assert!(message.contains("BAD_INPUT"), "{proxy}: {message}");
+    }
+}
+
+/// No caller, as for a query, record-event or label script or a job without
+/// `auth`: nothing to send the procedure as.
+#[tokio::test]
+#[serial]
+async fn a_pds_procedure_with_no_session_is_refused() {
+    common::require_db!();
+    let app = TestApp::new_with_encryption().await;
+    install_caller_fixture(&app).await;
+
+    let err = app
+        .state
+        .plugin_executor()
+        .call_library(
+            "sdk_caller",
+            "pds_procedure",
+            &[join(GROUPS)],
+            &LibraryCallContext::default(),
+            0,
+        )
+        .await
+        .unwrap_err();
+    assert!(err.to_string().contains("NO_SESSION"), "{err}");
+}

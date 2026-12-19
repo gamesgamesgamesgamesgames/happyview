@@ -841,6 +841,17 @@ pub struct CallerXrpcProcedure {
     pub params: Map<String, Value>,
 }
 
+/// An XRPC procedure sent to the calling script's user's own PDS, which
+/// relays it to `proxy` with service auth for that user. Needs `caller:call`.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct CallerPdsProcedure {
+    pub method: String,
+    pub input: Value,
+    /// `<did>#<service id>`, sent as `atproto-proxy`: the service the PDS
+    /// relays the call to, such as `did:web:groups.example#atgrp`.
+    pub proxy: String,
+}
+
 /// A write to the local record index, bypassing the PDS. Needs
 /// `records:write`.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]

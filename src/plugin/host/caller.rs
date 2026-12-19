@@ -16,8 +16,8 @@ use crate::auth::Claims;
 use crate::error::AppError;
 
 use happyview_plugin_sdk::wire::{
-    CallerAccount, CallerBlobUpload, CallerEmail, CallerRecordCreate, CallerRecordDelete,
-    CallerRecordPut, CallerXrpcProcedure, CallerXrpcQuery, RecordRef,
+    CallerAccount, CallerBlobUpload, CallerEmail, CallerPdsProcedure, CallerRecordCreate,
+    CallerRecordDelete, CallerRecordPut, CallerXrpcProcedure, CallerXrpcQuery, RecordRef,
 };
 
 use crate::plugin::caller::{CallerSession, check_writable_repo};
@@ -534,6 +534,84 @@ pub async fn xrpc_procedure(
     response_json(response).await
 }
 
+/// `method` sent to the caller's own PDS, which relays it to `spec.proxy` with
+/// service auth for them. The PDS is the one the caller's session names; the
+/// plugin only names the service, and `method` must be an NSID, so the call
+/// can't be sent anywhere else.
+pub async fn pds_procedure(
+    caller: &CallerSession,
+    spec: CallerPdsProcedure,
+) -> Result<Value, CallerError> {
+    happyview_nsid::validate_nsid(&spec.method).map_err(|e| {
+        CallerError::Validation(format!("method {:?} is not an NSID: {e}", spec.method))
+    })?;
+    check_proxy(&spec.proxy)?;
+    if caller.claims.service_auth_lxm().is_some() {
+        return Err(CallerError::NoSession(
+            "a service-auth caller can't send a procedure through the user's PDS: the \
+             session it runs with is the user's own sign-in to this instance, not one the \
+             calling service holds"
+                .into(),
+        ));
+    }
+    let auth = auth_for(caller, &caller.did)?;
+    check_rpc_scope(caller, auth, &spec.method, &spec.proxy).await?;
+    let response = auth
+        .post_json_via_proxy(
+            &caller.app_state,
+            &caller.did,
+            &spec.method,
+            &spec.input,
+            &spec.proxy,
+        )
+        .await
+        .map_err(pds_failure)?;
+    pds_json(response).await
+}
+
+/// `proxy` as `atproto-proxy` carries it, `<did>#<service id>`.
+fn check_proxy(proxy: &str) -> Result<(), CallerError> {
+    let invalid = |why: &str| {
+        CallerError::Validation(format!(
+            "proxy {proxy:?} {why}; it must be <did>#<service id>"
+        ))
+    };
+    let (did, service) = proxy.split_once('#').ok_or_else(|| invalid("has no '#'"))?;
+    if service.is_empty()
+        || !service
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || b == b'_' || b == b'-')
+    {
+        return Err(invalid("has no valid service id"));
+    }
+    atrium_api::types::string::Did::new(did.to_string())
+        .map_err(|_| invalid("has no valid DID"))?;
+    Ok(())
+}
+
+/// The session must grant `rpc:<method>?aud=<proxy>` where its scopes are
+/// known here. Where they aren't, the PDS still decides.
+async fn check_rpc_scope(
+    caller: &CallerSession,
+    auth: &PdsAuth,
+    method: &str,
+    proxy: &str,
+) -> Result<(), CallerError> {
+    let Some(scopes) = auth
+        .granted_scopes(&caller.app_state)
+        .await
+        .map_err(pds_failure)?
+    else {
+        return Ok(());
+    };
+    let granted = happyview_scopes::ScopePermissions::parse(&scopes);
+    let required = crate::xrpc::scope_check::required_for(method, &Value::Null, Some(proxy));
+    crate::xrpc::scope_check::check(&granted, &required, method).map_err(|e| match e {
+        AppError::Forbidden(message) => CallerError::NoSession(message),
+        other => CallerError::Other(other.to_string()),
+    })
+}
+
 /// A collection with no uploaded lexicon is left to the PDS to judge: this
 /// instance's registry is not the authority on somebody else's schema.
 async fn check_against_lexicon(
@@ -575,6 +653,10 @@ async fn post(
         .post_json(&caller.app_state, repo, method, body)
         .await
         .map_err(pds_failure)?;
+    pds_json(response).await
+}
+
+async fn pds_json(response: reqwest::Response) -> Result<Value, CallerError> {
     let status = response.status().as_u16();
     let bytes = response
         .bytes()
@@ -1124,6 +1206,145 @@ mod tests {
         let err = get_email(&caller, json!({})).await.unwrap_err();
         assert_eq!(err.code(), "PDS_ERROR", "{err}");
         assert!(!err.to_string().contains("else@example.com"), "{err}");
+    }
+
+    const JOIN: &str = "com.example.group.requestJoin";
+    const GROUPS: &str = "did:web:groups.example#example_group";
+
+    fn pds_call(method: &str, proxy: &str) -> CallerPdsProcedure {
+        CallerPdsProcedure {
+            method: method.into(),
+            input: json!({ "group": "g1" }),
+            proxy: proxy.into(),
+        }
+    }
+
+    #[test]
+    fn a_proxy_names_a_did_and_a_service() {
+        for proxy in [
+            GROUPS,
+            "did:plc:abcdefghijklmnopqrstuvwx#atproto_labeler",
+            "did:web:localhost%3A8080#svc-1",
+        ] {
+            check_proxy(proxy).unwrap_or_else(|e| panic!("{proxy}: {e}"));
+        }
+        for proxy in [
+            "",
+            "did:web:groups.example",
+            "did:web:groups.example#",
+            "#example_group",
+            "https://elsewhere.example#example_group",
+            "https://elsewhere.example/xrpc#example_group",
+            "did:web:elsewhere.example/path#example_group",
+            "did:web:elsewhere.example?x=1#example_group",
+            "user@elsewhere.example#example_group",
+            "did:web:groups.example#a#b",
+            "did:web:groups.example#a b",
+            "did:web:groups.example#a\r\nhost: elsewhere.example",
+            "did:web:groups.example#a/../b",
+        ] {
+            let err = check_proxy(proxy).expect_err(proxy);
+            assert_eq!(err.code(), "BAD_INPUT", "{proxy:?}");
+        }
+    }
+
+    /// The call goes to the PDS the session names, carrying the proxy, and a
+    /// later write from the same session goes to the PDS itself, with none.
+    #[tokio::test]
+    async fn a_pds_procedure_reaches_the_callers_pds_with_the_proxy() {
+        let (caller, pds) = cookie_caller("did:plc:pdsprocedure").await;
+        wiremock::Mock::given(wiremock::matchers::method("POST"))
+            .and(wiremock::matchers::path(format!("/xrpc/{JOIN}")))
+            .and(wiremock::matchers::header("atproto-proxy", GROUPS))
+            .and(wiremock::matchers::body_json(json!({ "group": "g1" })))
+            .respond_with(
+                wiremock::ResponseTemplate::new(200).set_body_json(json!({ "status": "pending" })),
+            )
+            .expect(1)
+            .mount(&pds)
+            .await;
+        wiremock::Mock::given(wiremock::matchers::method("POST"))
+            .and(wiremock::matchers::path(
+                "/xrpc/com.atproto.repo.createRecord",
+            ))
+            .and(|r: &wiremock::Request| !r.headers.contains_key("atproto-proxy"))
+            .respond_with(wiremock::ResponseTemplate::new(200).set_body_json(
+                json!({ "uri": "at://did:plc:pdsprocedure/app.test.rec/1", "cid": "bafy" }),
+            ))
+            .expect(1)
+            .mount(&pds)
+            .await;
+
+        let answer = pds_procedure(&caller, pds_call(JOIN, GROUPS))
+            .await
+            .unwrap();
+        assert_eq!(answer, json!({ "status": "pending" }));
+
+        let create: CallerRecordCreate = serde_json::from_value(json!({
+            "collection": "app.test.rec", "rkey": "1", "record": {}, "validate": false,
+        }))
+        .unwrap();
+        create_record(&caller, create).await.unwrap();
+    }
+
+    /// A method or proxy that could point the request anywhere but the
+    /// caller's PDS is refused before anything is sent.
+    #[tokio::test]
+    async fn a_pds_procedure_that_could_go_elsewhere_sends_nothing() {
+        let (caller, pds) = cookie_caller("did:plc:pdsprocedurebad").await;
+        wiremock::Mock::given(wiremock::matchers::any())
+            .respond_with(wiremock::ResponseTemplate::new(500))
+            .expect(0)
+            .mount(&pds)
+            .await;
+
+        for method in [
+            "",
+            "../com.atproto.server.deleteAccount",
+            "https://elsewhere.example/xrpc/com.example.do",
+            "com.example.group.requestJoin?aud=x",
+            "com.example.group/requestJoin",
+            "@elsewhere.example",
+        ] {
+            let err = pds_procedure(&caller, pds_call(method, GROUPS))
+                .await
+                .expect_err(method);
+            assert_eq!(err.code(), "BAD_INPUT", "{method:?}");
+        }
+        for proxy in ["did:web:groups.example", "https://elsewhere.example#x"] {
+            let err = pds_procedure(&caller, pds_call(JOIN, proxy))
+                .await
+                .expect_err(proxy);
+            assert_eq!(err.code(), "BAD_INPUT", "{proxy:?}");
+        }
+    }
+
+    /// A query's read-only session and a service-auth caller's lent one
+    /// can't send a procedure through the user's PDS.
+    #[tokio::test]
+    async fn a_pds_procedure_needs_the_callers_own_writable_session() {
+        let (mut caller, pds) = cookie_caller("did:plc:pdsprocedureno").await;
+        wiremock::Mock::given(wiremock::matchers::any())
+            .respond_with(wiremock::ResponseTemplate::new(500))
+            .expect(0)
+            .mount(&pds)
+            .await;
+
+        caller.read_only = true;
+        let err = pds_procedure(&caller, pds_call(JOIN, GROUPS))
+            .await
+            .unwrap_err();
+        assert_eq!(err.code(), "NO_SESSION", "{err}");
+
+        caller.read_only = false;
+        caller.claims = std::sync::Arc::new(Claims::service_auth_for_test(
+            caller.did.clone(),
+            Some(JOIN.to_string()),
+        ));
+        let err = pds_procedure(&caller, pds_call(JOIN, GROUPS))
+            .await
+            .unwrap_err();
+        assert_eq!(err.code(), "NO_SESSION", "{err}");
     }
 
     /// The refusal message reaches the guest verbatim, so it has to survive
