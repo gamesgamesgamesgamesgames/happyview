@@ -22,6 +22,7 @@ use happyview_plugin_sdk::wire::{
 
 use crate::plugin::caller::{CallerSession, check_writable_repo};
 use crate::repo::PdsAuth;
+use crate::repo::pds::ProxiedError;
 
 #[derive(Debug, thiserror::Error)]
 pub enum CallerError {
@@ -537,10 +538,13 @@ pub async fn xrpc_procedure(
 /// `method` sent to the caller's own PDS, which relays it to `spec.proxy` with
 /// service auth for them. The PDS is the one the caller's session names; the
 /// plugin only names the service, and `method` must be an NSID, so the call
-/// can't be sent anywhere else.
+/// can't be sent anywhere else. It counts against the run's HTTP budget in
+/// `usage`, as `host_http_request` does, and its answer is read no further
+/// than that budget and [`MAX_HTTP_RESPONSE_SIZE`](super::MAX_HTTP_RESPONSE_SIZE) allow.
 pub async fn pds_procedure(
     caller: &CallerSession,
     spec: CallerPdsProcedure,
+    usage: &mut super::ResourceUsage,
 ) -> Result<Value, CallerError> {
     happyview_nsid::validate_nsid(&spec.method).map_err(|e| {
         CallerError::Validation(format!("method {:?} is not an NSID: {e}", spec.method))
@@ -556,17 +560,33 @@ pub async fn pds_procedure(
     }
     let auth = auth_for(caller, &caller.did)?;
     check_rpc_scope(caller, auth, &spec.method, &spec.proxy).await?;
-    let response = auth
-        .post_json_via_proxy(
-            &caller.app_state,
-            &caller.did,
-            &spec.method,
-            &spec.input,
-            &spec.proxy,
-        )
-        .await
-        .map_err(pds_failure)?;
-    pds_json(response).await
+
+    let sent = serde_json::to_vec(&spec.input).map_or(0, |b| b.len() as u64);
+    let limit = super::http::charge(usage, sent).map_err(limit_failure)?;
+    let within = super::MAX_HTTP_REQUEST_DURATION;
+    let exchange = auth.post_json_via_proxy(
+        &caller.app_state,
+        &caller.did,
+        &spec.method,
+        &spec.input,
+        &spec.proxy,
+        usize::try_from(limit).unwrap_or(usize::MAX),
+    );
+    let (status, bytes) = match tokio::time::timeout(within, exchange).await {
+        Ok(Ok(answer)) => answer,
+        Ok(Err(ProxiedError::TooLarge)) => {
+            let read = limit.saturating_add(1);
+            return Err(limit_failure(super::http::over_limit(usage, limit, read)));
+        }
+        Ok(Err(ProxiedError::Failed(e))) => return Err(pds_failure(e)),
+        Err(_) => return Err(limit_failure(super::http::HttpError::TimedOut(within))),
+    };
+    usage.http_bytes_transferred += bytes.len() as u64;
+    pds_answer(status, &bytes)
+}
+
+fn limit_failure(e: super::http::HttpError) -> CallerError {
+    CallerError::Other(e.to_string())
 }
 
 /// `proxy` as `atproto-proxy` carries it, `<did>#<service id>`.
@@ -662,16 +682,20 @@ async fn pds_json(response: reqwest::Response) -> Result<Value, CallerError> {
         .bytes()
         .await
         .map_err(|e| CallerError::Other(format!("failed to read PDS response: {e}")))?;
+    pds_answer(status, &bytes)
+}
+
+fn pds_answer(status: u16, bytes: &[u8]) -> Result<Value, CallerError> {
     if !(200..300).contains(&status) {
         return Err(CallerError::Pds {
             status,
-            body: String::from_utf8_lossy(&bytes).into_owned(),
+            body: String::from_utf8_lossy(bytes).into_owned(),
         });
     }
     if bytes.is_empty() {
         return Ok(Value::Null);
     }
-    serde_json::from_slice(&bytes).map_err(|e| CallerError::Other(format!("invalid PDS JSON: {e}")))
+    serde_json::from_slice(bytes).map_err(|e| CallerError::Other(format!("invalid PDS JSON: {e}")))
 }
 
 async fn response_json(response: Response) -> Result<Value, CallerError> {
@@ -715,6 +739,7 @@ fn record_ref(result: &Value) -> Result<RecordRef, CallerError> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::plugin::host::ResourceUsage;
 
     #[test]
     fn create_body_omits_an_absent_rkey() {
@@ -1275,10 +1300,13 @@ mod tests {
             .mount(&pds)
             .await;
 
-        let answer = pds_procedure(&caller, pds_call(JOIN, GROUPS))
+        let mut usage = ResourceUsage::default();
+        let answer = pds_procedure(&caller, pds_call(JOIN, GROUPS), &mut usage)
             .await
             .unwrap();
         assert_eq!(answer, json!({ "status": "pending" }));
+        assert_eq!(usage.http_requests, 1);
+        assert!(usage.http_bytes_transferred > 0);
 
         let create: CallerRecordCreate = serde_json::from_value(json!({
             "collection": "app.test.rec", "rkey": "1", "record": {}, "validate": false,
@@ -1306,17 +1334,61 @@ mod tests {
             "com.example.group/requestJoin",
             "@elsewhere.example",
         ] {
-            let err = pds_procedure(&caller, pds_call(method, GROUPS))
-                .await
-                .expect_err(method);
+            let err = pds_procedure(
+                &caller,
+                pds_call(method, GROUPS),
+                &mut ResourceUsage::default(),
+            )
+            .await
+            .expect_err(method);
             assert_eq!(err.code(), "BAD_INPUT", "{method:?}");
         }
         for proxy in ["did:web:groups.example", "https://elsewhere.example#x"] {
-            let err = pds_procedure(&caller, pds_call(JOIN, proxy))
-                .await
-                .expect_err(proxy);
+            let err = pds_procedure(
+                &caller,
+                pds_call(JOIN, proxy),
+                &mut ResourceUsage::default(),
+            )
+            .await
+            .expect_err(proxy);
             assert_eq!(err.code(), "BAD_INPUT", "{proxy:?}");
         }
+    }
+
+    /// The call is one of the run's requests, refused once they are spent,
+    /// and its answer is read no further than what is left of the run's
+    /// transfer budget.
+    #[tokio::test]
+    async fn a_pds_procedure_counts_against_the_runs_budget() {
+        let (caller, pds) = cookie_caller("did:plc:pdsprocedurebudget").await;
+        wiremock::Mock::given(wiremock::matchers::method("POST"))
+            .and(wiremock::matchers::path(format!("/xrpc/{JOIN}")))
+            .respond_with(
+                wiremock::ResponseTemplate::new(200)
+                    .set_body_json(json!({ "status": "pending", "padding": "x".repeat(4096) })),
+            )
+            .expect(1)
+            .mount(&pds)
+            .await;
+
+        let mut spent = ResourceUsage {
+            http_requests: crate::plugin::host::MAX_HTTP_REQUESTS,
+            ..Default::default()
+        };
+        let err = pds_procedure(&caller, pds_call(JOIN, GROUPS), &mut spent)
+            .await
+            .unwrap_err();
+        assert!(err.to_string().contains("Too many requests"), "{err}");
+
+        let mut nearly_full = ResourceUsage {
+            http_bytes_transferred: crate::plugin::host::MAX_HTTP_TOTAL_TRANSFER - 1024,
+            ..Default::default()
+        };
+        let err = pds_procedure(&caller, pds_call(JOIN, GROUPS), &mut nearly_full)
+            .await
+            .unwrap_err();
+        assert!(err.to_string().contains("Transfer limit exceeded"), "{err}");
+        assert!(nearly_full.http_bytes_transferred > crate::plugin::host::MAX_HTTP_TOTAL_TRANSFER);
     }
 
     /// A query's read-only session and a service-auth caller's lent one
@@ -1331,9 +1403,13 @@ mod tests {
             .await;
 
         caller.read_only = true;
-        let err = pds_procedure(&caller, pds_call(JOIN, GROUPS))
-            .await
-            .unwrap_err();
+        let err = pds_procedure(
+            &caller,
+            pds_call(JOIN, GROUPS),
+            &mut ResourceUsage::default(),
+        )
+        .await
+        .unwrap_err();
         assert_eq!(err.code(), "NO_SESSION", "{err}");
 
         caller.read_only = false;
@@ -1341,9 +1417,13 @@ mod tests {
             caller.did.clone(),
             Some(JOIN.to_string()),
         ));
-        let err = pds_procedure(&caller, pds_call(JOIN, GROUPS))
-            .await
-            .unwrap_err();
+        let err = pds_procedure(
+            &caller,
+            pds_call(JOIN, GROUPS),
+            &mut ResourceUsage::default(),
+        )
+        .await
+        .unwrap_err();
         assert_eq!(err.code(), "NO_SESSION", "{err}");
     }
 

@@ -92,7 +92,8 @@ impl PdsAuth {
     }
 
     /// POST JSON to the user's own PDS with `atproto-proxy: proxy`, for the PDS
-    /// to relay with service auth.
+    /// to relay with service auth, and read the answer's status and body. A
+    /// body over `limit` bytes is refused as it arrives, never read whole.
     ///
     /// Unlike [`post_json_with_headers`](Self::post_json_with_headers), this
     /// never configures the session it is given: the OAuth path sends from a
@@ -105,23 +106,35 @@ impl PdsAuth {
         xrpc_method: &str,
         body: &Value,
         proxy: &str,
-    ) -> Result<reqwest::Response, AppError> {
+        limit: usize,
+    ) -> Result<(u16, Bytes), ProxiedError> {
         use atrium_api::agent::CloneWithProxy;
 
-        match self {
-            PdsAuth::OAuth(session) => {
-                let (did, service) = parse_proxy_header(proxy)?;
-                let proxied = session.clone_with_proxy(did, service);
-                pds_post_json_raw(state, &proxied, xrpc_method, body).await
-            }
-            PdsAuth::Dpop { .. } => {
-                let headers = [("atproto-proxy".to_string(), proxy.to_string())];
-                self.post_json_with_headers(state, user_did, xrpc_method, body, &headers)
-                    .await
-            }
-            PdsAuth::Fake(_) => Ok(crate::testing::fake_pds::to_response(Err(
-                crate::testing::FakePdsError::not_served(xrpc_method),
-            ))),
+        let exchange = async {
+            let response = match self {
+                PdsAuth::OAuth(session) => {
+                    let (did, service) = parse_proxy_header(proxy)?;
+                    let proxied = session.clone_with_proxy(did, service);
+                    pds_post_json_raw(state, &proxied, xrpc_method, body).await?
+                }
+                PdsAuth::Dpop { .. } => {
+                    let headers = [("atproto-proxy".to_string(), proxy.to_string())];
+                    self.post_json_with_headers(state, user_did, xrpc_method, body, &headers)
+                        .await?
+                }
+                PdsAuth::Fake(_) => crate::testing::fake_pds::to_response(Err(
+                    crate::testing::FakePdsError::not_served(xrpc_method),
+                )),
+            };
+            let status = response.status().as_u16();
+            let bytes = crate::http_retry::read_body(response)
+                .await
+                .map_err(|e| AppError::Internal(format!("failed to read PDS response: {e}")))?;
+            Ok((status, bytes))
+        };
+        match crate::http_retry::body_limited(limit, exchange).await {
+            (_, true) => Err(ProxiedError::TooLarge),
+            (answer, false) => answer.map_err(ProxiedError::Failed),
         }
     }
 
@@ -193,6 +206,14 @@ impl PdsAuth {
             ))),
         }
     }
+}
+
+/// Why [`PdsAuth::post_json_via_proxy`] has no answer.
+#[derive(Debug)]
+pub(crate) enum ProxiedError {
+    /// The answer's body passed the limit.
+    TooLarge,
+    Failed(AppError),
 }
 
 /// GET an XRPC endpoint using the OAuth session.
