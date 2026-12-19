@@ -716,6 +716,40 @@ async fn the_email_call_needs_caller_email_declared() {
     assert!(err.contains("caller:email"), "{err}");
 }
 
+/// A plugin that imports the call through the user's PDS while declaring
+/// only `caller:call` is refused at load, so an update can't start calling
+/// other services under the consent an operator gave to `caller:call`.
+#[tokio::test]
+async fn the_pds_procedure_needs_caller_proxy_declared() {
+    let fixture = std::path::Path::new("tests/fixtures/sdk_caller");
+    let mut manifest: Value =
+        serde_json::from_str(&std::fs::read_to_string(fixture.join("manifest.json")).unwrap())
+            .unwrap();
+    let wasm = std::fs::canonicalize(fixture.join(manifest["wasm_file"].as_str().unwrap())).expect(
+        "sdk_caller fixture not built. Run: cargo build --manifest-path \
+             tests/fixtures/sdk_caller/Cargo.toml --target wasm32-unknown-unknown --release",
+    );
+    manifest["wasm_file"] = json!(wasm.to_str().unwrap());
+    manifest["capabilities"]
+        .as_array_mut()
+        .unwrap()
+        .retain(|c| c != "caller:proxy");
+    let dir = tempfile::tempdir().unwrap();
+    std::fs::write(
+        dir.path().join("manifest.json"),
+        serde_json::to_vec(&manifest).unwrap(),
+    )
+    .unwrap();
+
+    let err = loader::load_from_file(dir.path())
+        .await
+        .err()
+        .expect("loading an undeclared proxied-procedure import must fail")
+        .to_string();
+    assert!(err.contains("host_caller_pds_procedure"), "{err}");
+    assert!(err.contains("caller:proxy"), "{err}");
+}
+
 /// A delegated request acts for another account, but the session it reads is
 /// still the actor's own: the account and address handed out are theirs, and
 /// the delegated account's PDS is never asked.

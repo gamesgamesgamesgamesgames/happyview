@@ -842,7 +842,7 @@ pub struct CallerXrpcProcedure {
 }
 
 /// An XRPC procedure sent to the calling script's user's own PDS, which
-/// relays it to `proxy` with service auth for that user. Needs `caller:call`.
+/// relays it to `proxy` with service auth for that user. Needs `caller:proxy`.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct CallerPdsProcedure {
     pub method: String,

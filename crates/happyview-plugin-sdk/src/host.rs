@@ -657,7 +657,7 @@ pub fn caller_xrpc_procedure(spec: &CallerXrpcProcedure) -> Result<Value, Plugin
 /// relays it to `spec.proxy` with service auth for them. The PDS is the one
 /// their session names; the plugin can't choose another. The app's sign-in
 /// has to grant `rpc:<method>?aud=<proxy>` (or `aud=*`), or the call is
-/// refused with `NO_SESSION`. Needs `caller:call` and a session to act as.
+/// refused with `NO_SESSION`. Needs `caller:proxy` and a session to act as.
 pub fn caller_pds_procedure(spec: &CallerPdsProcedure) -> Result<Value, PluginError> {
     #[cfg(target_arch = "wasm32")]
     {
