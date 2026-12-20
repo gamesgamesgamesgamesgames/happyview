@@ -339,11 +339,10 @@ fn keyset_page(rows: Vec<RecordRow>, limit: i64) -> RecordsPage {
     RecordsPage { records, cursor }
 }
 
-pub async fn records_count(
-    db: &sqlx::AnyPool,
+pub fn records_count_sql(
+    spec: &RecordsCount,
     backend: DatabaseBackend,
-    spec: RecordsCount,
-) -> Result<i64, RecordsError> {
+) -> Result<(String, Vec<Value>), RecordsError> {
     let mut binds = vec![Value::String(spec.collection.clone())];
     let mut sql = format!(
         "SELECT COUNT(*) FROM {} WHERE rec.collection_id = {COLLECTION_ID}",
@@ -358,7 +357,15 @@ pub async fn records_count(
         sql.push_str(" AND ");
         sql.push_str(&clause);
     }
-    let sql = adapt_sql(&sql, backend);
+    Ok((adapt_sql(&sql, backend), binds))
+}
+
+pub async fn records_count(
+    db: &sqlx::AnyPool,
+    backend: DatabaseBackend,
+    spec: RecordsCount,
+) -> Result<i64, RecordsError> {
+    let (sql, binds) = records_count_sql(&spec, backend)?;
     let mut q = crate::db::query_as::<(i64,)>(&sql);
     for bind in &binds {
         q = bind_value_as(q, bind);
@@ -633,6 +640,99 @@ mod tests {
                 );
             }
             db.finish().await;
+        }
+    }
+
+    async fn verbose_plan(pool: &sqlx::AnyPool, sql: &str) -> Vec<String> {
+        crate::db::query_as::<(String,)>(&format!("EXPLAIN (VERBOSE) {sql}"))
+            .fetch_all(pool)
+            .await
+            .expect("explain")
+            .into_iter()
+            .map(|(line,)| line)
+            .collect()
+    }
+
+    /// On Postgres a page sorted by a record field looks up each returned
+    /// row's DID after the sort and limit, and a count never reads the DID
+    /// table: neither joins it, so neither hashes it.
+    #[tokio::test]
+    async fn a_sorted_page_and_a_count_read_dids_by_key_without_a_join() {
+        const NSID: &str = "app.test.sorted";
+        for (pool, backend) in crate::test_support::test_pools().await {
+            if backend != DatabaseBackend::Postgres {
+                continue;
+            }
+            let records: Vec<crate::record_store::PreparedRecord> = (0..2000)
+                .map(|i| crate::record_store::PreparedRecord {
+                    did: format!("did:plc:sorted{i}"),
+                    collection: NSID.to_string(),
+                    rkey: format!("s{i}"),
+                    record_json: json!({ "score": i % 97 }).to_string(),
+                    cid: "c".to_string(),
+                    rev: None,
+                })
+                .collect();
+            RecordStore::new(pool.clone(), backend)
+                .write_network(&pool, &records)
+                .await
+                .expect("seed");
+            crate::db::query("ANALYZE")
+                .execute(&pool)
+                .await
+                .expect("analyze");
+            let collection = format!("'{NSID}'");
+
+            let spec = RecordsQuery {
+                collection: NSID.into(),
+                did: None,
+                filter: None,
+                sort: Some(Sort {
+                    field: "score".into(),
+                    direction: "desc".into(),
+                }),
+                limit: Some(20),
+                cursor: None,
+            };
+            let (sql, _) = records_query_sql(&spec, backend).unwrap();
+            let sql =
+                crate::test_support::inline_binds_on(&sql, backend, &[&collection, "20", "0"]);
+            let plan = verbose_plan(&pool, &sql).await;
+            assert!(
+                !plan
+                    .iter()
+                    .any(|line| line.contains("Join") || line.contains("Nested Loop")),
+                "{plan:#?}"
+            );
+            assert!(
+                plan.iter().any(|line| line.contains("happyview_dids")),
+                "{plan:#?}"
+            );
+            let sort = plan
+                .iter()
+                .position(|line| line.contains("Sort  ("))
+                .expect("a sort");
+            let sorted = plan[sort..]
+                .iter()
+                .find(|line| line.trim_start().starts_with("Output:"))
+                .expect("the sort's output");
+            assert!(!sorted.contains("SubPlan"), "{plan:#?}");
+
+            let (sql, _) = records_count_sql(
+                &RecordsCount {
+                    collection: NSID.into(),
+                    did: None,
+                    filter: None,
+                },
+                backend,
+            )
+            .unwrap();
+            let sql = crate::test_support::inline_binds_on(&sql, backend, &[&collection]);
+            let plan = verbose_plan(&pool, &sql).await;
+            assert!(
+                !plan.iter().any(|line| line.contains("happyview_dids")),
+                "{plan:#?}"
+            );
         }
     }
 }

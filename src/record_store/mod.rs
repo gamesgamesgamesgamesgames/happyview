@@ -63,21 +63,36 @@ pub(crate) const COLLECTION_ID: &str = "(SELECT id FROM happyview_collections WH
 /// SQLite joins with `CROSS JOIN`, which its planner never reorders: `r`
 /// stays the outer loop, and its index supplies the order a listing asks
 /// for instead of a sort.
+///
+/// Postgres reads `did` and `collection` by key instead of joining. The
+/// collection predicate is an init plan, so the planner prices a join over
+/// every partition and hashes the whole DID table for a sorted page; a
+/// scalar subquery is evaluated after the sort and limit, for the page's
+/// rows only, and not at all by a count.
 pub(crate) fn records_relation(backend: DatabaseBackend) -> String {
-    let (record, join) = match backend {
-        DatabaseBackend::Sqlite => ("hv_record(r.body, r.body_dict)", "CROSS JOIN"),
-        DatabaseBackend::Postgres => ("r.record", "JOIN"),
+    let (record, did, nsid, joins) = match backend {
+        DatabaseBackend::Sqlite => (
+            "hv_record(r.body, r.body_dict)",
+            "d.did",
+            "c.nsid",
+            "CROSS JOIN happyview_dids d ON d.id = r.did_id \
+             CROSS JOIN happyview_collections c ON c.id = r.collection_id",
+        ),
+        DatabaseBackend::Postgres => (
+            "r.record",
+            "(SELECT d.did FROM happyview_dids d WHERE d.id = r.did_id)",
+            "(SELECT c.nsid FROM happyview_collections c WHERE c.id = r.collection_id)",
+            "",
+        ),
     };
     format!(
         "(SELECT r.id AS id, r.did_id AS did_id, r.collection_id AS collection_id, \
-                 'at://' || d.did || '/' || c.nsid || '/' || r.rkey AS uri, \
-                 d.did AS did, c.nsid AS collection, r.rkey AS rkey, {record} AS record, \
+                 'at://' || {did} || '/' || {nsid} || '/' || r.rkey AS uri, \
+                 {did} AS did, {nsid} AS collection, r.rkey AS rkey, {record} AS record, \
                  hv_cid_text(r.cid) AS cid, hv_ts_text(r.indexed_at) AS indexed_at, \
                  hv_ts_text(r.created_at) AS created_at, \
                  r.indexed_at AS indexed_at_us, r.created_at AS created_at_us \
-            FROM happyview_records_v2 r \
-            {join} happyview_dids d ON d.id = r.did_id \
-            {join} happyview_collections c ON c.id = r.collection_id) rec"
+            FROM happyview_records_v2 r {joins}) rec"
     )
 }
 
