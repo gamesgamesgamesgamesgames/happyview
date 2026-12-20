@@ -27,18 +27,18 @@ use crate::abi::read_packed;
 use crate::wire::{
     ApiSurface, AtprotoBlobDownload, AttestSign, AttestVerify, BacklinksQuery, BlobData, BlobInfo,
     CacheInvalidated, CacheRefreshed, CacheTarget, CallerAccount, CallerAssertion,
-    CallerAssertionRequest, CallerBlobUpload, CallerEmail, CallerRecordCreate, CallerRecordDelete,
-    CallerRecordPut, CallerSpaceGetRecord, CallerSpaceListRecords, CallerSpacesList,
-    CallerXrpcProcedure, CallerXrpcQuery, HookCall, HookResult, IndexDelete, IndexPut, JobCreate,
-    JobGet, JobListAny, JobProgressRequest, JobView, Label, LabelsGet, LinkedRepoBlobUpload,
-    LinkedRepoCall, LinkedRepoInfo, LinkedRepoRecordCreate, LinkedRepoRecordDelete,
-    LinkedRepoRecordPut, PanicReport, PluginError, RecordRef, RecordsCount, RecordsPage,
-    RecordsQuery, RecordsSearch, ResolvedIdentity, ScriptLogRequest, SpaceDelete, SpaceInfo,
-    SpaceInviteCreate, SpaceInviteInfo, SpaceMemberAdd, SpaceMemberInfo, SpaceMemberRemove,
-    SpaceRecordDelete, SpaceRecordPut, SpaceRecordWrite, SpaceRecordsPage, SpaceUpdate,
-    SpacesAcceptInvite, SpacesAccess, SpacesCreate, SpacesInfo, SpacesMembers, SpacesQuery,
-    StrongRef, TableQuery, TestCall, TestCalls, TestMock, TestPdsWrite, TestReport, TestTrigger,
-    TestTriggerResult,
+    CallerAssertionRequest, CallerBlobUpload, CallerEmail, CallerPdsProcedure, CallerRecordCreate,
+    CallerRecordDelete, CallerRecordPut, CallerSpaceGetRecord, CallerSpaceListRecords,
+    CallerSpacesList, CallerXrpcProcedure, CallerXrpcQuery, HookCall, HookResult, IndexDelete,
+    IndexPut, JobCreate, JobGet, JobListAny, JobProgressRequest, JobView, Label, LabelsGet,
+    LinkedRepoBlobUpload, LinkedRepoCall, LinkedRepoInfo, LinkedRepoRecordCreate,
+    LinkedRepoRecordDelete, LinkedRepoRecordPut, PanicReport, PluginError, RecordRef, RecordsCount,
+    RecordsPage, RecordsQuery, RecordsSearch, ResolvedIdentity, ScriptLogRequest, SpaceDelete,
+    SpaceInfo, SpaceInviteCreate, SpaceInviteInfo, SpaceMemberAdd, SpaceMemberInfo,
+    SpaceMemberRemove, SpaceRecordDelete, SpaceRecordPut, SpaceRecordWrite, SpaceRecordsPage,
+    SpaceUpdate, SpacesAcceptInvite, SpacesAccess, SpacesCreate, SpacesInfo, SpacesMembers,
+    SpacesQuery, StrongRef, TableQuery, TestCall, TestCalls, TestMock, TestPdsWrite, TestReport,
+    TestTrigger, TestTriggerResult,
 };
 #[cfg(target_arch = "wasm32")]
 use crate::wire::{
@@ -100,6 +100,7 @@ extern "C" {
     fn host_caller_get_session(req_ptr: i32, req_len: i32) -> i64;
     fn host_caller_get_email(req_ptr: i32, req_len: i32) -> i64;
     fn host_caller_xrpc_procedure(req_ptr: i32, req_len: i32) -> i64;
+    fn host_caller_pds_procedure(req_ptr: i32, req_len: i32) -> i64;
     fn host_records_index_put(req_ptr: i32, req_len: i32) -> i64;
     fn host_records_index_delete(req_ptr: i32, req_len: i32) -> i64;
     fn host_lexicon_get(req_ptr: i32, req_len: i32) -> i64;
@@ -644,6 +645,23 @@ pub fn caller_xrpc_procedure(spec: &CallerXrpcProcedure) -> Result<Value, Plugin
     #[cfg(target_arch = "wasm32")]
     {
         call_spec(host_caller_xrpc_procedure, spec)
+    }
+    #[cfg(not(target_arch = "wasm32"))]
+    {
+        let _ = spec;
+        Err(HostError::NotWasm.into())
+    }
+}
+
+/// Send an XRPC procedure through the calling script's user's own PDS, which
+/// relays it to `spec.proxy` with service auth for them. The PDS is the one
+/// their session names; the plugin can't choose another. The app's sign-in
+/// has to grant `rpc:<method>?aud=<proxy>` (or `aud=*`), or the call is
+/// refused with `NO_SESSION`. Needs `caller:proxy` and a session to act as.
+pub fn caller_pds_procedure(spec: &CallerPdsProcedure) -> Result<Value, PluginError> {
+    #[cfg(target_arch = "wasm32")]
+    {
+        call_spec(host_caller_pds_procedure, spec)
     }
     #[cfg(not(target_arch = "wasm32"))]
     {

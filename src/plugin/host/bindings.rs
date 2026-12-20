@@ -383,6 +383,13 @@ pub(crate) fn define_host_functions(
         },
     )?;
 
+    imports.define(
+        "host_caller_pds_procedure",
+        |caller, (req_ptr, req_len): (i32, i32)| {
+            Box::pin(async move { host_caller_pds_procedure_impl(caller, req_ptr, req_len).await })
+        },
+    )?;
+
     // Async functions - writing to a linked repo and enqueuing jobs
     imports.define(
         "host_linked_repos_list",
@@ -2385,32 +2392,78 @@ where
     F: FnOnce(Arc<CallerSession>, S) -> Fut,
     Fut: std::future::Future<Output = Result<R, super::CallerError>>,
 {
+    let (session, spec) = match host_caller_gate(caller, import, req_ptr, req_len).await {
+        Ok(gated) => gated,
+        Err(written) => return written,
+    };
+    let result = run(session.clone(), spec).await;
+    write_caller_result(caller, &session, result).await
+}
+
+/// `host_caller_pds_procedure`, whose call counts against the run's HTTP
+/// budget as `host_http_request`'s does.
+async fn host_caller_pds_procedure_impl(
+    caller: &mut wasmtime::Caller<'_, PluginState>,
+    req_ptr: i32,
+    req_len: i32,
+) -> i64 {
+    let gated = host_caller_gate(caller, "host_caller_pds_procedure", req_ptr, req_len).await;
+    let (session, spec) = match gated {
+        Ok(gated) => gated,
+        Err(written) => return written,
+    };
+    let result = {
+        let usage = &mut caller.data_mut().usage;
+        super::pds_procedure(&session, spec, usage).await
+    };
+    write_caller_result(caller, &session, result).await
+}
+
+/// The steps every `host_caller_*` import takes before it runs: capability,
+/// then a session to act as, then the decoded spec. `Err` carries the return
+/// value a failure has already written.
+async fn host_caller_gate<S>(
+    caller: &mut wasmtime::Caller<'_, PluginState>,
+    import: &'static str,
+    req_ptr: i32,
+    req_len: i32,
+) -> Result<(Arc<CallerSession>, S), i64>
+where
+    S: serde::de::DeserializeOwned,
+{
     if let Err(envelope) =
         require_capability(caller.data(), requirement_for_import(import).unwrap())
     {
-        return write_guest_response(caller, &envelope).await;
+        return Err(write_guest_response(caller, &envelope).await);
     }
     let Some(session) = caller.data().caller.clone() else {
-        return write_guest_response(
+        return Err(write_guest_response(
             caller,
             &error_envelope(
                 "NO_SESSION",
                 "this script context has no caller session, so nothing can be done as a user here",
             ),
         )
-        .await;
+        .await);
     };
     let Some(bytes) = read_guest_bytes(caller, req_ptr, req_len) else {
-        return 0;
+        return Err(0);
     };
-    let spec: S = match serde_json::from_slice(&bytes) {
-        Ok(s) => s,
-        Err(e) => return write_guest_response(caller, &error_envelope("BAD_INPUT", e)).await,
-    };
-    let response = match run(session.clone(), spec).await {
+    match serde_json::from_slice(&bytes) {
+        Ok(spec) => Ok((session, spec)),
+        Err(e) => Err(write_guest_response(caller, &error_envelope("BAD_INPUT", e)).await),
+    }
+}
+
+async fn write_caller_result<R: serde::Serialize>(
+    caller: &mut wasmtime::Caller<'_, PluginState>,
+    session: &CallerSession,
+    result: Result<R, super::CallerError>,
+) -> i64 {
+    let response = match result {
         Ok(value) => serde_json::to_vec(&serde_json::json!({"ok": value})).unwrap_or_default(),
         Err(e) => {
-            record_refusal(Some(&session), &e);
+            record_refusal(Some(session), &e);
             error_envelope(e.code(), caller_error_message(&e))
         }
     };

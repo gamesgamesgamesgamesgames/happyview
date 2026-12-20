@@ -148,25 +148,57 @@ impl HttpClient for HappyViewHttpClient {
         for (k, v) in response.headers() {
             builder = builder.header(k, v);
         }
-        let limit = BODY_LIMIT.try_with(|limit| *limit).ok();
-        let body = match limit {
-            Some(limit) => read_limited(response, limit).await?.to_vec(),
-            None => response.bytes().await?.to_vec(),
-        };
+        let body = read_body(response).await?.to_vec();
         builder.body(body).map_err(Into::into)
     }
 }
 
 tokio::task_local! {
-    static BODY_LIMIT: usize;
+    static BODY_LIMIT: BodyLimit;
+}
+
+struct BodyLimit {
+    limit: usize,
+    tripped: std::sync::Arc<std::sync::atomic::AtomicBool>,
 }
 
 /// Run `fut` with every response body read through [`HappyViewHttpClient`]
-/// limited to `limit` bytes: a larger one fails the request rather than being
-/// read into memory. For reads of content a remote host chooses the size of,
-/// such as a blob.
+/// or [`read_body`] limited to `limit` bytes: a larger one fails the request
+/// rather than being read into memory. For reads of content a remote host
+/// chooses the size of, such as a blob.
 pub async fn with_body_limit<F: std::future::Future>(limit: usize, fut: F) -> F::Output {
-    BODY_LIMIT.scope(limit, fut).await
+    body_limited(limit, fut).await.0
+}
+
+/// [`with_body_limit`], also answering whether a body was refused for its
+/// size, however the error that refusal caused was wrapped on its way out.
+pub async fn body_limited<F: std::future::Future>(limit: usize, fut: F) -> (F::Output, bool) {
+    let tripped = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+    let scope = BodyLimit {
+        limit,
+        tripped: tripped.clone(),
+    };
+    let output = BODY_LIMIT.scope(scope, fut).await;
+    (output, tripped.load(std::sync::atomic::Ordering::Relaxed))
+}
+
+/// A response's body, held to the limit of an enclosing [`with_body_limit`]
+/// when there is one.
+pub async fn read_body(response: reqwest::Response) -> Result<bytes::Bytes, BodyReadError> {
+    let scoped = BODY_LIMIT
+        .try_with(|scope| (scope.limit, scope.tripped.clone()))
+        .ok();
+    let Some((limit, tripped)) = scoped else {
+        return response
+            .bytes()
+            .await
+            .map_err(|e| BodyReadError::Failed(e.to_string()));
+    };
+    let read = read_limited(response, limit).await;
+    if matches!(read, Err(BodyReadError::TooLarge(_))) {
+        tripped.store(true, std::sync::atomic::Ordering::Relaxed);
+    }
+    read
 }
 
 /// A response's body, refused once it passes `limit` bytes: by its declared
@@ -307,6 +339,25 @@ mod tests {
                 .is_err()
         );
         assert_eq!(client.send_http(request()).await.unwrap().body().len(), 11);
+    }
+
+    /// A plain response read inside a limit, as a DPoP write's is, is held to
+    /// it, and the scope learns the limit was hit however the refusal was
+    /// wrapped on its way out.
+    #[tokio::test]
+    async fn a_plain_read_inside_a_body_limit_is_held_to_it() {
+        let server = serving(11).await;
+        let read = || async { super::read_body(reqwest::get(server.uri()).await.unwrap()).await };
+
+        let (refused, tripped) = super::body_limited(10, read()).await;
+        assert!(matches!(refused, Err(super::BodyReadError::TooLarge(10))));
+        assert!(tripped);
+
+        let (within, tripped) = super::body_limited(11, read()).await;
+        assert_eq!(within.unwrap().len(), 11);
+        assert!(!tripped);
+
+        assert_eq!(read().await.unwrap().len(), 11);
     }
 
     use super::*;
