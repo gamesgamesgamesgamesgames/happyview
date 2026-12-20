@@ -37,6 +37,7 @@ function registryInstall(overrides: Record<string, unknown> = {}) {
     url: null,
     sha256: null,
     enabled: true,
+    loaded: true,
     auth_type: "none",
     required_secrets: [],
     lexicons: [],
@@ -182,6 +183,7 @@ test("the update dialog moves a registry install along its channel", async ({
         accepted_capabilities: [UNRESTRICTED.name],
         accepted_collections: {},
         accepted_lexicons: [],
+        accepted_hosts: [],
       },
     ]);
   expect(JSON.stringify(previewed)).not.toContain("did:plc:stranger");
@@ -227,6 +229,7 @@ test("an update refused because the channel moved says so", async ({
       accepted_capabilities: [],
       accepted_collections: {},
       accepted_lexicons: [],
+      accepted_hosts: [],
     },
   ]);
 });
@@ -345,6 +348,7 @@ test("switch channel reloads the plugin onto the chosen channel", async ({
         accepted_capabilities: [],
         accepted_collections: {},
         accepted_lexicons: [],
+        accepted_hosts: [],
       },
     ]);
   expect(previewed).toEqual([
@@ -532,6 +536,54 @@ test("the catalogue installs by project and channel", async ({ page }) => {
         accepted_capabilities: [],
         accepted_collections: {},
         accepted_lexicons: [],
+        accepted_hosts: [],
+      },
+    ]);
+});
+
+/**
+ * A plugin that's installed but not loaded is flagged in the list, and its
+ * page says why and offers a reload, which accepts what it was last
+ * accepted with. Its update and settings controls wait until it loads.
+ */
+test("an unloaded plugin says why and reloads", async ({ page }) => {
+  const installed = registryInstall({
+    loaded: false,
+    update_available: false,
+    beyond_consent: ["wasi:random"],
+  });
+  await serve(page, installed, []);
+  const reloaded: unknown[] = [];
+  await page.route("**/admin/plugins/lua/reload", (route) => {
+    reloaded.push(route.request().postDataJSON());
+    return route.fulfill({ json: { ...installed, loaded: true } });
+  });
+
+  await loginAsTestAdmin(page);
+  await page.goto("/dashboard/settings/plugins");
+  await expect(page.getByText("Not loaded")).toBeVisible();
+
+  await page.goto("/dashboard/settings/plugins/lua");
+  await expect(
+    page.getByText("Not loaded: it needs more than you accepted to start"),
+  ).toBeVisible();
+  await expect(page.getByText("wasi:random")).toBeVisible();
+  await expect(
+    page.getByRole("button", { name: "Switch channel" }),
+  ).toHaveCount(0);
+  await expect(
+    page.getByRole("button", { name: "Check for update" }),
+  ).toHaveCount(0);
+
+  await page.getByRole("button", { name: "Review and reload" }).click();
+  await expect
+    .poll(() => reloaded)
+    .toEqual([
+      {
+        accepted_capabilities: [],
+        accepted_collections: {},
+        accepted_lexicons: [],
+        accepted_hosts: [],
       },
     ]);
 });

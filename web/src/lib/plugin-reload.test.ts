@@ -77,6 +77,7 @@ function accepting(names: string[], lexicons: string[] = []) {
     accepted_capabilities: names,
     accepted_collections: {},
     accepted_lexicons: lexicons,
+    accepted_hosts: [],
   };
 }
 
@@ -156,6 +157,31 @@ describe("reloadInstalledPlugin", () => {
       accepted_capabilities: ["record_scripts:named"],
       accepted_collections: { "record_scripts:named": ["com.x.a"] },
       accepted_lexicons: [],
+      accepted_hosts: [],
+    });
+  });
+
+  it("asks again when network:request reaches a new host", async () => {
+    const network = (hosts: string[]) =>
+      ({
+        declared: [{ ...cap("network:request"), hosts }],
+      }) as unknown as CapabilityReport;
+    const plugin = installed(network(["API.example.com"]));
+    const next = manifest(network(["api.example.com", "elsewhere.example"]));
+    reload.mockRejectedValue(refused);
+    preview.mockResolvedValue(next);
+
+    expect(await reloadInstalledPlugin(plugin)).toEqual({
+      kind: "consent",
+      preview: next,
+      added: [{ ...cap("network:request"), hosts: ["elsewhere.example"] }],
+      addedLexicons: [],
+    });
+    expect(reload).toHaveBeenCalledWith("steam", {
+      accepted_capabilities: ["network:request"],
+      accepted_collections: {},
+      accepted_lexicons: [],
+      accepted_hosts: ["API.example.com"],
     });
   });
 

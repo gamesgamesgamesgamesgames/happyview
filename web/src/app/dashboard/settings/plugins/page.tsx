@@ -42,7 +42,10 @@ const TYPE_ORDER: PluginType[] = ["library", "interpreter", "auth"];
  * state worth colour, so a healthy instance reads calm rather than as a wall
  * of green ticks.
  */
-type Flag = { kind: "config" | "update" | "retired"; label: string };
+type Flag = {
+  kind: "unloaded" | "config" | "update" | "consent" | "retired";
+  label: string;
+};
 
 function attention(plugin: PluginSummary): {
   needs: boolean;
@@ -50,6 +53,9 @@ function attention(plugin: PluginSummary): {
   flags: Flag[];
 } {
   const flags: Flag[] = [];
+  if (!plugin.loaded) {
+    flags.push({ kind: "unloaded", label: "Not loaded" });
+  }
   // A retired version keeps running, so the row is the operator's cue. It
   // sits beside the update that would move off it, not instead of it.
   if (plugin.registry?.installed_state === "retired") {
@@ -60,8 +66,8 @@ function attention(plugin: PluginSummary): {
   } else if (plugin.update_available) {
     flags.push({ kind: "update", label: "Update available" });
   }
-  if (plugin.beyond_consent.length > 0) {
-    flags.push({ kind: "update", label: "Update needs consent" });
+  if (plugin.loaded && plugin.beyond_consent.length > 0) {
+    flags.push({ kind: "consent", label: "Update needs consent" });
   }
   return {
     needs: flags.length > 0,
@@ -341,7 +347,8 @@ export default function PluginsPage() {
                               variant="destructive"
                               className="shrink-0"
                             >
-                              {flag.kind === "update" ? (
+                              {flag.kind === "update" ||
+                              flag.kind === "consent" ? (
                                 <ArrowUpCircle />
                               ) : (
                                 <AlertTriangle />

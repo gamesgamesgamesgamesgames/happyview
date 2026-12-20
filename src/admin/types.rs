@@ -359,6 +359,9 @@ pub(super) struct PluginSummary {
     pub(super) url: Option<String>,
     pub(super) sha256: Option<String>,
     pub(super) enabled: bool,
+    /// Whether it's running. One installed but not loaded is summarized
+    /// from its row: what it was last accepted with, and no module.
+    pub(super) loaded: bool,
     pub(super) auth_type: String,
     pub(super) required_secrets: Vec<SecretDefinition>,
     /// The hooks the operator may implement as scripts.
@@ -625,9 +628,12 @@ pub(super) struct ShippedLexicon {
     /// The main definition's type, such as `record` or `query`.
     pub(super) lexicon_type: Option<String>,
     pub(super) status: ShippedStatus,
-    /// A record lexicon the install adds, which is indexed.
+    /// A record lexicon that is indexed: one the install adds, or one the
+    /// plugin owns that is indexed now.
     pub(super) indexes: bool,
-    /// One of those the install also backfills from the network.
+    /// One the install adds that it also backfills from the network. The
+    /// backfill runs once, at install, so it's never set on one the plugin
+    /// already owns.
     pub(super) backfills: bool,
 }
 

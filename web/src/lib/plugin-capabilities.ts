@@ -16,7 +16,8 @@ export function visibleCapabilities(
 
 /**
  * What `next` declares that `installed` doesn't: a capability it lacks, or
- * one it holds that now reaches more collections, carrying only those.
+ * one it holds that now reaches more collections or hosts, carrying only
+ * those.
  */
 export function newCapabilities(
   installed: CapabilityReport,
@@ -25,14 +26,30 @@ export function newCapabilities(
   const held = new Map(
     visibleCapabilities(installed).map((c) => [
       c.name,
-      new Set(c.collections ?? []),
+      {
+        collections: new Set(c.collections ?? []),
+        hosts: new Set((c.hosts ?? []).map((h) => h.toLowerCase())),
+      },
     ]),
   );
   return visibleCapabilities(next).flatMap((c) => {
-    const collections = held.get(c.name);
-    if (!collections) return [c];
-    const added = (c.collections ?? []).filter((x) => !collections.has(x));
-    return added.length > 0 ? [{ ...c, collections: added }] : [];
+    const reach = held.get(c.name);
+    if (!reach) return [c];
+    const collections = (c.collections ?? []).filter(
+      (x) => !reach.collections.has(x),
+    );
+    // Hosts are matched lowercased, so a change of case asks nothing.
+    const hosts = (c.hosts ?? []).filter(
+      (x) => !reach.hosts.has(x.toLowerCase()),
+    );
+    if (collections.length === 0 && hosts.length === 0) return [];
+    return [
+      {
+        ...c,
+        collections: collections.length > 0 ? collections : undefined,
+        hosts: hosts.length > 0 ? hosts : undefined,
+      },
+    ];
   });
 }
 
@@ -59,5 +76,6 @@ export function acceptance(
         .map((c) => [c.name, c.collections ?? []]),
     ),
     accepted_lexicons: lexicons.map((l) => l.id),
+    accepted_hosts: declared.flatMap((c) => c.hosts ?? []),
   };
 }

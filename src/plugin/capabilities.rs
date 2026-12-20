@@ -821,6 +821,9 @@ pub struct CapabilityEntry {
     /// covers under it.
     #[serde(skip_serializing_if = "Vec::is_empty")]
     pub collections: Vec<String>,
+    /// For `network:request`: the hosts the manifest lets it reach.
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub hosts: Vec<String>,
 }
 
 impl From<PluginCapability> for CapabilityEntry {
@@ -830,6 +833,7 @@ impl From<PluginCapability> for CapabilityEntry {
             risk: c.risk(),
             description: c.description().into(),
             collections: Vec::new(),
+            hosts: Vec::new(),
         }
     }
 }
@@ -847,6 +851,9 @@ impl CapabilityEntry {
                 })
                 .cloned()
                 .collect();
+            if c == PluginCapability::NetworkRequest {
+                entry.hosts = manifest.allowed_hosts.clone();
+            }
         }
         entry
     }
@@ -882,6 +889,20 @@ pub fn report(plugin: &LoadedPlugin, held: &HeldElsewhere) -> Result<CapabilityR
         required_by_imports: required.into_iter().map(Into::into).collect(),
         undeclared,
     })
+}
+
+/// What `plugin` declares, for one whose module isn't loaded, so nothing is
+/// known of its imports.
+pub fn declared_report(plugin: &LoadedPlugin, held: &HeldElsewhere) -> CapabilityReport {
+    CapabilityReport {
+        declared: plugin
+            .declared_capabilities()
+            .iter()
+            .map(|c| CapabilityEntry::of(plugin, *c, held))
+            .collect(),
+        required_by_imports: Vec::new(),
+        undeclared: Vec::new(),
+    }
 }
 
 /// The set a running instance is granted: exactly what the manifest declares.

@@ -12,6 +12,8 @@ export interface CapabilityEntry {
   description: string;
   /** For a record-script capability, the collections it covers. */
   collections?: string[];
+  /** For `network:request`, the hosts it may reach. */
+  hosts?: string[];
 }
 
 /** A lexicon a plugin ships, and what installing it does here. */
@@ -22,9 +24,11 @@ export interface ShippedLexicon {
   /** `adds`: the install adds it, owned by the plugin. `owned`: the plugin
    * already owns it. `held_elsewhere`: another source here keeps it. */
   status: "adds" | "owned" | "held_elsewhere";
-  /** A record lexicon the install adds, which is indexed. */
+  /** A record lexicon that is indexed: one the install adds, or one the
+   * plugin owns that is indexed now. */
   indexes: boolean;
-  /** One of those the install also backfills from the network. */
+  /** One the install adds that it also backfills from the network. Never set
+   * on one the plugin already owns. */
   backfills: boolean;
 }
 
@@ -109,6 +113,9 @@ export interface PluginSummary {
   url: string | null;
   sha256: string | null;
   enabled: boolean;
+  /** Whether it's running. One installed but not loaded is described by
+   * what it was last accepted with. */
+  loaded: boolean;
   auth_type: string;
   required_secrets: SecretDefinition[];
   /** Hooks the operator may implement as `hook:<plugin>/<name>` scripts. */
