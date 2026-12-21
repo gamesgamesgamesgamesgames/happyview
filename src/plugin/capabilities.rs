@@ -284,7 +284,7 @@ impl PluginCapability {
                 "Read every background job on this instance, including other users' job input and results."
             }
             SpacesRead => {
-                "Read the members and records of every space this instance holds, regardless of each space's read policy."
+                "Read the members and records of every space this instance holds, regardless of each space's read policy, and, as the user who ran the script, the spaces they belong to elsewhere, with those spaces' writers and records."
             }
             SpacesWrite => {
                 "Create spaces, write records into them, and manage their members and invites, as the user who ran the script and with that user's access."
@@ -1485,7 +1485,7 @@ mod tests {
         assert_eq!(PluginCapability::SpacesRead.risk(), Risk::High);
         assert_eq!(
             PluginCapability::SpacesRead.description(),
-            "Read the members and records of every space this instance holds, regardless of each space's read policy."
+            "Read the members and records of every space this instance holds, regardless of each space's read policy, and, as the user who ran the script, the spaces they belong to elsewhere, with those spaces' writers and records."
         );
         assert_eq!(PluginCapability::SpacesWrite.risk(), Risk::High);
         assert_eq!(

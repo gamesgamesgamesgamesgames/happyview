@@ -1801,12 +1801,13 @@ fn space_post(collection: &str) -> Value {
 async fn space_write_message(
     app: &TestApp,
     (client_key, dpop_key, access_token): &(String, Value, String),
+    export: &str,
     spec: Value,
 ) -> String {
     let resp = dpop_post(
         app,
         &format!("/xrpc/{CREATE_GAME}"),
-        &call("space_create_record", spec),
+        &call(export, spec),
         client_key,
         dpop_key,
         access_token,
@@ -1894,9 +1895,52 @@ async fn a_space_write_without_its_space_scope_is_refused() {
         "atproto space:com.example.chat?authority=*&collection=com.example.post",
     ] {
         grant_scopes(&app, DID, scopes).await;
-        let message = space_write_message(&app, &session, space_post("com.example.post")).await;
+        let message = space_write_message(
+            &app,
+            &session,
+            "space_create_record",
+            space_post("com.example.post"),
+        )
+        .await;
         assert!(message.contains("NOT_AUTHORIZED"), "{scopes}: {message}");
     }
+}
+
+/// A put may create or replace, so its grant must allow both.
+#[tokio::test]
+#[serial]
+async fn a_space_put_needs_create_and_update() {
+    common::require_db!();
+    let app = TestApp::new_with_encryption().await;
+    const DID: &str = "did:plc:sdkcallerspaceput";
+    let session = session_caller(&app, DID).await;
+    Mock::given(path(format!("/pds/{DID}/xrpc/com.atproto.space.putRecord")))
+        .respond_with(ResponseTemplate::new(200).set_body_json(json!({
+            "uri": "at://did:plc:sdkcallerspaceput/com.example.post/1",
+            "cid": "bafy",
+        })))
+        .expect(1)
+        .mount(&app.mock_server)
+        .await;
+    let mut put = space_post("com.example.post");
+    put["rkey"] = json!("1");
+
+    for scopes in [
+        "atproto space:com.example.board?authority=*&collection=com.example.post&action=create",
+        "atproto space:com.example.board?authority=*&collection=com.example.post&action=update",
+    ] {
+        grant_scopes(&app, DID, scopes).await;
+        let message = space_write_message(&app, &session, "space_put_record", put.clone()).await;
+        assert!(message.contains("NOT_AUTHORIZED"), "{scopes}: {message}");
+    }
+    grant_scopes(
+        &app,
+        DID,
+        "atproto space:com.example.board?authority=*&collection=com.example.post&action=create&action=update",
+    )
+    .await;
+    let message = space_write_message(&app, &session, "space_put_record", put).await;
+    assert!(!message.contains("NOT_AUTHORIZED"), "{message}");
 }
 
 /// A plugin that imports the space writes without declaring

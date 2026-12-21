@@ -12,8 +12,8 @@
 //! 3. It reads a member's repo in the space from that member's PDS, with the
 //!    credential and a request signed with the bound key.
 //!
-//! A credential is cached for the caller and space it was issued for, and
-//! never used for anyone else. Records are never cached: each read asks the
+//! A credential is cached for the caller, session, and space it was issued
+//! for, and never used for anything else. Records are never cached: each read asks the
 //! host again, so a member who loses access loses it at once.
 //!
 //! [`list_caller_spaces`] lists the spaces the caller belongs to, from their
@@ -97,9 +97,27 @@ const MAX_CREDENTIAL_AGE: Duration = Duration::from_secs(5 * 60);
 /// How many credentials are kept at once.
 const CACHE_CAPACITY: usize = 1024;
 
-/// Keyed by the caller's DID and the space, in its legacy form, so one
-/// caller's credential can never serve another's read.
-type CacheKey = (String, String);
+/// Keyed by the caller's DID, their session, and the space in its legacy
+/// form.
+type CacheKey = (String, String, String);
+
+/// The session part of the key for the auths that have one session per DID.
+const OAUTH_SESSION: &str = "oauth";
+const FAKE_SESSION: &str = "fake";
+
+fn cache_key(did: &str, auth: &crate::repo::PdsAuth, space: &SpaceUri) -> CacheKey {
+    use crate::repo::PdsAuth;
+    let session = match auth {
+        PdsAuth::Dpop {
+            api_client_id,
+            dpop_key_id,
+            ..
+        } => format!("{api_client_id} {dpop_key_id}"),
+        PdsAuth::OAuth(_) => OAUTH_SESSION.to_string(),
+        PdsAuth::Fake(_) => FAKE_SESSION.to_string(),
+    };
+    (did.to_string(), session, space.space_uri())
+}
 
 type Cache = std::collections::HashMap<CacheKey, Arc<Credential>>;
 
@@ -182,6 +200,24 @@ fn unimplemented(status: reqwest::StatusCode, body: &str) -> bool {
         || (status == reqwest::StatusCode::NOT_FOUND && !body.contains("NotFound\""))
 }
 
+/// An error from a call on the caller's PDS. An OAuth session's refusal
+/// arrives as atrium renders it, `xrpc response error: <status> <body>`, and
+/// is mapped like any other refusal.
+fn pds_error(method: &str, error: AppError) -> RemoteSpaceError {
+    if let AppError::Auth(m) = error {
+        return RemoteSpaceError::NotAuthorized(m);
+    }
+    let message = error.to_string();
+    let refused = message
+        .split_once("xrpc response error: ")
+        .and_then(|(_, rest)| {
+            let (status, body) = rest.split_once(' ').unwrap_or((rest, ""));
+            let status = reqwest::StatusCode::from_u16(status.parse().ok()?).ok()?;
+            Some(refusal(method, status, body))
+        });
+    refused.unwrap_or_else(|| RemoteSpaceError::Upstream(format!("{method}: {message}")))
+}
+
 fn require_session(caller: Option<&CallerSession>) -> Result<&CallerSession, RemoteSpaceError> {
     caller.ok_or_else(|| {
         RemoteSpaceError::NoSession(
@@ -208,10 +244,7 @@ async fn caller_pds_get(
             &[],
         )
         .await
-        .map_err(|e| match e {
-            AppError::Auth(m) => RemoteSpaceError::NotAuthorized(m),
-            other => RemoteSpaceError::Upstream(format!("{method}: {other}")),
-        })?;
+        .map_err(|e| pds_error(method, e))?;
     let status = response.status();
     let body = response
         .text()
@@ -275,7 +308,7 @@ async fn credential(
     caller: &CallerSession,
     space: &SpaceUri,
 ) -> Result<(CacheKey, Arc<Credential>), RemoteSpaceError> {
-    let key = (caller.did.clone(), space.space_uri());
+    let key = cache_key(&caller.did, &caller.pds_auth, space);
     if let Some(credential) = cached(&key) {
         return Ok((key, credential));
     }
@@ -353,7 +386,7 @@ async fn exchange(
                 .await
                 .map_err(|e| RemoteSpaceError::Upstream(format!("{method}: {e}")))?;
             let status = response.status();
-            let text = response.text().await.unwrap_or_default();
+            let text = bounded_text(method, response, MAX_CREDENTIAL_ANSWER).await?;
             if status.is_success() {
                 answered = Some(text);
                 break 'methods;
@@ -422,6 +455,32 @@ async fn space_get(
     signed_get(caller, space, &pds, repo, method, &params).await
 }
 
+/// The largest answer a space read takes from a host.
+const MAX_READ_ANSWER: usize = 2 * 1024 * 1024;
+/// The largest answer a credential exchange takes from a host.
+const MAX_CREDENTIAL_ANSWER: usize = 64 * 1024;
+
+/// A response's body as text, refused past `limit` bytes.
+async fn bounded_text(
+    method: &str,
+    response: reqwest::Response,
+    limit: usize,
+) -> Result<String, RemoteSpaceError> {
+    match crate::http_retry::read_limited(response, limit).await {
+        Ok(bytes) => Ok(String::from_utf8_lossy(&bytes).into_owned()),
+        Err(crate::http_retry::BodyReadError::TooLarge(_)) => Err(RemoteSpaceError::Upstream(
+            format!("{method} answered with more than {limit} bytes"),
+        )),
+        Err(e) => Err(RemoteSpaceError::Upstream(format!("{method}: {e}"))),
+    }
+}
+
+/// What a host answered a signed read: its JSON, or its refusal.
+enum Answer {
+    Json(Value),
+    Refused(reqwest::StatusCode, String),
+}
+
 /// GET `method` at `base` with the caller's credential for `space`, signed
 /// for `audience`, the DID of the server at `base`. A refused credential is
 /// dropped and exchanged once more.
@@ -433,6 +492,20 @@ async fn signed_get(
     method: &str,
     extra: &[(&str, String)],
 ) -> Result<Value, RemoteSpaceError> {
+    match signed_answer(caller, space, base, audience, method, extra).await? {
+        Answer::Json(value) => Ok(value),
+        Answer::Refused(status, body) => Err(refusal(method, status, &body)),
+    }
+}
+
+async fn signed_answer(
+    caller: &CallerSession,
+    space: &SpaceUri,
+    base: &str,
+    audience: &str,
+    method: &str,
+    extra: &[(&str, String)],
+) -> Result<Answer, RemoteSpaceError> {
     let state = &caller.app_state;
     let url = format!("{base}/xrpc/{method}");
 
@@ -452,18 +525,22 @@ async fn signed_get(
             .await
             .map_err(|e| RemoteSpaceError::Upstream(format!("{method}: {e}")))?;
         let status = response.status();
-        let body = response.text().await.unwrap_or_default();
+        let body = bounded_text(method, response, MAX_READ_ANSWER).await?;
         if status.is_success() {
-            return serde_json::from_str(&body).map_err(|e| {
+            return serde_json::from_str(&body).map(Answer::Json).map_err(|e| {
                 RemoteSpaceError::Upstream(format!("{method} answered with bad JSON: {e}"))
             });
         }
-        let error = refusal(method, status, &body);
-        if attempt == 0 && matches!(error, RemoteSpaceError::NotAuthorized(_)) {
+        if attempt == 0
+            && matches!(
+                refusal(method, status, &body),
+                RemoteSpaceError::NotAuthorized(_)
+            )
+        {
             forget(&key);
             continue;
         }
-        return Err(error);
+        return Ok(Answer::Refused(status, body));
     }
     unreachable!("the loop returns on its second attempt")
 }
@@ -564,18 +641,10 @@ pub async fn list_writers(
         "com.atproto.space.listRepos",
     ];
     for method in methods {
-        match signed_get(caller, &space, &host, &space.did, method, &params).await {
-            Err(RemoteSpaceError::Upstream(message))
-                if message.contains("MethodNotImplemented") || message.contains(" 501 ") =>
-            {
-                continue;
-            }
-            Err(RemoteSpaceError::NotFound(message))
-                if method == methods[0] && !message.contains("NotFound\"") =>
-            {
-                continue;
-            }
-            other => return other,
+        match signed_answer(caller, &space, &host, &space.did, method, &params).await? {
+            Answer::Json(value) => return Ok(value),
+            Answer::Refused(status, body) if unimplemented(status, &body) => continue,
+            Answer::Refused(status, body) => return Err(refusal(method, status, &body)),
         }
     }
     Err(RemoteSpaceError::Upstream(format!(
@@ -603,13 +672,14 @@ pub async fn create_record(
     space_write(
         caller,
         "com.atproto.space.createRecord",
-        SpaceAction::Create,
+        &[SpaceAction::Create],
         write,
     )
     .await
 }
 
-/// Create or replace a record in the caller's own repo in a space.
+/// Create or replace a record in the caller's own repo in a space. It may do
+/// either, so it needs both actions.
 pub async fn put_record(
     caller: Option<&CallerSession>,
     write: SpaceWrite<'_>,
@@ -617,7 +687,7 @@ pub async fn put_record(
     space_write(
         caller,
         "com.atproto.space.putRecord",
-        SpaceAction::Update,
+        &[SpaceAction::Create, SpaceAction::Update],
         write,
     )
     .await
@@ -631,7 +701,7 @@ pub async fn delete_record(
     space_write(
         caller,
         "com.atproto.space.deleteRecord",
-        SpaceAction::Delete,
+        &[SpaceAction::Delete],
         write,
     )
     .await
@@ -643,7 +713,7 @@ pub async fn delete_record(
 async fn space_write(
     caller: Option<&CallerSession>,
     method: &str,
-    action: SpaceAction,
+    actions: &[SpaceAction],
     write: SpaceWrite<'_>,
 ) -> Result<Value, RemoteSpaceError> {
     let caller = require_session(caller)?;
@@ -661,24 +731,27 @@ async fn space_write(
     })?;
     let state = &caller.app_state;
     if let Some(granted) = auth.granted_scopes(state).await? {
-        let target = SpaceTarget::Write {
-            action,
-            collection: write.collection,
-        };
-        let allowed = happyview_scopes::ScopePermissions::parse(&granted).allows_space_for_user(
-            &caller.did,
-            &space.type_nsid,
-            &space.did,
-            &space.skey,
-            target,
-        );
-        if !allowed {
-            return Err(RemoteSpaceError::NotAuthorized(format!(
-                "the app's sign-in grants no space scope to {} {} records in {}",
-                action.as_str(),
-                write.collection,
-                space.space_uri()
-            )));
+        let permissions = happyview_scopes::ScopePermissions::parse(&granted);
+        for &action in actions {
+            let target = SpaceTarget::Write {
+                action,
+                collection: write.collection,
+            };
+            let allowed = permissions.allows_space_for_user(
+                &caller.did,
+                &space.type_nsid,
+                &space.did,
+                &space.skey,
+                target,
+            );
+            if !allowed {
+                return Err(RemoteSpaceError::NotAuthorized(format!(
+                    "the app's sign-in grants no space scope to {} {} records in {}",
+                    action.as_str(),
+                    write.collection,
+                    space.space_uri()
+                )));
+            }
         }
     }
 
@@ -730,10 +803,7 @@ async fn caller_pds_post(
     let response = auth
         .post_json(&caller.app_state, &caller.did, method, body)
         .await
-        .map_err(|e| match e {
-            AppError::Auth(m) => RemoteSpaceError::NotAuthorized(m),
-            other => RemoteSpaceError::Upstream(format!("{method}: {other}")),
-        })?;
+        .map_err(|e| pds_error(method, e))?;
     let status = response.status();
     let bytes = crate::http_retry::read_body(response)
         .await
@@ -810,8 +880,16 @@ mod tests {
     #[test]
     fn a_credential_is_never_served_past_its_time_or_to_another_caller() {
         let space = "at://did:plc:cachetest/space/org.atgrp.members/self".to_string();
-        let alice = ("did:plc:alice-cache".to_string(), space.clone());
-        let bob = ("did:plc:bob-cache".to_string(), space.clone());
+        let alice = (
+            "did:plc:alice-cache".to_string(),
+            OAUTH_SESSION.to_string(),
+            space.clone(),
+        );
+        let bob = (
+            "did:plc:bob-cache".to_string(),
+            OAUTH_SESSION.to_string(),
+            space.clone(),
+        );
         let live = Arc::new(Credential {
             token: Zeroizing::new("t".into()),
             key: crate::spaces::authority::random_key().unwrap(),
@@ -831,6 +909,36 @@ mod tests {
         remember(alice.clone(), stale);
         assert!(cached(&alice).is_none());
         forget(&alice);
+    }
+
+    fn app_session(dpop_key_id: &str) -> crate::repo::PdsAuth {
+        crate::repo::PdsAuth::Dpop {
+            api_client_id: "client".into(),
+            dpop_key_id: dpop_key_id.into(),
+            encryption_key: crate::plugin::encryption::Keyring::new([7; 32], None),
+        }
+    }
+
+    #[test]
+    fn two_app_sessions_for_one_did_dont_share_a_credential() {
+        let did = "did:plc:twosessions";
+        let space = SpaceUri::parse("at://did:plc:cachetest/space/org.atgrp.members/self").unwrap();
+        let first = cache_key(did, &app_session("key-one"), &space);
+        let second = cache_key(did, &app_session("key-two"), &space);
+        assert_ne!(first, second);
+        remember(
+            first.clone(),
+            Arc::new(Credential {
+                token: Zeroizing::new("t".into()),
+                key: crate::spaces::authority::random_key().unwrap(),
+                form: UriForm::AtSpace,
+                use_until: Instant::now() + Duration::from_secs(60),
+            }),
+        );
+        assert!(cached(&first).is_some());
+        assert!(cached(&second).is_none());
+        forget(&first);
+        assert!(cached(&first).is_none());
     }
 
     /// An OAuth session for `did` whose PDS is the returned mock server, as
@@ -989,9 +1097,10 @@ mod tests {
         .await
         .unwrap();
         assert!(missing.is_none());
-        forget(&(
-            member.to_string(),
-            SpaceUri::parse(&space).unwrap().space_uri(),
+        forget(&cache_key(
+            member,
+            &caller.pds_auth,
+            &SpaceUri::parse(&space).unwrap(),
         ));
     }
 
@@ -1056,9 +1165,10 @@ mod tests {
             .await
             .unwrap();
         assert_eq!(writers["repos"][0]["repo"], member);
-        forget(&(
-            member.to_string(),
-            SpaceUri::parse(&space).unwrap().space_uri(),
+        forget(&cache_key(
+            member,
+            &caller.pds_auth,
+            &SpaceUri::parse(&space).unwrap(),
         ));
     }
 
@@ -1223,5 +1333,222 @@ mod tests {
             listed["spaces"][0]["space"],
             "at:space/did:plc:g/org.atgrp.members/self"
         );
+    }
+
+    /// `caller` with `group`'s PDS at a fresh mock host, and a delegation
+    /// token from the caller's PDS.
+    async fn remote_group(
+        caller: &mut CallerSession,
+        member_pds: &wiremock::MockServer,
+        group: &str,
+    ) -> (wiremock::MockServer, wiremock::MockServer) {
+        use serde_json::json;
+        use wiremock::matchers::{method, path};
+        use wiremock::{Mock, MockServer, ResponseTemplate};
+        let host = MockServer::start().await;
+        let plc = MockServer::start().await;
+        caller.app_state.config.plc_url = plc.uri();
+        Mock::given(method("GET"))
+            .and(path(format!("/{group}")))
+            .respond_with(ResponseTemplate::new(200).set_body_json(json!({
+                "id": group,
+                "service": [{
+                    "id": "#atproto_pds",
+                    "type": "AtprotoPersonalDataServer",
+                    "serviceEndpoint": host.uri(),
+                }],
+            })))
+            .mount(&plc)
+            .await;
+        Mock::given(method("GET"))
+            .and(path("/xrpc/com.atproto.space.getDelegationToken"))
+            .respond_with(ResponseTemplate::new(200).set_body_json(json!({ "token": "dt" })))
+            .mount(member_pds)
+            .await;
+        (host, plc)
+    }
+
+    /// A host that answers `listWriters` with a bare 404 is asked for
+    /// `listRepos`.
+    #[tokio::test]
+    async fn a_host_without_list_writers_is_asked_for_list_repos() {
+        use serde_json::json;
+        use wiremock::matchers::{method, path};
+        use wiremock::{Mock, ResponseTemplate};
+
+        let member = "did:plc:fallbackmember";
+        let group = "did:plc:fallbackgroup";
+        let (mut caller, member_pds) = caller_on_mock_pds(member).await;
+        let (host, _plc) = remote_group(&mut caller, &member_pds, group).await;
+        Mock::given(method("POST"))
+            .and(path("/xrpc/com.atproto.space.authorizeSpaceSync"))
+            .respond_with(ResponseTemplate::new(200).set_body_json(json!({ "credential": "cred" })))
+            .mount(&host)
+            .await;
+        Mock::given(method("GET"))
+            .and(path("/xrpc/com.atproto.space.listWriters"))
+            .respond_with(ResponseTemplate::new(404).set_body_string("Not Found"))
+            .expect(1)
+            .mount(&host)
+            .await;
+        Mock::given(method("GET"))
+            .and(path("/xrpc/com.atproto.space.listRepos"))
+            .respond_with(ResponseTemplate::new(200).set_body_json(json!({
+                "repos": [{ "did": member, "rev": "3l2" }],
+            })))
+            .expect(1)
+            .mount(&host)
+            .await;
+
+        let space = format!("at://{group}/space/org.atgrp.members/self");
+        let writers = list_writers(Some(&caller), &space, None, None)
+            .await
+            .unwrap();
+        assert_eq!(writers["repos"][0]["did"], member);
+        forget(&cache_key(
+            member,
+            &caller.pds_auth,
+            &SpaceUri::parse(&space).unwrap(),
+        ));
+    }
+
+    /// A space that's gone is not taken for a host without the method.
+    #[tokio::test]
+    async fn a_missing_space_is_not_found_rather_than_a_fallback() {
+        use serde_json::json;
+        use wiremock::matchers::{method, path};
+        use wiremock::{Mock, ResponseTemplate};
+
+        let member = "did:plc:gonemember";
+        let group = "did:plc:gonegroup";
+        let (mut caller, member_pds) = caller_on_mock_pds(member).await;
+        let (host, _plc) = remote_group(&mut caller, &member_pds, group).await;
+        Mock::given(method("POST"))
+            .and(path("/xrpc/com.atproto.space.authorizeSpaceSync"))
+            .respond_with(ResponseTemplate::new(200).set_body_json(json!({ "credential": "cred" })))
+            .mount(&host)
+            .await;
+        Mock::given(method("GET"))
+            .and(path("/xrpc/com.atproto.space.listWriters"))
+            .respond_with(ResponseTemplate::new(404).set_body_json(json!({
+                "error": "SpaceNotFound",
+            })))
+            .mount(&host)
+            .await;
+        Mock::given(method("GET"))
+            .and(path("/xrpc/com.atproto.space.listRepos"))
+            .respond_with(ResponseTemplate::new(200).set_body_json(json!({ "repos": [] })))
+            .expect(0)
+            .mount(&host)
+            .await;
+
+        let space = format!("at://{group}/space/org.atgrp.members/self");
+        let err = list_writers(Some(&caller), &space, None, None)
+            .await
+            .unwrap_err();
+        assert_eq!(err.code(), "NOT_FOUND");
+        forget(&cache_key(
+            member,
+            &caller.pds_auth,
+            &SpaceUri::parse(&space).unwrap(),
+        ));
+    }
+
+    /// Answers past the limits are refused rather than read whole: a list
+    /// read past `MAX_READ_ANSWER`, and a credential exchange past
+    /// `MAX_CREDENTIAL_ANSWER`.
+    #[tokio::test]
+    async fn a_too_large_answer_is_refused() {
+        use serde_json::json;
+        use wiremock::matchers::{method, path};
+        use wiremock::{Mock, ResponseTemplate};
+
+        let member = "did:plc:largemember";
+        let group = "did:plc:largegroup";
+        let (mut caller, member_pds) = caller_on_mock_pds(member).await;
+        let (host, _plc) = remote_group(&mut caller, &member_pds, group).await;
+        Mock::given(method("POST"))
+            .and(path("/xrpc/com.atproto.space.authorizeSpaceSync"))
+            .respond_with(ResponseTemplate::new(200).set_body_json(json!({ "credential": "cred" })))
+            .mount(&host)
+            .await;
+        Mock::given(method("GET"))
+            .and(path("/xrpc/com.atproto.space.listWriters"))
+            .respond_with(ResponseTemplate::new(200).set_body_json(json!({
+                "repos": [],
+                "padding": "x".repeat(MAX_READ_ANSWER),
+            })))
+            .mount(&host)
+            .await;
+        let space = format!("at://{group}/space/org.atgrp.members/self");
+        let err = list_writers(Some(&caller), &space, None, None)
+            .await
+            .unwrap_err();
+        assert_eq!(err.code(), "PDS_ERROR");
+        assert!(err.to_string().contains("more than"), "{err}");
+        forget(&cache_key(
+            member,
+            &caller.pds_auth,
+            &SpaceUri::parse(&space).unwrap(),
+        ));
+
+        let other = "did:plc:largecredentialgroup";
+        let (host, _plc) = remote_group(&mut caller, &member_pds, other).await;
+        Mock::given(method("POST"))
+            .and(path("/xrpc/com.atproto.space.authorizeSpaceSync"))
+            .respond_with(ResponseTemplate::new(200).set_body_json(json!({
+                "credential": "cred",
+                "padding": "x".repeat(MAX_CREDENTIAL_ANSWER),
+            })))
+            .mount(&host)
+            .await;
+        let space = format!("at://{other}/space/org.atgrp.members/self");
+        let err = list_writers(Some(&caller), &space, None, None)
+            .await
+            .unwrap_err();
+        assert_eq!(err.code(), "PDS_ERROR");
+        assert!(err.to_string().contains("authorizeSpaceSync"), "{err}");
+    }
+
+    /// An OAuth session's grant isn't known here, so a write goes to the
+    /// caller's PDS, and that PDS's scope refusal comes back as
+    /// `NOT_AUTHORIZED`.
+    #[tokio::test]
+    async fn a_write_with_an_unknown_grant_is_left_to_the_pds() {
+        use serde_json::json;
+        use wiremock::matchers::{method, path};
+        use wiremock::{Mock, ResponseTemplate};
+
+        let member = "did:plc:unknowngrant";
+        let (caller, pds) = caller_on_mock_pds(member).await;
+        assert!(
+            caller
+                .pds_auth
+                .granted_scopes(&caller.app_state)
+                .await
+                .unwrap()
+                .is_none()
+        );
+        Mock::given(method("POST"))
+            .and(path("/xrpc/com.atproto.space.putRecord"))
+            .respond_with(ResponseTemplate::new(400).set_body_json(json!({
+                "error": "InsufficientScope",
+            })))
+            .expect(1)
+            .mount(&pds)
+            .await;
+        let err = put_record(
+            Some(&caller),
+            SpaceWrite {
+                space: "at://did:plc:unknowngrantgroup/space/com.example.board/self",
+                collection: "com.example.post",
+                rkey: Some("1"),
+                record: Some(json!({ "text": "hi" })),
+                validate: None,
+            },
+        )
+        .await
+        .unwrap_err();
+        assert_eq!(err.code(), "NOT_AUTHORIZED", "{err}");
     }
 }
