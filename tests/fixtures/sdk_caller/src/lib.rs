@@ -6,8 +6,9 @@
 use happyview_plugin_sdk::host;
 use happyview_plugin_sdk::{
     library_plugin, ApiExport, ApiSurface, CallContext, CallerBlobUpload, CallerPdsProcedure,
-    CallerRecordCreate, CallerRecordDelete, CallerRecordPut, CallerXrpcProcedure, CallerXrpcQuery,
-    IndexDelete, IndexPut, PluginError, PluginInfo, Value,
+    CallerRecordCreate, CallerRecordDelete, CallerRecordPut, CallerSpaceCreateRecord,
+    CallerSpaceDeleteRecord, CallerSpaceListWriters, CallerSpacePutRecord, CallerXrpcProcedure,
+    CallerXrpcQuery, IndexDelete, IndexPut, PluginError, PluginInfo, Value,
 };
 
 library_plugin! {
@@ -28,6 +29,10 @@ fn surface() -> ApiSurface {
             "get_email",
             "xrpc_procedure",
             "pds_procedure",
+            "space_list_writers",
+            "space_create_record",
+            "space_put_record",
+            "space_delete_record",
             "index_put",
             "index_delete",
             "lexicon_get",
@@ -64,6 +69,16 @@ fn dispatch(function: &str, args: &[Value], _ctx: &CallContext) -> Result<Value,
         "get_email" => serde_json::to_value(host::caller_get_email()?).map_err(PluginError::from),
         "xrpc_procedure" => host::caller_xrpc_procedure(&one::<CallerXrpcProcedure>(args)?),
         "pds_procedure" => host::caller_pds_procedure(&one::<CallerPdsProcedure>(args)?),
+        "space_list_writers" => {
+            host::caller_space_list_writers(&one::<CallerSpaceListWriters>(args)?)
+        }
+        "space_create_record" => {
+            host::caller_space_create_record(&one::<CallerSpaceCreateRecord>(args)?)
+        }
+        "space_put_record" => host::caller_space_put_record(&one::<CallerSpacePutRecord>(args)?),
+        "space_delete_record" => {
+            host::caller_space_delete_record(&one::<CallerSpaceDeleteRecord>(args)?)
+        }
         "index_put" => serde_json::to_value(host::records_index_put(&one::<IndexPut>(args)?)?)
             .map_err(PluginError::from),
         "index_delete" => Ok(Value::from(host::records_index_delete(

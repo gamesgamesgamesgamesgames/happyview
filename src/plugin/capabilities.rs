@@ -75,6 +75,8 @@ pub enum PluginCapability {
     SpacesRead,
     #[serde(rename = "spaces:write")]
     SpacesWrite,
+    #[serde(rename = "spaces:write:remote")]
+    SpacesWriteRemote,
     #[serde(rename = "wasi:clock")]
     WasiClock,
     #[serde(rename = "wasi:random")]
@@ -123,6 +125,7 @@ impl PluginCapability {
             JobsReadAny,
             SpacesRead,
             SpacesWrite,
+            SpacesWriteRemote,
             WasiClock,
             WasiRandom,
             WasiStdio,
@@ -163,6 +166,7 @@ impl PluginCapability {
             JobsReadAny => "jobs:read_any",
             SpacesRead => "spaces:read",
             SpacesWrite => "spaces:write",
+            SpacesWriteRemote => "spaces:write:remote",
             WasiClock => "wasi:clock",
             WasiRandom => "wasi:random",
             WasiStdio => "wasi:stdio",
@@ -204,6 +208,7 @@ impl PluginCapability {
             | JobsReadAny
             | SpacesRead
             | SpacesWrite
+            | SpacesWriteRemote
             | RecordScriptsNamed => Risk::High,
             DatabaseWrite | CallerCall | CallerProxy | RecordScriptsAny => Risk::Critical,
         }
@@ -283,6 +288,9 @@ impl PluginCapability {
             }
             SpacesWrite => {
                 "Create spaces, write records into them, and manage their members and invites, as the user who ran the script and with that user's access."
+            }
+            SpacesWriteRemote => {
+                "Write, replace, and delete records in the user's own repo in any space they belong to, wherever it is hosted, through their PDS and with that user's access."
             }
             WasiClock => "Read the wall clock.",
             WasiRandom => "Read secure random numbers.",
@@ -533,6 +541,22 @@ const IMPORT_REQUIREMENTS: &[Requirement] = &[
     Requirement {
         import: "host_caller_space_list_records",
         any_of: &[PluginCapability::SpacesRead],
+    },
+    Requirement {
+        import: "host_caller_space_list_writers",
+        any_of: &[PluginCapability::SpacesRead],
+    },
+    Requirement {
+        import: "host_caller_space_create_record",
+        any_of: &[PluginCapability::SpacesWriteRemote],
+    },
+    Requirement {
+        import: "host_caller_space_put_record",
+        any_of: &[PluginCapability::SpacesWriteRemote],
+    },
+    Requirement {
+        import: "host_caller_space_delete_record",
+        any_of: &[PluginCapability::SpacesWriteRemote],
     },
     Requirement {
         import: "host_spaces_info",
@@ -991,6 +1015,10 @@ mod tests {
             "host_caller_spaces_list",
             "host_caller_space_get_record",
             "host_caller_space_list_records",
+            "host_caller_space_list_writers",
+            "host_caller_space_create_record",
+            "host_caller_space_put_record",
+            "host_caller_space_delete_record",
             "host_spaces_info",
             "host_spaces_query",
             "host_spaces_members",
@@ -1395,10 +1423,11 @@ mod tests {
         assert_eq!(req.any_of, &[PluginCapability::JobsCreate]);
     }
 
-    /// Four reads share `spaces:read`; the other eleven imports (creating a
-    /// space, joining one, writing/managing its records, members and
-    /// invites) share `spaces:write` — reads never grant a write, and no
-    /// write import is reachable on a read-only declaration.
+    /// The reads share `spaces:read`; the imports that create, join, write,
+    /// or manage spaces this instance holds share `spaces:write`; writes to
+    /// the caller's repo in a space hosted anywhere need `spaces:write:remote`.
+    /// Reads never grant a write, and no write import is reachable on a
+    /// read-only declaration.
     #[test]
     fn spaces_imports_map_to_their_capability() {
         for import in [
@@ -1409,9 +1438,23 @@ mod tests {
             "host_caller_spaces_list",
             "host_caller_space_get_record",
             "host_caller_space_list_records",
+            "host_caller_space_list_writers",
         ] {
             let req = requirement_for_import(import).expect(import);
             assert_eq!(req.any_of, &[PluginCapability::SpacesRead], "{import}");
+        }
+
+        for import in [
+            "host_caller_space_create_record",
+            "host_caller_space_put_record",
+            "host_caller_space_delete_record",
+        ] {
+            let req = requirement_for_import(import).expect(import);
+            assert_eq!(
+                req.any_of,
+                &[PluginCapability::SpacesWriteRemote],
+                "{import}"
+            );
         }
 
         for import in [
@@ -1448,6 +1491,11 @@ mod tests {
         assert_eq!(
             PluginCapability::SpacesWrite.description(),
             "Create spaces, write records into them, and manage their members and invites, as the user who ran the script and with that user's access."
+        );
+        assert_eq!(PluginCapability::SpacesWriteRemote.risk(), Risk::High);
+        assert_eq!(
+            PluginCapability::parse_str("spaces:write:remote"),
+            Some(PluginCapability::SpacesWriteRemote)
         );
     }
 

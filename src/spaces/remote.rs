@@ -30,6 +30,7 @@ use crate::AppState;
 use crate::error::AppError;
 use crate::plugin::caller::CallerSession;
 use crate::spaces::{SpaceUri, UriForm};
+use happyview_scopes::{SpaceAction, SpaceTarget};
 
 /// What went wrong reading a remote space. Each variant is one envelope code
 /// a plugin can branch on.
@@ -415,19 +416,33 @@ async fn space_get(
     method: &str,
     extra: &[(&str, String)],
 ) -> Result<Value, RemoteSpaceError> {
+    let pds = pds_of(&caller.app_state, repo).await?;
+    let mut params = vec![("repo", repo.to_string())];
+    params.extend(extra.iter().cloned());
+    signed_get(caller, space, &pds, repo, method, &params).await
+}
+
+/// GET `method` at `base` with the caller's credential for `space`, signed
+/// for `audience`, the DID of the server at `base`. A refused credential is
+/// dropped and exchanged once more.
+async fn signed_get(
+    caller: &CallerSession,
+    space: &SpaceUri,
+    base: &str,
+    audience: &str,
+    method: &str,
+    extra: &[(&str, String)],
+) -> Result<Value, RemoteSpaceError> {
     let state = &caller.app_state;
-    let pds = pds_of(state, repo).await?;
-    let url = format!("{pds}/xrpc/{method}");
+    let url = format!("{base}/xrpc/{method}");
 
     for attempt in 0..2 {
         let (key, credential) = credential(caller, space).await?;
-        let mut params: Vec<(&str, String)> = vec![
-            ("space", space.to_form(credential.form)),
-            ("repo", repo.to_string()),
-        ];
+        let mut params: Vec<(&str, String)> = vec![("space", space.to_form(credential.form))];
         params.extend(extra.iter().cloned());
         let authorization = format!("Atproto-Space-Credential {}", credential.token.as_str());
-        let headers = crate::spaces::http_signature::sign(&credential.key, &authorization, repo);
+        let headers =
+            crate::spaces::http_signature::sign(&credential.key, &authorization, audience);
         let response = state
             .http
             .get(&url)
@@ -523,6 +538,215 @@ pub async fn list_records(
         &extra,
     )
     .await
+}
+
+/// The space's writer set, with each repo's latest revision, from the
+/// space's host as the caller (`listWriters`, or `listRepos` on a host from
+/// before it).
+pub async fn list_writers(
+    caller: Option<&CallerSession>,
+    space: &str,
+    limit: Option<u32>,
+    cursor: Option<&str>,
+) -> Result<Value, RemoteSpaceError> {
+    let caller = require_session(caller)?;
+    let space = parse_space(space)?;
+    let host = pds_of(&caller.app_state, &space.did).await?;
+    let mut params = Vec::new();
+    if let Some(limit) = limit {
+        params.push(("limit", limit.clamp(1, 1000).to_string()));
+    }
+    if let Some(cursor) = cursor {
+        params.push(("cursor", cursor.to_string()));
+    }
+    let methods = [
+        "com.atproto.space.listWriters",
+        "com.atproto.space.listRepos",
+    ];
+    for method in methods {
+        match signed_get(caller, &space, &host, &space.did, method, &params).await {
+            Err(RemoteSpaceError::Upstream(message))
+                if message.contains("MethodNotImplemented") || message.contains(" 501 ") =>
+            {
+                continue;
+            }
+            Err(RemoteSpaceError::NotFound(message))
+                if method == methods[0] && !message.contains("NotFound\"") =>
+            {
+                continue;
+            }
+            other => return other,
+        }
+    }
+    Err(RemoteSpaceError::Upstream(format!(
+        "{host} lists no writers for spaces"
+    )))
+}
+
+/// The largest answer a space write reads from the caller's PDS.
+const MAX_WRITE_ANSWER: usize = 64 * 1024;
+
+/// A write to the caller's own repo in a space.
+pub struct SpaceWrite<'a> {
+    pub space: &'a str,
+    pub collection: &'a str,
+    pub rkey: Option<&'a str>,
+    pub record: Option<Value>,
+    pub validate: Option<bool>,
+}
+
+/// Create a record in the caller's own repo in a space, through their PDS.
+pub async fn create_record(
+    caller: Option<&CallerSession>,
+    write: SpaceWrite<'_>,
+) -> Result<Value, RemoteSpaceError> {
+    space_write(
+        caller,
+        "com.atproto.space.createRecord",
+        SpaceAction::Create,
+        write,
+    )
+    .await
+}
+
+/// Create or replace a record in the caller's own repo in a space.
+pub async fn put_record(
+    caller: Option<&CallerSession>,
+    write: SpaceWrite<'_>,
+) -> Result<Value, RemoteSpaceError> {
+    space_write(
+        caller,
+        "com.atproto.space.putRecord",
+        SpaceAction::Update,
+        write,
+    )
+    .await
+}
+
+/// Delete a record from the caller's own repo in a space.
+pub async fn delete_record(
+    caller: Option<&CallerSession>,
+    write: SpaceWrite<'_>,
+) -> Result<Value, RemoteSpaceError> {
+    space_write(
+        caller,
+        "com.atproto.space.deleteRecord",
+        SpaceAction::Delete,
+        write,
+    )
+    .await
+}
+
+/// POST a record write to the caller's own PDS, which keeps their repo in the
+/// space. Only ever the caller's own repo, and only when the session may
+/// write and, where its grant is known here, holds the space scope for it.
+async fn space_write(
+    caller: Option<&CallerSession>,
+    method: &str,
+    action: SpaceAction,
+    write: SpaceWrite<'_>,
+) -> Result<Value, RemoteSpaceError> {
+    let caller = require_session(caller)?;
+    caller
+        .check_may_write()
+        .map_err(RemoteSpaceError::NoSession)?;
+    let auth = caller.auth_for(&caller.did).map_err(|did| {
+        RemoteSpaceError::NoSession(format!(
+            "{did} has no session with this app, so nothing can write to its repo"
+        ))
+    })?;
+    let space = parse_space(write.space)?;
+    happyview_nsid::validate_nsid(write.collection).map_err(|e| {
+        RemoteSpaceError::BadInput(format!("collection {:?}: {e}", write.collection))
+    })?;
+    let state = &caller.app_state;
+    if let Some(granted) = auth.granted_scopes(state).await? {
+        let target = SpaceTarget::Write {
+            action,
+            collection: write.collection,
+        };
+        let allowed = happyview_scopes::ScopePermissions::parse(&granted).allows_space_for_user(
+            &caller.did,
+            &space.type_nsid,
+            &space.did,
+            &space.skey,
+            target,
+        );
+        if !allowed {
+            return Err(RemoteSpaceError::NotAuthorized(format!(
+                "the app's sign-in grants no space scope to {} {} records in {}",
+                action.as_str(),
+                write.collection,
+                space.space_uri()
+            )));
+        }
+    }
+
+    let mut body = serde_json::json!({
+        "repo": caller.did,
+        "collection": write.collection,
+    });
+    if let Some(rkey) = write.rkey {
+        body["rkey"] = Value::from(rkey);
+    }
+    if let Some(record) = write.record {
+        body["record"] = record;
+    }
+    if let Some(validate) = write.validate {
+        body["validate"] = Value::from(validate);
+    }
+    // The `at:space/` form since Nov 24; a PDS from before it refuses that
+    // form by name, and is asked again in the earlier one.
+    for form in [UriForm::AtSpace, UriForm::Legacy] {
+        body["space"] = Value::from(space.to_form(form));
+        let (answer, too_large) = crate::http_retry::body_limited(
+            MAX_WRITE_ANSWER,
+            caller_pds_post(caller, auth, method, &body),
+        )
+        .await;
+        if too_large {
+            return Err(RemoteSpaceError::Upstream(format!(
+                "{method} answered with more than {MAX_WRITE_ANSWER} bytes"
+            )));
+        }
+        match answer {
+            Err(RemoteSpaceError::Upstream(message))
+                if form == UriForm::AtSpace && refuses_form(&message) =>
+            {
+                continue;
+            }
+            other => return other,
+        }
+    }
+    unreachable!("the legacy form returns")
+}
+
+async fn caller_pds_post(
+    caller: &CallerSession,
+    auth: &crate::repo::PdsAuth,
+    method: &str,
+    body: &Value,
+) -> Result<Value, RemoteSpaceError> {
+    let response = auth
+        .post_json(&caller.app_state, &caller.did, method, body)
+        .await
+        .map_err(|e| match e {
+            AppError::Auth(m) => RemoteSpaceError::NotAuthorized(m),
+            other => RemoteSpaceError::Upstream(format!("{method}: {other}")),
+        })?;
+    let status = response.status();
+    let bytes = crate::http_retry::read_body(response)
+        .await
+        .map_err(|e| RemoteSpaceError::Upstream(format!("{method}: {e}")))?;
+    let text = String::from_utf8_lossy(&bytes);
+    if !status.is_success() {
+        return Err(refusal(method, status, &text));
+    }
+    if bytes.is_empty() {
+        return Ok(Value::Null);
+    }
+    serde_json::from_slice(&bytes)
+        .map_err(|e| RemoteSpaceError::Upstream(format!("{method} answered with bad JSON: {e}")))
 }
 
 #[cfg(test)]
@@ -769,6 +993,191 @@ mod tests {
             member.to_string(),
             SpaceUri::parse(&space).unwrap().space_uri(),
         ));
+    }
+
+    /// The writer set comes from the space's host with the caller's
+    /// credential, from `listRepos` on a host that predates `listWriters`.
+    #[tokio::test]
+    async fn the_writer_set_comes_from_the_space_host() {
+        use serde_json::json;
+        use wiremock::matchers::{header, method, path, query_param};
+        use wiremock::{Mock, MockServer, ResponseTemplate};
+
+        let member = "did:plc:writersmember";
+        let group = "did:plc:writersgroup";
+        let (mut caller, member_pds) = caller_on_mock_pds(member).await;
+        let host = MockServer::start().await;
+        let plc = MockServer::start().await;
+        caller.app_state.config.plc_url = plc.uri();
+        Mock::given(method("GET"))
+            .and(path(format!("/{group}")))
+            .respond_with(ResponseTemplate::new(200).set_body_json(json!({
+                "id": group,
+                "service": [{
+                    "id": "#atproto_pds",
+                    "type": "AtprotoPersonalDataServer",
+                    "serviceEndpoint": host.uri(),
+                }],
+            })))
+            .mount(&plc)
+            .await;
+        Mock::given(method("GET"))
+            .and(path("/xrpc/com.atproto.space.getDelegationToken"))
+            .respond_with(ResponseTemplate::new(200).set_body_json(json!({ "token": "dt" })))
+            .mount(&member_pds)
+            .await;
+        Mock::given(method("POST"))
+            .and(path("/xrpc/com.atproto.space.authorizeSpaceSync"))
+            .respond_with(ResponseTemplate::new(200).set_body_json(json!({ "credential": "cred" })))
+            .expect(1)
+            .mount(&host)
+            .await;
+        Mock::given(method("GET"))
+            .and(path("/xrpc/com.atproto.space.listWriters"))
+            .respond_with(ResponseTemplate::new(501).set_body_json(json!({
+                "error": "MethodNotImplemented",
+            })))
+            .expect(1)
+            .mount(&host)
+            .await;
+        Mock::given(method("GET"))
+            .and(path("/xrpc/com.atproto.space.listRepos"))
+            .and(header("authorization", "Atproto-Space-Credential cred"))
+            .and(query_param("limit", "1000"))
+            .respond_with(ResponseTemplate::new(200).set_body_json(json!({
+                "repos": [{ "repo": member, "repoRev": "3l2", "spaceRev": "3l3" }],
+            })))
+            .expect(1)
+            .mount(&host)
+            .await;
+
+        let space = format!("at://{group}/space/org.atgrp.members/self");
+        let writers = list_writers(Some(&caller), &space, Some(5000), None)
+            .await
+            .unwrap();
+        assert_eq!(writers["repos"][0]["repo"], member);
+        forget(&(
+            member.to_string(),
+            SpaceUri::parse(&space).unwrap().space_uri(),
+        ));
+    }
+
+    /// A write goes to the caller's own PDS, into their own repo, in the
+    /// space-ref form it takes: `at:space/` first, then the earlier form on
+    /// a PDS that refuses it.
+    #[tokio::test]
+    async fn a_member_writes_to_their_own_repo_through_their_pds() {
+        use serde_json::json;
+        use wiremock::matchers::{body_partial_json, method, path};
+        use wiremock::{Mock, ResponseTemplate};
+
+        let member = "did:plc:spacewriter";
+        let group = "did:plc:spacewritegroup";
+        let (caller, pds) = caller_on_mock_pds(member).await;
+        let space = format!("at://{group}/space/com.example.board/self");
+        Mock::given(method("POST"))
+            .and(path("/xrpc/com.atproto.space.createRecord"))
+            .and(body_partial_json(json!({
+                "space": format!("at:space/{group}/com.example.board/self"),
+                "repo": member,
+                "collection": "com.example.post",
+                "record": { "text": "hi" },
+            })))
+            .respond_with(ResponseTemplate::new(200).set_body_json(json!({
+                "uri": "at://x/com.example.post/1", "cid": "bafy",
+            })))
+            .expect(1)
+            .mount(&pds)
+            .await;
+        Mock::given(method("POST"))
+            .and(path("/xrpc/com.atproto.space.putRecord"))
+            .and(body_partial_json(json!({
+                "space": format!("at:space/{group}/com.example.board/self"),
+            })))
+            .respond_with(ResponseTemplate::new(400).set_body_json(json!({
+                "error": "InvalidRequest", "message": "Input/space must be a space-ref",
+            })))
+            .expect(1)
+            .mount(&pds)
+            .await;
+        Mock::given(method("POST"))
+            .and(path("/xrpc/com.atproto.space.putRecord"))
+            .and(body_partial_json(json!({
+                "space": SpaceUri::parse(&space).unwrap().to_form(UriForm::Legacy),
+                "repo": member,
+                "rkey": "1",
+            })))
+            .respond_with(ResponseTemplate::new(200).set_body_json(json!({
+                "uri": "at://x/com.example.post/1", "cid": "bafz",
+            })))
+            .expect(1)
+            .mount(&pds)
+            .await;
+        Mock::given(method("POST"))
+            .and(path("/xrpc/com.atproto.space.deleteRecord"))
+            .and(body_partial_json(json!({ "repo": member, "rkey": "1" })))
+            .respond_with(ResponseTemplate::new(200).set_body_json(json!({})))
+            .expect(1)
+            .mount(&pds)
+            .await;
+
+        let write = |rkey: Option<&'static str>, record: Option<Value>| SpaceWrite {
+            space: space.as_str(),
+            collection: "com.example.post",
+            rkey,
+            record,
+            validate: None,
+        };
+        let created = create_record(Some(&caller), write(None, Some(json!({ "text": "hi" }))))
+            .await
+            .unwrap();
+        assert_eq!(created["cid"], "bafy");
+        let put = put_record(
+            Some(&caller),
+            write(Some("1"), Some(json!({ "text": "hey" }))),
+        )
+        .await
+        .unwrap();
+        assert_eq!(put["cid"], "bafz");
+        delete_record(Some(&caller), write(Some("1"), None))
+            .await
+            .unwrap();
+    }
+
+    /// No session, a query's read-only one, or a bad collection writes
+    /// nothing.
+    #[tokio::test]
+    async fn a_space_write_needs_a_session_that_may_write() {
+        use wiremock::matchers::any;
+        use wiremock::{Mock, ResponseTemplate};
+
+        let (mut caller, pds) = caller_on_mock_pds("did:plc:spacereadonly").await;
+        Mock::given(any())
+            .respond_with(ResponseTemplate::new(500))
+            .expect(0)
+            .mount(&pds)
+            .await;
+        let write = |collection: &'static str| SpaceWrite {
+            space: "at://did:plc:g/space/com.example.board/self",
+            collection,
+            rkey: None,
+            record: Some(serde_json::json!({})),
+            validate: None,
+        };
+
+        let err = create_record(None, write("com.example.post"))
+            .await
+            .unwrap_err();
+        assert_eq!(err.code(), "NO_SESSION");
+        let err = create_record(Some(&caller), write("not an nsid"))
+            .await
+            .unwrap_err();
+        assert_eq!(err.code(), "BAD_INPUT");
+        caller.read_only = true;
+        let err = create_record(Some(&caller), write("com.example.post"))
+            .await
+            .unwrap_err();
+        assert_eq!(err.code(), "NO_SESSION");
     }
 
     /// With no session there's nothing to read as.
