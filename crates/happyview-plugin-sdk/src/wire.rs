@@ -1285,7 +1285,7 @@ pub struct CallerSpaceListWriters {
 
 /// A record created in the caller's own repo in a space, wherever the space
 /// is hosted, through their PDS (`com.atproto.space.createRecord`). Answers
-/// the PDS's JSON, `{uri, cid}`. Needs `spaces:write:remote` and a session
+/// the PDS's JSON, `{uri, cid}`. Needs `spaces:write` and a session
 /// that may write.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct CallerSpaceCreateRecord {
@@ -1300,7 +1300,7 @@ pub struct CallerSpaceCreateRecord {
 
 /// A record created or replaced in the caller's own repo in a space
 /// (`com.atproto.space.putRecord`). Answers the PDS's JSON, `{uri, cid}`.
-/// Needs `spaces:write:remote` and a session that may write.
+/// Needs `spaces:write` and a session that may write.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct CallerSpacePutRecord {
     pub space: String,
@@ -1312,7 +1312,7 @@ pub struct CallerSpacePutRecord {
 }
 
 /// A record deleted from the caller's own repo in a space
-/// (`com.atproto.space.deleteRecord`). Needs `spaces:write:remote` and a
+/// (`com.atproto.space.deleteRecord`). Needs `spaces:write` and a
 /// session that may write.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct CallerSpaceDeleteRecord {

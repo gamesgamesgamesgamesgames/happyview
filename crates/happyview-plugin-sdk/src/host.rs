@@ -1090,7 +1090,7 @@ pub fn caller_space_list_writers(spec: &CallerSpaceListWriters) -> Result<Value,
 }
 
 /// Create a record in the caller's own repo in a space, wherever it is
-/// hosted, through their PDS. Needs `spaces:write:remote` and a session that
+/// hosted, through their PDS. Needs `spaces:write` and a session that
 /// may write.
 pub fn caller_space_create_record(spec: &CallerSpaceCreateRecord) -> Result<Value, PluginError> {
     #[cfg(target_arch = "wasm32")]
@@ -1105,7 +1105,7 @@ pub fn caller_space_create_record(spec: &CallerSpaceCreateRecord) -> Result<Valu
 }
 
 /// Create or replace a record in the caller's own repo in a space. Needs
-/// `spaces:write:remote` and a session that may write.
+/// `spaces:write` and a session that may write.
 pub fn caller_space_put_record(spec: &CallerSpacePutRecord) -> Result<Value, PluginError> {
     #[cfg(target_arch = "wasm32")]
     {
@@ -1119,7 +1119,7 @@ pub fn caller_space_put_record(spec: &CallerSpacePutRecord) -> Result<Value, Plu
 }
 
 /// Delete a record from the caller's own repo in a space. Needs
-/// `spaces:write:remote` and a session that may write.
+/// `spaces:write` and a session that may write.
 pub fn caller_space_delete_record(spec: &CallerSpaceDeleteRecord) -> Result<Value, PluginError> {
     #[cfg(target_arch = "wasm32")]
     {

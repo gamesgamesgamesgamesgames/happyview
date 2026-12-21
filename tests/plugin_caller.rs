@@ -1943,11 +1943,10 @@ async fn a_space_put_needs_create_and_update() {
     assert!(!message.contains("NOT_AUTHORIZED"), "{message}");
 }
 
-/// A plugin that imports the space writes without declaring
-/// `spaces:write:remote` is refused at load, so an update can't start
-/// writing to other hosts' spaces under the consent given to `spaces:read`.
+/// A plugin that imports the space writes without declaring `spaces:write`
+/// is refused at load.
 #[tokio::test]
-async fn space_writes_need_spaces_write_remote_declared() {
+async fn space_writes_need_spaces_write_declared() {
     let fixture = std::path::Path::new("tests/fixtures/sdk_caller");
     let mut manifest: Value =
         serde_json::from_str(&std::fs::read_to_string(fixture.join("manifest.json")).unwrap())
@@ -1960,7 +1959,7 @@ async fn space_writes_need_spaces_write_remote_declared() {
     manifest["capabilities"]
         .as_array_mut()
         .unwrap()
-        .retain(|c| c != "spaces:write:remote");
+        .retain(|c| c != "spaces:write");
     let dir = tempfile::tempdir().unwrap();
     std::fs::write(
         dir.path().join("manifest.json"),
@@ -1974,5 +1973,5 @@ async fn space_writes_need_spaces_write_remote_declared() {
         .expect("loading undeclared space write imports must fail")
         .to_string();
     assert!(err.contains("host_caller_space_"), "{err}");
-    assert!(err.contains("spaces:write:remote"), "{err}");
+    assert!(err.contains("spaces:write"), "{err}");
 }
