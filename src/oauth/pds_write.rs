@@ -18,6 +18,21 @@ struct DpopCredentials {
     session: DpopSession,
     pds_url: String,
     private_jwk: serde_json::Value,
+    plc_url: String,
+}
+
+/// The XRPC error a write answers when the account's DID document names a PDS
+/// other than the one its session was issued by.
+pub const ACCOUNT_MOVED: &str = "AccountMoved";
+
+/// The session's tokens are good only at the PDS that issued them, so a
+/// session can't follow its account to another one.
+pub(crate) fn account_moved() -> AppError {
+    AppError::XrpcError {
+        status: axum::http::StatusCode::UNAUTHORIZED,
+        code: ACCOUNT_MOVED,
+        message: "the account moved to another PDS; sign in again".into(),
+    }
 }
 
 /// Load and decrypt a provisioned DPoP private key.
@@ -112,6 +127,7 @@ async fn resolve_credentials(
         session,
         pds_url,
         private_jwk,
+        plc_url: plc_url.to_string(),
     })
 }
 
@@ -338,7 +354,7 @@ async fn dpop_request_with_retry(
         .await;
     }
 
-    buffered.into_response()
+    refuse_if_moved(http, creds, buffered).await
 }
 
 /// Serialised refresh slots, keyed by the session a refresh would rewrite.
@@ -483,7 +499,35 @@ async fn retry_after_refresh(
     )
     .await?;
 
+    refuse_if_moved(http, creds, buffered).await
+}
+
+/// The PDS's answer, or [`account_moved`] when it says the account is
+/// deactivated there and the DID document now names another PDS. A DID that
+/// can't be resolved leaves the answer as it was.
+async fn refuse_if_moved(
+    http: &reqwest::Client,
+    creds: &DpopCredentials,
+    buffered: BufferedResponse,
+) -> Result<reqwest::Response, AppError> {
+    if buffered.body_error().as_deref() == Some("AccountDeactivated")
+        && let Ok(current) =
+            resolve_pds_from_did(http, &creds.plc_url, &creds.session.user_did).await
+        && !same_pds(&current, &creds.pds_url)
+    {
+        tracing::warn!(
+            user_did = %creds.session.user_did,
+            session_pds = %creds.pds_url,
+            current_pds = %current,
+            "the account moved off its session's PDS; refusing until it signs in again"
+        );
+        return Err(account_moved());
+    }
     buffered.into_response()
+}
+
+fn same_pds(a: &str, b: &str) -> bool {
+    a.trim_end_matches('/') == b.trim_end_matches('/')
 }
 
 fn is_invalid_grant_error(e: &AppError) -> bool {
