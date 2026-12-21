@@ -18,6 +18,21 @@ struct DpopCredentials {
     session: DpopSession,
     pds_url: String,
     private_jwk: serde_json::Value,
+    plc_url: String,
+}
+
+/// The XRPC error a write answers when the account's DID document names a PDS
+/// other than the one its session was issued by.
+pub const ACCOUNT_MOVED: &str = "AccountMoved";
+
+/// The session's tokens are good only at the PDS that issued them, so a
+/// session can't follow its account to another one.
+pub(crate) fn account_moved() -> AppError {
+    AppError::XrpcError {
+        status: axum::http::StatusCode::UNAUTHORIZED,
+        code: ACCOUNT_MOVED,
+        message: "the account moved to another PDS; sign in again".into(),
+    }
 }
 
 /// Load and decrypt a provisioned DPoP private key.
@@ -112,6 +127,7 @@ async fn resolve_credentials(
         session,
         pds_url,
         private_jwk,
+        plc_url: plc_url.to_string(),
     })
 }
 
@@ -338,7 +354,7 @@ async fn dpop_request_with_retry(
         .await;
     }
 
-    buffered.into_response()
+    refuse_if_moved(http, creds, buffered).await
 }
 
 /// Serialised refresh slots, keyed by the session a refresh would rewrite.
@@ -483,7 +499,51 @@ async fn retry_after_refresh(
     )
     .await?;
 
+    refuse_if_moved(http, creds, buffered).await
+}
+
+/// The PDS's answer, or [`account_moved`] when it says the account is
+/// deactivated there and the DID document now names another PDS. A DID that
+/// can't be resolved leaves the answer as it was.
+async fn refuse_if_moved(
+    http: &reqwest::Client,
+    creds: &DpopCredentials,
+    buffered: BufferedResponse,
+) -> Result<reqwest::Response, AppError> {
+    if buffered.body_error().as_deref() == Some("AccountDeactivated")
+        && let Ok(current) = current_pds(http, creds).await
+        && !same_pds(&current, &creds.pds_url)
+    {
+        tracing::warn!(
+            user_did = %creds.session.user_did,
+            session_pds = %creds.pds_url,
+            current_pds = %current,
+            "the account moved off its session's PDS; refusing until it signs in again"
+        );
+        return Err(account_moved());
+    }
     buffered.into_response()
+}
+
+const MOVE_CHECK_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(5);
+
+async fn current_pds(http: &reqwest::Client, creds: &DpopCredentials) -> Result<String, AppError> {
+    let url = did_document_url(&creds.plc_url, &creds.session.user_did)?;
+    pds_from_did_document(
+        http.get(url).timeout(MOVE_CHECK_TIMEOUT),
+        &creds.session.user_did,
+    )
+    .await
+}
+
+fn same_pds(a: &str, b: &str) -> bool {
+    match (reqwest::Url::parse(a), reqwest::Url::parse(b)) {
+        (Ok(a), Ok(b)) => {
+            a.origin() == b.origin()
+                && a.path().trim_end_matches('/') == b.path().trim_end_matches('/')
+        }
+        _ => a.trim_end_matches('/') == b.trim_end_matches('/'),
+    }
 }
 
 fn is_invalid_grant_error(e: &AppError) -> bool {
@@ -1798,17 +1858,25 @@ async fn resolve_pds_from_did(
     plc_url: &str,
     did: &str,
 ) -> Result<String, AppError> {
-    let url = if did.starts_with("did:plc:") {
-        format!("{}/{}", plc_url.trim_end_matches('/'), did)
-    } else if did.starts_with("did:web:") {
-        let host = did.strip_prefix("did:web:").unwrap();
-        format!("https://{}/.well-known/did.json", host)
-    } else {
-        return Err(AppError::Internal(format!("unsupported DID method: {did}")));
-    };
+    let url = did_document_url(plc_url, did)?;
+    pds_from_did_document(http.get(url), did).await
+}
 
-    let resp = http
-        .get(&url)
+fn did_document_url(plc_url: &str, did: &str) -> Result<String, AppError> {
+    if did.starts_with("did:plc:") {
+        Ok(format!("{}/{}", plc_url.trim_end_matches('/'), did))
+    } else if let Some(host) = did.strip_prefix("did:web:") {
+        Ok(format!("https://{}/.well-known/did.json", host))
+    } else {
+        Err(AppError::Internal(format!("unsupported DID method: {did}")))
+    }
+}
+
+async fn pds_from_did_document(
+    request: reqwest::RequestBuilder,
+    did: &str,
+) -> Result<String, AppError> {
+    let resp = request
         .send()
         .await
         .map_err(|e| AppError::Internal(format!("failed to resolve DID: {e}")))?;
@@ -1839,6 +1907,23 @@ async fn resolve_pds_from_did(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn same_pds_ignores_case_default_ports_and_trailing_slashes() {
+        assert!(same_pds(
+            "https://PDS.example.com/",
+            "https://pds.example.com"
+        ));
+        assert!(same_pds(
+            "https://pds.example.com:443",
+            "https://pds.example.com/"
+        ));
+        assert!(!same_pds(
+            "https://pds.example.com",
+            "https://other.example.com"
+        ));
+        assert!(!same_pds("https://example.com/a", "https://example.com/b"));
+    }
 
     #[test]
     fn refresh_form_is_unauthenticated_for_a_public_client() {
