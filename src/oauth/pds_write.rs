@@ -511,8 +511,7 @@ async fn refuse_if_moved(
     buffered: BufferedResponse,
 ) -> Result<reqwest::Response, AppError> {
     if buffered.body_error().as_deref() == Some("AccountDeactivated")
-        && let Ok(current) =
-            resolve_pds_from_did(http, &creds.plc_url, &creds.session.user_did).await
+        && let Ok(current) = current_pds(http, creds).await
         && !same_pds(&current, &creds.pds_url)
     {
         tracing::warn!(
@@ -526,8 +525,25 @@ async fn refuse_if_moved(
     buffered.into_response()
 }
 
+const MOVE_CHECK_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(5);
+
+async fn current_pds(http: &reqwest::Client, creds: &DpopCredentials) -> Result<String, AppError> {
+    let url = did_document_url(&creds.plc_url, &creds.session.user_did)?;
+    pds_from_did_document(
+        http.get(url).timeout(MOVE_CHECK_TIMEOUT),
+        &creds.session.user_did,
+    )
+    .await
+}
+
 fn same_pds(a: &str, b: &str) -> bool {
-    a.trim_end_matches('/') == b.trim_end_matches('/')
+    match (reqwest::Url::parse(a), reqwest::Url::parse(b)) {
+        (Ok(a), Ok(b)) => {
+            a.origin() == b.origin()
+                && a.path().trim_end_matches('/') == b.path().trim_end_matches('/')
+        }
+        _ => a.trim_end_matches('/') == b.trim_end_matches('/'),
+    }
 }
 
 fn is_invalid_grant_error(e: &AppError) -> bool {
@@ -1842,17 +1858,25 @@ async fn resolve_pds_from_did(
     plc_url: &str,
     did: &str,
 ) -> Result<String, AppError> {
-    let url = if did.starts_with("did:plc:") {
-        format!("{}/{}", plc_url.trim_end_matches('/'), did)
-    } else if did.starts_with("did:web:") {
-        let host = did.strip_prefix("did:web:").unwrap();
-        format!("https://{}/.well-known/did.json", host)
-    } else {
-        return Err(AppError::Internal(format!("unsupported DID method: {did}")));
-    };
+    let url = did_document_url(plc_url, did)?;
+    pds_from_did_document(http.get(url), did).await
+}
 
-    let resp = http
-        .get(&url)
+fn did_document_url(plc_url: &str, did: &str) -> Result<String, AppError> {
+    if did.starts_with("did:plc:") {
+        Ok(format!("{}/{}", plc_url.trim_end_matches('/'), did))
+    } else if let Some(host) = did.strip_prefix("did:web:") {
+        Ok(format!("https://{}/.well-known/did.json", host))
+    } else {
+        Err(AppError::Internal(format!("unsupported DID method: {did}")))
+    }
+}
+
+async fn pds_from_did_document(
+    request: reqwest::RequestBuilder,
+    did: &str,
+) -> Result<String, AppError> {
+    let resp = request
         .send()
         .await
         .map_err(|e| AppError::Internal(format!("failed to resolve DID: {e}")))?;
@@ -1883,6 +1907,23 @@ async fn resolve_pds_from_did(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn same_pds_ignores_case_default_ports_and_trailing_slashes() {
+        assert!(same_pds(
+            "https://PDS.example.com/",
+            "https://pds.example.com"
+        ));
+        assert!(same_pds(
+            "https://pds.example.com:443",
+            "https://pds.example.com/"
+        ));
+        assert!(!same_pds(
+            "https://pds.example.com",
+            "https://other.example.com"
+        ));
+        assert!(!same_pds("https://example.com/a", "https://example.com/b"));
+    }
 
     #[test]
     fn refresh_form_is_unauthenticated_for_a_public_client() {
