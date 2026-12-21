@@ -38,6 +38,10 @@ pub enum CallerError {
     NoSession(String),
     #[error("PDS returned {status}: {body}")]
     Pds { status: u16, body: String },
+    /// The account's DID document names another PDS than the session's. The
+    /// fix is signing in again, not retrying, so it has a code of its own.
+    #[error("{0}")]
+    AccountMoved(String),
     #[error("XRPC returned {status}: {body}")]
     Xrpc { status: u16, body: String },
     #[error("{0}")]
@@ -56,6 +60,7 @@ impl CallerError {
             Self::WritableRepo(_) => "WRITABLE_REPO",
             Self::NoSession(_) => "NO_SESSION",
             Self::Pds { .. } => "PDS_ERROR",
+            Self::AccountMoved(_) => "ACCOUNT_MOVED",
             Self::Xrpc { .. } => "XRPC_ERROR",
             Self::Validation(_) => "BAD_INPUT",
             Self::Other(_) => "HOST_ERROR",
@@ -149,6 +154,11 @@ pub fn validate_required_fields(record: &Value, schema: &Value) -> Result<(), St
 fn pds_failure(e: AppError) -> CallerError {
     match e {
         AppError::Auth(msg) => CallerError::Auth(msg),
+        AppError::XrpcError { code, message, .. }
+            if code == crate::oauth::pds_write::ACCOUNT_MOVED =>
+        {
+            CallerError::AccountMoved(message)
+        }
         AppError::PdsError(status, body) => CallerError::Pds {
             status: status.as_u16(),
             body: String::from_utf8_lossy(&body).into_owned(),
@@ -890,6 +900,16 @@ mod tests {
         let err = pds_failure(AppError::Auth("DPoP session not found".into()));
         assert_eq!(err.code(), "AUTH_REQUIRED");
         assert_eq!(err.to_string(), "DPoP session not found");
+    }
+
+    #[test]
+    fn a_moved_account_keeps_its_own_code_through_the_pds_path() {
+        let err = pds_failure(crate::oauth::pds_write::account_moved());
+        assert_eq!(err.code(), "ACCOUNT_MOVED");
+        assert_eq!(
+            err.to_string(),
+            "the account moved to another PDS; sign in again"
+        );
     }
 
     #[test]
