@@ -45,6 +45,9 @@ pub enum RemoteSpaceError {
     NotAuthorized(String),
     #[error("{0}")]
     NotFound(String),
+    /// The caller's account moved to another PDS since their session began.
+    #[error("{0}")]
+    AccountMoved(String),
     #[error("{0}")]
     BadInput(String),
     /// A PDS or space host answered with an error this module doesn't map.
@@ -60,6 +63,7 @@ impl RemoteSpaceError {
             Self::NoSession(_) => "NO_SESSION",
             Self::NotAuthorized(_) => "NOT_AUTHORIZED",
             Self::NotFound(_) => "NOT_FOUND",
+            Self::AccountMoved(_) => "ACCOUNT_MOVED",
             Self::BadInput(_) => "BAD_INPUT",
             Self::Upstream(_) => "PDS_ERROR",
             Self::Other(_) => "HOST_ERROR",
@@ -204,8 +208,14 @@ fn unimplemented(status: reqwest::StatusCode, body: &str) -> bool {
 /// arrives as atrium renders it, `xrpc response error: <status> <body>`, and
 /// is mapped like any other refusal.
 fn pds_error(method: &str, error: AppError) -> RemoteSpaceError {
-    if let AppError::Auth(m) = error {
-        return RemoteSpaceError::NotAuthorized(m);
+    match error {
+        AppError::Auth(m) => return RemoteSpaceError::NotAuthorized(m),
+        AppError::XrpcError { code, message, .. }
+            if code == crate::oauth::pds_write::ACCOUNT_MOVED =>
+        {
+            return RemoteSpaceError::AccountMoved(message);
+        }
+        _ => {}
     }
     let message = error.to_string();
     let refused = message
@@ -845,6 +855,31 @@ mod tests {
             r#"{"error":"InvalidRequest"}"#,
         );
         assert_eq!(other.code(), "PDS_ERROR");
+    }
+
+    #[test]
+    fn a_moved_account_keeps_its_own_code() {
+        let err = pds_error(
+            "com.atproto.space.createRecord",
+            crate::oauth::pds_write::account_moved(),
+        );
+        assert_eq!(err.code(), "ACCOUNT_MOVED");
+        assert_eq!(
+            err.to_string(),
+            "the account moved to another PDS; sign in again"
+        );
+    }
+
+    #[test]
+    fn an_oauth_refusal_maps_like_any_other() {
+        let err = pds_error(
+            "com.atproto.space.putRecord",
+            AppError::Internal(
+                r#"PDS request failed: xrpc response error: 400 {"error":"InsufficientScope"}"#
+                    .into(),
+            ),
+        );
+        assert_eq!(err.code(), "NOT_AUTHORIZED");
     }
 
     #[test]
