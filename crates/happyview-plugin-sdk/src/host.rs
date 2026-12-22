@@ -28,7 +28,8 @@ use crate::wire::{
     ApiSurface, AtprotoBlobDownload, AttestSign, AttestVerify, BacklinksQuery, BlobData, BlobInfo,
     CacheInvalidated, CacheRefreshed, CacheTarget, CallerAccount, CallerAssertion,
     CallerAssertionRequest, CallerBlobUpload, CallerEmail, CallerPdsProcedure, CallerRecordCreate,
-    CallerRecordDelete, CallerRecordPut, CallerSpaceGetRecord, CallerSpaceListRecords,
+    CallerRecordDelete, CallerRecordPut, CallerSpaceCreateRecord, CallerSpaceDeleteRecord,
+    CallerSpaceGetRecord, CallerSpaceListRecords, CallerSpaceListWriters, CallerSpacePutRecord,
     CallerSpacesList, CallerXrpcProcedure, CallerXrpcQuery, HookCall, HookResult, IndexDelete,
     IndexPut, JobCreate, JobGet, JobListAny, JobProgressRequest, JobView, Label, LabelsGet,
     LinkedRepoBlobUpload, LinkedRepoCall, LinkedRepoInfo, LinkedRepoRecordCreate,
@@ -142,6 +143,10 @@ extern "C" {
     fn host_caller_spaces_list(req_ptr: i32, req_len: i32) -> i64;
     fn host_caller_space_get_record(req_ptr: i32, req_len: i32) -> i64;
     fn host_caller_space_list_records(req_ptr: i32, req_len: i32) -> i64;
+    fn host_caller_space_list_writers(req_ptr: i32, req_len: i32) -> i64;
+    fn host_caller_space_create_record(req_ptr: i32, req_len: i32) -> i64;
+    fn host_caller_space_put_record(req_ptr: i32, req_len: i32) -> i64;
+    fn host_caller_space_delete_record(req_ptr: i32, req_len: i32) -> i64;
     fn host_spaces_query(req_ptr: i32, req_len: i32) -> i64;
     fn host_spaces_members(req_ptr: i32, req_len: i32) -> i64;
     fn host_spaces_access(req_ptr: i32, req_len: i32) -> i64;
@@ -1062,6 +1067,63 @@ pub fn caller_space_list_records(spec: &CallerSpaceListRecords) -> Result<Value,
     #[cfg(target_arch = "wasm32")]
     {
         call_spec(host_caller_space_list_records, spec)
+    }
+    #[cfg(not(target_arch = "wasm32"))]
+    {
+        let _ = spec;
+        Err(HostError::NotWasm.into())
+    }
+}
+
+/// The space's writer set and each repo's latest revision, read as the caller
+/// from the space's host. Needs `spaces:read` and the caller's session.
+pub fn caller_space_list_writers(spec: &CallerSpaceListWriters) -> Result<Value, PluginError> {
+    #[cfg(target_arch = "wasm32")]
+    {
+        call_spec(host_caller_space_list_writers, spec)
+    }
+    #[cfg(not(target_arch = "wasm32"))]
+    {
+        let _ = spec;
+        Err(HostError::NotWasm.into())
+    }
+}
+
+/// Create a record in the caller's own repo in a space, wherever it is
+/// hosted, through their PDS. Needs `spaces:write` and a session that
+/// may write.
+pub fn caller_space_create_record(spec: &CallerSpaceCreateRecord) -> Result<Value, PluginError> {
+    #[cfg(target_arch = "wasm32")]
+    {
+        call_spec(host_caller_space_create_record, spec)
+    }
+    #[cfg(not(target_arch = "wasm32"))]
+    {
+        let _ = spec;
+        Err(HostError::NotWasm.into())
+    }
+}
+
+/// Create or replace a record in the caller's own repo in a space. Needs
+/// `spaces:write` and a session that may write.
+pub fn caller_space_put_record(spec: &CallerSpacePutRecord) -> Result<Value, PluginError> {
+    #[cfg(target_arch = "wasm32")]
+    {
+        call_spec(host_caller_space_put_record, spec)
+    }
+    #[cfg(not(target_arch = "wasm32"))]
+    {
+        let _ = spec;
+        Err(HostError::NotWasm.into())
+    }
+}
+
+/// Delete a record from the caller's own repo in a space. Needs
+/// `spaces:write` and a session that may write.
+pub fn caller_space_delete_record(spec: &CallerSpaceDeleteRecord) -> Result<Value, PluginError> {
+    #[cfg(target_arch = "wasm32")]
+    {
+        call_spec(host_caller_space_delete_record, spec)
     }
     #[cfg(not(target_arch = "wasm32"))]
     {

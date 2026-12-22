@@ -1269,6 +1269,58 @@ pub struct CallerSpaceListRecords {
     pub cursor: Option<String>,
 }
 
+/// The space's writer set, with each repo's latest revision, read as the
+/// caller from the space's host (`com.atproto.space.listWriters`, or
+/// `listRepos` on a host from before it). Answers the host's JSON. Needs
+/// `spaces:read` and the caller's session.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct CallerSpaceListWriters {
+    pub space: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub limit: Option<u32>,
+    /// A space revision: only repos updated after it.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub cursor: Option<String>,
+}
+
+/// A record created in the caller's own repo in a space, wherever the space
+/// is hosted, through their PDS (`com.atproto.space.createRecord`). Answers
+/// the PDS's JSON, `{uri, cid}`. Needs `spaces:write` and a session
+/// that may write.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct CallerSpaceCreateRecord {
+    pub space: String,
+    pub collection: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub rkey: Option<String>,
+    pub record: Value,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub validate: Option<bool>,
+}
+
+/// A record created or replaced in the caller's own repo in a space
+/// (`com.atproto.space.putRecord`). Answers the PDS's JSON, `{uri, cid}`.
+/// Needs `spaces:write` and a session that may write.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct CallerSpacePutRecord {
+    pub space: String,
+    pub collection: String,
+    pub rkey: String,
+    pub record: Value,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub validate: Option<bool>,
+}
+
+/// A record deleted from the caller's own repo in a space
+/// (`com.atproto.space.deleteRecord`). Needs `spaces:write` and a
+/// session that may write.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct CallerSpaceDeleteRecord {
+    pub space: String,
+    pub collection: String,
+    pub rkey: String,
+}
+
 /// Call the operator's implementation of one of the plugin's own hooks, by
 /// the name its manifest declares. Needs no capability.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]

@@ -1791,3 +1791,187 @@ async fn a_pds_procedure_with_no_session_is_refused() {
         .unwrap_err();
     assert!(err.to_string().contains("NO_SESSION"), "{err}");
 }
+
+const BOARD: &str = "at://did:plc:sdkcallerboard/space/com.example.board/self";
+
+fn space_post(collection: &str) -> Value {
+    json!({ "space": BOARD, "collection": collection, "record": { "text": "hi" } })
+}
+
+async fn space_write_message(
+    app: &TestApp,
+    (client_key, dpop_key, access_token): &(String, Value, String),
+    export: &str,
+    spec: Value,
+) -> String {
+    let resp = dpop_post(
+        app,
+        &format!("/xrpc/{CREATE_GAME}"),
+        &call(export, spec),
+        client_key,
+        dpop_key,
+        access_token,
+    )
+    .await;
+    let body = response_json(resp).await;
+    body["message"].as_str().unwrap_or_default().to_string()
+}
+
+/// A space write goes to the caller's own PDS, under their session, into
+/// their own repo, naming the space in its `at:space/` form.
+#[tokio::test]
+#[serial]
+async fn a_space_write_reaches_the_callers_pds_in_their_own_repo() {
+    common::require_db!();
+    let app = TestApp::new_with_encryption().await;
+    const DID: &str = "did:plc:sdkcallerspacewrite";
+    let (client_key, dpop_key, access_token) = session_caller(&app, DID).await;
+    grant_scopes(
+        &app,
+        DID,
+        "atproto space:com.example.board?authority=*&collection=com.example.post",
+    )
+    .await;
+
+    Mock::given(method("POST"))
+        .and(path(format!(
+            "/pds/{DID}/xrpc/com.atproto.space.createRecord"
+        )))
+        .and(header(
+            "authorization",
+            format!("DPoP {access_token}").as_str(),
+        ))
+        .and(body_partial_json(json!({
+            "space": "at:space/did:plc:sdkcallerboard/com.example.board/self",
+            "repo": DID,
+            "collection": "com.example.post",
+            "record": { "text": "hi" },
+        })))
+        .respond_with(ResponseTemplate::new(200).set_body_json(json!({
+            "uri": "at://did:plc:sdkcallerspacewrite/com.example.post/1",
+            "cid": "bafy",
+        })))
+        .expect(1)
+        .mount(&app.mock_server)
+        .await;
+
+    let resp = dpop_post(
+        &app,
+        &format!("/xrpc/{CREATE_GAME}"),
+        &call("space_create_record", space_post("com.example.post")),
+        &client_key,
+        &dpop_key,
+        &access_token,
+    )
+    .await;
+    let status = resp.status();
+    let body = response_json(resp).await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    assert_eq!(body["cid"], "bafy");
+}
+
+/// A session whose grant doesn't let it write that collection in that space
+/// is refused here, and nothing reaches the PDS.
+#[tokio::test]
+#[serial]
+async fn a_space_write_without_its_space_scope_is_refused() {
+    common::require_db!();
+    let app = TestApp::new_with_encryption().await;
+    const DID: &str = "did:plc:sdkcallerspacescope";
+    let session = session_caller(&app, DID).await;
+
+    Mock::given(path(format!(
+        "/pds/{DID}/xrpc/com.atproto.space.createRecord"
+    )))
+    .respond_with(ResponseTemplate::new(200).set_body_json(json!({})))
+    .expect(0)
+    .mount(&app.mock_server)
+    .await;
+
+    for scopes in [
+        "atproto",
+        "atproto space:com.example.board?authority=*",
+        "atproto space:com.example.board?authority=*&collection=com.example.other",
+        "atproto space:com.example.chat?authority=*&collection=com.example.post",
+    ] {
+        grant_scopes(&app, DID, scopes).await;
+        let message = space_write_message(
+            &app,
+            &session,
+            "space_create_record",
+            space_post("com.example.post"),
+        )
+        .await;
+        assert!(message.contains("NOT_AUTHORIZED"), "{scopes}: {message}");
+    }
+}
+
+/// A put may create or replace, so its grant must allow both.
+#[tokio::test]
+#[serial]
+async fn a_space_put_needs_create_and_update() {
+    common::require_db!();
+    let app = TestApp::new_with_encryption().await;
+    const DID: &str = "did:plc:sdkcallerspaceput";
+    let session = session_caller(&app, DID).await;
+    Mock::given(path(format!("/pds/{DID}/xrpc/com.atproto.space.putRecord")))
+        .respond_with(ResponseTemplate::new(200).set_body_json(json!({
+            "uri": "at://did:plc:sdkcallerspaceput/com.example.post/1",
+            "cid": "bafy",
+        })))
+        .expect(1)
+        .mount(&app.mock_server)
+        .await;
+    let mut put = space_post("com.example.post");
+    put["rkey"] = json!("1");
+
+    for scopes in [
+        "atproto space:com.example.board?authority=*&collection=com.example.post&action=create",
+        "atproto space:com.example.board?authority=*&collection=com.example.post&action=update",
+    ] {
+        grant_scopes(&app, DID, scopes).await;
+        let message = space_write_message(&app, &session, "space_put_record", put.clone()).await;
+        assert!(message.contains("NOT_AUTHORIZED"), "{scopes}: {message}");
+    }
+    grant_scopes(
+        &app,
+        DID,
+        "atproto space:com.example.board?authority=*&collection=com.example.post&action=create&action=update",
+    )
+    .await;
+    let message = space_write_message(&app, &session, "space_put_record", put).await;
+    assert!(!message.contains("NOT_AUTHORIZED"), "{message}");
+}
+
+/// A plugin that imports the space writes without declaring `spaces:write`
+/// is refused at load.
+#[tokio::test]
+async fn space_writes_need_spaces_write_declared() {
+    let fixture = std::path::Path::new("tests/fixtures/sdk_caller");
+    let mut manifest: Value =
+        serde_json::from_str(&std::fs::read_to_string(fixture.join("manifest.json")).unwrap())
+            .unwrap();
+    let wasm = std::fs::canonicalize(fixture.join(manifest["wasm_file"].as_str().unwrap())).expect(
+        "sdk_caller fixture not built. Run: cargo build --manifest-path \
+             tests/fixtures/sdk_caller/Cargo.toml --target wasm32-unknown-unknown --release",
+    );
+    manifest["wasm_file"] = json!(wasm.to_str().unwrap());
+    manifest["capabilities"]
+        .as_array_mut()
+        .unwrap()
+        .retain(|c| c != "spaces:write");
+    let dir = tempfile::tempdir().unwrap();
+    std::fs::write(
+        dir.path().join("manifest.json"),
+        serde_json::to_vec(&manifest).unwrap(),
+    )
+    .unwrap();
+
+    let err = loader::load_from_file(dir.path())
+        .await
+        .err()
+        .expect("loading undeclared space write imports must fail")
+        .to_string();
+    assert!(err.contains("host_caller_space_"), "{err}");
+    assert!(err.contains("spaces:write"), "{err}");
+}

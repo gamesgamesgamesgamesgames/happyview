@@ -279,10 +279,10 @@ impl PluginCapability {
                 "Read every background job on this instance, including other users' job input and results."
             }
             SpacesRead => {
-                "Read the members and records of every space this instance holds, regardless of each space's read policy."
+                "Read spaces' members and records regardless of each space's read policy, and read any space the user who ran the script belongs to, wherever it is hosted, with its writers and records."
             }
             SpacesWrite => {
-                "Create spaces, write records into them, and manage their members and invites, as the user who ran the script and with that user's access."
+                "Create spaces, write records in any space wherever it is hosted, and manage spaces' members and invites, as the user who ran the script and with that user's access."
             }
             WasiClock => "Read the wall clock.",
             WasiRandom => "Read secure random numbers.",
@@ -533,6 +533,22 @@ const IMPORT_REQUIREMENTS: &[Requirement] = &[
     Requirement {
         import: "host_caller_space_list_records",
         any_of: &[PluginCapability::SpacesRead],
+    },
+    Requirement {
+        import: "host_caller_space_list_writers",
+        any_of: &[PluginCapability::SpacesRead],
+    },
+    Requirement {
+        import: "host_caller_space_create_record",
+        any_of: &[PluginCapability::SpacesWrite],
+    },
+    Requirement {
+        import: "host_caller_space_put_record",
+        any_of: &[PluginCapability::SpacesWrite],
+    },
+    Requirement {
+        import: "host_caller_space_delete_record",
+        any_of: &[PluginCapability::SpacesWrite],
     },
     Requirement {
         import: "host_spaces_info",
@@ -991,6 +1007,10 @@ mod tests {
             "host_caller_spaces_list",
             "host_caller_space_get_record",
             "host_caller_space_list_records",
+            "host_caller_space_list_writers",
+            "host_caller_space_create_record",
+            "host_caller_space_put_record",
+            "host_caller_space_delete_record",
             "host_spaces_info",
             "host_spaces_query",
             "host_spaces_members",
@@ -1395,10 +1415,9 @@ mod tests {
         assert_eq!(req.any_of, &[PluginCapability::JobsCreate]);
     }
 
-    /// Four reads share `spaces:read`; the other eleven imports (creating a
-    /// space, joining one, writing/managing its records, members and
-    /// invites) share `spaces:write` — reads never grant a write, and no
-    /// write import is reachable on a read-only declaration.
+    /// The reads share `spaces:read` and the writes share `spaces:write`,
+    /// wherever the space is hosted. Reads never grant a write, and no write
+    /// import is reachable on a read-only declaration.
     #[test]
     fn spaces_imports_map_to_their_capability() {
         for import in [
@@ -1409,12 +1428,16 @@ mod tests {
             "host_caller_spaces_list",
             "host_caller_space_get_record",
             "host_caller_space_list_records",
+            "host_caller_space_list_writers",
         ] {
             let req = requirement_for_import(import).expect(import);
             assert_eq!(req.any_of, &[PluginCapability::SpacesRead], "{import}");
         }
 
         for import in [
+            "host_caller_space_create_record",
+            "host_caller_space_put_record",
+            "host_caller_space_delete_record",
             "host_spaces_create",
             "host_spaces_accept_invite",
             "host_spaces_write_record",
@@ -1442,12 +1465,12 @@ mod tests {
         assert_eq!(PluginCapability::SpacesRead.risk(), Risk::High);
         assert_eq!(
             PluginCapability::SpacesRead.description(),
-            "Read the members and records of every space this instance holds, regardless of each space's read policy."
+            "Read spaces' members and records regardless of each space's read policy, and read any space the user who ran the script belongs to, wherever it is hosted, with its writers and records."
         );
         assert_eq!(PluginCapability::SpacesWrite.risk(), Risk::High);
         assert_eq!(
             PluginCapability::SpacesWrite.description(),
-            "Create spaces, write records into them, and manage their members and invites, as the user who ran the script and with that user's access."
+            "Create spaces, write records in any space wherever it is hosted, and manage spaces' members and invites, as the user who ran the script and with that user's access."
         );
     }
 
