@@ -828,7 +828,7 @@ export function createHappyViewAdapter(options: HappyViewAdapterOptions): AdminA
         type: c.client_type === "public" || c.client_type === "confidential" ? c.client_type : undefined,
         active: c.is_active,
         createdAt: instant(c.created_at),
-        builtin: c.id === "builtin-hpy" || c.client_key === "hvc_hpy",
+        builtin: c.id.startsWith("builtin-") || c.client_key === "hvc_hpy",
         // Only trusted where the release has it; a missing field isn't "own app".
         spaceConsent: options.spaceConsent && typeof c.require_space_consent === "boolean" ? c.require_space_consent : undefined,
         allowedOrigins: c.allowed_origins === undefined ? undefined : (c.allowed_origins ?? []),
