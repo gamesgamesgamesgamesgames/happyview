@@ -12,11 +12,12 @@ import { actionMenu, choiceMenu } from "../../dom/menu";
 import { failed, resource, viewState, type Resource } from "../../dom/resource";
 import { corePaths, resolveCoreRoute } from "../../routes";
 import { onInstance, relativePath } from "../../shell/instanceFrame";
+import { viewing } from "../../shell/viewer";
 import { toast } from "../../ui/toasts";
 import { forgetExecutors } from "../jobs/backfill";
 import { focusToolbar } from "../toolbar";
 import { pluginHeader } from "./installPreview";
-import { capabilityList, lexiconChoices, notice, permissionChange, publisherIdentity, releases } from "./parts";
+import { capabilityList, firstDisposal, lexiconChoices, notice, permissionChange, publisherIdentity, releases } from "./parts";
 import { asksConsent, bindingFor, listNames, USAGE_LANGUAGES, type PluginTab, type UsageLanguage, type VersionChange } from "./rules";
 import { pluginSettings } from "./settings";
 
@@ -115,8 +116,19 @@ onInstance("[data-screen=plugin]", (root, instance, signal) => {
   let change: VersionChange | null = null;
   let dependents: string[] | null = null;
   // What becomes of each lexicon the removal takes, and any the instance named beyond those (a dependent's).
-  let disposals: Record<string, LexiconDisposal> = {};
+  let disposals: Partial<Record<string, LexiconDisposal>> = {};
   let named: string[] = [];
+  const viewer = viewing(instance);
+  const may = {
+    keep: viewer.holds("lexicons:create"),
+    remove: viewer.holds("lexicons:delete") && viewer.holds("records:delete") && viewer.holds("records:delete-collection"),
+  };
+  const undecided = () => {
+    const data = current();
+    return data ? [...new Set([...installedLexicons(data.plugin), ...named])] : named;
+  };
+  const chosen = (from: Partial<Record<string, LexiconDisposal>>) =>
+    Object.fromEntries(Object.entries(from).filter((entry): entry is [string, LexiconDisposal] => entry[1] !== undefined));
   let reloadConsent: Extract<ReloadOutcome, { kind: "consent" }> | null = null;
   let previewing = new AbortController();
   let settingsShape = "";
@@ -285,9 +297,9 @@ onInstance("[data-screen=plugin]", (root, instance, signal) => {
     removeDialog.querySelector<HTMLElement>("[data-slot=body]")!.textContent = dependents
       ? `${dependents.join(", ")} depend on it and are removed too.`
       : "Scripts that use it stop working. Its secrets are kept, should it be installed again.";
-    const lexicons = [...new Set([...installedLexicons(data.plugin), ...named])];
-    for (const l of lexicons) disposals[l] ??= "keep";
-    redraw($("#plugin-remove [data-slot=lexicons]"), lexicons.length ? lexiconChoices(lexicons, disposals) : null);
+    const lexicons = undecided();
+    for (const l of lexicons) disposals[l] ??= firstDisposal(may);
+    redraw($("#plugin-remove [data-slot=lexicons]"), lexicons.length ? lexiconChoices(lexicons, disposals, may) : null);
   };
 
   confirming(
@@ -329,7 +341,7 @@ onInstance("[data-screen=plugin]", (root, instance, signal) => {
     removeDialog,
     async () => {
       try {
-        await api.removePlugin(id, { force: Boolean(dependents), lexicons: disposals });
+        await api.removePlugin(id, { force: Boolean(dependents), lexicons: chosen(disposals) });
         forgetExecutors(api);
         host().navigate(`${basePath}${corePaths.plugins()}`);
       } catch (cause) {
@@ -346,7 +358,7 @@ onInstance("[data-screen=plugin]", (root, instance, signal) => {
         throw cause;
       }
     },
-    { after: focusToolbar },
+    { after: focusToolbar, ready: () => undecided().every((l) => disposals[l] !== undefined) },
     signal,
   );
   for (const dialog of [updateDialog, switchDialog]) dialog.addEventListener("close", () => (previewing.abort(), (change = null)), { signal });
@@ -421,13 +433,15 @@ onInstance("[data-screen=plugin]", (root, instance, signal) => {
         subtitle: plugin.id,
         copy,
         actions: [
-          updatable && button({ variant: "primary", "data-keep": "plugin-update", onclick: (event: Event) => startUpdate(event.currentTarget as Element) }, `Update to ${plugin.latestVersion}`),
-          more,
+          updatable &&
+            button({ variant: "primary", "data-keep": "plugin-update", "data-needs": "plugins:create", onclick: (event: Event) => startUpdate(event.currentTarget as Element) }, `Update to ${plugin.latestVersion}`),
+          viewer.holds("plugins:create") && more,
           withIcon(
             button(
               {
                 variant: "danger",
                 "data-keep": "plugin-remove",
+                "data-needs": "plugins:delete",
                 onclick: (event: Event) => {
                   dependents = null;
                   disposals = {};
@@ -486,7 +500,7 @@ onInstance("[data-screen=plugin]", (root, instance, signal) => {
       settingsShape = shape;
       settings.abort();
       settings = new AbortController();
-      pluginSettings(panel("settings"), api, plugin, loaded.reload, AbortSignal.any([signal, settings.signal]));
+      pluginSettings(panel("settings"), api, plugin, viewer.holds("plugins:create"), loaded.reload, AbortSignal.any([signal, settings.signal]));
     }
   }
   draw();

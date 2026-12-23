@@ -1,6 +1,9 @@
-import type { IngestStatus, TelemetrySettings, UpdateStatus } from "../../core/data/types";
+import type { InstalledPlugin } from "../../core/data/plugins";
+import type { DatabaseStatus, DbInfo, IngestStatus, TelemetrySettings, UpdateStatus } from "../../core/data/types";
 import { newTab } from "../../core/dom/bits";
 import { button, h, type Child } from "../../core/dom/h";
+import { formatBytes } from "../../core/format";
+import type { NavBadge } from "../../core/shell/nav";
 
 /** A security release's notice comes back a day after it's dismissed; a routine one stays dismissed until the next version. */
 const SECURITY_SNOOZE_MS = 24 * 60 * 60 * 1000;
@@ -60,4 +63,85 @@ export function telemetryBanner(settings: TelemetrySettings, answer: (review: bo
     "Help shape HappyView. Anonymous usage reports tell us which features to keep building. No records, handles, or DIDs are ever included.",
     [button({ size: "sm", onclick: () => answer(true) }, "Review"), button({ variant: "ghost", size: "sm", onclick: () => answer(false) }, "Not now")],
   );
+}
+
+const AND = new Intl.ListFormat("en", { type: "conjunction" });
+
+const review = (href: string, onclick?: () => void) =>
+  h("a", { class: "hv-button hv-button--secondary hv-button--sm", href, onclick }, h("span", { class: "hv-button-body" }, h("span", null, "Review")));
+const dismissButton = (dismiss: () => void) => button({ variant: "ghost", size: "sm", onclick: dismiss }, "Dismiss");
+
+/** Why the instance needs a restart: a vacuum waiting on the next start, or a backfill pool too small for its settings. */
+export function restartReasons(database: Pick<DatabaseStatus, "vacuum"> | null, pools: Pick<DbInfo, "restartRecommended"> | null): string[] {
+  return [
+    database?.vacuum?.requestedAt && "A vacuum is scheduled for the next start.",
+    pools?.restartRecommended && "The backfill pool is too small for the concurrency settings.",
+  ].filter((r): r is string => Boolean(r));
+}
+
+export function restartBanner(reasons: string[], href: string): HTMLElement | null {
+  if (reasons.length === 0) return null;
+  return banner("warning", "Restart required", ["The instance needs a restart. ", reasons.join(" ")], review(href));
+}
+
+/** Startup configuration problems the server reports in /config. */
+export function configBanner(errors: string[]): HTMLElement | null {
+  if (errors.length === 0) return null;
+  return banner("danger", "Server misconfiguration", [
+    h("strong", null, "Server misconfiguration. "),
+    errors.join(" "),
+    " What it affects stays off until it's fixed and the server restarts.",
+  ]);
+}
+
+export type VacuumSeen = { result: string | null; prompt: boolean };
+
+/**
+ * How the last vacuum went, since it runs at a start nobody watches, or,
+ * for a SQLite database never vacuumed, that one can reclaim space. Each
+ * stays until it's reviewed or dismissed.
+ */
+export function vacuumBanner(status: Pick<DatabaseStatus, "backend" | "vacuum">, seen: VacuumSeen, href: string, mark: (seen: Partial<VacuumSeen>) => void): HTMLElement | null {
+  const vacuum = status.vacuum;
+  if (status.backend !== "sqlite" || !vacuum) return null;
+  const result = vacuum.lastResult;
+  if (result && seen.result !== result.at) {
+    const done = () => mark({ result: result.at });
+    return banner(
+      result.error ? "danger" : "accent",
+      "Vacuum",
+      result.error ? `The vacuum failed: ${result.error}` : `The vacuum reclaimed ${formatBytes(result.reclaimed)}.`,
+      [review(href, done), dismissButton(done)],
+    );
+  }
+  if (vacuum.completedAt || vacuum.requestedAt || seen.prompt) return null;
+  const done = () => mark({ prompt: true });
+  return banner("accent", "Vacuum", "If disk use keeps growing as you delete records, a one-time vacuum reclaims the space.", [review(href, done), dismissButton(done)]);
+}
+
+export type PluginUpdate = Pick<InstalledPlugin, "id" | "name"> & { version: string };
+
+/** The plugin updates not yet dismissed at their version. */
+export function pluginUpdates(plugins: InstalledPlugin[], seen: (id: string) => string | null): PluginUpdate[] {
+  return plugins.flatMap((p) => (p.updateAvailable && p.latestVersion && seen(p.id) !== p.latestVersion ? [{ id: p.id, name: p.name, version: p.latestVersion }] : []));
+}
+
+export function pluginBanner(updates: PluginUpdate[], href: (id?: string) => string, dismiss: () => void): HTMLElement | null {
+  if (updates.length === 0) return null;
+  const names = updates.map((u) => `${u.name} ${u.version}`);
+  return banner(
+    "accent",
+    "Plugin updates",
+    updates.length === 1 ? `${names[0]} is available.` : `Updates are available: ${AND.format(names)}.`,
+    [review(href(updates.length === 1 ? updates[0]!.id : undefined), dismiss), dismissButton(dismiss)],
+  );
+}
+
+export function pluginBadge(plugins: InstalledPlugin[]): NavBadge | undefined {
+  const n = plugins.filter((p) => p.updateAvailable).length;
+  return n > 0 ? { text: String(n), label: n === 1 ? "1 plugin update" : `${n} plugin updates`, tone: "accent" } : undefined;
+}
+
+export function deadLetterBadge(count: number): NavBadge | undefined {
+  return count > 0 ? { text: count > 99 ? "99+" : String(count), label: count === 1 ? "1 unresolved dead letter" : `${count} unresolved dead letters`, tone: "danger" } : undefined;
 }

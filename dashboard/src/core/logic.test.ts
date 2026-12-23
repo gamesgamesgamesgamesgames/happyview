@@ -41,7 +41,7 @@ describe("core routes", () => {
   });
 
   test("the root and the default tab have one address each", () => {
-    expect(resolveCoreRoute("/")).toEqual({ screen: "redirect", to: "/lexicons" });
+    expect(resolveCoreRoute("/")).toEqual({ screen: "overview" });
     expect(resolveCoreRoute("/lexicons/com.example.post/details")).toEqual({ screen: "redirect", to: "/lexicons/com.example.post" });
   });
 

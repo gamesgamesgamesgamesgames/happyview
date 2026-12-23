@@ -12,7 +12,7 @@ import PageHeader from "@happyview/design-system/astro/PageHeader.astro";
 <div class="hv-page" data-screen="plugins" hidden>
   <PageHeader title="Plugins" icon={{ grid: 24, name: "puzzle" }}>
     <Fragment slot="actions">
-      <Button icon="external" data-action="from-url">Install from URL</Button>
+      <Button icon="external" data-action="from-url" data-needs="plugins:create">Install from URL</Button>
     </Fragment>
   </PageHeader>
   <p class="hv-notice hv-notice--danger" role="note" data-slot="no-key" hidden>Plugin secrets can't be stored: the instance has no TOKEN_ENCRYPTION_KEY.</p>

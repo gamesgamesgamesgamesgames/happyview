@@ -82,6 +82,7 @@ export function deadLettersPanel(panel: HTMLElement, root: HTMLElement, { api, b
         variant: "ghost",
         "aria-label": `Dismiss the failure on ${what}`,
         "data-keep": `dead-dismiss-${letter.id}`,
+        "data-needs": "dead-letters:manage",
         onclick: (event) => {
           dismissId = letter.id;
           openDialog(dismissing, event.currentTarget as HTMLElement);
@@ -91,7 +92,7 @@ export function deadLettersPanel(panel: HTMLElement, root: HTMLElement, { api, b
     );
     dismiss.querySelector(".hv-button-body")!.prepend(icon("close"));
     const again = button(
-      { "aria-label": `Retry the failure on ${what}`, "data-keep": `dead-retry-${letter.id}`, onclick: () => void retry(letter, again) },
+      { "aria-label": `Retry the failure on ${what}`, "data-keep": `dead-retry-${letter.id}`, "data-needs": "dead-letters:manage", onclick: () => void retry(letter, again) },
       "Retry",
     );
     if (busy === letter.id) loading(again, true);

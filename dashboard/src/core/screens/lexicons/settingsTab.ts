@@ -7,6 +7,7 @@ import { copyButton } from "../../dom/copy";
 import { frag, h, redraw, type Child } from "../../dom/h";
 import { pending, resource } from "../../dom/resource";
 import type { CoreInstance } from "../../shell/instance";
+import { viewing } from "../../shell/viewer";
 import type { LexiconDrafts } from "./drafts";
 import { muted, publishCell } from "./parts";
 import { fixedReason } from "./rules";
@@ -57,12 +58,14 @@ function resolution(found: NonNullable<LexiconDetail["resolution"]>, copy: HTMLT
 export function settingsTab(
   panel: HTMLElement,
   root: HTMLElement,
-  { api, extensions }: CoreInstance,
+  instance: CoreInstance,
   drafts: LexiconDrafts,
   lexicon: () => LexiconDetail,
   part: "publishing" | "lexicon",
   signal: AbortSignal,
 ): void {
+  const { api, extensions } = instance;
+  const viewer = viewing(instance);
   const first = lexicon();
   const copy = root.querySelector<HTMLTemplateElement>("template[data-copy]")!;
   const isXrpc = first.type === "query" || first.type === "procedure";
@@ -70,6 +73,7 @@ export function settingsTab(
   const own = part === "lexicon";
   // Indexing changes for every lexicon, network ones too, unless the instance locks it; token cost and rate limiting ride on an upload.
   const fixed = first.source === "network" || isLocked(first);
+  const changes = viewer.holds("lexicons:create");
   const { settings } = drafts;
 
   const auto = h("div", { class: "hv-slot" });
@@ -90,6 +94,7 @@ export function settingsTab(
   panel.replaceChildren(
     frag(
       own && fixed && (first.type === "record" || isXrpc) && h("p", { class: "hv-editor-readonly" }, fixedReason(first)),
+      own && !fixed && !changes && h("p", { class: "hv-editor-readonly" }, "Changing these needs the lexicons:create permission."),
       own && first.source === "project" && !isLocked(first) && first.path && h("p", { class: "hv-sub" }, "Saved into ", h("span", { class: "hv-mono" }, first.path), "."),
       publishes &&
         section(
@@ -120,7 +125,8 @@ export function settingsTab(
             token,
           ),
         ),
-      own && isXrpc && services(root, api, first.nsid, first.source === "network", signal),
+      // Its services are the instance's settings: reading them needs settings:manage.
+      own && isXrpc && viewer.holds("settings:manage") && services(root, api, first.nsid, first.source === "network", signal),
     ),
   );
 
@@ -132,7 +138,7 @@ export function settingsTab(
         auto,
         draft.autoPublish === null
           ? settingFact("Automatic publishing", "No publishing rule matches this lexicon")
-          : api.capabilities.ruleEdits
+          : api.capabilities.ruleEdits && viewer.holds("lexicons:publish")
             ? switchRow({
                 label: "Publish automatically",
                 description: now.publication?.rulePattern ? `Applies to every lexicon under ${now.publication.rulePattern}` : undefined,
@@ -140,7 +146,11 @@ export function settingsTab(
                 keep: "lexicon-auto-publish",
                 onChange: (autoPublish) => settings.edit((d) => ({ ...d, autoPublish })),
               })
-            : settingFact("Automatic publishing", now.settings.autoPublish ? "On" : "Off", "Changing this needs a newer HappyView release"),
+            : settingFact(
+                "Automatic publishing",
+                now.settings.autoPublish ? "On" : "Off",
+                api.capabilities.ruleEdits ? "Changing this needs the lexicons:publish permission" : "Changing this needs a newer HappyView release",
+              ),
       );
       const to = now.publication?.destination;
       redraw(
@@ -162,7 +172,7 @@ export function settingsTab(
           label: "Index records from the network",
           description: draft.indexed === false && now.settings.indexed !== false ? "New records stop arriving. Records already indexed stay." : undefined,
           checked: draft.indexed ?? true,
-          disabled: isLocked(now),
+          disabled: isLocked(now) || !changes,
           keep: "lexicon-indexed",
           onChange: (indexed) => settings.edit((d) => ({ ...d, indexed })),
         }),
@@ -175,7 +185,7 @@ export function settingsTab(
           ? switchRow({
               label: "Enable rate limiting",
               checked: draft.rateLimited ?? true,
-              disabled: fixed,
+              disabled: fixed || !changes,
               keep: "lexicon-rate-limited",
               onChange: (rateLimited) => settings.edit((d) => ({ ...d, rateLimited })),
             })
@@ -185,7 +195,7 @@ export function settingsTab(
       tokenError.textContent = invalid ?? "";
       tokenError.hidden = !invalid;
       if (token.value !== draft.tokenCost) token.value = draft.tokenCost;
-      token.disabled = fixed || draft.rateLimited === false;
+      token.disabled = fixed || !changes || draft.rateLimited === false;
       if (invalid) token.setAttribute("aria-invalid", "true");
       else token.removeAttribute("aria-invalid");
       token.setAttribute("aria-describedby", invalid ? "lexicon-token-error lexicon-token-helper" : "lexicon-token-helper");

@@ -789,6 +789,7 @@ export function createHappyViewAdapter(options: HappyViewAdapterOptions): AdminA
     relay_url?: unknown;
     plc_url?: unknown;
     platform_managed?: unknown;
+    configErrors?: unknown;
   };
   const configCache = options.configCache ?? { read: null };
   const publicConfig = (): Promise<PublicConfig> => {
@@ -1431,6 +1432,10 @@ export function createHappyViewAdapter(options: HappyViewAdapterOptions): AdminA
       );
     },
 
+    async countDeadLetters() {
+      return (await request<{ count: number }>("GET", "/admin/dead-letters/count?resolved=false")).count;
+    },
+
     async listDeadLetters(query = {}) {
       const params = new URLSearchParams({ limit: String(query.limit ?? 25) });
       if (query.resolved !== undefined) params.set("resolved", String(query.resolved));
@@ -2005,6 +2010,7 @@ export function createHappyViewAdapter(options: HappyViewAdapterOptions): AdminA
         jetstreamUrl: said(config.jetstream_url),
         relayUrl: said(config.relay_url),
         plcUrl: said(config.plc_url),
+        configErrors: Array.isArray(config.configErrors) ? config.configErrors.filter((e): e is string => typeof e === "string" && e !== "") : [],
       };
     },
 

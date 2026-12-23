@@ -113,7 +113,7 @@ export function installPreview(slot: HTMLElement, ctx: InstallContext, signal: A
     host().navigate(`${basePath}${corePaths.plugin(installed.id)}`);
   };
 
-  const press = button({ variant: "primary" }, "Install");
+  const press = button({ variant: "primary", "data-needs": "plugins:create" }, "Install");
   press.addEventListener(
     "click",
     () => {

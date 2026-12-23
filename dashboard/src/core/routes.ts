@@ -69,6 +69,8 @@ export type CoreRoute =
   | { screen: "publishing" }
   | { screen: "api"; tab: ApiTab }
   | { screen: "redirect"; to: string }
+  /** The instance's root: the host's Overview where it has one, else Lexicons. */
+  | { screen: "overview" }
   | { screen: "not-found" };
 
 const decode = (segment: string): string | null => {
@@ -85,8 +87,7 @@ export function resolveCoreRoute(relative: string): CoreRoute {
   if (parts.some((part) => part === null)) return { screen: "not-found" };
   const [section, a, b, c, d] = parts as string[];
 
-  // DECISION: there is no Overview frame yet, so the root opens Lexicons.
-  if (!section) return { screen: "redirect", to: corePaths.lexicons() };
+  if (!section) return { screen: "overview" };
 
   if (section === "lexicons") {
     if (!a) return { screen: "lexicons" };

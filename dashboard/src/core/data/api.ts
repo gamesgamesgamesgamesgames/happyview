@@ -187,6 +187,8 @@ export interface AdminApi {
 
   listScriptVariables(): Promise<ScriptVariable[]>;
   listDeadLetters(query?: DeadLetterQuery): Promise<DeadLetterPage>;
+  /** How many are unresolved (GET /admin/dead-letters/count). */
+  countDeadLetters(): Promise<number>;
   /** Run the dead letter's event through its script again. */
   retryDeadLetter(id: string): Promise<void>;
   /** Mark it resolved without running it. */

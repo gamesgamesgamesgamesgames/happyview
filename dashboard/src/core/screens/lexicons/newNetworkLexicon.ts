@@ -6,6 +6,7 @@ import { fact, h, loading, redraw } from "../../dom/h";
 import { host } from "../../dom/host";
 import { corePaths } from "../../routes";
 import { onInstance } from "../../shell/instanceFrame";
+import { viewing } from "../../shell/viewer";
 import { toast } from "../../ui/toasts";
 import { lookupError, RESOLVE_DELAY_MS, typeLabel } from "./rules";
 
@@ -19,7 +20,9 @@ type Lookup =
  * Add a network lexicon: one its authority publishes, followed by NSID
  * rather than written here. The lookup runs as you type; adding opens it.
  */
-onInstance("[data-screen=new-network-lexicon]", (root, { api, basePath }, signal) => {
+onInstance("[data-screen=new-network-lexicon]", (root, instance, signal) => {
+  const { api, basePath } = instance;
+  const backfills = viewing(instance).holds("backfill:create");
   const $ = <E extends Element>(selector: string) => root.querySelector<E>(selector)!;
   const input = $<HTMLInputElement>("#network-nsid");
   const field = input.closest<HTMLElement>(".hv-field")!;
@@ -117,7 +120,9 @@ onInstance("[data-screen=new-network-lexicon]", (root, { api, basePath }, signal
           : lexicon.type === "record" &&
             switchRow({
               label: "Index records",
-              description: "Indexing starts a backfill of the records already on the network.",
+              description: backfills
+                ? "Indexing starts a backfill of the records already on the network."
+                : "New records index as they arrive. A backfill of older records needs the backfill:create permission.",
               checked: indexed,
               keep: "network-index",
               onChange: (on) => {

@@ -16,6 +16,7 @@ import { listField } from "../../ui/listField";
 import { listing } from "../../ui/listing";
 import { applyList } from "@happyview/design-system/behaviors";
 import { splitList } from "../splitList";
+import { viewing } from "../../shell/viewer";
 import { resolveViewer } from "../team/viewer";
 import { focusToolbar } from "../toolbar";
 import {
@@ -176,8 +177,10 @@ export function clientsPanel(panel: HTMLElement, root: HTMLElement, { api, baseP
   /** A client's controls: Edit, and the rarer ones in a menu (HAP-460). None for the built-in client. */
   const actions = (client: ApiClient, where: string) => {
     if (client.builtin) return null;
+    const may = viewing({ api, viewerDid });
+    const edits = api.capabilities.patchRequests && may.holds("api-clients:edit");
     const edit =
-      api.capabilities.patchRequests &&
+      edits &&
       button(
         {
           "aria-label": `Edit ${client.name}`,
@@ -188,8 +191,8 @@ export function clientsPanel(panel: HTMLElement, root: HTMLElement, { api, baseP
       );
     if (edit) loading(edit, busy === client.id);
     const items: ActionEntry[] = [
-      { label: "Duplicate", onSelect: () => openEditor({ kind: "duplicate", from: client }) },
-      ...(api.capabilities.spaceConsent && api.capabilities.patchRequests && client.spaceConsent !== undefined
+      ...(may.holds("api-clients:create") ? [{ label: "Duplicate", onSelect: () => openEditor({ kind: "duplicate", from: client }) }] : []),
+      ...(api.capabilities.spaceConsent && edits && client.spaceConsent !== undefined
         ? [
             {
               label: "Space consent…",
@@ -203,7 +206,7 @@ export function clientsPanel(panel: HTMLElement, root: HTMLElement, { api, baseP
             },
           ]
         : []),
-      ...(api.capabilities.patchRequests
+      ...(edits
         ? [
             {
               label: client.active ? "Disable…" : "Enable",
@@ -216,25 +219,30 @@ export function clientsPanel(panel: HTMLElement, root: HTMLElement, { api, baseP
             },
           ]
         : []),
-      {
-        label: "Delete…",
-        tone: "danger",
-        onSelect: () => {
-          target = client;
-          deleting.querySelector(".hv-dialog-title")!.textContent = `Delete ${client.name}?`;
-          openDialog(deleting);
-        },
-      },
+      ...(may.holds("api-clients:delete")
+        ? [
+            {
+              label: "Delete…",
+              tone: "danger" as const,
+              onSelect: () => {
+                target = client;
+                deleting.querySelector(".hv-dialog-title")!.textContent = `Delete ${client.name}?`;
+                openDialog(deleting);
+              },
+            },
+          ]
+        : []),
     ];
     return [
       edit,
-      actionMenu({
-        id: `client-more-${where}-${client.id}`,
-        label: `More actions for ${client.name}`,
-        items,
-        icon: { grid: 24, name: "more" },
-        appearance: "icon",
-      }),
+      items.length > 0 &&
+        actionMenu({
+          id: `client-more-${where}-${client.id}`,
+          label: `More actions for ${client.name}`,
+          items,
+          icon: { grid: 24, name: "more" },
+          appearance: "icon",
+        }),
     ];
   };
 

@@ -25,7 +25,7 @@ const tabs = Object.keys(GENERAL_TAB_LABELS) as GeneralTab[];
           <p class="hv-notice" role="note" data-slot="old-release" hidden>Changing these needs a newer HappyView release.</p>
           <div class="hv-slot" data-slot="groups"></div>
           <div class="hv-slot" data-slot="handoff"></div>
-          <div class="hv-slot" data-slot="purge"></div>
+          <div class="hv-slot" data-slot="purge" data-needs="events:purge"></div>
           <div class="hv-slot" data-slot="save-bar"></div>
         </div>
         <UnsavedDialog id="settings-unsaved" />

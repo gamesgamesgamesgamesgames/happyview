@@ -1,10 +1,12 @@
 import { onPage } from "../dom/lifecycle";
 import { hosted, type CoreInstance } from "./instance";
+import { viewerOf } from "./viewer";
 
 /**
  * Runs a core screen's `setup` on each page that has `selector`, once the
- * host has the instance, and again for another one. Until then the frame
- * (InstanceFrame.astro) shows the host's loading, failure, or empty state.
+ * host has the instance and the viewer's permissions on it are known, and
+ * again for another one. Until then the frame (InstanceFrame.astro) shows
+ * the host's loading, failure, or empty state.
  */
 export function onInstance(selector: string, setup: (root: HTMLElement, instance: CoreInstance, signal: AbortSignal) => void | (() => void)): void {
   onPage(() => {
@@ -17,9 +19,12 @@ export function onInstance(selector: string, setup: (root: HTMLElement, instance
     let key: string | undefined;
     let controller: AbortController | undefined;
     let cleanup: void | (() => void);
+    let waiting: (() => void) | undefined;
     const stop = () => {
+      waiting?.();
       controller?.abort();
       cleanup?.();
+      waiting = undefined;
       controller = undefined;
       cleanup = undefined;
       key = undefined;
@@ -44,9 +49,16 @@ export function onInstance(selector: string, setup: (root: HTMLElement, instance
         }
         return show(state.status);
       }
-      show("ready");
-      if (state.instance.key === key) return;
+      if (state.instance.key === key) return show("ready");
       stop();
+      const viewer = viewerOf(state.instance);
+      if (!viewer.get().ready) {
+        frame.querySelector<HTMLElement>("[data-frame-view=loading] p")!.textContent = "Loading…";
+        show("loading");
+        waiting = viewer.subscribe(update);
+        return;
+      }
+      show("ready");
       key = state.instance.key;
       controller = new AbortController();
       cleanup = setup(root, state.instance, controller.signal);

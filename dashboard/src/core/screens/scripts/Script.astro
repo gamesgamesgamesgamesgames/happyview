@@ -17,10 +17,10 @@ import CopyButton from "@happyview/design-system/astro/CopyButton.astro";
     <span slot="subtitle" data-slot="id"></span><span slot="subtitle" class="hv-slot" data-slot="copy"></span>
     <div data-slot="meta"></div>
     <div slot="actions" class="hv-slot" data-slot="actions">
-      <a class="hv-button" data-slot="edit">
+      <a class="hv-button" data-slot="edit" data-needs="scripts:manage">
         <span class="hv-button-body"><Icon grid={24} name="code" /><span>Edit script</span></span>
       </a>
-      <button type="button" class="hv-button hv-button--danger" data-action="delete">
+      <button type="button" class="hv-button hv-button--danger" data-action="delete" data-needs="scripts:manage">
         <span class="hv-button-body"><Icon grid={24} name="trash" /><span>Delete script</span></span>
       </button>
     </div>

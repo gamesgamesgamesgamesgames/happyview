@@ -7,6 +7,7 @@ import { button, emptyState, fact, h, redraw } from "../../dom/h";
 import { pending, resource } from "../../dom/resource";
 import { corePaths } from "../../routes";
 import { onInstance } from "../../shell/instanceFrame";
+import { viewing } from "../../shell/viewer";
 import { focusToolbar } from "../toolbar";
 import { covers, patternProblem, targetKey, targetName } from "./rules";
 
@@ -17,7 +18,9 @@ import { covers, patternProblem, targetKey, targetName } from "./rules";
  * rule's pattern can't change: delete it and add another. Changing a rule
  * is a PATCH, so it waits on the release that allows one.
  */
-onInstance("[data-screen=publishing]", (root, { api, basePath }, signal) => {
+onInstance("[data-screen=publishing]", (root, instance, signal) => {
+  const { api, basePath } = instance;
+  const publishes = viewing(instance).holds("lexicons:publish");
   const $ = <E extends Element>(selector: string) => root.querySelector<E>(selector)!;
   const add = $<HTMLButtonElement>("[data-action=add]");
   const failure = $<HTMLElement>("[data-slot=failure]");
@@ -27,7 +30,7 @@ onInstance("[data-screen=publishing]", (root, { api, basePath }, signal) => {
   const deletingDialog = $<HTMLDialogElement>("#rule-delete");
   const patternField = adding.querySelector<HTMLElement>("[data-field=pattern]")!;
   const patternInput = patternField.querySelector("input")!;
-  const editable = api.capabilities.patchRequests;
+  const editable = api.capabilities.patchRequests && publishes;
   let target = "instance";
   let auto = false;
   let busy: string | null = null;
@@ -115,6 +118,7 @@ onInstance("[data-screen=publishing]", (root, { api, basePath }, signal) => {
     const remove = button(
       {
         variant: "danger",
+        "data-needs": "lexicons:publish",
         "aria-label": `Delete the rule for ${rule.pattern}`,
         "data-keep": `delete-${rule.id}`,
         onclick: (event) => {

@@ -797,6 +797,8 @@ export type InstanceInfo = {
   jetstreamUrl: string | null;
   relayUrl: string | null;
   plcUrl: string | null;
+  /** Startup configuration problems, such as a weak SESSION_SECRET; empty when there are none. */
+  configErrors: string[];
 };
 
 /** A HappyView release the update check found. */

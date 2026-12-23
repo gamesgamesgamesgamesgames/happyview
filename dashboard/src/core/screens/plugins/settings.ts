@@ -51,8 +51,8 @@ function secretField({ id, label, placeholder, helper, disabled, value, onInput 
  * which removes it. The hosts are the instance's list (GET allowed-hosts),
  * not the manifest's. Both saves are PUTs.
  */
-export function pluginSettings(slot: HTMLElement, api: AdminApi, plugin: InstalledPlugin, onSaved: () => void, signal: AbortSignal): void {
-  const editable = api.capabilities.patchRequests;
+export function pluginSettings(slot: HTMLElement, api: AdminApi, plugin: InstalledPlugin, changes: boolean, onSaved: () => void, signal: AbortSignal): void {
+  const editable = api.capabilities.patchRequests && changes;
   const declaresHosts = plugin.capabilities.declared.some((c) => c.name === "network:request:defined");
   if (plugin.requiredSecrets.length === 0 && !declaresHosts) return redraw(slot, h("p", { class: "hv-muted" }, "Nothing to set."));
   const secrets = resource(() => (plugin.requiredSecrets.length ? api.getPluginSecrets(plugin.id) : Promise.resolve({} as Record<string, string>)), draw, signal);

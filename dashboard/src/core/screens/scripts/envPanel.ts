@@ -28,7 +28,8 @@ export function envVarRow(
         variable.unreadable ? badge("can't be read with this instance's key", "danger") : h("span", { class: "hv-muted" }, "encrypted"),
         variable.updatedAt && h("span", { class: "hv-sub" }, "set ", timestamp(variable.updatedAt, true)),
       ),
-      variable.unreadable && button({ "aria-label": `Set ${variable.key} again`, "data-keep": `env-again-${variable.key}`, onclick: onSetAgain }, "Set again"),
+      variable.unreadable &&
+        button({ "aria-label": `Set ${variable.key} again`, "data-keep": `env-again-${variable.key}`, "data-needs": "script-variables:create", onclick: onSetAgain }, "Set again"),
       h(
         "button",
         {
@@ -37,6 +38,7 @@ export function envVarRow(
           "aria-label": label,
           "data-tooltip": label,
           "data-keep": `env-delete-${variable.key}`,
+          "data-needs": "script-variables:delete",
           onclick: onDelete,
         },
         cloneFrom(trash),

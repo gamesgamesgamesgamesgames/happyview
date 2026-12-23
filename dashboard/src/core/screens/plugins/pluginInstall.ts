@@ -115,7 +115,10 @@ onInstance("[data-screen=plugin-install]", (root, instance, signal) => {
     const list = plugins.get();
     const installed = list.status === "ready" ? list.data.plugins.find((p) => p.id === name && p.registry?.did === did) : undefined;
     const listLoading = list.status === "loading";
-    const press = button({ variant: "primary", onclick: (event: Event) => !listLoading && install(found, undefined, event.currentTarget as Element) }, "Install");
+    const press = button(
+      { variant: "primary", "data-needs": "plugins:create", onclick: (event: Event) => !listLoading && install(found, undefined, event.currentTarget as Element) },
+      "Install",
+    );
     loading(press, listLoading);
     redraw(
       $("[data-slot=header]"),

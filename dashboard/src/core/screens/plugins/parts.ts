@@ -126,15 +126,25 @@ export function publisherIdentity(api: AdminApi, did: string, official: boolean,
   return h("span", { class: "hv-inline" }, handle, h("span", { class: "hv-mono hv-break" }, did), official ? badge("official", "accent") : badge("third party", "danger"));
 }
 
+/** What each lexicon starts as: kept where the viewer may keep one, else removed where they may remove one, else unchosen. */
+export const firstDisposal = (may: Record<LexiconDisposal, boolean>): LexiconDisposal | undefined => (may.keep ? "keep" : may.remove ? "remove" : undefined);
+
 /** Keep or Remove for each lexicon a removed plugin installed, written into `choices` as they change. */
-export function lexiconChoices(lexicons: string[], choices: Record<string, LexiconDisposal>): HTMLElement {
+export function lexiconChoices(lexicons: string[], choices: Partial<Record<string, LexiconDisposal>>, may: Record<LexiconDisposal, boolean>): HTMLElement {
   const choice = (lexicon: string, disposal: LexiconDisposal, label: string) =>
-    h("label", null, h("input", { type: "radio", name: `remove-${lexicon}`, checked: choices[lexicon] === disposal, onchange: () => (choices[lexicon] = disposal) }), label);
+    h(
+      "label",
+      null,
+      h("input", { type: "radio", name: `remove-${lexicon}`, checked: choices[lexicon] === disposal, disabled: !may[disposal], onchange: () => (choices[lexicon] = disposal) }),
+      label,
+    );
   return h(
     "div",
     { class: "hv-stack" },
     h("p", null, "It installed these lexicons. Keep each one as your own, or remove it with the records indexed under it."),
     lexicons.map((lexicon) => h("fieldset", { class: "hv-fieldset" }, h("legend", { class: "hv-mono" }, lexicon), h("div", { class: "hv-radios" }, choice(lexicon, "keep", "Keep"), choice(lexicon, "remove", "Remove")))),
+    !may.keep && h("p", { class: "hv-sub" }, "Keeping a lexicon needs the lexicons:create permission."),
+    !may.remove && h("p", { class: "hv-sub" }, "Removing a lexicon with its records needs the lexicons:delete, records:delete, and records:delete-collection permissions."),
   );
 }
 

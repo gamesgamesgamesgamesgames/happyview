@@ -37,7 +37,7 @@ const tabs = Object.keys(API_TAB_LABELS) as ApiTab[];
             <span class="hv-slot" data-slot="controls"><ListControls id="client" sorts={CLIENT_SORTS} sort="name" descending={false} filters /></span>
             <span class="hv-slot" data-slot="view" hidden><ViewToggle list="api-clients" label="API clients" controls="api-clients-list" /></span>
             <span class="hv-slot" data-slot="upgrade"></span>
-            <button type="button" class="hv-button hv-button--primary" data-action="register">
+            <button type="button" class="hv-button hv-button--primary" data-action="register" data-needs="api-clients:create">
               <span class="hv-button-body"><Icon grid={24} name="plus" /><span>Register client</span></span>
             </button>
           </div>
@@ -53,7 +53,7 @@ const tabs = Object.keys(API_TAB_LABELS) as ApiTab[];
           <div class="hv-toolbar-end">
             <span class="hv-slot" data-slot="controls"><ListControls id="key" sorts={KEY_SORTS} sort="created" descending filters /></span>
             <span class="hv-slot" data-slot="view" hidden><ViewToggle list="api-keys" label="API keys" controls="api-keys-list" /></span>
-            <button type="button" class="hv-button hv-button--primary" data-action="create">
+            <button type="button" class="hv-button hv-button--primary" data-action="create" data-needs="api-keys:create">
               <span class="hv-button-body"><Icon grid={24} name="plus" /><span>Create key</span></span>
             </button>
           </div>

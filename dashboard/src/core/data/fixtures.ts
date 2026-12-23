@@ -2303,6 +2303,7 @@ export function createFixtureAdapter(options: FixtureOptions = {}): AdminApi {
         jetstreamUrl: "wss://jetstream2.us-east.bsky.network/subscribe",
         relayUrl: "https://bsky.network",
         plcUrl: "https://plc.directory",
+        configErrors: [],
       })),
     getUpdateStatus: () =>
       read(() => ({
@@ -2648,6 +2649,8 @@ export function createFixtureAdapter(options: FixtureOptions = {}): AdminApi {
         const page = pageOf(list, query.cursor, query.limit ?? 25);
         return { deadLetters: page.items.map((d) => ({ ...d })), cursor: page.cursor };
       }),
+
+    countDeadLetters: () => read(() => (mode === "empty" ? 0 : deadLetters.filter((d) => !d.resolvedAt).length)),
 
     retryDeadLetter: (id) =>
       write(() => {

@@ -1,7 +1,8 @@
 import { host } from "../../dom/host";
 import { corePaths, resolveCoreRoute } from "../../routes";
 import { onInstance, relativePath } from "../../shell/instanceFrame";
-import { showTab } from "../../ui/tabNav";
+import { viewing } from "../../shell/viewer";
+import { gateTabs, showTab } from "../../ui/tabNav";
 import { clientsPanel } from "../apiClients/clientsPanel";
 import { apiKeysPanel } from "./apiKeysPanel";
 import { proxyPanel } from "./proxyPanel";
@@ -22,5 +23,11 @@ onInstance("[data-screen=api]", (root, instance, signal) => {
   }
   const tab = route.screen === "api" ? route.tab : null;
   const panel = showTab(root, instance.basePath, tab, tab ? corePaths.api(tab) : "");
+  const allowed = gateTabs(
+    root.querySelector("[data-tabs]")!,
+    { [corePaths.api("clients")]: "api-clients:view", [corePaths.api("keys")]: "api-keys:read", [corePaths.api("xrpc-proxy")]: "settings:manage" },
+    viewing(instance).holds,
+  );
+  if (allowed) return host().navigate(`${instance.basePath}${allowed}`, { replace: true });
   if (tab && panel) PANELS[tab](panel, root, instance, signal);
 });

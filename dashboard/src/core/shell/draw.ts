@@ -27,13 +27,21 @@ function classed(glyph: SVGSVGElement, name: string): SVGSVGElement {
 
 const newTab = () => [classed(icon({ grid: 24, name: "external" }), "hv-nav-trailing"), h("span", { class: "hv-visually-hidden" }, "(opens in a new tab)")];
 
-function item({ title, icon: glyph, to, href }: ShellNavItem, current?: string): HTMLLIElement {
-  const label = [navGlyph(glyph), h("span", null, title)];
+function item({ title, icon: glyph, to, href, needs, badge }: ShellNavItem, current?: string): HTMLLIElement {
+  const label = [
+    navGlyph(glyph),
+    h("span", null, title),
+    badge && [
+      h("span", { class: `hv-badge hv-badge--${badge.tone} hv-nav-trailing`, "aria-hidden": "true" }, badge.text),
+      h("span", { class: "hv-visually-hidden" }, `, ${badge.label}`),
+    ],
+  ];
+  const li = { "data-needs": needs };
   if (href) {
-    return h("li", null, h("a", { class: "hv-nav-item", href, target: "_blank", rel: "noreferrer" }, label, newTab()));
+    return h("li", li, h("a", { class: "hv-nav-item", href, target: "_blank", rel: "noreferrer" }, label, newTab()));
   }
-  if (!to) return h("li", null, h("span", { class: "hv-nav-item", "aria-disabled": "true" }, label, h("span", { class: "hv-nav-soon" }, "Soon")));
-  return h("li", null, h("a", { class: "hv-nav-item", href: to, "data-keep": `nav ${to}`, "aria-current": to === current ? "page" : undefined }, label));
+  if (!to) return h("li", li, h("span", { class: "hv-nav-item", "aria-disabled": "true" }, label, h("span", { class: "hv-nav-soon" }, "Soon")));
+  return h("li", li, h("a", { class: "hv-nav-item", href: to, "data-keep": `nav ${to}`, "aria-current": to === current ? "page" : undefined }, label));
 }
 
 function group({ id, label, items, collapsible, headless }: ShellNavGroup, current: string | undefined, folded: string[]): HTMLDivElement {

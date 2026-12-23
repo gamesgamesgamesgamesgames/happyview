@@ -29,7 +29,7 @@ const status = (overrides: Partial<UpdateStatus> = {}): UpdateStatus => ({
 });
 
 test("an unknown value shows a dash", () => {
-  const rows = instanceRows({ version: "3.0.0", publicUrl: null, database: "sqlite", jetstreamUrl: null, relayUrl: null, plcUrl: null });
+  const rows = instanceRows({ version: "3.0.0", publicUrl: null, database: "sqlite", jetstreamUrl: null, relayUrl: null, plcUrl: null, configErrors: [] });
   expect(rows).toHaveLength(6);
   expect(rows[1]!.textContent).toContain("—");
   expect(rows[0]!.textContent).toContain("3.0.0");

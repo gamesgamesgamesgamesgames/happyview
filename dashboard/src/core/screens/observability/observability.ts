@@ -1,7 +1,8 @@
 import { host } from "../../dom/host";
 import { corePaths, resolveCoreRoute } from "../../routes";
 import { onInstance, relativePath } from "../../shell/instanceFrame";
-import { showTab } from "../../ui/tabNav";
+import { viewing } from "../../shell/viewer";
+import { gateTabs, showTab } from "../../ui/tabNav";
 import { compressionPanel } from "./compressionPanel";
 import { databasePanel } from "./databasePanel";
 import { eventsPanel } from "./eventsPanel";
@@ -26,5 +27,16 @@ onInstance("[data-screen=observability]", (root, instance, signal) => {
   }
   const tab = route.screen === "observability" ? route.tab : null;
   const panel = showTab(root, instance.basePath, tab, tab ? corePaths.observability(tab) : "");
+  const allowed = gateTabs(
+    root.querySelector("[data-tabs]")!,
+    {
+      [corePaths.observability("pipeline")]: "metrics:read",
+      [corePaths.observability("events")]: "events:read",
+      [corePaths.observability("database")]: "settings:manage",
+      [corePaths.observability("compression")]: "settings:manage",
+    },
+    viewing(instance).holds,
+  );
+  if (allowed) return host().navigate(`${instance.basePath}${allowed}`, { replace: true });
   if (tab && panel) PANELS[tab](panel, instance, signal);
 });

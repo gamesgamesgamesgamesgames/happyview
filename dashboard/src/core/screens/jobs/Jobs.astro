@@ -25,7 +25,7 @@ const filters = [
     <div class="hv-toolbar-end">
       <div class="hv-slot" data-slot="status"></div>
       <ListControls id="job" sorts={JOB_SORTS} sort="created" descending filters />
-      <button type="button" class="hv-button hv-button--primary" data-action="start" hidden>
+      <button type="button" class="hv-button hv-button--primary" data-action="start" data-needs="backfill:create" hidden>
         <span class="hv-button-body"><Icon grid={24} name="plus" /><span>Start backfill</span></span>
       </button>
     </div>

@@ -106,6 +106,7 @@ export function apiKeysPanel(panel: HTMLElement, root: HTMLElement, { api, baseP
         variant: "danger",
         "aria-label": `Revoke ${key.name}`,
         "data-keep": `${where}-revoke-${key.id}`,
+        "data-needs": "api-keys:delete",
         onclick: (event) => {
           revokeFor = key;
           revoking.querySelector(".hv-dialog-title")!.textContent = `Revoke ${key.name}?`;

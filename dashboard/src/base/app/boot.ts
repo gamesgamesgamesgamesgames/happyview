@@ -3,10 +3,11 @@ import { loadConfig } from "../config";
 import { keepAcrossSwaps } from "../swaps";
 import { routerHost } from "../router";
 import { setHost } from "../../core/dom/host";
+import { gateByViewer } from "../../core/shell/viewer";
 import { configure, session } from "./auth";
 import { connect, disconnect, preview } from "./instance";
 
-/** Development only: `?fixture=<mode>` shows the screens on core's fixtures, signed out; `&fresh` is an instance nobody has set up. */
+/** Development only: `?fixture=<mode>` shows the screens on core's fixtures, signed out; `&fresh` is an instance nobody has set up; `&viewer=<did>` views as that team member. */
 export const fixture = import.meta.env.DEV ? new URLSearchParams(window.location.search).get("fixture") : null;
 
 /** Whether /dashboard.json has loaded, and what's wrong with it if it can't be used. */
@@ -20,11 +21,11 @@ export function boot(): void {
   booted = true;
   keepAcrossSwaps();
   setHost(routerHost());
+  gateByViewer();
   if (import.meta.env.DEV && fixture !== null) {
+    const query = new URLSearchParams(window.location.search);
     void import("../../core/data/fixtures").then(({ createFixtureAdapter, FIXTURE_MODES }) =>
-      preview(
-        createFixtureAdapter({ mode: FIXTURE_MODES.find((known) => known === fixture) ?? "normal", fresh: new URLSearchParams(window.location.search).has("fresh") }),
-      ),
+      preview(createFixtureAdapter({ mode: FIXTURE_MODES.find((known) => known === fixture) ?? "normal", fresh: query.has("fresh") }), query.get("viewer") ?? undefined),
     );
     return;
   }

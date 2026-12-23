@@ -107,7 +107,7 @@ onInstance("[data-screen=linked-repos]", (root, { api, basePath }, signal) => {
     const named = Boolean(repo.did || repo.handle);
     const authorizing = busy === repo.id;
     const authorizeButton = button(
-      { "aria-label": `Authorize ${name}`, "data-keep": `${where}-authorize-${repo.id}`, onclick: () => !authorizing && void authorize(repo) },
+      { "aria-label": `Authorize ${name}`, "data-keep": `${where}-authorize-${repo.id}`, "data-needs": "linked-repos:create", onclick: () => !authorizing && void authorize(repo) },
       "Authorize",
     );
     loading(authorizeButton, authorizing);
@@ -117,6 +117,7 @@ onInstance("[data-screen=linked-repos]", (root, { api, basePath }, signal) => {
         {
           "aria-label": `Send an invite for ${name}`,
           "data-keep": `${where}-invite-${repo.id}`,
+          "data-needs": "linked-repos:create",
           onclick: (event) => {
             inviteFor = repo;
             inviting.querySelector(".hv-dialog-title")!.textContent = `Send an invite for ${name}`;
@@ -132,6 +133,7 @@ onInstance("[data-screen=linked-repos]", (root, { api, basePath }, signal) => {
           variant: "danger",
           "aria-label": `Delete the grant for ${name}`,
           "data-keep": `${where}-delete-${repo.id}`,
+          "data-needs": "linked-repos:delete",
           onclick: (event) => {
             deleteFor = repo;
             deleting.querySelector(".hv-dialog-title")!.textContent = `Delete the grant for ${name}?`;
@@ -322,6 +324,7 @@ onInstance("[data-screen=linked-repos]", (root, { api, basePath }, signal) => {
                       variant: "danger",
                       "aria-label": `Revoke invite ${invite.id.slice(0, 12)}`,
                       "data-keep": `revoke-${invite.id}`,
+                      "data-needs": "linked-repos:create",
                       onclick: (event) => {
                         revokeId = invite.id;
                         openDialog(revoking, event.currentTarget as HTMLElement);

@@ -33,7 +33,7 @@ const tabs = Object.keys(SCRIPTS_TAB_LABELS) as ScriptsTab[];
             <div class="hv-toolbar-end">
               <ListControls id="script" sorts={SCRIPT_SORTS} sort="name" descending={false} filters />
               <span class="hv-slot" data-slot="view"></span>
-              <a class="hv-button hv-button--primary" href={corePaths.newScript()} data-add>
+              <a class="hv-button hv-button--primary" href={corePaths.newScript()} data-add data-needs="scripts:manage">
                 <span class="hv-button-body"><Icon grid={24} name="plus" /><span>Add Script</span></span>
               </a>
             </div>
@@ -46,7 +46,7 @@ const tabs = Object.keys(SCRIPTS_TAB_LABELS) as ScriptsTab[];
         <div class="hv-toolbar">
           <span class="hv-slot" data-slot="search" hidden><SearchField label="Search variables" hideLabel placeholder="Search variables" /></span>
           <div class="hv-toolbar-end">
-            <button type="button" class="hv-button hv-button--primary" data-action="add">
+            <button type="button" class="hv-button hv-button--primary" data-action="add" data-needs="script-variables:create">
               <span class="hv-button-body"><Icon grid={24} name="plus" /><span>Add variable</span></span>
             </button>
           </div>

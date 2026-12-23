@@ -58,9 +58,9 @@ export function connect(session: HappyViewSession): void {
 }
 
 /** Shows the screens on fixtures, in development. */
-export function preview(api: AdminApi): void {
+export function preview(api: AdminApi, viewerDid?: string): void {
   connected = undefined;
-  instance.set({ api });
+  instance.set({ api, viewerDid });
 }
 
 export function disconnect(): void {

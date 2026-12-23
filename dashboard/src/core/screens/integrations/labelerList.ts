@@ -57,7 +57,10 @@ onInstance("[data-screen=labelers]", (root, { api }, signal) => {
     const name = labeler.handle ?? labeler.did;
     const toggle =
       api.capabilities.patchRequests &&
-      button({ "aria-label": `${paused ? "Resume" : "Pause"} ${name}`, "data-keep": `pause-${labeler.did}`, onclick: () => void setPaused(labeler.did, !paused) }, paused ? "Resume" : "Pause");
+      button(
+        { "aria-label": `${paused ? "Resume" : "Pause"} ${name}`, "data-keep": `pause-${labeler.did}`, "data-needs": "labelers:create", onclick: () => void setPaused(labeler.did, !paused) },
+        paused ? "Resume" : "Pause",
+      );
     if (toggle) {
       if (held?.did === labeler.did) loading(toggle, true);
       else if (held) toggle.disabled = true;
@@ -68,6 +71,7 @@ onInstance("[data-screen=labelers]", (root, { api }, signal) => {
       remove.setAttribute("aria-label", `Remove ${name}`);
       remove.dataset.tooltip = `Remove ${name}`;
       remove.dataset.keep = `remove-${labeler.did}`;
+      remove.dataset.needs = "labelers:delete";
       remove.addEventListener("click", () => {
         target = labeler.did;
         openDialog(removing, remove);

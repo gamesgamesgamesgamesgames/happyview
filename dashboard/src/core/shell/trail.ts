@@ -76,6 +76,8 @@ export function trail(route: CoreRoute, basePath: string): Crumb[] {
       return route.tab === "settings" ? [{ label: "General" }] : [{ label: "General", to: at(corePaths.general()) }, { label: GENERAL_TAB_LABELS[route.tab] }];
     case "analytics":
       return [{ label: "Analytics" }];
+    case "overview":
+      return [{ label: "Overview" }];
     case "redirect":
     case "not-found":
       return [{ label: "Not found" }];

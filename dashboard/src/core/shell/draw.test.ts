@@ -28,6 +28,20 @@ describe("the sidebar", () => {
     expect(docs.textContent).toBe("Docs(opens in a new tab)");
   });
 
+  test("an item carries its permission and its badge, read out after its name (parity audit, Dec 23)", () => {
+    localStorage.clear();
+    const element = nav();
+    const badges = { scripts: { text: "3", label: "3 unresolved dead letters", tone: "danger" as const } };
+    drawNav(element, coreNav("/v3", { badges }), "/v3/jobs");
+    const scripts = element.querySelector<HTMLAnchorElement>('a[href="/v3/scripts"]')!;
+    expect(scripts.closest("li")!.dataset.needs).toBe("scripts:read");
+    expect(scripts.querySelector(".hv-badge--danger")!.textContent).toBe("3");
+    expect(scripts.textContent).toBe("Scripts3, 3 unresolved dead letters");
+    expect(element.querySelector('a[href="/v3/lexicons"]')!.closest("li")!.hasAttribute("data-needs")).toBe(false);
+    drawNav(element, coreNav("/v3", {}), "/v3/jobs");
+    expect(element.querySelector('a[href="/v3/scripts"] .hv-badge')).toBeNull();
+  });
+
   test("a group collapsed before stays collapsed", () => {
     localStorage.setItem("hv-nav-collapsed", JSON.stringify(["metrics"]));
     const element = nav();

@@ -12,6 +12,7 @@ import { saveBar } from "../../dom/saveBar";
 import { formatCount } from "../../format";
 import { corePaths, LEXICON_TABS, resolveCoreRoute, type LexiconTab } from "../../routes";
 import { onInstance, relativePath } from "../../shell/instanceFrame";
+import { viewing } from "../../shell/viewer";
 import { editedBadge, handles } from "../../ui/memberName";
 import { tabNav } from "../../ui/tabNav";
 import { toast } from "../../ui/toasts";
@@ -32,6 +33,10 @@ import { settingsTab } from "./settingsTab";
  */
 onInstance("[data-screen=lexicon]", (root, instance, signal) => {
   const { api, basePath } = instance;
+  const viewer = viewing(instance);
+  // Records and scripts tabs read what the viewer may not.
+  const tabsFor = (lexicon: LexiconDetail) =>
+    lexiconTabs(lexicon).filter((t) => (t !== "records" || viewer.holds("records:read")) && (t !== "scripts" || viewer.holds("scripts:read")));
   const $ = <E extends Element>(selector: string) => root.querySelector<E>(selector)!;
   const route = resolveCoreRoute(relativePath(instance));
   const header = $<HTMLElement>(".hv-page-header");
@@ -137,7 +142,7 @@ onInstance("[data-screen=lexicon]", (root, instance, signal) => {
   /** Publish now, and Delete or Remove, where the lexicon allows them. */
   const actions = (lexicon: LexiconDetail) => {
     const items: ActionEntry[] = [];
-    if (lexicon.publication && lexicon.source !== "network") {
+    if (lexicon.publication && lexicon.source !== "network" && viewer.holds("lexicons:publish")) {
       items.push({
         label: "Publish now",
         disabled: ["current", "no_rule", "target_unavailable"].includes(lexicon.publication.status),
@@ -154,7 +159,7 @@ onInstance("[data-screen=lexicon]", (root, instance, signal) => {
       });
     }
     // The instance refuses to delete what its own happyview.toml declares.
-    if (!isLocked(lexicon) && !lexicon.declared) {
+    if (!isLocked(lexicon) && !lexicon.declared && viewer.holds("lexicons:delete")) {
       items.push({
         label: lexicon.source === "network" ? "Remove network lexicon" : "Delete lexicon",
         tone: "danger",
@@ -168,7 +173,7 @@ onInstance("[data-screen=lexicon]", (root, instance, signal) => {
   const deleteWords = () => {
     if (!shown) return;
     const network = shown.source === "network";
-    const records = shown.type === "record" && shown.source !== "project";
+    const records = shown.type === "record" && shown.source !== "project" && viewer.holds("records:delete-collection") && viewer.holds("records:delete");
     deleting.querySelector(".hv-dialog-title")!.textContent = network ? `Remove network lexicon ${shown.nsid}?` : `Delete ${shown.nsid}?`;
     $("[data-slot=effect]").textContent = deleteLexiconEffect(shown);
     $<HTMLElement>("[data-slot=with-records]").hidden = !records;
@@ -204,20 +209,20 @@ onInstance("[data-screen=lexicon]", (root, instance, signal) => {
       if (mine.reload === detail.reload) mine.reload = () => {};
     });
     drafts.listen(sync, signal);
-    const tabs = lexiconTabs(lexicon);
+    const tabs = tabsFor(lexicon);
     // A tab this type doesn't have (a stale link, say) opens Details.
     if (!tabs.includes(tab)) {
       host().navigate(here, { replace: true });
       return;
     }
-    const editable = lexicon.source === "manual" || (lexicon.source === "project" && !isLocked(lexicon));
-    const publishes = lexicon.publication !== undefined && !["no_rule", "target_unavailable"].includes(lexicon.publication.status);
+    const editable = (lexicon.source === "manual" || (lexicon.source === "project" && !isLocked(lexicon))) && viewer.holds("lexicons:create");
+    const publishes = lexicon.publication !== undefined && !["no_rule", "target_unavailable"].includes(lexicon.publication.status) && viewer.holds("lexicons:publish");
     if (tab === "json") {
       jsonPanel(
         panel,
         drafts.json,
         {
-          readOnly: editable ? undefined : readOnlyReason(lexicon),
+          readOnly: editable ? undefined : (readOnlyReason(lexicon) ?? "Changing a lexicon needs the lexicons:create permission."),
           publish: publishes ? () => void mine.json.save(true, saveJson) : undefined,
         },
         signal,
@@ -253,7 +258,7 @@ onInstance("[data-screen=lexicon]", (root, instance, signal) => {
     const menu = actionMenu({ id: "lexicon-actions", label: "Actions", items, appearance: "button", into: actionSlot.querySelector<HTMLElement>("[data-hv-menu]") ?? undefined });
     if (!menu.isConnected) actionSlot.replaceChildren(menu);
     synced.hidden = !(lexicon.source === "project" && !isLocked(lexicon) && lexicon.editedSinceDeploy);
-    const tabs = lexiconTabs(lexicon);
+    const tabs = tabsFor(lexicon);
     LEXICON_TABS.forEach((key, i) => (links[i]!.closest("li")!.hidden = !tabs.includes(key)));
     deleteWords();
     if (tab === "details") redraw(panel, detailsTab(lexicon, instance));

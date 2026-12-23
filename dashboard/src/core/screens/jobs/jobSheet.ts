@@ -86,7 +86,7 @@ export function jobSheet(root: HTMLElement, instance: CoreInstance, id: string, 
     if (!isActive(job)) return [];
     const shown: HTMLButtonElement[] = [];
     const press = (action: "pause" | "resume", variant: "primary" | "secondary", label: string) => {
-      const pressed = button({ variant, "data-keep": "job-run", onclick: () => busy || void act(action) }, label);
+      const pressed = button({ variant, "data-keep": "job-run", "data-needs": "jobs:manage", onclick: () => busy || void act(action) }, label);
       if (busy === action) loading(pressed, true);
       shown.push(pressed);
     };
@@ -98,6 +98,7 @@ export function jobSheet(root: HTMLElement, instance: CoreInstance, id: string, 
           {
             variant: "danger",
             "data-keep": "job-cancel",
+            "data-needs": "jobs:manage",
             onclick: (event) => {
               cancelling.querySelector(".hv-dialog-title")!.textContent = `Cancel this ${job.type} job?`;
               cancelling.querySelector("[data-slot=body]")!.textContent =
@@ -245,6 +246,7 @@ export function jobSheet(root: HTMLElement, instance: CoreInstance, id: string, 
             button(
               {
                 "data-keep": "job-retry",
+                "data-needs": "backfill:create",
                 onclick: (event) => {
                   retry.querySelector(".hv-dialog-title")!.textContent = `Retry ${formatCount(plan.count)} ${plan.noun}?`;
                   redraw(retry.querySelector("[data-slot=body]")!, [

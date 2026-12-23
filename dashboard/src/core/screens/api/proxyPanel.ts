@@ -4,6 +4,7 @@ import { failed, resource } from "../../dom/resource";
 import { saveBar } from "../../dom/saveBar";
 import { plural } from "../../format";
 import type { CoreInstance } from "../../shell/instance";
+import { viewing } from "../../shell/viewer";
 import { listField } from "../../ui/listField";
 import { itemsOf, rowsOf } from "../../ui/listRows";
 import { proxyPatternProblem, proxyToSave } from "./rules";
@@ -14,12 +15,13 @@ import { proxyPatternProblem, proxyToSave } from "./rules";
  * patterns an allowlist or blocklist uses. Saving is a PUT, so it waits on
  * the release that allows one.
  */
-export function proxyPanel(panel: HTMLElement, root: HTMLElement, { api, basePath }: CoreInstance, signal: AbortSignal): void {
+export function proxyPanel(panel: HTMLElement, root: HTMLElement, instance: CoreInstance, signal: AbortSignal): void {
+  const { api, basePath } = instance;
   const within = <E extends Element>(selector: string) => panel.querySelector<E>(selector)!;
   const stateSlot = within<HTMLElement>("[data-slot=state]");
   const form = within<HTMLElement>("[data-slot=form]");
   const dropped = within<HTMLElement>("[data-slot=dropped]");
-  const editable = api.capabilities.patchRequests;
+  const editable = api.capabilities.patchRequests && viewing(instance).holds("settings:manage");
   const proxy = resource(() => api.getXrpcProxy(), draw, signal, { basePath, key: "xrpc-proxy" });
 
   let baseline: XrpcProxy | null = null;

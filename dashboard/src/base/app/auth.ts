@@ -1,11 +1,10 @@
 import type { HappyViewBrowserClient, HappyViewSession } from "@happyview/oauth-client-browser";
 import { AdminApiError } from "../../core/data/api";
 import type { AdminRequest } from "../../core/data/happyview";
-import { corePaths } from "../../core/routes";
 import { createOAuthClient } from "../auth/oauth";
 import { createSession, type AuthProvider } from "../auth/session";
 import type { DashboardConfig } from "../config";
-import { at } from "../root";
+import { ROOT } from "../root";
 import { ADMIN_SCOPES } from "../scopes";
 
 type Gated = { status: "signed-in"; session: HappyViewSession };
@@ -31,7 +30,7 @@ const happyview: AuthProvider<Gated> = {
   },
 };
 
-export const session = createSession(happyview, at(corePaths.lexicons()));
+export const session = createSession(happyview, ROOT || "/");
 
 /** The admin API, called as the signed-in account. */
 export function sessionSend(current: HappyViewSession): (request: AdminRequest) => Promise<Response> {

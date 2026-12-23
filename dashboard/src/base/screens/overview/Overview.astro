@@ -1,0 +1,10 @@
+---
+import PageHeader from "@happyview/design-system/astro/PageHeader.astro";
+
+/** The instance's root (overview.ts): the records it holds, in how many collections, and each collection's count. */
+---
+
+<div class="hv-page" data-screen="overview" hidden>
+  <PageHeader title="Overview" icon={{ grid: 24, name: "gauge" }} />
+  <div class="hv-stack" data-slot="body"></div>
+</div>

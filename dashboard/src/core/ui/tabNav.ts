@@ -26,3 +26,21 @@ export function showTab(root: HTMLElement, basePath: string, tab: string | null,
   for (const panel of root.querySelectorAll<HTMLElement>("[data-panel]")) panel.hidden = panel.dataset.panel !== tab;
   return root.querySelector<HTMLElement>(`[data-panel="${tab}"]`);
 }
+
+/**
+ * Hides the tabs, by path, whose permission in `needs` the viewer lacks.
+ * With the current tab hidden, the first one still shown is where to go.
+ */
+export function gateTabs(nav: Element, needs: Partial<Record<string, string>>, holds: (permission: string) => boolean): string | null {
+  let first: string | null = null;
+  let lost = false;
+  for (const link of nav.querySelectorAll<HTMLAnchorElement>("a.hv-tab")) {
+    const path = link.dataset.path ?? link.getAttribute("href") ?? "";
+    const need = needs[path];
+    const hidden = need !== undefined && !holds(need);
+    link.closest("li")!.hidden = hidden;
+    if (!hidden) first ??= path;
+    if (hidden && link.getAttribute("aria-current") === "page") lost = true;
+  }
+  return lost ? first : null;
+}

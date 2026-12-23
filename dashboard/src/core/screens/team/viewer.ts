@@ -1,6 +1,6 @@
 import type { TeamMember } from "../../data/types";
 
-export type Viewer = { ready: boolean; all: boolean; holds: (key: string) => boolean; did?: string; unknown?: boolean };
+export type Viewer = { ready: boolean; all: boolean; holds: (key: string) => boolean; did?: string; unknown?: boolean; permissions?: readonly string[] };
 
 /** The viewer from the team as loaded: `useViewer` without the request. */
 export function resolveViewer(team: { status: "loading" } | { status: "error" } | { status: "ready"; data: TeamMember[] }, viewerDid?: string): Viewer {
@@ -17,7 +17,7 @@ export function resolveViewer(team: { status: "loading" } | { status: "error" } 
   const me = viewerDid ? team.data.find((m) => m.did === viewerDid) : team.data.find((m) => m.isSuper);
   if (!me) return { ready: true, all: false, holds: () => false };
   const held = new Set(me.permissions);
-  return { ready: true, all: me.isSuper, holds: (key) => me.isSuper || held.has(key), did: me.did };
+  return { ready: true, all: me.isSuper, holds: (key) => me.isSuper || held.has(key), did: me.did, permissions: me.permissions };
 }
 
 /** The Team actions the viewer's users:* permissions allow; none until the viewer is known. */

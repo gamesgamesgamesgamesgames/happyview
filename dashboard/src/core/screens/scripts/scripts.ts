@@ -1,6 +1,8 @@
+import { host } from "../../dom/host";
 import { resolveCoreRoute, corePaths } from "../../routes";
 import { onInstance, relativePath } from "../../shell/instanceFrame";
-import { showTab } from "../../ui/tabNav";
+import { viewing } from "../../shell/viewer";
+import { gateTabs, showTab } from "../../ui/tabNav";
 import { deadLettersPanel } from "./deadLetters";
 import { envPanel } from "./envPanel";
 import { performancePanel } from "./performance";
@@ -20,5 +22,16 @@ onInstance("[data-screen=scripts]", (root, instance, signal) => {
   if (root.hidden) return;
   const tab = route.screen === "scripts" ? route.tab : null;
   const panel = showTab(root, instance.basePath, tab, tab ? corePaths.scriptsTab(tab) : "");
+  const allowed = gateTabs(
+    root.querySelector("[data-tabs]")!,
+    {
+      [corePaths.scriptsTab("list")]: "scripts:read",
+      [corePaths.scriptsTab("env")]: "script-variables:read",
+      [corePaths.scriptsTab("dead-letters")]: "dead-letters:read",
+      [corePaths.scriptsTab("performance")]: "metrics:read",
+    },
+    viewing(instance).holds,
+  );
+  if (allowed) return host().navigate(`${instance.basePath}${allowed}`, { replace: true });
   if (tab && panel) PANELS[tab](panel, root, instance, signal);
 });

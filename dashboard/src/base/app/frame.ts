@@ -6,10 +6,11 @@ import { at, ROOT, within } from "../root";
 import { drawAccountMenu } from "./accountMenu";
 import { session } from "./auth";
 import { disconnect, instance } from "./instance";
+import { navBadges } from "./notices";
 
 /** HappyView's own pages, beside core's: under Settings, after Team. */
-export const BASE_PAGES: Record<string, { title: string; icon: "monitor" | "info" }> = {
-  "/telemetry": { title: "Telemetry", icon: "monitor" },
+export const BASE_PAGES: Record<string, { title: string; icon: "monitor" | "info"; needs?: string }> = {
+  "/telemetry": { title: "Telemetry", icon: "monitor", needs: "settings:manage" },
   "/about": { title: "About", icon: "info" },
 };
 
@@ -38,7 +39,7 @@ function draw() {
   const path = window.location.pathname;
   const nav = part("nav");
   const settings = Object.entries(BASE_PAGES).map(([to, page]) => ({ ...page, to: at(to) }));
-  if (nav) drawNav(nav, coreNav(ROOT, { hide: current.spaceInspector === false ? ["spaces"] : [], settings }), path);
+  if (nav) drawNav(nav, coreNav(ROOT, { overview: ROOT || "/", hide: current.spaceInspector === false ? ["spaces"] : [], settings, badges: navBadges.get() }), path);
   const trail = baseTrail(within(path));
   const crumbs = part("crumbs");
   if (crumbs) drawCrumbs(crumbs, trail);
@@ -48,6 +49,7 @@ function draw() {
 }
 
 instance.subscribe(draw);
+navBadges.subscribe(draw);
 document.addEventListener("astro:after-swap", draw);
 document.addEventListener("astro:page-load", draw);
 draw();

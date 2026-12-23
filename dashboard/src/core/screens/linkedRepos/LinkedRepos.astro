@@ -16,7 +16,7 @@ import { REPO_FILTERS, REPO_SORTS } from "./grants";
 <div class="hv-page" data-screen="linked-repos">
   <PageHeader title="Linked Repos" icon={{ grid: 24, name: "chain" }}>
     <Fragment slot="actions">
-      <button type="button" class="hv-button hv-button--primary" data-action="add" hidden>
+      <button type="button" class="hv-button hv-button--primary" data-action="add" data-needs="linked-repos:create" hidden>
         <span class="hv-button-body"><Icon grid={24} name="plus" /><span>Add grant</span></span>
       </button>
     </Fragment>

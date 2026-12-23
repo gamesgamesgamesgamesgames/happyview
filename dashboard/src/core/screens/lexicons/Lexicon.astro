@@ -127,7 +127,7 @@ import { LEXICON_TAB_LABELS } from "./rules";
       <div class="hv-slot" data-slot="state"></div>
       <PageHeader level={3} title="" titleProps={{ "data-slot": "title" }} hidden>
         <span slot="subtitle" data-slot="uri"></span><span slot="subtitle" class="hv-slot" data-slot="copy"></span>
-        <button slot="actions" type="button" class="hv-button hv-button--danger" data-action="delete-record">
+        <button slot="actions" type="button" class="hv-button hv-button--danger" data-action="delete-record" data-needs="records:delete">
           <span class="hv-button-body"><Icon grid={24} name="trash" /><span>Delete record</span></span>
         </button>
       </PageHeader>

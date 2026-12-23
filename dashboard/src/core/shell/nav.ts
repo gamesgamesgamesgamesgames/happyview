@@ -14,8 +14,11 @@ import { corePaths } from "../routes";
 /** A design system icon, or a host's own as the inner markup of a 24-unit SVG. */
 export type NavIcon = Icon24Name | { svg: string };
 
-/** `to` is a page here; `href` opens another site in a new tab. */
-export type ShellNavItem = { title: string; icon: NavIcon } & ({ to?: string; href?: never } | { href: string; to?: never });
+/** A count or word after an item, with what it means for screen readers. */
+export type NavBadge = { text: string; label: string; tone: "accent" | "danger" };
+
+/** `to` is a page here; `href` opens another site in a new tab. `needs` hides it from a viewer without that permission. */
+export type ShellNavItem = { title: string; icon: NavIcon; needs?: string; badge?: NavBadge } & ({ to?: string; href?: never } | { href: string; to?: never });
 export type ShellNavGroup = {
   id: string;
   label: string;
@@ -38,6 +41,8 @@ export type NavSlots = {
   metrics?: ShellNavItem[];
   /** Core items the instance can't use now: Spaces while its inspector is off. */
   hide?: "spaces"[];
+  /** What waits on a core item: plugin updates, unresolved dead letters under Scripts. */
+  badges?: Partial<Record<"plugins" | "scripts", NavBadge>>;
 };
 
 /** Core's Settings items with the host's placed among them, keeping the host's order. */
@@ -66,8 +71,8 @@ export function coreNav(basePath: string, slots: NavSlots = {}): ShellNavGroup[]
       collapsible: true,
       items: [
         { title: "Lexicons", icon: "lexicon", to: at(corePaths.lexicons()) },
-        ...(slots.hide?.includes("spaces") ? [] : [{ title: "Spaces", icon: "spaces", to: at(corePaths.spaces()) } as const]),
-        { title: "Scripts", icon: "code", to: at(corePaths.scripts()) },
+        ...(slots.hide?.includes("spaces") ? [] : [{ title: "Spaces", icon: "spaces", to: at(corePaths.spaces()), needs: "spaces:read" } as const]),
+        { title: "Scripts", icon: "code", to: at(corePaths.scripts()), needs: "scripts:read", badge: slots.badges?.scripts },
         { title: "Jobs", icon: "play", to: at(corePaths.jobs()) },
       ],
     },
@@ -76,13 +81,13 @@ export function coreNav(basePath: string, slots: NavSlots = {}): ShellNavGroup[]
       label: "Integrations",
       collapsible: true,
       items: [
-        { title: "Lexicon Publishing", icon: "publish", to: at(corePaths.publishing()) },
+        { title: "Lexicon Publishing", icon: "publish", to: at(corePaths.publishing()), needs: "lexicons:read" },
         // The section's root, so each of its tabs keeps API lit; /api opens Clients.
         { title: "API", icon: "plug", to: at("/api") },
-        { title: "Labelers", icon: "tag", to: at(corePaths.labelers()) },
-        { title: "Plugins", icon: "puzzle", to: at(corePaths.plugins()) },
-        { title: "Service Identity", icon: "fingerprint", to: at(corePaths.serviceIdentity()) },
-        { title: "Linked Repos", icon: "chain", to: at(corePaths.linkedRepos()) },
+        { title: "Labelers", icon: "tag", to: at(corePaths.labelers()), needs: "labelers:read" },
+        { title: "Plugins", icon: "puzzle", to: at(corePaths.plugins()), needs: "plugins:read", badge: slots.badges?.plugins },
+        { title: "Service Identity", icon: "fingerprint", to: at(corePaths.serviceIdentity()), needs: "settings:manage" },
+        { title: "Linked Repos", icon: "chain", to: at(corePaths.linkedRepos()), needs: "linked-repos:read" },
       ],
     },
     {
@@ -102,8 +107,8 @@ export function coreNav(basePath: string, slots: NavSlots = {}): ShellNavGroup[]
       // General: instance settings and feature flags. Team: who may administer the instance.
       items: placeSettings(
         [
-          { id: "general", item: { title: "General", icon: "sliders", to: at(corePaths.general()) } },
-          { id: "team", item: { title: "Team", icon: "people", to: at(corePaths.team()) } },
+          { id: "general", item: { title: "General", icon: "sliders", to: at(corePaths.general()), needs: "settings:manage" } },
+          { id: "team", item: { title: "Team", icon: "people", to: at(corePaths.team()), needs: "users:read" } },
         ],
         slots.settings,
       ),
