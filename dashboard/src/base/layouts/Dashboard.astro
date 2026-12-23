@@ -1,0 +1,31 @@
+---
+import { ClientRouter } from "astro:transitions";
+import ThemeScript from "@happyview/design-system/astro/ThemeScript.astro";
+
+type Props = { title: string };
+const { title } = Astro.props;
+---
+
+<!doctype html>
+<html lang="en" transition:animate="none">
+  <head>
+    <meta charset="UTF-8" />
+    <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+    <meta name="color-scheme" content="light dark" />
+    <title>{title}</title>
+    <slot name="head" />
+    <ThemeScript storageKey="hp-theme" />
+    <script is:inline>
+      if (typeof history.state?.index !== "number") history.replaceState(null, "");
+    </script>
+    <script>
+      import "../navigation";
+    </script>
+    <ClientRouter />
+  </head>
+  <body>
+    <div id="root">
+      <slot />
+    </div>
+  </body>
+</html>

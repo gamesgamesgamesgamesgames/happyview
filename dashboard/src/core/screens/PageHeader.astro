@@ -1,0 +1,37 @@
+---
+import type { Icon24Name } from "@happyview/design-system/behaviors";
+import Icon from "@happyview/design-system/astro/Icon.astro";
+import type { Glyph as GlyphData } from "../glyphs";
+import Glyph from "../ui/Glyph.astro";
+
+/** A screen's heading, with its icon, and its actions on the right. */
+interface Props {
+  title: string;
+  icon?: Icon24Name | GlyphData;
+}
+
+const { title, icon } = Astro.props;
+---
+
+<header class="hv-page-header">
+  <div class="hv-page-heading">
+    <h1 class="hv-page-title">
+      {typeof icon === "string" ? <Icon grid={24} name={icon} class="hv-page-title-icon" /> : icon && <Glyph icon={icon} class="hv-page-title-icon" />}
+      <span data-page-title>{title}</span>
+    </h1>
+    {
+      Astro.slots.has("meta") && (
+        <div class="hv-page-meta">
+          <slot name="meta" />
+        </div>
+      )
+    }
+  </div>
+  {
+    Astro.slots.has("actions") && (
+      <div class="hv-page-actions">
+        <slot name="actions" />
+      </div>
+    )
+  }
+</header>

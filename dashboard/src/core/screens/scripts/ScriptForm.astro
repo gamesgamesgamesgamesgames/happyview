@@ -1,0 +1,78 @@
+---
+import Icon from "@happyview/design-system/astro/Icon.astro";
+import CopyButton from "@happyview/design-system/astro/CopyButton.astro";
+import UnsavedDialog from "../../ui/UnsavedDialog.astro";
+import { DESCRIPTION_MAX } from "./rules";
+
+/**
+ * Add a script, or edit one saved on this instance (scriptForm.ts): its
+ * trigger and what it runs for, its language and description, and its source.
+ */
+---
+
+<div class="hv-page" data-screen="script-form">
+  <div class="hv-slot" data-slot="state"></div>
+  <header class="hv-page-header" hidden>
+    <div class="hv-page-heading">
+      <h1 class="hv-page-title"><Icon grid={24} name="code" class="hv-page-title-icon" /><span data-slot="title">Add script</span></h1>
+      <p class="hv-page-subtitle" data-slot="subtitle" hidden><span class="hv-mono" data-slot="id"></span><span class="hv-slot" data-slot="copy"></span></p>
+    </div>
+  </header>
+  <p class="hv-editor-readonly" data-slot="locked" hidden></p>
+  <form class="hv-stack" data-slot="form" hidden novalidate>
+    <div class="hv-slot" data-slot="facts"></div>
+    <div class="hv-form hv-form--row" data-slot="target">
+      <div class="hv-field">
+        <label id="script-trigger-label" for="script-trigger-button" class="hv-field-label">Trigger</label>
+        <div class="hv-slot" data-slot="trigger"></div>
+      </div>
+      <div class="hv-field" data-slot="job" hidden>
+        <label for="script-job-type" class="hv-field-label">Job type</label>
+        <input
+          id="script-job-type"
+          class="hv-input"
+          autocomplete="off"
+          spellcheck="false"
+          placeholder="export"
+          maxlength="128"
+          aria-describedby="script-job-type-helper"
+        />
+        <p id="script-job-type-error" class="hv-field-error" hidden></p>
+        <p id="script-job-type-helper" class="hv-field-helper">The type a script passes to jobs.create().</p>
+      </div>
+      <div class="hv-field" data-slot="hook" hidden>
+        <label id="script-hook-label" for="script-hook-button" class="hv-field-label">Plugin hook</label>
+        <div class="hv-slot" data-slot="hook-menu"></div>
+        <p id="script-hook-helper" class="hv-field-helper" hidden></p>
+      </div>
+      <div class="hv-field" data-slot="lexicon" hidden>
+        <label id="script-lexicon-label" for="script-lexicon-button" class="hv-field-label">Lexicon</label>
+        <div class="hv-slot" data-slot="lexicon-menu"></div>
+        <p id="script-lexicon-helper" class="hv-field-helper" hidden></p>
+      </div>
+    </div>
+    <div class="hv-form hv-form--row">
+      <div class="hv-field">
+        <label id="script-language-label" for="script-language-button" class="hv-field-label">Language</label>
+        <div class="hv-slot" data-slot="language"></div>
+        <p id="script-language-helper" class="hv-field-helper" hidden></p>
+      </div>
+      <div class="hv-field">
+        <label for="script-description" class="hv-field-label">Description</label>
+        <input id="script-description" class="hv-input" autocomplete="off" maxlength={DESCRIPTION_MAX} aria-describedby="script-description-helper" />
+        <p id="script-description-helper" class="hv-field-helper">0 of {DESCRIPTION_MAX}</p>
+      </div>
+    </div>
+    <div class="hv-slot" data-slot="editor"></div>
+    <p class="hv-field-error" role="alert" data-slot="taken" hidden>A script already handles this. <a data-slot="taken-link">Edit that one</a></p>
+    <p class="hv-sub"><a data-slot="back"></a></p>
+  </form>
+  <div class="hv-slot" data-slot="save-bar"></div>
+
+  <UnsavedDialog id="script-unsaved" />
+  <template data-copy><CopyButton label="Copy" /></template>
+</div>
+
+<script>
+  import "./scriptForm";
+</script>

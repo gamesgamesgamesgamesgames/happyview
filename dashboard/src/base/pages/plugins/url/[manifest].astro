@@ -1,0 +1,15 @@
+---
+import BaseApp from "../../../layouts/BaseApp.astro";
+import PluginInstall from "../../../../core/screens/plugins/PluginInstall.astro";
+import InstanceFrame from "../../../../core/shell/InstanceFrame.astro";
+
+export function getStaticPaths() {
+  return [{ params: { manifest: "_" } }];
+}
+---
+
+<BaseApp>
+  <InstanceFrame>
+    <PluginInstall />
+  </InstanceFrame>
+</BaseApp>

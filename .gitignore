@@ -3,15 +3,14 @@
 target/
 .env
 node_modules/
-.next/
 dist/
 build/
 .docusaurus/
 .vercel
 .env*.local
 .worktrees/
-next-env.d.ts
 bun.lock
+!/dashboard/bun.lock
 lcov.info
 
 # Fetched by scripts/fetch-lua-plugin.sh, not source.

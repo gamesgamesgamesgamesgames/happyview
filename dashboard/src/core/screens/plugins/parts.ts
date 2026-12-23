@@ -1,0 +1,179 @@
+import type { AdminApi } from "../../data/api";
+import { actorFor } from "../../data/actors";
+import { capabilitiesByRisk, capabilityHosts, releasesByChannel, type Capability, type CapabilityReport, type CataloguePlugin, type HostChange } from "../../data/plugins";
+import { badge, timestamp } from "../../dom/bits";
+import { button, fact, h, type Child } from "../../dom/h";
+import { RISK_TONES } from "./rules";
+
+export const notice = (text: Child, danger = false) => h("p", { class: danger ? "hv-notice hv-notice--danger" : "hv-notice", role: "note" }, text);
+
+/** A plugin's capabilities, worst risk first, each with its risk and what it allows. */
+export function capabilityList(report: CapabilityReport, { allowedHosts, empty = "It asks for no permissions beyond logging." }: { allowedHosts?: string[]; empty?: string } = {}): HTMLElement {
+  const list = capabilitiesByRisk(report);
+  if (list.length === 0) return h("p", { class: "hv-muted" }, empty);
+  return h(
+    "ul",
+    { class: "hv-cap-list" },
+    list.map((c: Capability) => {
+      const hosts = allowedHosts ? capabilityHosts(c.name, allowedHosts) : null;
+      return h(
+        "li",
+        { class: "hv-setting" },
+        h(
+          "span",
+          { class: "hv-setting-text" },
+          h("span", { class: "hv-setting-label hv-mono" }, c.name),
+          h("span", { class: "hv-sub" }, c.description),
+          hosts && h("span", { class: "hv-sub hv-mono hv-break" }, hosts),
+        ),
+        badge(`${c.risk} risk`, RISK_TONES[c.risk] ?? "neutral"),
+      );
+    }),
+    report.undeclared.length > 0 && h("li", { class: "hv-danger-text" }, `Uses without declaring: ${report.undeclared.join(", ")}`),
+  );
+}
+
+let releaseLists = 0;
+
+/**
+ * A plugin's versions by channel (Trezy, Dec 3), newest first in each, as
+ * plain facts rather than pills; `onInstall` puts an Install on each one
+ * that can be installed. Inside a dialog's own section the headings are a
+ * level lower (review, Dec 3).
+ */
+export function releases(
+  project: Pick<CataloguePlugin, "channels" | "releases">,
+  { installed, onInstall, level = 2 }: { installed?: string; onInstall?: (version: string) => void; level?: 2 | 3 } = {},
+): HTMLElement {
+  const base = `releases-${++releaseLists}`;
+  const groups = releasesByChannel(project);
+  if (groups.length === 0) return h("p", { class: "hv-muted" }, "No releases listed.");
+  return h(
+    "div",
+    { class: "hv-stack" },
+    groups.map((group) =>
+      h(
+        "section",
+        { class: "hv-section", "aria-labelledby": `${base}-${group.channel}` },
+        h(level === 3 ? "h3" : "h2", { id: `${base}-${group.channel}`, class: "hv-section-title" }, group.channel),
+        h(
+          "ul",
+          { class: "hv-rows", "aria-label": `${group.channel} versions` },
+          group.releases.map((r) => {
+            const notes: string[] = [];
+            if (r.version === installed) notes.push("installed");
+            if (r.version === group.current) notes.push(`the ${group.channel} channel's version`);
+            if (r.state !== "active") notes.push(r.state);
+            if (!r.installable) notes.push("can't be installed");
+            return h(
+              "li",
+              null,
+              h(
+                "article",
+                { class: "hv-row" },
+                h(
+                  "div",
+                  { class: "hv-row-main" },
+                  h("div", { class: "hv-row-head" }, h(level === 3 ? "h4" : "h3", { class: "hv-row-title hv-mono" }, r.version)),
+                  h(
+                    "dl",
+                    { class: "hv-facts" },
+                    r.publishedAt && fact("released", timestamp(r.publishedAt)),
+                    notes.length > 0 && fact("status", notes.join(", ")),
+                    r.reason && fact("why", r.reason),
+                  ),
+                  // Markdown from a publisher, shown as text: nothing in it runs or links.
+                  r.notes && h("p", { class: "hv-notes" }, r.notes),
+                  onInstall &&
+                    r.installable &&
+                    r.version !== installed &&
+                    h("div", { class: "hv-row-foot" }, button({ onclick: () => onInstall(r.version) }, `Install ${r.version}`)),
+                ),
+              ),
+            );
+          }),
+        ),
+      ),
+    ),
+  );
+}
+
+/** Installed from somewhere other than HappyProto's own publisher: check who before going on. */
+export const thirdPartyWarning = (url = false) =>
+  notice(
+    url
+      ? "This plugin comes straight from a URL, not from the registry. Install it only if you trust where it's hosted."
+      : "This plugin isn't published by HappyProto. Check its publisher before installing it.",
+    true,
+  );
+
+/**
+ * Who published a plugin: its handle, when the DID document claims one that
+ * resolves back to the same DID, and the DID itself, with whether it's the
+ * official registry publisher. Checked both ways by the instance, never by
+ * the browser (review, Dec 2).
+ */
+export function publisherIdentity(api: AdminApi, did: string, official: boolean, signal: AbortSignal): HTMLElement {
+  const handle = h("span", { class: "hv-muted" }, "checking…");
+  void actorFor(api, did).then(
+    (actor) => {
+      if (signal.aborted) return;
+      if (actor.handle) handle.replaceWith(h("span", null, `@${actor.handle}`));
+      else handle.textContent = "no verified handle";
+    },
+    () => !signal.aborted && (handle.textContent = "no verified handle"),
+  );
+  return h("span", { class: "hv-inline" }, handle, h("span", { class: "hv-mono hv-break" }, did), official ? badge("official", "accent") : badge("third party", "danger"));
+}
+
+/** A consent's checkbox. */
+export function consentBox(label: string, checked: boolean, onChange: (on: boolean) => void): HTMLLabelElement {
+  return h(
+    "label",
+    { class: "hv-check" },
+    h("input", { type: "checkbox", checked, onchange: (event: Event) => onChange((event.currentTarget as HTMLInputElement).checked) }),
+    label,
+  );
+}
+
+/** What a new version or manifest adds or changes, with the hosts it reaches, and the consent to it. */
+export function permissionChange({
+  added,
+  hosts,
+  allowedHosts,
+  consent,
+  onConsent,
+}: {
+  added: Capability[];
+  hosts: HostChange | null;
+  allowedHosts: string[];
+  consent: boolean;
+  onConsent: (on: boolean) => void;
+}): DocumentFragment {
+  const fragment = document.createDocumentFragment();
+  if (added.length > 0) {
+    fragment.append(
+      h(
+        "section",
+        { class: "hv-section", "aria-label": "New permissions" },
+        h("h3", { class: "hv-section-title" }, "new permissions"),
+        capabilityList({ declared: added, requiredByImports: [], undeclared: [] }, { allowedHosts }),
+      ),
+    );
+  }
+  if (hosts) {
+    const row = (label: string, list: string[]) =>
+      list.length > 0 &&
+      h("li", { class: "hv-setting" }, h("span", { class: "hv-setting-text" }, h("span", { class: "hv-setting-label" }, label), h("span", { class: "hv-sub hv-mono hv-break" }, list.join(", "))));
+    fragment.append(
+      h(
+        "section",
+        { class: "hv-section", "aria-label": "Changed hosts" },
+        h("h3", { class: "hv-section-title" }, "network:request hosts"),
+        h("ul", { class: "hv-cap-list" }, row("Adds", hosts.added), row("Drops", hosts.removed)),
+      ),
+    );
+  }
+  fragment.append(consentBox(added.length > 0 ? "Allow these permissions" : "Allow these hosts", consent, onConsent));
+  return fragment;
+}

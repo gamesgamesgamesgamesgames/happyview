@@ -1,0 +1,15 @@
+---
+import BaseApp from "../../layouts/BaseApp.astro";
+import General from "../../../core/screens/general/General.astro";
+import InstanceFrame from "../../../core/shell/InstanceFrame.astro";
+
+export function getStaticPaths() {
+  return [{ params: { tab: "_" } }];
+}
+---
+
+<BaseApp>
+  <InstanceFrame>
+    <General />
+  </InstanceFrame>
+</BaseApp>

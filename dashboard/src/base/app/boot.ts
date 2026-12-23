@@ -1,0 +1,45 @@
+import { createStore } from "../../core/store";
+import { loadConfig } from "../config";
+import { keepAcrossSwaps } from "../swaps";
+import { routerHost } from "../router";
+import { setHost } from "../../core/dom/host";
+import { configure, session } from "./auth";
+import { connect, disconnect, preview } from "./instance";
+
+/** Development only: `?fixture=<mode>` shows the screens on core's fixtures, signed out; `&fresh` is an instance nobody has set up. */
+export const fixture = import.meta.env.DEV ? new URLSearchParams(window.location.search).get("fixture") : null;
+
+/** Whether /dashboard.json has loaded, and what's wrong with it if it can't be used. */
+export const setup = createStore<{ ready: boolean; problem?: string }>({ ready: fixture !== null });
+
+let booted = false;
+
+/** Loads the config, restores the session, and connects to the instance once signed in. Safe to call more than once. */
+export function boot(): void {
+  if (booted) return;
+  booted = true;
+  keepAcrossSwaps();
+  setHost(routerHost());
+  if (import.meta.env.DEV && fixture !== null) {
+    void import("../../core/data/fixtures").then(({ createFixtureAdapter, FIXTURE_MODES }) =>
+      preview(
+        createFixtureAdapter({ mode: FIXTURE_MODES.find((known) => known === fixture) ?? "normal", fresh: new URLSearchParams(window.location.search).has("fresh") }),
+      ),
+    );
+    return;
+  }
+  session.state.subscribe(() => {
+    const state = session.state.get();
+    if (state.status === "signed-in") connect(state.session);
+    else if (state.status !== "restoring") disconnect();
+  });
+  void loadConfig().then((loaded) => {
+    if (typeof loaded === "string") {
+      setup.set({ ready: true, problem: loaded });
+      return;
+    }
+    configure(loaded);
+    session.start();
+    setup.set({ ready: true });
+  });
+}

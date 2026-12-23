@@ -1,0 +1,303 @@
+---
+import Icon from "@happyview/design-system/astro/Icon.astro";
+import Button from "@happyview/design-system/astro/Button.astro";
+import Dialog from "@happyview/design-system/astro/Dialog.astro";
+import Tabs from "@happyview/design-system/astro/Tabs.astro";
+import { corePaths, SERVICE_IDENTITY_TAB_LABELS, type ServiceIdentityTab } from "../../routes";
+import ActorTypeahead from "../../ui/ActorTypeahead.astro";
+import SearchField from "@happyview/design-system/astro/SearchField.astro";
+import PageHeader from "../PageHeader.astro";
+import { FRAGMENT_HINT } from "./serviceEntry";
+
+/**
+ * Integrations › Service Identity (serviceIdentity.ts): the identity and its
+ * DID document, the key the instance signs OAuth client assertions with,
+ * and the domains it serves. Tabs under the title, each its own address.
+ */
+const tabs = Object.keys(SERVICE_IDENTITY_TAB_LABELS) as ServiceIdentityTab[];
+---
+
+<div class="hv-page" data-screen="service-identity">
+  <div class="hv-state hv-state--empty" data-slot="not-found" hidden>
+    <h2 class="hv-state-title">There's nothing at this address</h2>
+  </div>
+  <PageHeader title="Service Identity" icon="fingerprint" />
+  <div class="hv-detail-body" data-slot="body">
+    <Tabs label="Service Identity sections" items={tabs.map((key) => ({ key, label: SERVICE_IDENTITY_TAB_LABELS[key], href: corePaths.serviceIdentity(key) }))} data-tabs />
+    <div class="hv-tab-panel">
+      <div class="hv-slot" data-panel="identity" hidden>
+        <div class="hv-slot" data-slot="identity-state"></div>
+        <section class="hv-section" aria-labelledby="identity-heading" data-slot="identity-section" hidden>
+          <div class="hpu-section-head">
+            <h2 id="identity-heading" class="hv-section-title">identity</h2>
+            <button type="button" class="hv-button hv-button--secondary" data-action="change-mode" hidden><span class="hv-button-body">Change mode</span></button>
+          </div>
+          <div class="hv-slot" data-slot="identity"></div>
+        </section>
+        <div class="hv-slot" data-slot="setup"></div>
+        <section class="hv-section" aria-labelledby="services-heading-all">
+          <div class="hpu-section-head">
+            <h2 id="services-heading-all" class="hv-section-title">services</h2>
+            <div class="hv-inline">
+              <button type="button" class="hv-button hv-button--secondary" data-action="sync" hidden><span class="hv-button-body">Sync to PLC</span></button>
+              <button type="button" class="hv-button hv-button--secondary" data-action="add-service" hidden>
+                <span class="hv-button-body"><Icon grid={24} name="plus" /><span>Add service</span></span>
+              </button>
+            </div>
+          </div>
+          <div class="hv-slot" data-slot="services"></div>
+        </section>
+        <section class="hv-section" aria-labelledby="methods-heading">
+          <div class="hpu-section-head">
+            <h2 id="methods-heading" class="hv-section-title">verification methods</h2>
+            <button type="button" class="hv-button hv-button--secondary" data-action="add-key" hidden>
+              <span class="hv-button-body"><Icon grid={24} name="plus" /><span>Add key</span></span>
+            </button>
+          </div>
+          <div class="hv-slot" data-slot="methods"></div>
+        </section>
+      </div>
+      <div class="hv-slot" data-panel="oauth-keys" hidden>
+        <div class="hv-toolbar">
+          <div class="hv-toolbar-end">
+            <button type="button" class="hv-button hv-button--primary" data-action="rotate" hidden>
+              <span class="hv-button-body"><Icon grid={24} name="key" /><span>Rotate key</span></span>
+            </button>
+          </div>
+        </div>
+        <div class="hv-slot" data-slot="keys"></div>
+      </div>
+      <div class="hv-slot" data-panel="domains" hidden>
+        <div class="hv-toolbar">
+          <div class="hv-toolbar-end">
+            <button type="button" class="hv-button hv-button--primary" data-action="add-domain" hidden>
+              <span class="hv-button-body"><Icon grid={24} name="plus" /><span>Add domain</span></span>
+            </button>
+          </div>
+        </div>
+        <p class="hv-notice" role="note" data-slot="managed" hidden>The hosting platform manages these domains.</p>
+        <div class="hv-slot" data-slot="domains"></div>
+      </div>
+    </div>
+  </div>
+
+  <Dialog id="si-add-service" description="none" title="Add a service">
+    <div class="hv-form">
+      <div class="hv-field">
+        <label for="si-fragment" class="hv-field-label">Fragment ID</label>
+        <input id="si-fragment" class="hv-input" placeholder="#atproto_appview" autocomplete="off" spellcheck="false" />
+        <p id="si-fragment-error" class="hv-field-error" hidden></p>
+        <p id="si-fragment-helper" class="hv-field-helper">{FRAGMENT_HINT}</p>
+      </div>
+      <div class="hv-field">
+        <label for="si-type" class="hv-field-label">Type</label>
+        <input id="si-type" class="hv-input" placeholder="AtprotoSpaceHost" autocomplete="off" spellcheck="false" />
+      </div>
+    </div>
+    <p class="hv-field-error" role="alert" data-slot="error" hidden></p>
+    <Fragment slot="actions">
+      <Button data-hv-close="cancel">Cancel</Button>
+      <Button variant="primary" data-confirm>Add service</Button>
+    </Fragment>
+  </Dialog>
+  <Dialog id="si-add-key" description="none" title="Add a key">
+    <div class="hv-form">
+      <div class="hv-field">
+        <label for="si-key-name" class="hv-field-label">Fragment ID</label>
+        <input id="si-key-name" class="hv-input" placeholder="#signing" autocomplete="off" spellcheck="false" />
+        <p id="si-key-name-error" class="hv-field-error" hidden></p>
+        <p id="si-key-name-helper" class="hv-field-helper">The instance makes a P-256 key and keeps its private half.</p>
+      </div>
+    </div>
+    <p class="hv-field-error" role="alert" data-slot="error" hidden></p>
+    <Fragment slot="actions">
+      <Button data-hv-close="cancel">Cancel</Button>
+      <Button variant="primary" data-confirm>Add key</Button>
+    </Fragment>
+  </Dialog>
+  <Dialog id="si-remove-key" title="Remove this key?">
+    <p data-slot="text"></p>
+    <p class="hv-field-error" role="alert" data-slot="error" hidden></p>
+    <Fragment slot="actions">
+      <Button data-hv-close="cancel" autofocus>Cancel</Button>
+      <Button variant="danger" data-confirm>Remove key</Button>
+    </Fragment>
+  </Dialog>
+  <Dialog id="si-remove-service" title="Remove this service?">
+    <p data-slot="text"></p>
+    <p class="hv-field-error" role="alert" data-slot="error" hidden></p>
+    <Fragment slot="actions">
+      <Button data-hv-close="cancel" autofocus>Cancel</Button>
+      <Button variant="danger" data-confirm>Remove service</Button>
+    </Fragment>
+  </Dialog>
+  <Dialog id="si-access" description="none" title="XRPC access for this service" size="wide">
+    <fieldset class="hv-choice-set">
+      <legend class="hv-section-title">routed to this service</legend>
+      <div class="hv-choice">
+        <input type="radio" id="entry-access-all" name="entry-access" aria-describedby="entry-access-all-about" />
+        <span class="hv-choice-text">
+          <label for="entry-access-all" class="hv-setting-label">Every XRPC</label>
+          <span id="entry-access-all-about" class="hv-sub">Every query, procedure and subscription the instance serves.</span>
+        </span>
+      </div>
+      <div class="hv-choice">
+        <input type="radio" id="entry-access-specific" name="entry-access" aria-describedby="entry-access-specific-about" />
+        <span class="hv-choice-text">
+          <label for="entry-access-specific" class="hv-setting-label">Only these XRPCs</label>
+          <span id="entry-access-specific-about" class="hv-sub">The lexicons chosen below; no others go to this service.</span>
+        </span>
+      </div>
+    </fieldset>
+    <div class="hv-slot" data-slot="state"></div>
+    <fieldset class="hv-section" data-slot="chooser" hidden>
+      <legend class="hv-section-title">xrpcs <span class="hv-sub" data-slot="chosen"></span></legend>
+      <SearchField label="Search lexicons" hideLabel placeholder="Search lexicons" />
+      <p class="hv-sub" role="status" data-slot="matches"></p>
+      <p class="hv-notice" role="note" data-slot="closes" hidden>With none chosen, no XRPC goes to this service.</p>
+      <div class="hv-slot" data-slot="list"></div>
+    </fieldset>
+    <p class="hv-field-error" role="alert" data-slot="error" hidden></p>
+    <Fragment slot="actions">
+      <Button data-hv-close="cancel">Cancel</Button>
+      <Button variant="primary" data-confirm>Save</Button>
+    </Fragment>
+  </Dialog>
+  <Dialog id="si-sync" variant="sheet" title="Sync to the PLC directory">
+    <div class="hv-stack">
+      <p>The DID document <span class="hv-mono hv-break" data-slot="did"></span> gets this instance's service entries as they are now. Entries removed here are removed from it too.</p>
+      <p data-when="attached">The account signs the change with the code it's emailed.</p>
+      <p role="status" data-slot="note" hidden></p>
+      <div class="hv-field" data-when="attached">
+        <label for="si-sync-code" class="hv-field-label">Code</label>
+        <input id="si-sync-code" class="hv-input" autocomplete="one-time-code" spellcheck="false" />
+      </div>
+      <p data-when="plc">The instance signs it with the identity's rotation key.</p>
+      <p class="hv-field-error" role="alert" data-slot="error" hidden></p>
+    </div>
+    <Fragment slot="actions">
+      <Button data-hv-close="cancel">Cancel</Button>
+      <Button data-when="attached" data-action="resend">Send another code</Button>
+      <Button variant="primary" data-when="attached" data-action="submit">Submit the code</Button>
+      <Button variant="primary" data-when="plc" data-action="sync">Sync</Button>
+    </Fragment>
+  </Dialog>
+  <Dialog id="si-domain" variant="sheet" title="Choose the did:web's domain">
+    <div class="hv-stack">
+      <p data-slot="lead">This did:web follows whichever of the instance's domains a request comes in on. Choose the one it uses.</p>
+      <div class="hv-slot" data-slot="hosts"></div>
+      <div class="hv-stack" data-slot="confirm" hidden>
+        <p class="hv-notice hv-notice--danger" role="note"><Icon grid={24} name="alert" /> <span data-slot="warning"></span></p>
+        <div class="hv-field">
+          <label for="si-domain-did" class="hv-field-label" data-slot="typed-label"></label>
+          <input id="si-domain-did" class="hv-input" autocomplete="off" spellcheck="false" />
+        </div>
+      </div>
+      <p class="hv-field-error" role="alert" data-slot="error" hidden></p>
+    </div>
+    <Fragment slot="actions">
+      <Button data-hv-close="cancel">Cancel</Button>
+      <Button variant="primary" data-action="use">Use this domain</Button>
+    </Fragment>
+  </Dialog>
+  <Dialog id="si-mode" variant="sheet" title="Change the identity mode">
+    <div class="hv-stack" data-step="confirm">
+      <p>The identity starts over, and setup runs again for the mode you choose.</p>
+      <ul class="hv-list">
+        <li>Its keys are replaced.</li>
+        <li>Service entries are kept, and records and lexicons aren't affected.</li>
+        <li>Until the new mode's setup is finished, standard AT Protocol app routing to this instance stops.</li>
+      </ul>
+      <p class="hv-notice hv-notice--danger" role="note" data-slot="plc-loss" hidden></p>
+      <p class="hv-notice" role="note" data-slot="attached-note" hidden></p>
+      <div class="hv-field" data-slot="typed" hidden>
+        <label for="si-mode-did" class="hv-field-label"></label>
+        <input id="si-mode-did" class="hv-input" autocomplete="off" spellcheck="false" />
+      </div>
+    </div>
+    <div class="hv-stack" data-step="choose" hidden>
+      <div class="hv-slot" data-slot="status"></div>
+      <div class="hv-slot" data-slot="modes"></div>
+      <div class="hv-slot" data-slot="hosts"></div>
+      <div data-slot="account" hidden>
+        <ActorTypeahead label="Account" placeholder="alice.example.com or did:plc:…" helper="Its handle is checked against its DID. Suggestions come from waow.tech as you type." />
+      </div>
+      <p class="hv-field-error" role="alert" data-slot="error" hidden></p>
+    </div>
+    <Fragment slot="actions">
+      <Button data-step="confirm" data-hv-close="cancel">Cancel</Button>
+      <Button data-step="confirm" variant="danger" data-action="continue">Continue</Button>
+      <Button data-step="choose" data-action="back" hidden>Back</Button>
+      <Button data-step="choose" variant="primary" data-action="change" hidden>Change mode</Button>
+    </Fragment>
+  </Dialog>
+  <Dialog id="si-did-document" variant="sheet" title="DID document">
+    <div class="hv-slot" data-slot="code"></div>
+    <Fragment slot="actions">
+      <Button data-hv-close="done">Close</Button>
+    </Fragment>
+  </Dialog>
+  <Dialog id="si-rotate" title="Rotate the signing key?">
+    <div class="hv-form">
+      <p id="si-rotate-text" data-slot="text"></p>
+      <label class="hv-check">
+        <input type="checkbox" data-field="immediate" />
+        Switch now, for a leaked key
+      </label>
+      <p class="hv-danger-text" data-slot="warning" hidden>Sign-ins through servers that cached the old key can fail for up to an hour.</p>
+    </div>
+    <p class="hv-field-error" role="alert" data-slot="error" hidden></p>
+    <Fragment slot="actions">
+      <Button data-hv-close="cancel">Cancel</Button>
+      <Button variant="primary" data-confirm>Rotate key</Button>
+    </Fragment>
+  </Dialog>
+  <Dialog id="si-revoke" title="Revoke this key?">
+    <p data-slot="text"></p>
+    <p class="hv-field-error" role="alert" data-slot="error" hidden></p>
+    <Fragment slot="actions">
+      <Button data-hv-close="cancel" autofocus>Cancel</Button>
+      <Button variant="danger" data-confirm>Revoke key</Button>
+    </Fragment>
+  </Dialog>
+  <Dialog id="si-add-domain" description="none" title="Add a domain">
+    <div class="hv-form">
+      <div class="hv-field">
+        <label for="si-origin" class="hv-field-label">Origin</label>
+        <input id="si-origin" class="hv-input" type="url" inputmode="url" autocomplete="off" spellcheck="false" placeholder="https://api.example.com" aria-describedby="si-origin-helper" />
+        <p id="si-origin-helper" class="hv-field-helper">https and a host, with no path.</p>
+      </div>
+    </div>
+    <p class="hv-field-error" role="alert" data-slot="error" hidden></p>
+    <Fragment slot="actions">
+      <Button data-hv-close="cancel">Cancel</Button>
+      <Button variant="primary" data-confirm>Add domain</Button>
+    </Fragment>
+  </Dialog>
+  <Dialog id="si-promote" title="Make this domain primary?">
+    <p data-slot="text"></p>
+    <p class="hv-field-error" role="alert" data-slot="error" hidden></p>
+    <Fragment slot="actions">
+      <Button data-hv-close="cancel">Cancel</Button>
+      <Button variant="primary" data-confirm>Make primary</Button>
+    </Fragment>
+  </Dialog>
+  <Dialog id="si-remove-domain" title="Remove this domain?">
+    <p>Its OAuth client goes with it, so sign-ins through it stop working.</p>
+    <p class="hv-field-error" role="alert" data-slot="error" hidden></p>
+    <Fragment slot="actions">
+      <Button data-hv-close="cancel" autofocus>Cancel</Button>
+      <Button variant="danger" data-confirm>Remove domain</Button>
+    </Fragment>
+  </Dialog>
+  <template data-icon="sliders"><Icon grid={24} name="sliders" /></template>
+  <template data-icon="trash"><Icon grid={24} name="trash" /></template>
+  <template data-icon="plus"><Icon grid={24} name="plus" /></template>
+  <template data-icon="check"><Icon grid={24} name="check" /></template>
+  <template data-icon="alert"><Icon grid={24} name="alert" /></template>
+  <template data-icon="close"><Icon grid={24} name="close" /></template>
+</div>
+
+<script>
+  import "./serviceIdentity";
+</script>

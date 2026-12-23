@@ -1,0 +1,58 @@
+---
+import Icon from "@happyview/design-system/astro/Icon.astro";
+import Button from "@happyview/design-system/astro/Button.astro";
+import Dialog from "@happyview/design-system/astro/Dialog.astro";
+import PageHeader from "../PageHeader.astro";
+
+/** Integrations › Lexicon Publishing (publishing.ts). */
+---
+
+<div class="hv-page" data-screen="publishing">
+  <PageHeader title="Lexicon Publishing" icon="publish">
+    <Fragment slot="actions">
+      <button type="button" class="hv-button hv-button--primary" data-action="add" hidden>
+        <span class="hv-button-body"><Icon grid={24} name="plus" /><span>Add rule</span></span>
+      </button>
+    </Fragment>
+  </PageHeader>
+  <p class="hv-field-error" role="alert" data-slot="failure" hidden></p>
+  <div class="hv-slot" data-slot="rules"></div>
+
+  <Dialog id="rule-add" description="none" title="Add a publishing rule">
+    <div class="hv-form">
+      <div class="hv-field" data-field="pattern">
+        <label for="rule-pattern" class="hv-field-label">Pattern</label>
+        <input id="rule-pattern" class="hv-input" placeholder="com.example.*" autocomplete="off" spellcheck="false" />
+        <p id="rule-pattern-error" class="hv-field-error" hidden></p>
+        <p id="rule-pattern-helper" class="hv-field-helper"></p>
+      </div>
+      <div class="hv-slot" data-slot="targets"></div>
+      <div class="hv-slot" data-slot="auto"></div>
+    </div>
+    <p class="hv-field-error" role="alert" data-slot="error" hidden></p>
+    <Fragment slot="actions">
+      <Button data-hv-close="cancel">Cancel</Button>
+      <Button variant="primary" data-confirm>Add rule</Button>
+    </Fragment>
+  </Dialog>
+  <Dialog id="rule-edit" description="none" title="Edit the rule">
+    <div class="hv-form" data-slot="targets"></div>
+    <p class="hv-field-error" role="alert" data-slot="error" hidden></p>
+    <Fragment slot="actions">
+      <Button data-hv-close="cancel">Cancel</Button>
+      <Button variant="primary" data-confirm>Save</Button>
+    </Fragment>
+  </Dialog>
+  <Dialog id="rule-delete" title="Delete the rule?">
+    <p>Lexicons it covers follow the next matching rule, or stop being published. Published records aren't removed.</p>
+    <p class="hv-field-error" role="alert" data-slot="error" hidden></p>
+    <Fragment slot="actions">
+      <Button data-hv-close="cancel" autofocus>Cancel</Button>
+      <Button variant="danger" data-confirm>Delete rule</Button>
+    </Fragment>
+  </Dialog>
+</div>
+
+<script>
+  import "./publishing";
+</script>

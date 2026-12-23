@@ -1,0 +1,59 @@
+---
+import Icon from "@happyview/design-system/astro/Icon.astro";
+import Button from "@happyview/design-system/astro/Button.astro";
+import Dialog from "@happyview/design-system/astro/Dialog.astro";
+import CopyButton from "@happyview/design-system/astro/CopyButton.astro";
+
+/**
+ * One script (script.ts): what it handles, how it's doing, and its source,
+ * with Edit and Delete for a script saved on this instance.
+ */
+---
+
+<div class="hv-page hv-page--detail" data-screen="script" hidden>
+  <div class="hv-slot" data-slot="state"></div>
+  <header class="hv-page-header" hidden>
+    <div class="hv-page-heading">
+      <h1 class="hv-page-title" data-slot="title"></h1>
+      <p class="hv-page-subtitle"><span class="hv-mono" data-slot="id"></span><span class="hv-slot" data-slot="copy"></span></p>
+      <div class="hv-page-meta" data-slot="meta"></div>
+    </div>
+    <div class="hv-page-actions" data-slot="actions" hidden>
+      <a class="hv-button" data-slot="edit">
+        <span class="hv-button-body"><Icon grid={24} name="code" /><span>Edit script</span></span>
+      </a>
+      <button type="button" class="hv-button hv-button--danger" data-action="delete">
+        <span class="hv-button-body"><Icon grid={24} name="trash" /><span>Delete script</span></span>
+      </button>
+    </div>
+  </header>
+  <p class="hv-notice" role="note" data-slot="synced" hidden>
+    Changed here since the last deploy, so your local project files may not match until you sync them.
+  </p>
+  <div class="hv-stack" data-slot="body" hidden>
+    <div class="hv-slot" data-slot="facts"></div>
+    <section class="hv-section" aria-labelledby="script-stats" data-slot="stats" hidden>
+      <h2 id="script-stats" class="hv-section-title">Last 24 hours</h2>
+      <div class="hv-slot" data-slot="figures"></div>
+    </section>
+    <section class="hv-section" aria-labelledby="script-source">
+      <h2 id="script-source" class="hv-section-title">Source</h2>
+      <div class="hv-slot" data-slot="source"></div>
+    </section>
+  </div>
+
+  <Dialog id="script-delete" title="Delete this script?">
+    <p data-slot="effect"></p>
+    <p class="hv-field-error" role="alert" data-slot="error" hidden></p>
+    <Fragment slot="actions">
+      <Button data-hv-close="cancel" autofocus>Cancel</Button>
+      <Button variant="danger" data-confirm>Delete script</Button>
+    </Fragment>
+  </Dialog>
+
+  <template data-copy><CopyButton label="Copy" /></template>
+</div>
+
+<script>
+  import "./script";
+</script>

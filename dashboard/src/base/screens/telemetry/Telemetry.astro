@@ -1,0 +1,46 @@
+---
+import PageHeader from "../../../core/screens/PageHeader.astro";
+
+/** Settings › Telemetry (telemetry.ts): what the instance shares with HappyView's maintainers, and the exact report. */
+---
+
+<div class="hv-page" data-screen="telemetry">
+  <PageHeader title="Telemetry" icon="monitor" />
+  <div class="hv-slot" data-slot="state"></div>
+  <div class="hv-slot" data-slot="body" hidden>
+    <section class="hv-section" aria-labelledby="telemetry-mode">
+      <h2 id="telemetry-mode" class="hv-section-title">what this instance shares</h2>
+      <p class="hv-sub" data-slot="lead"></p>
+      <div class="hv-slot" data-slot="modes"></div>
+    </section>
+    <section class="hv-section" aria-labelledby="telemetry-contact" data-unmanaged>
+      <h2 id="telemetry-contact" class="hv-section-title">contact</h2>
+      <p class="hv-sub">If you'd like us to be able to reach you about what we see in your reports, leave a way to reach you below.</p>
+      <div class="hv-field">
+        <label for="telemetry-contact-input" class="hv-visually-hidden">Contact</label>
+        <input
+          id="telemetry-contact-input"
+          class="hv-input"
+          maxlength="512"
+          placeholder="you@example.com or @handle.bsky.social"
+          autocomplete="off"
+          spellcheck="false"
+          aria-describedby="telemetry-contact-helper"
+        />
+        <p id="telemetry-contact-helper" class="hv-field-helper">Optional, up to 512 characters. Saved when you leave the field.</p>
+      </div>
+    </section>
+    <section class="hv-section" aria-labelledby="telemetry-detail" data-unmanaged>
+      <h2 id="telemetry-detail" class="hv-section-title">lexicon detail</h2>
+      <p class="hv-sub">Counts and shapes are always included. These three add detail, and each is separate: sharing structure doesn't share names.</p>
+      <div class="hv-slot" data-slot="details"></div>
+    </section>
+    <section class="hv-section" aria-labelledby="telemetry-payload">
+      <h2 id="telemetry-payload" class="hv-section-title">exactly what would be sent</h2>
+      <p class="hv-sub">Assembled from this instance, right now, under the settings above. Nothing outside this document leaves your server.</p>
+      <div class="hv-slot" data-slot="collector"></div>
+      <div class="hv-slot" data-slot="preview"></div>
+      <div class="hv-slot" data-slot="send"></div>
+    </section>
+  </div>
+</div>

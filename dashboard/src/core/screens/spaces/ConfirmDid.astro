@@ -1,0 +1,13 @@
+---
+/** "Type the space's DID to confirm": its placeholder, the DID, is set as a dialog opens (space.ts). */
+interface Props {
+  id: string;
+}
+
+const { id } = Astro.props;
+---
+
+<div class="hv-field hv-mono">
+  <label for={id} class="hv-field-label">Type the space's DID to confirm</label>
+  <input id={id} class="hv-input" autocomplete="off" spellcheck="false" data-confirm-did />
+</div>

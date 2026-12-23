@@ -1,0 +1,55 @@
+---
+import Icon from "@happyview/design-system/astro/Icon.astro";
+import Button from "@happyview/design-system/astro/Button.astro";
+import Dialog from "@happyview/design-system/astro/Dialog.astro";
+import ActorTypeahead from "../../../core/ui/ActorTypeahead.astro";
+import InstanceFrame from "../../../core/shell/InstanceFrame.astro";
+
+/** First-run setup (setup.ts): the service identity, then the telemetry question. */
+---
+
+<main class="hv-root hv-gate" data-focus>
+  <div class="hv-gate-column hv-first-run">
+    <div>
+      <div class="hv-gate-logo"><span class="hv-wordmark">HappyView</span></div>
+      <h1 class="hv-gate-title">Welcome to HappyView</h1>
+      <p class="hv-gate-purpose">Let's get your AppView ready for the AT Protocol network.</p>
+    </div>
+    <InstanceFrame>
+      <div class="hv-stack" data-screen="setup">
+        <ol class="hv-steps" aria-label="Setup steps" data-slot="steps"></ol>
+        <div class="hv-stack" tabindex="-1" data-slot="step"></div>
+        <div class="hv-stack" tabindex="-1" data-part="identity" hidden>
+          <p>
+            Apps on the AT Protocol network usually verify requests through a user's data server before they reach your AppView. To accept those requests, your AppView
+            needs its own identity on the network.
+          </p>
+          <p>
+            <strong>This is optional.</strong> HappyView has its own sign-in, but a service identity makes your AppView work with standard AT Protocol apps.{" "}
+            <a href="https://happyview.dev/docs/guides/service-identity" target="_blank" rel="noreferrer">Learn more<span class="hv-visually-hidden"> (opens in a new tab)</span></a>
+          </p>
+          <div class="hv-slot" data-slot="status"></div>
+          <div class="hv-slot" data-slot="modes"></div>
+          <div class="hv-slot" data-slot="hosts"></div>
+          <div class="hv-stack" data-slot="account" hidden>
+            <ActorTypeahead label="Account" placeholder="alice.example.com or did:plc:…" helper="Its handle is checked against its DID. Suggestions come from waow.tech as you type." />
+          </div>
+          <p class="hv-field-error" role="alert" data-slot="error" hidden></p>
+          <div class="hv-section-actions">
+            <Button variant="primary" data-action="continue">Continue</Button>
+          </div>
+        </div>
+      </div>
+    </InstanceFrame>
+  </div>
+  <Dialog id="si-did-document" variant="sheet" title="DID document">
+    <div class="hv-slot" data-slot="code"></div>
+    <Fragment slot="actions">
+      <Button data-hv-close="done">Close</Button>
+    </Fragment>
+  </Dialog>
+  <template data-icon="plus"><Icon grid={24} name="plus" /></template>
+  <template data-icon="check"><Icon grid={24} name="check" /></template>
+  <template data-icon="alert"><Icon grid={24} name="alert" /></template>
+  <template data-icon="close"><Icon grid={24} name="close" /></template>
+</main>

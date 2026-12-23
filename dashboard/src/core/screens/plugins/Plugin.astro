@@ -1,0 +1,97 @@
+---
+import Button from "@happyview/design-system/astro/Button.astro";
+import CopyButton from "@happyview/design-system/astro/CopyButton.astro";
+import Dialog from "@happyview/design-system/astro/Dialog.astro";
+import PanelTabs from "@happyview/design-system/astro/PanelTabs.astro";
+import Segmented from "@happyview/design-system/astro/Segmented.astro";
+import { USAGE_LANGUAGES } from "./rules";
+
+/**
+ * One installed plugin (plugin.ts): what it is, its versions, the
+ * permissions it was granted, and its settings, with Update, Switch
+ * channel, Check for update, Reload, and Remove.
+ */
+---
+
+<div class="hv-page hv-page--detail" data-screen="plugin" hidden>
+  <div class="hv-slot" data-slot="state"></div>
+  <div class="hv-slot" data-slot="header"></div>
+  <div class="hv-detail-body" data-slot="body" hidden>
+    <div class="hv-slot" data-slot="notices"></div>
+    <PanelTabs
+      id="plugin-tab"
+      label="This plugin"
+      tabs={[
+        { key: "overview", label: "Overview" },
+        { key: "versions", label: "Versions" },
+        { key: "permissions", label: "Permissions" },
+        { key: "settings", label: "Settings" },
+      ]}
+    >
+      <div slot="overview" class="hv-slot">
+        <div class="hv-slot" data-panel="overview"></div>
+        <section class="hv-section" aria-labelledby="plugin-usage-heading" data-slot="usage" hidden>
+          <div class="hv-toolbar">
+            <h2 id="plugin-usage-heading" class="hv-section-title">use it from a script</h2>
+            <div class="hv-toolbar-end">
+              <Segmented label="Script language" value="lua" options={USAGE_LANGUAGES.map(({ value, label }) => ({ value, label }))} />
+              <span class="hv-slot" data-slot="usage-copy"></span>
+            </div>
+          </div>
+          <div class="hv-slot" data-slot="usage-code"></div>
+        </section>
+      </div>
+      <div slot="versions" class="hv-slot" data-panel="versions"></div>
+      <div slot="permissions" class="hv-slot">
+        <p class="hv-sub">What this plugin declared. Nothing else is granted.</p>
+        <div class="hv-slot" data-panel="permissions"></div>
+      </div>
+      <div slot="settings" class="hv-slot" data-panel="settings"></div>
+    </PanelTabs>
+  </div>
+
+  <Dialog id="plugin-update" title="Update this plugin?" description="none">
+    <div class="hv-form" data-slot="body"></div>
+    <p class="hv-field-error" role="alert" data-slot="error" hidden></p>
+    <Fragment slot="actions">
+      <Button data-hv-close="cancel">Cancel</Button>
+      <Button variant="primary" data-confirm>Update</Button>
+    </Fragment>
+  </Dialog>
+  <Dialog id="plugin-switch" title="Switch this plugin's channel" description="none">
+    <div class="hv-form">
+      <div class="hv-field">
+        <label id="plugin-channel-label" class="hv-field-label">Channel</label>
+        <div class="hv-slot" data-slot="channel"></div>
+      </div>
+      <div class="hv-slot" data-slot="change"></div>
+    </div>
+    <p class="hv-field-error" role="alert" data-slot="error" hidden></p>
+    <Fragment slot="actions">
+      <Button data-hv-close="cancel">Cancel</Button>
+      <Button variant="primary" data-confirm>Switch channel</Button>
+    </Fragment>
+  </Dialog>
+  <Dialog id="plugin-reload" title="Reload this plugin?" description="none">
+    <div class="hv-form" data-slot="body"></div>
+    <p class="hv-field-error" role="alert" data-slot="error" hidden></p>
+    <Fragment slot="actions">
+      <Button data-hv-close="cancel">Cancel</Button>
+      <Button variant="primary" data-confirm>Reload</Button>
+    </Fragment>
+  </Dialog>
+  <Dialog id="plugin-remove" title="Remove this plugin?">
+    <p data-slot="body"></p>
+    <p class="hv-field-error" role="alert" data-slot="error" hidden></p>
+    <Fragment slot="actions">
+      <Button data-hv-close="cancel" autofocus>Cancel</Button>
+      <Button variant="danger" data-confirm>Remove plugin</Button>
+    </Fragment>
+  </Dialog>
+
+  <template data-copy><CopyButton label="Copy" /></template>
+</div>
+
+<script>
+  import "./plugin";
+</script>

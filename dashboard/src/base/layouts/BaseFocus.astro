@@ -1,0 +1,18 @@
+---
+import "@happyview/design-system/happyui.css";
+import "../../core/core.css";
+import "../base.css";
+import Toaster from "@happyview/design-system/astro/Toaster.astro";
+import Dashboard from "./Dashboard.astro";
+import BaseGate from "../gate/BaseGate.astro";
+
+/** A signed-in page without the shell, such as first-run setup: the gate, then the page, shown once the viewer is in. */
+type Props = { title: string };
+const { title } = Astro.props;
+---
+
+<Dashboard title={title}>
+  <BaseGate />
+  <slot />
+  <Toaster />
+</Dashboard>

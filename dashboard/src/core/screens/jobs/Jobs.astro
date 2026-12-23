@@ -1,0 +1,99 @@
+---
+import Icon from "@happyview/design-system/astro/Icon.astro";
+import Button from "@happyview/design-system/astro/Button.astro";
+import Dialog from "@happyview/design-system/astro/Dialog.astro";
+import CopyButton from "@happyview/design-system/astro/CopyButton.astro";
+import ListControls from "@happyview/design-system/astro/ListControls.astro";
+import ListFilters from "@happyview/design-system/astro/ListFilters.astro";
+import SearchField from "@happyview/design-system/astro/SearchField.astro";
+import PageHeader from "../PageHeader.astro";
+import { JOB_SORTS } from "./list";
+
+/** Background jobs, newest first, and one job in a sheet over them at its own address (jobs.ts). */
+const filters = [
+  { kind: "choice", id: "type", label: "Type", options: [{ value: "happyview.backfill", label: "happyview.backfill" }] },
+  { kind: "dates", id: "created", label: "Created" },
+  { kind: "dates", id: "started", label: "Started" },
+  { kind: "dates", id: "completed", label: "Finished" },
+] as never[];
+---
+
+<div class="hv-page" data-screen="jobs">
+  <PageHeader title="Jobs" icon="play" />
+  <div class="hv-toolbar">
+    <SearchField label="Search" hideLabel placeholder="Search" />
+    <div class="hv-toolbar-end">
+      <div class="hv-slot" data-slot="status"></div>
+      <ListControls id="job" sorts={JOB_SORTS} sort="created" descending filters />
+      <button type="button" class="hv-button hv-button--primary" data-action="start" hidden>
+        <span class="hv-button-body"><Icon grid={24} name="plus" /><span>Start backfill</span></span>
+      </button>
+    </div>
+  </div>
+  <ListFilters id="job" filters={filters} />
+  <div class="hv-slot" data-slot="list"></div>
+
+  <Dialog id="job-start" description="none" title="Start a backfill">
+    <div class="hv-form">
+      <div class="hv-field">
+        <label id="job-collection-label" for="job-collection-button" class="hv-field-label">Collection</label>
+        <div class="hv-slot" data-slot="collection"></div>
+      </div>
+      <div class="hv-slot" data-slot="accounts"></div>
+      <p class="hv-notice" role="note" data-slot="owner" hidden></p>
+    </div>
+    <p class="hv-field-error" role="alert" data-slot="error" hidden></p>
+    <Fragment slot="actions">
+      <Button data-hv-close="cancel">Cancel</Button>
+      <Button variant="primary" data-confirm>Start backfill</Button>
+    </Fragment>
+  </Dialog>
+
+  <Dialog id="job-sheet" variant="sheet" size="wide" title="Job">
+    <div class="hv-page hv-page--detail">
+      <div class="hv-slot" data-slot="state"></div>
+      <header class="hv-page-header hv-page-header--sheet" hidden>
+        <div class="hv-page-heading">
+          <h3 class="hv-sheet-page-title" data-slot="title"></h3>
+          <p class="hv-page-subtitle"><span class="hv-mono" data-slot="id"></span><span class="hv-slot" data-slot="copy"></span></p>
+        </div>
+        <div class="hv-page-actions" data-slot="actions" hidden></div>
+      </header>
+      <div class="hv-stack" data-slot="body" hidden>
+        <div class="hv-slot" data-slot="progress"></div>
+        <div class="hv-slot" data-slot="failures"></div>
+        <div class="hv-slot" data-slot="facts"></div>
+        <section class="hv-section" aria-labelledby="job-logs-heading" data-slot="logs-section" hidden>
+          <h2 id="job-logs-heading" class="hv-section-title">logs</h2>
+          <div class="hv-slot" data-slot="logs"></div>
+        </section>
+        <div class="hv-slot" data-slot="code"></div>
+      </div>
+      <div class="hv-slot" data-slot="all-jobs"></div>
+    </div>
+  </Dialog>
+
+  <Dialog id="job-cancel" title="Cancel this job?">
+    <p data-slot="body"></p>
+    <p class="hv-field-error" role="alert" data-slot="error" hidden></p>
+    <Fragment slot="actions">
+      <Button data-hv-close="cancel" autofocus>Keep it</Button>
+      <Button variant="danger" data-confirm>Cancel job</Button>
+    </Fragment>
+  </Dialog>
+
+  <Dialog id="job-retry" title="Retry these?">
+    <div class="hv-slot" data-slot="body"></div>
+    <p class="hv-field-error" role="alert" data-slot="error" hidden></p>
+    <Fragment slot="actions">
+      <Button data-hv-close="cancel">Cancel</Button>
+      <Button variant="primary" data-confirm>Start the retry</Button>
+    </Fragment>
+  </Dialog>
+
+  <template data-copy><CopyButton label="Copy" /></template>
+</div>
+
+<script>
+  import "./jobs";
+</script>

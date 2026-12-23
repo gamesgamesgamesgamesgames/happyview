@@ -1,0 +1,15 @@
+---
+import BaseApp from "../../layouts/BaseApp.astro";
+import Observability from "../../../core/screens/observability/Observability.astro";
+import InstanceFrame from "../../../core/shell/InstanceFrame.astro";
+
+export function getStaticPaths() {
+  return [{ params: { tab: "_" } }];
+}
+---
+
+<BaseApp>
+  <InstanceFrame>
+    <Observability />
+  </InstanceFrame>
+</BaseApp>

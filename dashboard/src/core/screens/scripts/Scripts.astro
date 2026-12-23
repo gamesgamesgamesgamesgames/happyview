@@ -1,0 +1,128 @@
+---
+import Icon from "@happyview/design-system/astro/Icon.astro";
+import Button from "@happyview/design-system/astro/Button.astro";
+import Dialog from "@happyview/design-system/astro/Dialog.astro";
+import Tabs from "@happyview/design-system/astro/Tabs.astro";
+import { corePaths, SCRIPTS_TAB_LABELS, type ScriptsTab } from "../../routes";
+import ListControls from "@happyview/design-system/astro/ListControls.astro";
+import ListFilters from "@happyview/design-system/astro/ListFilters.astro";
+import SearchField from "@happyview/design-system/astro/SearchField.astro";
+import PageHeader from "../PageHeader.astro";
+import { SCRIPT_SORTS, scriptFilters } from "./rules";
+
+/**
+ * Scripts and its sub-pages (scripts.ts): the scripts, their environment
+ * variables, the events they failed on, and how they perform.
+ */
+const tabs = Object.keys(SCRIPTS_TAB_LABELS) as ScriptsTab[];
+---
+
+<div class="hv-page" data-screen="scripts">
+  <div class="hv-state hv-state--empty" data-slot="not-found" hidden>
+    <h2 class="hv-state-title">There's nothing at this address</h2>
+  </div>
+  <PageHeader title="Scripts" icon="code" />
+  <div class="hv-detail-body" data-slot="body">
+    <Tabs label="Scripts sections" items={tabs.map((key) => ({ key, label: SCRIPTS_TAB_LABELS[key], href: corePaths.scriptsTab(key) }))} data-tabs />
+    <div class="hv-tab-panel">
+      <div class="hv-slot" data-panel="list" hidden>
+        <div class="hv-slot" data-slot="state"></div>
+        <div class="hv-slot" data-slot="listing" hidden>
+          <div class="hv-toolbar">
+            <SearchField label="Search" hideLabel placeholder="Search" />
+            <div class="hv-toolbar-end">
+              <ListControls id="script" sorts={SCRIPT_SORTS} sort="name" descending={false} filters />
+              <span class="hv-slot" data-slot="view"></span>
+              <a class="hv-button hv-button--primary" href={corePaths.newScript()} data-add>
+                <span class="hv-button-body"><Icon grid={24} name="plus" /><span>Add Script</span></span>
+              </a>
+            </div>
+          </div>
+          <ListFilters id="script" filters={scriptFilters([])} />
+          <div class="hv-slot" data-slot="list"></div>
+        </div>
+      </div>
+      <div class="hv-slot" data-panel="env" hidden>
+        <div class="hv-toolbar">
+          <span class="hv-slot" data-slot="search" hidden><SearchField label="Search variables" hideLabel placeholder="Search variables" /></span>
+          <div class="hv-toolbar-end">
+            <button type="button" class="hv-button hv-button--primary" data-action="add">
+              <span class="hv-button-body"><Icon grid={24} name="plus" /><span>Add variable</span></span>
+            </button>
+          </div>
+        </div>
+        <div class="hv-slot" data-slot="list"></div>
+      </div>
+      <div class="hv-slot" data-panel="dead-letters" hidden>
+        <div class="hv-toolbar">
+          <div class="hv-toolbar-end"><span class="hv-slot" data-slot="filter"></span></div>
+        </div>
+        <p class="hv-field-error" role="alert" data-slot="failure" hidden></p>
+        <div class="hv-slot" data-slot="list"></div>
+        <div class="hv-slot" data-slot="pager"></div>
+      </div>
+      <div class="hv-slot" data-panel="performance" hidden>
+        <div class="hv-toolbar">
+          <div class="hv-toolbar-end"><span class="hv-slot" data-slot="window"></span></div>
+        </div>
+        <div class="hv-slot" data-slot="list"></div>
+      </div>
+    </div>
+  </div>
+
+  <Dialog id="script-env-set" description="none" title="Add a variable">
+    <div class="hv-form">
+      <p role="status" data-slot="replacing" hidden>The old value is replaced and can't be read back.</p>
+      <div class="hv-field">
+        <label for="script-env-key" class="hv-field-label">Key</label>
+        <input id="script-env-key" class="hv-input" autocomplete="off" spellcheck="false" placeholder="MEILISEARCH_KEY" />
+      </div>
+      <div class="hv-field hv-field--masked">
+        <label for="script-env-value" class="hv-field-label">Value</label>
+        <input
+          id="script-env-value"
+          class="hv-input"
+          autocomplete="off"
+          spellcheck="false"
+          data-1p-ignore=""
+          data-lpignore="true"
+          data-bwignore=""
+          data-form-type="other"
+          aria-describedby="script-env-value-helper"
+        />
+        <p id="script-env-value-helper" class="hv-field-helper">Encrypted on the instance. Nobody can read it back, here or in the API.</p>
+      </div>
+    </div>
+    <p class="hv-field-error" role="alert" data-slot="error" hidden></p>
+    <Fragment slot="actions">
+      <Button data-hv-close="cancel">Cancel</Button>
+      <Button variant="primary" data-confirm>Save variable</Button>
+    </Fragment>
+  </Dialog>
+  <Dialog id="script-env-delete" title="Delete this variable?">
+    <p>Scripts that read it get nothing from then on.</p>
+    <p class="hv-field-error" role="alert" data-slot="error" hidden></p>
+    <Fragment slot="actions">
+      <Button data-hv-close="cancel" autofocus>Cancel</Button>
+      <Button variant="danger" data-confirm>Delete variable</Button>
+    </Fragment>
+  </Dialog>
+  <Dialog id="script-dead-dismiss" title="Dismiss this failure?">
+    <p>Its event won't be run again.</p>
+    <p class="hv-field-error" role="alert" data-slot="error" hidden></p>
+    <Fragment slot="actions">
+      <Button data-hv-close="cancel" autofocus>Cancel</Button>
+      <Button variant="danger" data-confirm>Dismiss</Button>
+    </Fragment>
+  </Dialog>
+
+  <template data-icon="cards"><Icon grid={24} name="cards" /></template>
+  <template data-icon="rows"><Icon grid={24} name="rows" /></template>
+  <template data-icon="trash"><Icon grid={24} name="trash" /></template>
+  <template data-icon="close"><Icon grid={24} name="close" /></template>
+  <template data-icon="filter"><Icon grid={24} name="filter" /></template>
+</div>
+
+<script>
+  import "./scripts";
+</script>

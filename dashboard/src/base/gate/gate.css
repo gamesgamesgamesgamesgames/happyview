@@ -1,0 +1,5 @@
+/* The gate's screens and buttons set their own display, which would beat the UA's [hidden]. */
+[data-gate-state][hidden],
+[data-gate-state] [hidden] {
+  display: none;
+}

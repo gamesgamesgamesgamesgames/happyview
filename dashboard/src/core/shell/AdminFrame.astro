@@ -1,0 +1,49 @@
+---
+import AppShell from "@happyview/design-system/astro/AppShell.astro";
+import Toaster from "@happyview/design-system/astro/Toaster.astro";
+import { DEFAULT_NAV_KEY } from "@happyview/design-system/behaviors";
+
+/**
+ * The admin chrome: the design system's app shell, hidden until the host
+ * marks the viewer signed in on <html> (core.css). The host's shell script
+ * draws the parts that depend on the viewer (`data-shell`), which persist
+ * across page swaps. The host may add switchers, its brand and top bar items
+ * before the account menu, and dialogs in `overlay`; the page goes in the
+ * default slot, inside <main>.
+ */
+const forwarded = (name: string) => (Astro.slots.has(name) ? name : undefined);
+---
+
+<AppShell data-frame>
+  <slot name="switcher" slot={forwarded("switcher")} />
+  <slot name="context" slot={forwarded("context")} />
+  <nav
+    slot="sidebar"
+    class="hv-sidebar-nav"
+    aria-label="Sections"
+    data-hv-nav
+    data-key={DEFAULT_NAV_KEY}
+    data-hv-scroll-fade="block"
+    data-shell="nav"
+    transition:persist="hv-shell-nav"
+  >
+  </nav>
+  <slot name="brand" slot="brand" />
+  <nav slot="crumbs" class="hv-breadcrumb" aria-label="Breadcrumb" data-shell="crumbs" transition:persist="hv-shell-crumbs"></nav>
+  <Fragment slot="end">
+    <slot name="end" />
+    <div class="hv-menu" data-hv-menu data-shell="account" transition:persist="hv-shell-account"></div>
+  </Fragment>
+  <slot />
+  <Fragment slot="overlay">
+    <div transition:persist="hv-shell-toasts"><Toaster /></div>
+    <slot name="overlay" />
+  </Fragment>
+</AppShell>
+
+<script>
+  import { navGroups, onPage, scrollFade } from "@happyview/design-system/behaviors";
+
+  onPage(navGroups);
+  onPage(scrollFade);
+</script>

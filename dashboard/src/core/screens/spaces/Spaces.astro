@@ -1,0 +1,14 @@
+---
+import PageHeader from "../PageHeader.astro";
+
+/** Data › Spaces: every space on the instance, newest first (spaces.ts). */
+---
+
+<div class="hv-page" data-screen="spaces">
+  <PageHeader title="Spaces" icon="spaces" />
+  <div class="hv-slot" data-slot="list"></div>
+</div>
+
+<script>
+  import "./spaces";
+</script>

@@ -1,0 +1,15 @@
+---
+import BaseApp from "../../../../../layouts/BaseApp.astro";
+import Lexicon from "../../../../../../core/screens/lexicons/Lexicon.astro";
+import InstanceFrame from "../../../../../../core/shell/InstanceFrame.astro";
+
+export function getStaticPaths() {
+  return [{ params: { nsid: "_", did: "_", rkey: "_" } }];
+}
+---
+
+<BaseApp>
+  <InstanceFrame>
+    <Lexicon />
+  </InstanceFrame>
+</BaseApp>

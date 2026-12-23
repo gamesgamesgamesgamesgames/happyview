@@ -1,0 +1,18 @@
+---
+import Button from "@happyview/design-system/astro/Button.astro";
+import Dialog from "@happyview/design-system/astro/Dialog.astro";
+
+/** What unsavedGuard (unsaved.ts) asks before unsaved changes are left behind. */
+interface Props {
+  id: string;
+}
+
+const { id } = Astro.props;
+---
+
+<Dialog id={id} title="Discard unsaved changes?">
+  <Fragment slot="actions">
+    <Button data-hv-close="cancel" autofocus>Keep editing</Button>
+    <Button variant="danger" data-confirm>Discard</Button>
+  </Fragment>
+</Dialog>

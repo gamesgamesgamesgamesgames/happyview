@@ -1,0 +1,41 @@
+/**
+ * Every page shape of core's screens, relative to where they're mounted. `_`
+ * stands for any one segment; a literal segment wins over `_`. Each shape
+ * is a page of its own, so a screen can become Astro without the others.
+ */
+export const CORE_SHAPES = [
+  "/lexicons",
+  "/lexicons/new",
+  "/lexicons/new/network",
+  "/lexicons/_",
+  "/lexicons/_/_",
+  "/lexicons/_/records/_/_",
+  "/scripts",
+  "/scripts/new",
+  "/scripts/new/_",
+  "/scripts/_",
+  "/scripts/_/edit",
+  "/jobs",
+  "/jobs/_",
+  "/observability",
+  "/observability/_",
+  "/team",
+  "/spaces",
+  "/spaces/_",
+  "/spaces/_/_",
+  "/service-identity",
+  "/service-identity/_",
+  "/linked-repos",
+  "/general",
+  "/general/_",
+  "/analytics",
+  "/labelers",
+  "/plugins",
+  "/plugins/add",
+  "/plugins/add/_/_",
+  "/plugins/url/_",
+  "/plugins/_",
+  "/publishing",
+  "/api",
+  "/api/_",
+] as const;

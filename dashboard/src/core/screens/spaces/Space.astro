@@ -1,0 +1,155 @@
+---
+import Icon from "@happyview/design-system/astro/Icon.astro";
+import Button from "@happyview/design-system/astro/Button.astro";
+import Dialog from "@happyview/design-system/astro/Dialog.astro";
+import Tabs from "@happyview/design-system/astro/Tabs.astro";
+import { corePaths, type SpaceTab } from "../../routes";
+import CopyButton from "@happyview/design-system/astro/CopyButton.astro";
+import { SPACE_TAB_LABELS } from "./spaceIdentity";
+import ConfirmDid from "./ConfirmDid.astro";
+
+/** One space: what it holds, its DID, and where it's hosted, each tab its own address (space.ts). */
+const tabs = Object.keys(SPACE_TAB_LABELS) as SpaceTab[];
+---
+
+<div class="hv-page hv-page--detail" data-screen="space">
+  <div class="hv-state hv-state--empty" data-slot="not-found" hidden>
+    <h2 class="hv-state-title">There's nothing at this address</h2>
+  </div>
+  <div class="hv-slot" data-slot="state"></div>
+  <header class="hv-page-header" hidden>
+    <div class="hv-page-heading">
+      <h1 class="hv-page-title" data-slot="title"></h1>
+      <p class="hv-page-subtitle"><span class="hv-mono" data-slot="uri"></span><span class="hv-slot" data-slot="copy"></span></p>
+    </div>
+  </header>
+  <div class="hv-detail-body" data-slot="body" hidden>
+    <Tabs label="Space sections" items={tabs.map((key) => ({ key, label: SPACE_TAB_LABELS[key], href: corePaths.space("_", key) }))} data-tabs />
+    <div class="hv-tab-panel">
+      <div class="hv-slot" data-panel="overview" hidden></div>
+      <div class="hv-slot" data-panel="identity" hidden></div>
+      <div class="hv-slot" data-panel="hosting" hidden></div>
+    </div>
+  </div>
+
+  <Dialog id="space-add-key" description="none" title="Add a rotation key">
+    <div class="hv-stack">
+      <div class="hv-field hv-mono">
+        <label for="space-key" class="hv-field-label">Key</label>
+        <input id="space-key" class="hv-input" placeholder="did:key:z…" autocomplete="off" spellcheck="false" autofocus />
+      </div>
+      <div class="hv-field">
+        <label id="space-position-label" for="space-position-button" class="hv-field-label">Position</label>
+        <div class="hv-slot" data-slot="position"></div>
+      </div>
+      <ConfirmDid id="space-add-key-did" />
+    </div>
+    <p class="hv-field-error" role="alert" data-slot="error" hidden></p>
+    <Fragment slot="actions">
+      <Button data-hv-close="cancel">Cancel</Button>
+      <Button variant="primary" data-confirm>Add key</Button>
+    </Fragment>
+  </Dialog>
+
+  <Dialog id="space-operation" variant="sheet" size="wide" title="Change the DID document" subtitle=" ">
+    <div class="hv-stack">
+      <div class="hv-field hv-mono" data-field="operation">
+        <label for="space-operation-text" class="hv-field-label">Operation</label>
+        <textarea id="space-operation-text" class="hv-input hv-textarea" rows="16" spellcheck="false" aria-describedby="space-operation-text-helper"></textarea>
+        <p id="space-operation-text-error" class="hv-field-error" hidden></p>
+        <p id="space-operation-text-helper" class="hv-field-helper">Leave out a part to keep it as it is.</p>
+      </div>
+      <section class="hv-section" aria-labelledby="space-operation-preview" data-slot="preview" hidden>
+        <h2 id="space-operation-preview" class="hv-section-title">this operation</h2>
+        <div class="hv-slot" data-slot="change"></div>
+        <label class="hv-check" data-slot="relinquish" hidden><input type="checkbox" />This instance can sign nothing more for this DID</label>
+        <label class="hv-check" data-slot="acknowledge" hidden><input type="checkbox" />Sign it anyway</label>
+        <ConfirmDid id="space-operation-did" />
+      </section>
+      <p class="hv-field-error" role="alert" data-slot="failure" hidden></p>
+    </div>
+    <Fragment slot="actions">
+      <Button data-action="cancel">Cancel</Button>
+      <Button data-action="preview">Preview</Button>
+      <Button variant="primary" data-action="submit">Sign and submit</Button>
+    </Fragment>
+  </Dialog>
+
+  <Dialog id="space-export" title="Export this instance's rotation key">
+    <div class="hv-stack">
+      <p>Whoever holds this key can change the DID. It's shown once, and the export is logged.</p>
+      <ConfirmDid id="space-export-did" />
+    </div>
+    <p class="hv-field-error" role="alert" data-slot="error" hidden></p>
+    <Fragment slot="actions">
+      <Button data-hv-close="cancel" autofocus>Cancel</Button>
+      <Button variant="danger" data-confirm>Export</Button>
+    </Fragment>
+  </Dialog>
+
+  <Dialog id="space-exported" description="none" title="Rotation key">
+    <div class="hv-slot" data-slot="key"></div>
+    <Fragment slot="actions">
+      <Button variant="primary" data-hv-close="confirm">Done</Button>
+    </Fragment>
+  </Dialog>
+
+  <Dialog id="space-handoff" description="none" title="Hand the space off to another PDS">
+    <div class="hv-stack">
+      <p>The space's DID moves to the PDS, which serves the space from then on. This instance keeps managing it.</p>
+      <div class="hv-field hv-mono">
+        <label for="space-handoff-pds" class="hv-field-label">PDS</label>
+        <input id="space-handoff-pds" class="hv-input" placeholder="https://pds.example.com" autocomplete="off" spellcheck="false" autofocus />
+      </div>
+      <div class="hv-field">
+        <label for="space-handoff-invite" class="hv-field-label">Invite code</label>
+        <input id="space-handoff-invite" class="hv-input" autocomplete="off" spellcheck="false" aria-describedby="space-handoff-invite-helper" />
+        <p id="space-handoff-invite-helper" class="hv-field-helper">Only if the PDS asks for one.</p>
+      </div>
+      <label class="hv-check"><input type="checkbox" data-check="members" />Members can then write only from a PDS that supports spaces</label>
+      <label class="hv-check"><input type="checkbox" data-check="published" />Withdraw the space's published member list, if it has one</label>
+      <ConfirmDid id="space-handoff-did" />
+    </div>
+    <p class="hv-field-error" role="alert" data-slot="error" hidden></p>
+    <Fragment slot="actions">
+      <Button data-hv-close="cancel">Cancel</Button>
+      <Button variant="primary" data-confirm>Hand off</Button>
+    </Fragment>
+  </Dialog>
+
+  <Dialog id="space-simple" title="Cancel the hand-off">
+    <div class="hv-stack">
+      <p data-slot="body"></p>
+      <ConfirmDid id="space-simple-did" />
+    </div>
+    <p class="hv-field-error" role="alert" data-slot="error" hidden></p>
+    <Fragment slot="actions">
+      <Button data-hv-close="cancel" autofocus>Cancel</Button>
+      <Button variant="danger" data-confirm>Cancel hand-off</Button>
+    </Fragment>
+  </Dialog>
+
+  <Dialog id="space-release" title="Release the move">
+    <div class="hv-stack">
+      <p>The space is hosted here again, once the creator's PDS has no space at the move's address.</p>
+      <div class="hv-field" data-slot="checked" hidden>
+        <label for="space-release-checked" class="hv-field-label">What you checked</label>
+        <textarea id="space-release-checked" class="hv-input hv-textarea" rows="3" aria-describedby="space-release-checked-helper"></textarea>
+        <p id="space-release-checked-helper" class="hv-field-helper">Where the PDS can only be asked anonymously: how you found no space there.</p>
+      </div>
+      <ConfirmDid id="space-release-did" />
+    </div>
+    <p class="hv-field-error" role="alert" data-slot="error" hidden></p>
+    <Fragment slot="actions">
+      <Button data-hv-close="cancel" autofocus>Cancel</Button>
+      <Button variant="danger" data-confirm>Release</Button>
+    </Fragment>
+  </Dialog>
+
+  <template data-copy><CopyButton label="Copy" /></template>
+  <template data-key-icon><Icon grid={24} name="key" /></template>
+</div>
+
+<script>
+  import "./space";
+</script>

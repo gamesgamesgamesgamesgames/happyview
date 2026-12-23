@@ -1,0 +1,23 @@
+---
+import Button from "@happyview/design-system/astro/Button.astro";
+import State from "@happyview/design-system/astro/State.astro";
+
+/** A core screen's states around it (instanceFrame.ts) until the host has its instance. */
+---
+
+<div class="hv-slot" data-instance-frame>
+  <div class="hv-page" data-frame-view="loading" hidden>
+    <State kind="loading" label="Loading…" />
+  </div>
+  <div class="hv-page" data-frame-view="failed" hidden>
+    <State kind="error" title="Couldn't load this" message=" ">
+      <Button slot="action" data-action="frame-retry">Try again</Button>
+    </State>
+  </div>
+  <div class="hv-page" data-frame-view="empty" hidden>
+    <State kind="empty" title="Nothing here" message=" " />
+  </div>
+  <div class="hv-slot" data-frame-view="ready" hidden>
+    <slot />
+  </div>
+</div>

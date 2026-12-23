@@ -1,0 +1,15 @@
+---
+import BaseApp from "../layouts/BaseApp.astro";
+import Elsewhere from "../../core/screens/Elsewhere.astro";
+import InstanceFrame from "../../core/shell/InstanceFrame.astro";
+
+export function getStaticPaths() {
+  return [{ params: { page: undefined } }];
+}
+---
+
+<BaseApp>
+  <InstanceFrame>
+    <Elsewhere />
+  </InstanceFrame>
+</BaseApp>

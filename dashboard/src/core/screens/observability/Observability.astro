@@ -1,0 +1,126 @@
+---
+import Icon from "@happyview/design-system/astro/Icon.astro";
+import Button from "@happyview/design-system/astro/Button.astro";
+import Dialog from "@happyview/design-system/astro/Dialog.astro";
+import Tabs from "@happyview/design-system/astro/Tabs.astro";
+import { corePaths, type ObservabilityTab } from "../../routes";
+import { CATEGORIES, SEVERITIES } from "../logs/eventQuery";
+import PageHeader from "../PageHeader.astro";
+import { OBSERVABILITY_TAB_LABELS } from "./health";
+
+/** Metrics › Observability, each tab its own address (observability.ts). */
+const tabs = Object.keys(OBSERVABILITY_TAB_LABELS) as ObservabilityTab[];
+---
+
+<div class="hv-page" data-screen="observability">
+  <div class="hv-state hv-state--empty" data-slot="not-found" hidden>
+    <h2 class="hv-state-title">There's nothing at this address</h2>
+  </div>
+  <PageHeader title="Observability" icon="logs" />
+  <div class="hv-detail-body" data-slot="body">
+    <Tabs label="Observability sections" items={tabs.map((key) => ({ key, label: OBSERVABILITY_TAB_LABELS[key], href: corePaths.observability(key) }))} data-tabs />
+    <div class="hv-tab-panel">
+      <div class="hv-slot" data-panel="pipeline" hidden></div>
+      <div class="hv-slot" data-panel="events" hidden>
+        <div class="hv-toolbar">
+          <p class="hv-count" aria-live="polite" data-slot="count">Newest first</p>
+          <div class="hv-toolbar-end">
+            <form class="hv-search-form hv-search-form--grow" role="search" aria-label="Search events" data-search>
+              <div class="hv-field">
+                <label for="event-search" class="hv-visually-hidden">Search by subject</label>
+                <input id="event-search" class="hv-input" type="search" placeholder="Subject contains…" autocomplete="off" spellcheck="false" />
+              </div>
+            </form>
+            <button type="button" class="hv-button hv-button--secondary" aria-expanded="false" aria-controls="event-filters" data-action="filters">
+              <span class="hv-button-body"><Icon grid={24} name="filter" /><span>Filters</span></span>
+            </button>
+          </div>
+        </div>
+        <form id="event-filters" class="hv-filter-panel" aria-label="Event filters" hidden>
+          <div class="hv-filter-grid hv-filter-grid--top">
+            <fieldset class="hv-range">
+              <legend class="hv-field-label">Severity</legend>
+              <div class="hv-check-row">
+                {
+                  SEVERITIES.map((s) => (
+                    <label class="hv-check">
+                      <input type="checkbox" name="severity" value={s} />
+                      {s}
+                    </label>
+                  ))
+                }
+              </div>
+            </fieldset>
+            <fieldset class="hv-range">
+              <legend class="hv-field-label">Category</legend>
+              <div class="hv-check-row">
+                {
+                  CATEGORIES.map((c) => (
+                    <label class="hv-check">
+                      <input type="checkbox" name="category" value={c} />
+                      {c}
+                    </label>
+                  ))
+                }
+              </div>
+            </fieldset>
+            <div class="hv-range">
+              <div class="hv-field">
+                <label id="event-when-label" for="event-when-button" class="hv-field-label">When</label>
+                <div class="hv-slot" data-slot="when"></div>
+              </div>
+              <div class="hv-range-row" data-slot="dates" hidden>
+                <div class="hv-field hv-range-end">
+                  <label for="event-from" class="hv-field-label">From</label>
+                  <input id="event-from" class="hv-input" type="date" name="from" />
+                </div>
+                <div class="hv-field hv-range-end">
+                  <label for="event-to" class="hv-field-label">To</label>
+                  <input id="event-to" class="hv-input" type="date" name="to" />
+                </div>
+              </div>
+            </div>
+          </div>
+          <p class="hv-error" role="alert" data-slot="problem" hidden></p>
+          <div class="hv-section-actions">
+            <button type="button" class="hv-button hv-button--ghost" data-action="clear" hidden>
+              <span class="hv-button-body"><span>Clear filters</span></span>
+            </button>
+            <button type="submit" class="hv-button hv-button--primary" data-action="apply">
+              <span class="hv-button-body"><span>Apply</span></span>
+            </button>
+          </div>
+        </form>
+        <p class="hv-notice" role="note" data-slot="ignored" hidden></p>
+        <div class="hv-slot" data-slot="events"></div>
+      </div>
+      <div class="hv-slot" data-panel="database" hidden>
+        <div class="hv-slot" data-slot="database"></div>
+        <Dialog id="vacuum-arm" title="Vacuum at the next startup?">
+          <p data-slot="vacuum-needs"></p>
+          <p class="hv-field-error" role="alert" data-slot="error" hidden></p>
+          <Fragment slot="actions">
+            <Button data-hv-close="cancel">Cancel</Button>
+            <Button variant="primary" data-confirm>Schedule vacuum</Button>
+          </Fragment>
+        </Dialog>
+      </div>
+      <div class="hv-slot" data-panel="compression" hidden>
+        <div class="hv-slot" data-slot="compression"></div>
+        <Dialog id="compression-retrain" title="Retrain this collection's dictionary?">
+          <p>zstd trains on up to 20,000 of its newest records. Only one retrain runs at a time.</p>
+          <p class="hv-field-error" role="alert" data-slot="error" hidden></p>
+          <Fragment slot="actions">
+            <Button data-hv-close="cancel">Cancel</Button>
+            <Button variant="primary" data-confirm>Retrain dictionary</Button>
+          </Fragment>
+        </Dialog>
+      </div>
+      <div class="hv-slot" data-panel="jetstream" hidden></div>
+    </div>
+  </div>
+</div>
+
+<script>
+  import "./observability";
+</script>

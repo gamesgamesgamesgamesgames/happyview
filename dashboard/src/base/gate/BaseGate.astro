@@ -1,0 +1,35 @@
+---
+import Button from "@happyview/design-system/astro/Button.astro";
+import GateScreen from "./GateScreen.astro";
+import SignInForm from "./SignInForm.astro";
+import Waiting from "./Waiting.astro";
+
+/** The HappyView dashboard's gate screens (baseGate.ts), one shown per sign-in state, ahead of every signed-in page. */
+---
+
+<Waiting state="loading" initial>Loading…</Waiting>
+<Waiting state="restoring">Signing you in…</Waiting>
+<GateScreen state="signed-out">
+  <span slot="logo" class="hv-wordmark">HappyView</span>
+  <Fragment slot="title">Sign in</Fragment>
+  <Fragment slot="purpose">Sign in with the atproto handle of an admin of this HappyView instance.</Fragment>
+  <SignInForm />
+</GateScreen>
+<GateScreen state="not-a-user" role="alert">
+  <Fragment slot="title">This account isn’t a user here</Fragment>
+  <Fragment slot="purpose">You signed in as <span class="hv-mono hv-break" data-slot="did"></span>, which isn’t a user of this dashboard. Sign in with another account, or ask an admin to add this one.</Fragment>
+  <Button data-action="sign-out">Sign out</Button>
+</GateScreen>
+<GateScreen state="problem" role="alert">
+  <Fragment slot="title">This dashboard isn’t set up</Fragment>
+  <span slot="purpose" data-slot="problem"></span>
+  <Button data-action="start-again">Start again</Button>
+</GateScreen>
+<GateScreen state="failed" role="alert">
+  <Fragment slot="title">Something went wrong signing you in</Fragment>
+  <span slot="purpose" data-slot="detail"></span>
+  <Button data-action="start-again">Start again</Button>
+</GateScreen>
+<script>
+  import "./baseGate";
+</script>

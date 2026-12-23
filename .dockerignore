@@ -6,3 +6,6 @@ tests/
 .env
 .builder-override/
 docker-compose*.yml
+dashboard/node_modules/
+dashboard/dist/
+dashboard/.astro/

@@ -1,0 +1,70 @@
+---
+import Button from "@happyview/design-system/astro/Button.astro";
+import CopyButton from "@happyview/design-system/astro/CopyButton.astro";
+import Dialog from "@happyview/design-system/astro/Dialog.astro";
+import Icon from "@happyview/design-system/astro/Icon.astro";
+import PanelTabs from "@happyview/design-system/astro/PanelTabs.astro";
+
+/**
+ * Installing a plugin (pluginInstall.ts): a registry project the catalogue
+ * lists, at /plugins/add/<did>/<name>, or a manifest URL, at /plugins/url/<url>.
+ */
+---
+
+<div class="hv-page hv-page--detail" data-screen="plugin-install" hidden>
+  <div class="hv-slot" data-slot="state"></div>
+  <div class="hv-slot" data-part="registry" hidden>
+    <div class="hv-slot" data-slot="header"></div>
+    <div class="hv-stack">
+      <div class="hv-slot" data-slot="warning"></div>
+      <PanelTabs
+        id="registry-tab"
+        label="This plugin"
+        tabs={[
+          { key: "overview", label: "Overview" },
+          { key: "versions", label: "Versions" },
+          { key: "permissions", label: "Permissions" },
+        ]}
+      >
+        <div slot="overview" class="hv-slot" data-panel="overview"></div>
+        <div slot="versions" class="hv-slot" data-panel="versions"></div>
+        <div slot="permissions" class="hv-slot" data-panel="permissions"></div>
+      </PanelTabs>
+    </div>
+  </div>
+  <div class="hv-slot" data-part="url" hidden>
+    <div class="hv-slot" data-slot="ask">
+      <header class="hv-page-header">
+        <div class="hv-page-heading">
+          <h1 class="hv-page-title"><Icon grid={24} name="puzzle" class="hv-page-title-icon" /><span>Install from a URL</span></h1>
+        </div>
+      </header>
+      <div class="hv-stack">
+        <p>The instance downloads the plugin from <span class="hv-mono hv-break" data-slot="manifest"></span> to show what it is.</p>
+        <div class="hv-section-actions">
+          <Button variant="primary" data-action="preview">Preview this plugin</Button>
+        </div>
+      </div>
+    </div>
+    <div class="hv-slot" data-slot="preview"></div>
+  </div>
+
+  <Dialog id="plugin-install-sheet" variant="sheet" size="wide" title="Install">
+    <div class="hv-slot" data-slot="preview"></div>
+    <Fragment slot="actions"><div class="hv-slot" data-slot="foot"></div></Fragment>
+  </Dialog>
+  <Dialog id="plugin-third-party" title="Install this plugin?">
+    <p data-slot="body"></p>
+    <p class="hv-field-error" role="alert" data-slot="error" hidden></p>
+    <Fragment slot="actions">
+      <Button data-hv-close="cancel" autofocus>Cancel</Button>
+      <Button variant="danger" data-confirm>Install</Button>
+    </Fragment>
+  </Dialog>
+
+  <template data-copy><CopyButton label="Copy" /></template>
+</div>
+
+<script>
+  import "./pluginInstall";
+</script>

@@ -1,0 +1,76 @@
+name: Dashboard package
+
+# @happyview/dashboard, by hand only. On any branch a run checks, builds and
+# packs it. Given a version on main, it also publishes, by OIDC trusted
+# publishing against the publisher registered on npmjs.com for this repo and
+# this file, so renaming the file breaks publishing until that is updated.
+on:
+  workflow_dispatch:
+    inputs:
+      version:
+        description: Version to publish, such as 1.0.0. Leave empty to check and pack only.
+        type: string
+        default: ""
+      tag:
+        description: npm dist-tag for the version.
+        type: string
+        default: latest
+
+permissions:
+  contents: read
+
+concurrency:
+  group: dashboard-package
+  cancel-in-progress: false
+
+jobs:
+  package:
+    runs-on: depot-ubuntu-24.04
+    timeout-minutes: 15
+    permissions:
+      contents: read
+      id-token: write
+    defaults:
+      run:
+        working-directory: dashboard
+    steps:
+      - name: Refuse to publish off main
+        if: inputs.version != '' && github.ref != 'refs/heads/main'
+        working-directory: .
+        run: |
+          echo "::error::The dashboard package publishes only from main"
+          exit 1
+
+      - uses: actions/checkout@v7
+
+      - uses: oven-sh/setup-bun@v2
+
+      - run: bun install --frozen-lockfile
+
+      - run: bun run typecheck
+
+      - run: bun run lint
+
+      - run: bun test
+
+      - run: bun run build
+
+      - uses: actions/setup-node@v7
+        with:
+          # Trusted publishing needs npm 11.5.1 or later, which this bundles.
+          node-version: '24.20.0'
+          registry-url: 'https://registry.npmjs.org'
+
+      - name: Stamp the version
+        if: inputs.version != ''
+        env:
+          VERSION: ${{ inputs.version }}
+        run: npm version "$VERSION" --no-git-tag-version
+
+      - run: npm pack --dry-run
+
+      - name: Publish
+        if: inputs.version != '' && github.ref == 'refs/heads/main'
+        env:
+          TAG: ${{ inputs.tag }}
+        run: npm publish --access public --provenance --tag "$TAG"

@@ -65,7 +65,7 @@ const AFTER_SETUP: (Project & { testMatch: string })[] = [
 ];
 
 export default defineConfig({
-  testDir: "./tests/e2e",
+  testDir: "./e2e",
   fullyParallel: false,
   forbidOnly: !!process.env.CI,
   retries: process.env.CI ? 2 : 0,
@@ -90,5 +90,5 @@ export default defineConfig({
     },
     ...AFTER_SETUP,
   ],
-  globalSetup: "./tests/e2e/global-setup.ts",
+  globalSetup: "./e2e/global-setup.ts",
 });

@@ -1,0 +1,3 @@
+[test]
+# The E2E specs under e2e/ are Playwright's, against a running stack.
+root = "src"

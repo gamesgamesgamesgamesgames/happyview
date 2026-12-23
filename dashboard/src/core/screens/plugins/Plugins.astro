@@ -1,0 +1,67 @@
+---
+import Button from "@happyview/design-system/astro/Button.astro";
+import Dialog from "@happyview/design-system/astro/Dialog.astro";
+import Field from "@happyview/design-system/astro/Field.astro";
+import SearchField from "@happyview/design-system/astro/SearchField.astro";
+import Segmented from "@happyview/design-system/astro/Segmented.astro";
+import PageHeader from "../PageHeader.astro";
+
+/** Installed plugins and the registry under one search (plugins.ts), at /plugins and /plugins/add. */
+---
+
+<div class="hv-page" data-screen="plugins" hidden>
+  <PageHeader title="Plugins" icon="puzzle">
+    <Fragment slot="actions">
+      <Button icon="external" data-action="from-url">Install from URL</Button>
+    </Fragment>
+  </PageHeader>
+  <p class="hv-notice hv-notice--danger" role="note" data-slot="no-key" hidden>Plugin secrets can't be stored: the instance has no TOKEN_ENCRYPTION_KEY.</p>
+  <div class="hv-toolbar">
+    <Segmented
+      label="Plugins to search"
+      value="installed"
+      options={[
+        { value: "installed", label: "Installed" },
+        { value: "registry", label: "Registry" },
+      ]}
+    />
+    <SearchField label="Search installed plugins" id="plugins-search" />
+    <p class="hv-count" role="status" data-slot="status"></p>
+    <div class="hv-toolbar-end">
+      <div class="hv-field" data-slot="type-field" hidden>
+        <label id="plugins-type-label" class="hv-field-label">Type</label>
+        <div class="hv-slot" data-slot="type"></div>
+      </div>
+      <div class="hv-field" data-slot="sort-field" hidden>
+        <label id="plugins-sort-label" class="hv-field-label">Sort</label>
+        <div class="hv-slot" data-slot="sort"></div>
+      </div>
+    </div>
+  </div>
+  <div class="hv-slot" data-slot="body"></div>
+
+  <Dialog id="plugins-from-url" title="Install from a URL" description="none">
+    <div class="hv-form">
+      <Field label="Manifest URL" helper="Its manifest.json, or the .wasm beside it.">
+        <input
+          id="plugins-manifest"
+          class="hv-input"
+          type="url"
+          inputmode="url"
+          placeholder="https://example.com/plugin/manifest.json"
+          autocomplete="off"
+          spellcheck="false"
+        />
+      </Field>
+    </div>
+    <p class="hv-field-error" role="alert" data-slot="error" hidden></p>
+    <Fragment slot="actions">
+      <Button data-hv-close="cancel">Cancel</Button>
+      <Button variant="primary" data-confirm>Continue</Button>
+    </Fragment>
+  </Dialog>
+</div>
+
+<script>
+  import "./plugins";
+</script>

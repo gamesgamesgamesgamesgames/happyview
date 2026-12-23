@@ -1,0 +1,52 @@
+---
+import Icon from "@happyview/design-system/astro/Icon.astro";
+import Menu from "@happyview/design-system/astro/Menu.astro";
+import { corePaths } from "../../routes";
+import ListControls from "@happyview/design-system/astro/ListControls.astro";
+import ListFilters from "@happyview/design-system/astro/ListFilters.astro";
+import SearchField from "@happyview/design-system/astro/SearchField.astro";
+import PageHeader from "../PageHeader.astro";
+import { LEXICON_SORTS, lexiconFilters } from "./rules";
+
+/**
+ * The lexicon list (lexicons.ts, Figma 19:8848 compact, 5:3458 cards): a
+ * search, sort, filter, and Add above a column of rows.
+ */
+---
+
+<div class="hv-page" data-screen="lexicons">
+  <PageHeader title="Lexicons" icon="lexicon" />
+  <div class="hv-slot" data-slot="state"></div>
+  <div class="hv-slot" data-slot="listing" hidden>
+    <div class="hv-toolbar">
+      <SearchField label="Search" hideLabel placeholder="Search" />
+      <div class="hv-toolbar-end">
+        <ListControls id="lexicon" sorts={LEXICON_SORTS} sort="name" descending={false} filters />
+        <span class="hv-slot" data-slot="view"></span>
+        <div class="hv-slot" data-slot="add-home">
+          <Menu
+            id="lexicon-add"
+            appearance="primary"
+            icon="plus"
+            label="Add lexicon"
+            items={[
+              { label: "Write a lexicon", href: corePaths.newLexicon() },
+              { label: "From the network", href: corePaths.newNetworkLexicon() },
+            ]}
+            data-add
+          />
+        </div>
+      </div>
+    </div>
+    <ListFilters id="lexicon" filters={lexiconFilters([])} />
+    <div class="hv-slot" data-slot="list"></div>
+    <div class="hv-slot" data-slot="more"></div>
+  </div>
+
+  <template data-icon="cards"><Icon grid={24} name="cards" /></template>
+  <template data-icon="rows"><Icon grid={24} name="rows" /></template>
+</div>
+
+<script>
+  import "./lexicons";
+</script>
