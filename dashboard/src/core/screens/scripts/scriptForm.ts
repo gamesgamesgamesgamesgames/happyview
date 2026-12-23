@@ -4,9 +4,9 @@ import { copyButton } from "../../dom/copy";
 import { fact, h, redraw } from "../../dom/h";
 import { host } from "../../dom/host";
 import { choiceMenu } from "../../dom/menu";
+import { headerPart, setPageTitle } from "../../dom/pageHeader";
 import { resource, viewState } from "../../dom/resource";
 import { saveBar } from "../../dom/saveBar";
-import { unsavedGuard } from "../../dom/unsaved";
 import { corePaths, resolveCoreRoute } from "../../routes";
 import type { CoreInstance } from "../../shell/instance";
 import { onInstance, relativePath } from "../../shell/instanceFrame";
@@ -62,8 +62,8 @@ onInstance("[data-screen=script-form]", (root, instance, signal) => {
     header.hidden = waiting !== null;
     if (loaded.status !== "ready" || started) return;
     started = true;
-    $("[data-slot=title]").textContent = editing ? "Edit script" : "Add script";
-    $<HTMLElement>("[data-slot=subtitle]").hidden = !editing;
+    setPageTitle($("[data-slot=title]"), editing ? "Edit script" : "Add script");
+    headerPart($("[data-slot=id]"), "subtitle").hidden = !editing;
     if (editing) {
       $("[data-slot=id]").textContent = editing;
       redraw($("[data-slot=copy]"), copyButton($<HTMLTemplateElement>("template[data-copy]"), editing, "Copy"));
@@ -177,10 +177,9 @@ function form(
   };
   const bar = saveBar(
     $("[data-slot=save-bar]"),
-    { label: editing ? "Save the script" : "Add the script", onDiscard: discard, onSave: () => element.requestSubmit() },
+    { label: editing ? "Save the script" : "Add the script", dialog: $<HTMLDialogElement>("#script-unsaved"), onDiscard: discard, onSave: () => element.requestSubmit() },
     signal,
   );
-  const guard = unsavedGuard($<HTMLDialogElement>("#script-unsaved"), discard, signal);
 
   /** What the script runs for: fixed facts for an edit, else the trigger and its lexicon, job type, or hook. */
   const target = () => {
@@ -305,7 +304,6 @@ function form(
       error: failure ?? (changed && fields.body && problem ? problem : undefined),
       saveDisabled: problem !== null || isTaken,
     });
-    guard(changed && !busy);
   }
 
   jobType.addEventListener(
@@ -340,7 +338,6 @@ function form(
       saving.then(
         () => {
           if (signal.aborted) return;
-          guard(false);
           host().navigate(`${basePath}${corePaths.script(id)}`, { force: true });
         },
         (cause: unknown) => {

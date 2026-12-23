@@ -13,12 +13,15 @@ export type CoreExtensions = {
   destinationHint?: (lexicon: LexiconDetail) => Child;
 };
 
+/** Where core's screens are mounted: nothing at the root, else a path with no trailing slash. */
+export type MountPath = "" | `/${string}`;
+
 export type CoreInstance = {
   /** Changes when the instance does, so its screens set up again. */
   key: string;
   api: AdminApi;
-  /** Where core's screens are mounted, for example `/projects/cartridge`. No trailing slash. */
-  basePath: string;
+  /** Where core's screens are mounted, for example `/projects/cartridge`. */
+  basePath: MountPath;
   /** The signed-in account's DID, when the host knows it. */
   viewerDid?: string;
   extensions?: CoreExtensions;

@@ -4,13 +4,13 @@ import Dialog from "@happyview/design-system/astro/Dialog.astro";
 import Field from "@happyview/design-system/astro/Field.astro";
 import SearchField from "@happyview/design-system/astro/SearchField.astro";
 import Segmented from "@happyview/design-system/astro/Segmented.astro";
-import PageHeader from "../PageHeader.astro";
+import PageHeader from "@happyview/design-system/astro/PageHeader.astro";
 
 /** Installed plugins and the registry under one search (plugins.ts), at /plugins and /plugins/add. */
 ---
 
 <div class="hv-page" data-screen="plugins" hidden>
-  <PageHeader title="Plugins" icon="puzzle">
+  <PageHeader title="Plugins" icon={{ grid: 24, name: "puzzle" }}>
     <Fragment slot="actions">
       <Button icon="external" data-action="from-url">Install from URL</Button>
     </Fragment>

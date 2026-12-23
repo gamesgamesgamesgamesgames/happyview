@@ -92,7 +92,7 @@ describe("a new lexicon's save bar", () => {
   const mount = () => {
     const host = document.createElement("div");
     document.body.replaceChildren(host);
-    const update = saveBar(host, { label: "Save the lexicon JSON", quiet: true, onDiscard: () => {}, onSave: () => {}, onReview: () => {} }, new AbortController().signal);
+    const update = saveBar(host, { label: "Save the lexicon JSON", dialog: document.createElement("dialog"), quiet: true, onDiscard: () => {}, onSave: () => {}, onReview: () => {} }, new AbortController().signal);
     const shown = () => [...host.querySelectorAll<HTMLButtonElement>(".hv-save-bar button")].filter((b) => !b.hidden && !b.closest("[hidden]")).map((b) => b.textContent);
     return { host, shown, set: (state: Partial<SaveState>) => update({ dirty: false, saving: false, saved: false, ...state }) };
   };

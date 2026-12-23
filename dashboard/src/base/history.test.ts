@@ -68,16 +68,6 @@ function fakeTab(start = "/a", state: unknown = { index: 0 }) {
   return { win, create, entries, at: () => at, url: () => entries[at]!.url, seen, transitions, settle };
 }
 
-/** A form that holds every move, and what it was asked about. */
-function holding(router: ReturnType<typeof createHistory>) {
-  const asked: { to: string | null; proceed: () => void }[] = [];
-  router.setBlocker((to, proceed) => {
-    asked.push({ to, proceed });
-    return true;
-  });
-  return asked;
-}
-
 describe("the router's history (review, Dec 3)", () => {
   const tick = () => new Promise((r) => setTimeout(r, 5));
   async function visit(router: ReturnType<typeof createHistory>, ...paths: string[]) {
@@ -111,49 +101,7 @@ describe("the router's history (review, Dec 3)", () => {
     expect(tab.entries[1]!.state).toEqual({ from: "/a", index: 1 });
   });
 
-  test("Back over a held form is undone, then redone on Discard, adding no entries", async () => {
-    const tab = fakeTab();
-    const router = tab.create();
-    await visit(router, "/b", "/form");
-    const asked = holding(router);
-    tab.win.history.go(-1);
-    await tab.settle();
-    expect(asked.map((a) => a.to)).toEqual(["/b"]);
-    expect([tab.url(), router.snapshot(), tab.entries.length, tab.seen]).toEqual(["/form", "/form", 3, []]);
-    asked[0]!.proceed();
-    await tab.settle();
-    expect([tab.url(), router.snapshot(), tab.entries.length]).toEqual(["/b", "/b", 3]);
-  });
-
-  test("Forward and go(-2) move by their own distance", async () => {
-    const tab = fakeTab();
-    const router = tab.create();
-    await visit(router, "/b", "/c");
-    tab.win.history.go(-2);
-    await tab.settle();
-    expect(router.snapshot()).toBe("/a");
-    const asked = holding(router);
-    tab.win.history.go(2);
-    await tab.settle();
-    expect([tab.url(), asked[0]!.to]).toEqual(["/a", "/c"]);
-    asked[0]!.proceed();
-    await tab.settle();
-    expect(tab.url()).toBe("/c");
-  });
-
-  test("a quick second Back while one is held still ends on the form", async () => {
-    const tab = fakeTab();
-    const router = tab.create();
-    await visit(router, "/b", "/c", "/form");
-    holding(router);
-    tab.win.history.go(-1);
-    tab.win.history.go(-1);
-    await tab.settle();
-    await tab.settle();
-    expect([tab.url(), router.snapshot()]).toEqual(["/form", "/form"]);
-  });
-
-  test("a #fragment entry stays on the page; an entry from outside the router is held by putting the page back on top", async () => {
+  test("a #fragment entry stays on the page; an entry from outside the router loads as a new entry", async () => {
     const tab = fakeTab();
     const router = tab.create();
     await visit(router, "/form");
@@ -162,20 +110,8 @@ describe("the router's history (review, Dec 3)", () => {
     await tab.settle();
     expect([router.snapshot(), tab.transitions.length]).toEqual(["/form", 1]);
     tab.entries[1] = { url: "/elsewhere", state: {} };
-    const asked = holding(router);
     tab.win.history.go(-1);
     await tab.settle();
-    expect(asked.map((a) => a.to)).toEqual(["/elsewhere"]);
-    expect([tab.url(), router.snapshot(), tab.transitions.at(-1)]).toEqual(["/form", "/form", { to: "/form", replace: false }]);
-  });
-
-  test("render reads the router's page, not the address bar, while a move is undone", async () => {
-    const tab = fakeTab();
-    const router = tab.create();
-    await visit(router, "/form");
-    holding(router);
-    tab.win.history.go(-1);
-    await new Promise((r) => setTimeout(r, 2));
-    expect(router.snapshot()).toBe("/form");
+    expect([router.snapshot(), tab.transitions.at(-1)]).toEqual(["/elsewhere", { to: "/elsewhere", replace: false }]);
   });
 });

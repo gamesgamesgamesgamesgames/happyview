@@ -2,14 +2,14 @@
 import Segmented from "@happyview/design-system/astro/Segmented.astro";
 import ListControls from "@happyview/design-system/astro/ListControls.astro";
 import ListFilters from "@happyview/design-system/astro/ListFilters.astro";
-import PageHeader from "../PageHeader.astro";
+import PageHeader from "@happyview/design-system/astro/PageHeader.astro";
 import { INGEST_SORTS, RANGES } from "./analyticsFigures";
 
 /** Metrics › Analytics (analytics.ts). */
 ---
 
 <div class="hv-page" data-screen="analytics">
-  <PageHeader title="Analytics" icon="chart" />
+  <PageHeader title="Analytics" icon={{ grid: 24, name: "chart" }} />
   <div class="hv-stack hv-analytics">
     <section class="hv-section" aria-labelledby="analytics-headline">
       <div class="hv-toolbar">

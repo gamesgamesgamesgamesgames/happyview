@@ -1,11 +1,11 @@
 ---
-import PageHeader from "../../../core/screens/PageHeader.astro";
+import PageHeader from "@happyview/design-system/astro/PageHeader.astro";
 
 /** Settings › Telemetry (telemetry.ts): what the instance shares with HappyView's maintainers, and the exact report. */
 ---
 
 <div class="hv-page" data-screen="telemetry">
-  <PageHeader title="Telemetry" icon="monitor" />
+  <PageHeader title="Telemetry" icon={{ grid: 24, name: "monitor" }} />
   <div class="hv-slot" data-slot="state"></div>
   <div class="hv-slot" data-slot="body" hidden>
     <section class="hv-section" aria-labelledby="telemetry-mode">

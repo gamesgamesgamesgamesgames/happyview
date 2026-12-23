@@ -1,11 +1,10 @@
-import { openDialog } from "@happyview/design-system/behaviors";
+import { openDialog, type KeptPath } from "@happyview/design-system/behaviors";
 import { confirming } from "../../dom/confirm";
 import { switchRow } from "../../dom/controls";
 import { overRetention, upgradeLink } from "../../dom/errors";
 import { h, redraw, skeleton } from "../../dom/h";
 import { failed, resource } from "../../dom/resource";
 import { saveBar } from "../../dom/saveBar";
-import { unsavedGuard } from "../../dom/unsaved";
 import { corePaths } from "../../routes";
 import type { CoreInstance } from "../../shell/instance";
 import { resolveViewer } from "../team/viewer";
@@ -27,7 +26,7 @@ export function settingsPanel(panel: HTMLElement, { api, basePath, viewerDid }: 
   const groups = $<HTMLElement>("[data-slot=groups]");
   const resetting = $<HTMLDialogElement>("#setting-reset");
   const editable = api.capabilities.patchRequests;
-  const here = `${basePath}${corePaths.general()}`;
+  const here: KeptPath = `${basePath}${corePaths.general()}`;
   let draft: Record<string, string> = {};
   let saving = false;
   let saved = false;
@@ -61,12 +60,14 @@ export function settingsPanel(panel: HTMLElement, { api, basePath, viewerDid }: 
     $("[data-slot=save-bar]"),
     {
       label: "Save settings",
+      dialog: $<HTMLDialogElement>("#settings-unsaved"),
+      keep: [here],
+      keepsDraft: true,
       onDiscard: discard,
       onSave: () => void save(),
     },
     signal,
   );
-  const guard = unsavedGuard($<HTMLDialogElement>("#settings-unsaved"), () => discard(), signal, (path) => path === here);
 
   function sync(): void {
     const dirty = changed().length > 0;
@@ -81,7 +82,6 @@ export function settingsPanel(panel: HTMLElement, { api, basePath, viewerDid }: 
       // In project mode, local files may not match the saved settings until synced.
       savedText: projectMode ? "Saved. Your local project files may not match until you sync them." : undefined,
     });
-    guard(dirty);
   }
 
   const save = async () => {

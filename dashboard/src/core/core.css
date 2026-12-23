@@ -120,58 +120,6 @@
   gap: var(--hv-space-12);
 }
 
-.hv-page-header {
-  display: flex;
-  align-items: flex-start;
-  justify-content: space-between;
-  gap: var(--hv-space-4);
-}
-.hv-page-heading {
-  display: flex;
-  flex-direction: column;
-  gap: var(--hv-space-2-5);
-  min-width: 0;
-}
-/* A list page: icon and title in the accent. */
-.hv-page-title {
-  display: flex;
-  align-items: center;
-  gap: var(--hv-space-2-5);
-  font-size: var(--hv-text-page);
-  font-weight: 400;
-  line-height: 32px;
-  color: var(--hv-accent);
-  overflow-wrap: anywhere;
-}
-.hv-page-title-icon {
-  width: 28px;
-  height: 28px;
-}
-/* A lexicon or record: mono title, mono subtitle (Figma 19:11258). */
-.hv-page--detail .hv-page-title {
-  font-family: var(--hv-font-mono);
-  font-size: var(--hv-text-title);
-  line-height: 40px;
-  color: var(--hv-fg);
-  overflow-wrap: anywhere;
-}
-.hv-page-subtitle {
-  display: flex;
-  align-items: center;
-  gap: var(--hv-space-2);
-  font-family: var(--hv-font-mono);
-  font-size: var(--hv-text-subtitle);
-  line-height: 30px;
-  color: var(--hv-muted);
-  overflow-wrap: anywhere;
-}
-.hv-page-actions {
-  display: flex;
-  align-items: center;
-  gap: var(--hv-space-2-5);
-  flex: none;
-}
-
 /* The tab bar and its content (Figma 21:12493). */
 .hv-detail-body {
   display: flex;
@@ -598,24 +546,6 @@ a.hv-handler:hover {
   font-size: var(--hv-text-xs);
   color: var(--hv-muted);
   font-variant-numeric: tabular-nums;
-}
-
-@media (max-width: 720px) {
-  .hv-page-header {
-    flex-direction: column;
-  }
-  .hv-page-actions {
-    flex: initial;
-    flex-wrap: wrap;
-  }
-  .hv-page--detail .hv-page-title {
-    font-size: var(--hv-text-subtitle);
-    line-height: 30px;
-  }
-  .hv-page-subtitle {
-    font-size: var(--hv-text-md);
-    line-height: 20px;
-  }
 }
 
 /* Figma 5:3458: handler bars run the column's width. */
@@ -1256,13 +1186,6 @@ fieldset.hv-section > legend + .hv-search {
 .hv-sheet-body .hv-page--detail {
   gap: var(--hv-space-5);
 }
-.hv-page-header--sheet {
-  align-items: center;
-}
-.hv-page-header--sheet .hv-page-subtitle {
-  font-size: var(--hv-text-sm);
-  line-height: 20px;
-}
 
 /* A grid of small cards (plugins to add, Trezy, Dec 2). */
 .hv-cards {
@@ -1337,14 +1260,6 @@ fieldset.hv-section > legend + .hv-search {
   gap: var(--hv-space-2);
   padding-top: var(--hv-space-3);
   border-top: 1px solid var(--hv-divider);
-}
-.hv-sheet-page-title {
-  margin: 0;
-  font-family: var(--hv-font-mono);
-  font-size: var(--hv-text-md);
-  font-weight: 400;
-  color: var(--hv-fg);
-  overflow-wrap: anywhere;
 }
 /* A job's progress as numbers (JobStats). */
 .hv-job-stats {

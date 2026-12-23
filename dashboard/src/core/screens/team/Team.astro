@@ -4,13 +4,13 @@ import Button from "@happyview/design-system/astro/Button.astro";
 import Dialog from "@happyview/design-system/astro/Dialog.astro";
 import ActorTypeahead from "../../ui/ActorTypeahead.astro";
 import PermissionPicker from "../../ui/PermissionPicker.astro";
-import PageHeader from "../PageHeader.astro";
+import PageHeader from "@happyview/design-system/astro/PageHeader.astro";
 
 /** Settings › Team (team.ts). */
 ---
 
 <div class="hv-page" data-screen="team">
-  <PageHeader title="Team" icon="people">
+  <PageHeader title="Team" icon={{ grid: 24, name: "people" }}>
     <Fragment slot="actions">
       <span class="hv-inline" data-slot="add" hidden>
         <button type="button" class="hv-button hv-button--primary" data-action="add">

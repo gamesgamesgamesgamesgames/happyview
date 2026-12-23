@@ -5,7 +5,7 @@ import { corePaths } from "../../routes";
 import ListControls from "@happyview/design-system/astro/ListControls.astro";
 import ListFilters from "@happyview/design-system/astro/ListFilters.astro";
 import SearchField from "@happyview/design-system/astro/SearchField.astro";
-import PageHeader from "../PageHeader.astro";
+import PageHeader from "@happyview/design-system/astro/PageHeader.astro";
 import { LEXICON_SORTS, lexiconFilters } from "./rules";
 
 /**
@@ -15,7 +15,7 @@ import { LEXICON_SORTS, lexiconFilters } from "./rules";
 ---
 
 <div class="hv-page" data-screen="lexicons">
-  <PageHeader title="Lexicons" icon="lexicon" />
+  <PageHeader title="Lexicons" icon={{ grid: 24, name: "lexicon" }} />
   <div class="hv-slot" data-slot="state"></div>
   <div class="hv-slot" data-slot="listing" hidden>
     <div class="hv-toolbar">

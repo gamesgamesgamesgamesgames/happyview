@@ -2,7 +2,6 @@ import type { XrpcProxy } from "../../data/types";
 import { h, redraw, skeleton } from "../../dom/h";
 import { failed, resource } from "../../dom/resource";
 import { saveBar } from "../../dom/saveBar";
-import { unsavedGuard } from "../../dom/unsaved";
 import { plural } from "../../format";
 import type { CoreInstance } from "../../shell/instance";
 import { listField } from "../../ui/listField";
@@ -86,9 +85,12 @@ export function proxyPanel(panel: HTMLElement, root: HTMLElement, { api, basePat
     }
   };
   const bar = editable
-    ? saveBar(within("[data-slot=save-bar]"), { label: "Save proxy settings", onDiscard: discard, onSave: () => void save() }, signal)
+    ? saveBar(
+        within("[data-slot=save-bar]"),
+        { label: "Save proxy settings", dialog: root.querySelector<HTMLDialogElement>("#api-proxy-unsaved")!, onDiscard: discard, onSave: () => void save() },
+        signal,
+      )
     : null;
-  const guard = editable ? unsavedGuard(root.querySelector<HTMLDialogElement>("#api-proxy-unsaved")!, discard, signal) : null;
 
   function edited(): void {
     saved = false;
@@ -104,7 +106,6 @@ export function proxyPanel(panel: HTMLElement, root: HTMLElement, { api, basePat
     dropped.textContent = `HappyView drops the ${plural(baseline.nsids.length, "stored pattern")} when it saves this mode.`;
     const problems = listed() ? itemsOf(patterns.get()).filter(isNew).map(proxyPatternProblem).filter(Boolean) : [];
     bar?.({ dirty: dirty(), saving: busy, saved, error, saveDisabled: problems.length > 0 });
-    guard?.(dirty());
   }
 
   function draw(): void {

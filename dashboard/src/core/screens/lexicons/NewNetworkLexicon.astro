@@ -1,12 +1,12 @@
 ---
 import Button from "@happyview/design-system/astro/Button.astro";
-import PageHeader from "../PageHeader.astro";
+import PageHeader from "@happyview/design-system/astro/PageHeader.astro";
 
 /** Add a lexicon its authority publishes, followed by NSID (newNetworkLexicon.ts). */
 ---
 
 <div class="hv-page" data-screen="new-network-lexicon">
-  <PageHeader title="Add network lexicon" icon="lexicon" />
+  <PageHeader title="Add network lexicon" icon={{ grid: 24, name: "lexicon" }} />
   <form class="hv-form" data-slot="form" novalidate>
     <div class="hv-field hv-mono">
       <label for="network-nsid" class="hv-field-label">NSID</label>

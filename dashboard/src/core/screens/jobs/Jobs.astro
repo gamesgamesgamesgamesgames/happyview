@@ -6,7 +6,7 @@ import CopyButton from "@happyview/design-system/astro/CopyButton.astro";
 import ListControls from "@happyview/design-system/astro/ListControls.astro";
 import ListFilters from "@happyview/design-system/astro/ListFilters.astro";
 import SearchField from "@happyview/design-system/astro/SearchField.astro";
-import PageHeader from "../PageHeader.astro";
+import PageHeader from "@happyview/design-system/astro/PageHeader.astro";
 import { JOB_SORTS } from "./list";
 
 /** Background jobs, newest first, and one job in a sheet over them at its own address (jobs.ts). */
@@ -19,7 +19,7 @@ const filters = [
 ---
 
 <div class="hv-page" data-screen="jobs">
-  <PageHeader title="Jobs" icon="play" />
+  <PageHeader title="Jobs" icon={{ grid: 24, name: "play" }} />
   <div class="hv-toolbar">
     <SearchField label="Search" hideLabel placeholder="Search" />
     <div class="hv-toolbar-end">
@@ -52,13 +52,10 @@ const filters = [
   <Dialog id="job-sheet" variant="sheet" size="wide" title="Job">
     <div class="hv-page hv-page--detail">
       <div class="hv-slot" data-slot="state"></div>
-      <header class="hv-page-header hv-page-header--sheet" hidden>
-        <div class="hv-page-heading">
-          <h3 class="hv-sheet-page-title" data-slot="title"></h3>
-          <p class="hv-page-subtitle"><span class="hv-mono" data-slot="id"></span><span class="hv-slot" data-slot="copy"></span></p>
-        </div>
-        <div class="hv-page-actions" data-slot="actions" hidden></div>
-      </header>
+      <PageHeader level={3} title="" titleProps={{ "data-slot": "title" }} hidden>
+        <span slot="subtitle" data-slot="id"></span><span slot="subtitle" class="hv-slot" data-slot="copy"></span>
+        <div slot="actions" class="hv-slot" data-slot="actions"></div>
+      </PageHeader>
       <div class="hv-stack" data-slot="body" hidden>
         <div class="hv-slot" data-slot="progress"></div>
         <div class="hv-slot" data-slot="failures"></div>

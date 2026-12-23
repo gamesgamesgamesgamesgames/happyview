@@ -1,4 +1,5 @@
 ---
+import PageHeader from "@happyview/design-system/astro/PageHeader.astro";
 import Icon from "@happyview/design-system/astro/Icon.astro";
 import Button from "@happyview/design-system/astro/Button.astro";
 import Dialog from "@happyview/design-system/astro/Dialog.astro";
@@ -21,14 +22,11 @@ import { LEXICON_TAB_LABELS } from "./rules";
     <h2 class="hv-state-title">There's nothing at this address</h2>
   </div>
   <div class="hv-slot" data-slot="state"></div>
-  <header class="hv-page-header" hidden>
-    <div class="hv-page-heading">
-      <h1 class="hv-page-title" data-slot="title"></h1>
-      <p class="hv-page-subtitle"><span class="hv-mono" data-slot="nsid"></span><span class="hv-slot" data-slot="copy"></span></p>
-      <div class="hv-page-meta" data-slot="meta"></div>
-    </div>
-    <div class="hv-page-actions" data-slot="actions" hidden></div>
-  </header>
+  <PageHeader variant="detail" title="" titleProps={{ "data-slot": "title" }} hidden>
+    <span slot="subtitle" data-slot="nsid"></span><span slot="subtitle" class="hv-slot" data-slot="copy"></span>
+    <div data-slot="meta"></div>
+    <div slot="actions" class="hv-slot" data-slot="actions"></div>
+  </PageHeader>
   <p class="hv-notice" role="note" data-slot="synced" hidden>
     Changed here since the last deploy, so your local project files may not match until you sync them.
   </p>
@@ -127,17 +125,12 @@ import { LEXICON_TAB_LABELS } from "./rules";
   <Dialog id="record-sheet" variant="sheet" size="wide" title="Record">
     <div class="hv-page hv-page--detail">
       <div class="hv-slot" data-slot="state"></div>
-      <header class="hv-page-header hv-page-header--sheet" hidden>
-        <div class="hv-page-heading">
-          <h3 class="hv-sheet-page-title" data-slot="title"></h3>
-          <p class="hv-page-subtitle"><span class="hv-mono" data-slot="uri"></span><span class="hv-slot" data-slot="copy"></span></p>
-        </div>
-        <div class="hv-page-actions">
-          <button type="button" class="hv-button hv-button--danger" data-action="delete-record">
-            <span class="hv-button-body"><Icon grid={24} name="trash" /><span>Delete record</span></span>
-          </button>
-        </div>
-      </header>
+      <PageHeader level={3} title="" titleProps={{ "data-slot": "title" }} hidden>
+        <span slot="subtitle" data-slot="uri"></span><span slot="subtitle" class="hv-slot" data-slot="copy"></span>
+        <button slot="actions" type="button" class="hv-button hv-button--danger" data-action="delete-record">
+          <span class="hv-button-body"><Icon grid={24} name="trash" /><span>Delete record</span></span>
+        </button>
+      </PageHeader>
       <div class="hv-stack" data-slot="body" hidden>
         <div class="hv-slot" data-slot="facts"></div>
         <section class="hv-section" aria-labelledby="record-json">

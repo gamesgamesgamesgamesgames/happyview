@@ -1,6 +1,7 @@
 import { describe, expect, test } from "bun:test";
 import { createFixtureAdapter } from "../../data/fixtures";
 import type { ServiceIdentity } from "../../data/types";
+import type { CoreInstance } from "../../shell/instance";
 import { h } from "../../dom/h";
 import { withDom } from "../../testing/dom";
 import { hostPicker } from "./hostPicker";
@@ -12,7 +13,7 @@ withDom();
 
 const api = () => createFixtureAdapter({ latencyMs: 0 });
 const base = { attachedAccountDid: null, setupComplete: true, updatedAt: null };
-const instance = () => ({ key: "x", api: api(), basePath: "/projects/x" });
+const instance = (): CoreInstance => ({ key: "x", api: api(), basePath: "/projects/x" });
 async function until(done: () => boolean) {
   for (let i = 0; i < 50 && !done(); i++) await new Promise((resolve) => setTimeout(resolve, 5));
 }

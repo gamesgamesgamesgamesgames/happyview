@@ -6,6 +6,6 @@ export const mainRegion = () => [...document.querySelectorAll<HTMLElement>("#hv-
  * shown toolbar control, or the main region.
  */
 export function focusToolbar(): HTMLElement | null {
-  const controls = document.querySelectorAll<HTMLElement>("#hv-main :is(.hv-toolbar, .hv-page-actions) :is(button, a):not([disabled])");
+  const controls = document.querySelectorAll<HTMLElement>("#hv-main :is(.hv-toolbar, .hv-page-header-actions) :is(button, a):not([disabled])");
   return [...controls].find((control) => !control.closest("[hidden]")) ?? mainRegion();
 }

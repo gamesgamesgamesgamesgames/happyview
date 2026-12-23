@@ -1,4 +1,5 @@
 import { describe, expect, test } from "bun:test";
+import { unsavedBars } from "@happyview/design-system/behaviors";
 import { saveBar } from "./saveBar";
 import { withDom } from "../testing/dom";
 
@@ -9,7 +10,8 @@ describe("the save bar", () => {
     const host = document.createElement("div");
     document.body.replaceChildren(host);
     const calls: string[] = [];
-    const update = saveBar(host, { label: "Save overage", onDiscard: () => calls.push("discard"), onSave: () => calls.push("save") }, new AbortController().signal);
+    const dialog = document.createElement("dialog");
+    const update = saveBar(host, { label: "Save overage", dialog, onDiscard: () => calls.push("discard"), onSave: () => calls.push("save") }, new AbortController().signal);
     return { host, calls, update, bar: () => host.querySelector<HTMLElement>(".hv-save-bar") };
   };
 
@@ -28,12 +30,25 @@ describe("the save bar", () => {
   test("a form with a review step docks Discard, Review changes and Save; Continue editing while reviewing (Trezy, Dec 3 round 3)", () => {
     const host = document.createElement("div");
     document.body.replaceChildren(host);
-    const update = saveBar(host, { label: "Save", onDiscard: () => {}, onSave: () => {}, onReview: () => {} }, new AbortController().signal);
+    const update = saveBar(host, { label: "Save", dialog: document.createElement("dialog"), onDiscard: () => {}, onSave: () => {}, onReview: () => {} }, new AbortController().signal);
     const words = () => [...host.querySelectorAll<HTMLButtonElement>(".hv-save-bar button")].filter((b) => !b.hidden).map((b) => b.textContent);
     update({ dirty: true, saving: false, saved: false, review: { reviewing: false } });
     expect(words()).toEqual(["Discard", "Review changes", "Save"]);
     update({ dirty: true, saving: false, saved: false, review: { reviewing: true } });
     expect(words()).toEqual(["Discard", "Continue editing", "Save"]);
+  });
+
+  test("the DS guard finds its changes, the page's dialog, and the paths that keep them", () => {
+    const host = document.createElement("div");
+    document.body.replaceChildren(host);
+    const dialog = document.createElement("dialog");
+    const update = saveBar(host, { label: "Save", dialog, keep: ["/lexicons/a b/*"], keepsDraft: true, onDiscard: () => {}, onSave: () => {} }, new AbortController().signal);
+    const slot = host.querySelector<HTMLElement>("[data-hv-save-bar]")!;
+    expect([dialog.parentElement, slot.dataset.hvKeep, slot.hasAttribute("data-hv-keep-draft")]).toEqual([slot, "/lexicons/a%20b/*", true]);
+    update({ dirty: true, saving: false, saved: false });
+    expect(unsavedBars()).toEqual([slot]);
+    update({ dirty: false, saving: false, saved: true });
+    expect(unsavedBars()).toEqual([]);
   });
 
   test("a save that can't go yet is disabled; one under way is busy", () => {

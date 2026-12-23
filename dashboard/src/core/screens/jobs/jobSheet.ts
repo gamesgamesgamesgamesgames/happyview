@@ -7,6 +7,7 @@ import { confirming } from "../../dom/confirm";
 import { copyButton } from "../../dom/copy";
 import { button, fact, h, loading, redraw } from "../../dom/h";
 import { host } from "../../dom/host";
+import { headerPart } from "../../dom/pageHeader";
 import { resource, staleNotice, viewState, type Resource } from "../../dom/resource";
 import { formatCount } from "../../format";
 import { corePaths } from "../../routes";
@@ -175,7 +176,7 @@ export function jobSheet(root: HTMLElement, instance: CoreInstance, id: string, 
     const shown = actions(job);
     const bar = $<HTMLElement>("[data-slot=actions]");
     const held = bar.contains(document.activeElement);
-    bar.hidden = shown.length === 0;
+    headerPart(bar, "actions").hidden = shown.length === 0;
     redraw(bar, shown);
     // The button pressed went with the state it changed: focus stays in the sheet.
     if (held && !bar.contains(document.activeElement)) (bar.querySelector("button") ?? sheet.querySelector<HTMLElement>("[data-hv-close]"))?.focus();

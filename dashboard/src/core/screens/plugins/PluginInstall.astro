@@ -1,8 +1,8 @@
 ---
+import PageHeader from "@happyview/design-system/astro/PageHeader.astro";
 import Button from "@happyview/design-system/astro/Button.astro";
 import CopyButton from "@happyview/design-system/astro/CopyButton.astro";
 import Dialog from "@happyview/design-system/astro/Dialog.astro";
-import Icon from "@happyview/design-system/astro/Icon.astro";
 import PanelTabs from "@happyview/design-system/astro/PanelTabs.astro";
 
 /**
@@ -34,11 +34,7 @@ import PanelTabs from "@happyview/design-system/astro/PanelTabs.astro";
   </div>
   <div class="hv-slot" data-part="url" hidden>
     <div class="hv-slot" data-slot="ask">
-      <header class="hv-page-header">
-        <div class="hv-page-heading">
-          <h1 class="hv-page-title"><Icon grid={24} name="puzzle" class="hv-page-title-icon" /><span>Install from a URL</span></h1>
-        </div>
-      </header>
+      <PageHeader title="Install from a URL" icon={{ grid: 24, name: "puzzle" }} />
       <div class="hv-stack">
         <p>The instance downloads the plugin from <span class="hv-mono hv-break" data-slot="manifest"></span> to show what it is.</p>
         <div class="hv-section-actions">

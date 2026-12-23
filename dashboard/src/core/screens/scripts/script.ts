@@ -7,6 +7,7 @@ import { confirming } from "../../dom/confirm";
 import { copyButton } from "../../dom/copy";
 import { fact, h, redraw, stat } from "../../dom/h";
 import { host } from "../../dom/host";
+import { headerPart } from "../../dom/pageHeader";
 import { resource, staleNotice, viewState } from "../../dom/resource";
 import { formatBytes, formatCount, formatMs } from "../../format";
 import { corePaths, resolveCoreRoute } from "../../routes";
@@ -36,7 +37,7 @@ onInstance("[data-screen=script]", (root, instance, signal) => {
   const state = $<HTMLElement>("[data-slot=state]");
   const synced = $<HTMLElement>("[data-slot=synced]");
   const meta = $<HTMLElement>("[data-slot=meta]");
-  const actions = $<HTMLElement>("[data-slot=actions]");
+  const actions = headerPart($("[data-slot=actions]"), "actions");
   const deleting = $<HTMLDialogElement>("#script-delete");
   const handle = handles(api);
   const detail = resource(() => api.getScript(id), draw, signal);

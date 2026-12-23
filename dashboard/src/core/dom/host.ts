@@ -1,15 +1,11 @@
 import type { Child } from "./h";
 
-/** Holds a navigation while a form has unsaved changes; returns true to hold it. */
-export type NavigationBlocker = (to: string | null, proceed: () => void) => boolean;
-
 /** What the dashboard hosting core's screens gives them: its navigation and its own links in plain words. */
 export type CoreHost = {
+  /** `force` goes past unsaved changes: a redirect after the action that ended them. */
   navigate: (to: string, options?: { replace?: boolean; force?: boolean }) => void;
   /** Closes something opened over `to` (a detail sheet) the way Back would. */
   returnTo: (to: string) => void;
-  setBlocker: (blocker: NavigationBlocker | null) => void;
-  blocker: () => NavigationBlocker | null;
   linkify?: (text: string) => Child;
 };
 

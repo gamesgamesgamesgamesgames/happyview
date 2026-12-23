@@ -1,4 +1,4 @@
-import { saveBars, setSaveState } from "@happyview/design-system/behaviors";
+import { saveBars, setKeep, setSaveState, type KeptPath } from "@happyview/design-system/behaviors";
 import { button, h } from "./h";
 
 export type SaveState = {
@@ -17,6 +17,20 @@ export type SaveState = {
   label?: string;
 };
 
+type SaveBarOptions = {
+  label: string;
+  /** The page's UnsavedDialog, which the DS guard asks with. */
+  dialog: HTMLDialogElement;
+  /** Paths, base included, that keep the changes (the DS SaveBar's `keep`). */
+  keep?: KeptPath[];
+  /** The page carries its draft across a ClientRouter swap itself. */
+  keepsDraft?: boolean;
+  onDiscard: () => void;
+  onSave: () => void;
+  onReview?: () => void;
+  quiet?: boolean;
+};
+
 /**
  * The DS SaveBar, drawn into `host` and fed by the page: it sticks to the
  * bottom of the screen while a form has changes, or its save failed. How a
@@ -25,7 +39,7 @@ export type SaveState = {
  */
 export function saveBar(
   host: HTMLElement,
-  { label, onDiscard, onSave, onReview, quiet = false }: { label: string; onDiscard: () => void; onSave: () => void; onReview?: () => void; quiet?: boolean },
+  { label, dialog, keep = [], keepsDraft = false, onDiscard, onSave, onReview, quiet = false }: SaveBarOptions,
   signal: AbortSignal,
 ): (state: SaveState) => void {
   const status = h("p", { class: "hv-save-bar-status", "data-hv-save-status": true });
@@ -35,11 +49,13 @@ export function saveBar(
   const region = h("div", { class: "hv-save-bar", role: "region", "aria-label": label, hidden: true }, status, h("div", { class: "hv-save-bar-actions" }, discard, review, save));
   const bar = h(
     "div",
-    { class: "hv-save-bar-slot", "data-hv-save-bar": true, "data-quiet": quiet },
+    { class: "hv-save-bar-slot", "data-hv-save-bar": true, "data-quiet": quiet, "data-hv-keep-draft": keepsDraft },
     h("p", { class: "hv-visually-hidden", role: "status", "aria-live": "polite", "data-hv-save-said": true }),
     region,
     h("p", { class: "hv-visually-hidden", tabindex: "-1", "data-hv-save-settled": true }),
+    dialog,
   );
+  setKeep(bar, keep);
   host.replaceChildren(bar);
   saveBars();
   bar.addEventListener("hv-discard", () => onDiscard(), { signal });

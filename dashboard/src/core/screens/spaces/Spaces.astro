@@ -1,11 +1,11 @@
 ---
-import PageHeader from "../PageHeader.astro";
+import PageHeader from "@happyview/design-system/astro/PageHeader.astro";
 
 /** Data › Spaces: every space on the instance, newest first (spaces.ts). */
 ---
 
 <div class="hv-page" data-screen="spaces">
-  <PageHeader title="Spaces" icon="spaces" />
+  <PageHeader title="Spaces" icon={{ grid: 24, name: "spaces" }} />
   <div class="hv-slot" data-slot="list"></div>
 </div>
 

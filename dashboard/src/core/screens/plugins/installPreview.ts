@@ -1,4 +1,4 @@
-import { icon, openDialog } from "@happyview/design-system/behaviors";
+import { openDialog } from "@happyview/design-system/behaviors";
 import type { AdminApi } from "../../data/api";
 import { capabilitiesByRisk, type CataloguePlugin, type PluginOrigin, type PluginPreview } from "../../data/plugins";
 import { badge } from "../../dom/bits";
@@ -13,13 +13,7 @@ import { forgetExecutors } from "../jobs/backfill";
 import { capabilityList, consentBox, notice, publisherIdentity, thirdPartyWarning } from "./parts";
 import { defaultChannel, installBlocked, installPlan } from "./rules";
 
-const titleIcon = () => {
-  const glyph = icon({ grid: 24, name: "puzzle" });
-  glyph.classList.add("hv-page-title-icon");
-  return glyph;
-};
-
-/** A plugin's heading: the page's, or, in a sheet whose head names the kind, a level lower (review, Dec 2). */
+/** A plugin's heading, as the DS PageHeader writes it: the page's, or, in a sheet whose head names the kind, a level lower (review, Dec 2). */
 export function pluginHeader({
   title,
   subtitle,
@@ -37,15 +31,15 @@ export function pluginHeader({
 }): HTMLElement {
   return h(
     "header",
-    { class: sheet ? "hv-page-header hv-page-header--sheet" : "hv-page-header" },
+    { class: sheet ? "hv-page-header hv-page-header--sheet" : "hv-page-header hv-page-header--detail" },
     h(
       "div",
-      { class: "hv-page-heading" },
-      sheet ? h("h3", { class: "hv-sheet-page-title" }, title) : h("h1", { class: "hv-page-title" }, titleIcon(), h("span", null, title)),
-      h("p", { class: "hv-page-subtitle" }, h("span", { class: "hv-mono" }, subtitle), copyButton(copy, subtitle, "Copy")),
-      meta && h("div", { class: "hv-page-meta" }, meta),
+      { class: "hv-page-header-heading" },
+      h(sheet ? "h3" : "h1", { class: "hv-page-header-title" }, title),
+      h("p", { class: "hv-page-header-subtitle" }, subtitle, copyButton(copy, subtitle, "Copy")),
+      meta && h("div", null, meta),
     ),
-    actions && h("div", { class: "hv-page-actions" }, actions),
+    actions && h("div", { class: "hv-page-header-actions" }, actions),
   );
 }
 

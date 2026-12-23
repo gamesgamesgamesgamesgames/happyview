@@ -1,11 +1,11 @@
 ---
-import PageHeader from "../../../core/screens/PageHeader.astro";
+import PageHeader from "@happyview/design-system/astro/PageHeader.astro";
 
 /** Settings › About (about.ts): what the instance runs and where it reaches the network, and whether a newer HappyView is out. */
 ---
 
 <div class="hv-page" data-screen="about">
-  <PageHeader title="About" icon="info" />
+  <PageHeader title="About" icon={{ grid: 24, name: "info" }} />
   <section class="hv-section" aria-labelledby="about-instance">
     <h2 id="about-instance" class="hv-section-title">instance</h2>
     <div class="hv-slot" data-slot="instance"></div>

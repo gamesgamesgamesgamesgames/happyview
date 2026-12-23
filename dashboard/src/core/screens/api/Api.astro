@@ -12,7 +12,7 @@ import PermissionPicker from "../../ui/PermissionPicker.astro";
 import SearchField from "@happyview/design-system/astro/SearchField.astro";
 import UnsavedDialog from "../../ui/UnsavedDialog.astro";
 import { CLIENT_FILTERS, CLIENT_SORTS, POLYFILL_CONSENT_DOCS } from "../apiClients/clientRules";
-import PageHeader from "../PageHeader.astro";
+import PageHeader from "@happyview/design-system/astro/PageHeader.astro";
 import { KEY_SORTS, keyFilters, PROXY_MODES, ROUTING } from "./rules";
 
 /**
@@ -26,7 +26,7 @@ const tabs = Object.keys(API_TAB_LABELS) as ApiTab[];
   <div class="hv-state hv-state--empty" data-slot="not-found" hidden>
     <h2 class="hv-state-title">There's nothing at this address</h2>
   </div>
-  <PageHeader title="API" icon="plug" />
+  <PageHeader title="API" icon={{ grid: 24, name: "plug" }} />
   <div class="hv-detail-body" data-slot="body">
     <Tabs label="API sections" items={tabs.map((key) => ({ key, label: API_TAB_LABELS[key], href: corePaths.api(key) }))} data-tabs />
     <div class="hv-tab-panel">

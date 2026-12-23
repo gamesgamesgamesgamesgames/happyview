@@ -6,7 +6,7 @@ import Tabs from "@happyview/design-system/astro/Tabs.astro";
 import { corePaths, SERVICE_IDENTITY_TAB_LABELS, type ServiceIdentityTab } from "../../routes";
 import ActorTypeahead from "../../ui/ActorTypeahead.astro";
 import SearchField from "@happyview/design-system/astro/SearchField.astro";
-import PageHeader from "../PageHeader.astro";
+import PageHeader from "@happyview/design-system/astro/PageHeader.astro";
 import { FRAGMENT_HINT } from "./serviceEntry";
 
 /**
@@ -21,7 +21,7 @@ const tabs = Object.keys(SERVICE_IDENTITY_TAB_LABELS) as ServiceIdentityTab[];
   <div class="hv-state hv-state--empty" data-slot="not-found" hidden>
     <h2 class="hv-state-title">There's nothing at this address</h2>
   </div>
-  <PageHeader title="Service Identity" icon="fingerprint" />
+  <PageHeader title="Service Identity" icon={{ grid: 24, name: "fingerprint" }} />
   <div class="hv-detail-body" data-slot="body">
     <Tabs label="Service Identity sections" items={tabs.map((key) => ({ key, label: SERVICE_IDENTITY_TAB_LABELS[key], href: corePaths.serviceIdentity(key) }))} data-tabs />
     <div class="hv-tab-panel">

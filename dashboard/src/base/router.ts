@@ -1,22 +1,16 @@
 /**
  * A handful of flat routes, no nesting, no loaders. Pages change through
- * Astro's ClientRouter (navigation.ts); this keeps the hold on history.
+ * Astro's ClientRouter (navigation.ts); the DS guard holds unsaved changes.
  */
 
-import type { NavigationBlocker } from "./history";
+import { confirmDiscard, setSaveState, unsavedBars } from "@happyview/design-system/behaviors";
 import { tab } from "./navigation";
 import type { CoreHost } from "../core/dom/host";
-
-export type { NavigationBlocker };
 
 export function splitHref(href: string): { path: string; search: string } {
   const index = href.indexOf("?");
   if (index === -1) return { path: href, search: "" };
   return { path: href.slice(0, index), search: href.slice(index + 1) };
-}
-
-export function setNavigationBlocker(next: NavigationBlocker | null): void {
-  tab?.setBlocker(next);
 }
 
 /**
@@ -34,16 +28,12 @@ export function returnTo(to: string): void {
 export const routerHost = (linkify?: CoreHost["linkify"]): CoreHost => ({
   navigate,
   returnTo,
-  setBlocker: (blocker) => tab?.setBlocker(blocker),
-  blocker: () => tab?.blocker() ?? null,
   linkify,
 });
 
-/** Run something that leaves the page (sign out, say), unless a form holds it until the reader agrees. */
+/** Run something that leaves the page (sign out, say) once any unsaved changes are discarded. */
 export function whenFree(action: () => void): void {
-  const blocker = tab?.blocker();
-  if (blocker && blocker(null, action)) return;
-  action();
+  void confirmDiscard().then((discarded) => discarded && action());
 }
 
 export function subscribe(listener: () => void): () => void {
@@ -54,7 +44,8 @@ export function snapshot(): string {
   return tab ? tab.snapshot() : "/";
 }
 
-export function navigate(to: string, options: { replace?: boolean; force?: boolean } = {}): void {
+export function navigate(to: string, { force = false, ...options }: { replace?: boolean; force?: boolean } = {}): void {
+  if (force) for (const bar of unsavedBars()) setSaveState(bar, { status: "clean" });
   tab?.navigate(to, options);
 }
 

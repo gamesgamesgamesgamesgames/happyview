@@ -3,13 +3,13 @@ import Icon from "@happyview/design-system/astro/Icon.astro";
 import Button from "@happyview/design-system/astro/Button.astro";
 import Dialog from "@happyview/design-system/astro/Dialog.astro";
 import ActorTypeahead from "../../ui/ActorTypeahead.astro";
-import PageHeader from "../PageHeader.astro";
+import PageHeader from "@happyview/design-system/astro/PageHeader.astro";
 
 /** Integrations › Labelers (labelerList.ts). */
 ---
 
 <div class="hv-page" data-screen="labelers">
-  <PageHeader title="Labelers" icon="tag">
+  <PageHeader title="Labelers" icon={{ grid: 24, name: "tag" }}>
     <Fragment slot="actions">
       <button type="button" class="hv-button hv-button--primary" data-action="add" hidden>
         <span class="hv-button-body"><Icon grid={24} name="plus" /><span>Add labeler</span></span>

@@ -1,4 +1,5 @@
 ---
+import PageHeader from "@happyview/design-system/astro/PageHeader.astro";
 import Icon from "@happyview/design-system/astro/Icon.astro";
 import Button from "@happyview/design-system/astro/Button.astro";
 import Dialog from "@happyview/design-system/astro/Dialog.astro";
@@ -17,12 +18,9 @@ const tabs = Object.keys(SPACE_TAB_LABELS) as SpaceTab[];
     <h2 class="hv-state-title">There's nothing at this address</h2>
   </div>
   <div class="hv-slot" data-slot="state"></div>
-  <header class="hv-page-header" hidden>
-    <div class="hv-page-heading">
-      <h1 class="hv-page-title" data-slot="title"></h1>
-      <p class="hv-page-subtitle"><span class="hv-mono" data-slot="uri"></span><span class="hv-slot" data-slot="copy"></span></p>
-    </div>
-  </header>
+  <PageHeader variant="detail" title="" titleProps={{ "data-slot": "title" }} hidden>
+    <span slot="subtitle" data-slot="uri"></span><span slot="subtitle" class="hv-slot" data-slot="copy"></span>
+  </PageHeader>
   <div class="hv-detail-body" data-slot="body" hidden>
     <Tabs label="Space sections" items={tabs.map((key) => ({ key, label: SPACE_TAB_LABELS[key], href: corePaths.space("_", key) }))} data-tabs />
     <div class="hv-tab-panel">

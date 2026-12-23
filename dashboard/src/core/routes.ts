@@ -192,7 +192,7 @@ export const corePaths = {
   plugin: (id: string) => `/plugins/${enc(id)}`,
   publishing: () => "/publishing",
   api: (tab: ApiTab = "clients") => `/api/${tab}`,
-};
+} satisfies Record<string, (...args: never[]) => `/${string}`>;
 
 export const SCRIPTS_TAB_LABELS: Record<ScriptsTab, string> = {
   list: "Scripts",

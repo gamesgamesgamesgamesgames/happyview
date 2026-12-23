@@ -7,7 +7,7 @@ import { corePaths, SCRIPTS_TAB_LABELS, type ScriptsTab } from "../../routes";
 import ListControls from "@happyview/design-system/astro/ListControls.astro";
 import ListFilters from "@happyview/design-system/astro/ListFilters.astro";
 import SearchField from "@happyview/design-system/astro/SearchField.astro";
-import PageHeader from "../PageHeader.astro";
+import PageHeader from "@happyview/design-system/astro/PageHeader.astro";
 import { SCRIPT_SORTS, scriptFilters } from "./rules";
 
 /**
@@ -21,7 +21,7 @@ const tabs = Object.keys(SCRIPTS_TAB_LABELS) as ScriptsTab[];
   <div class="hv-state hv-state--empty" data-slot="not-found" hidden>
     <h2 class="hv-state-title">There's nothing at this address</h2>
   </div>
-  <PageHeader title="Scripts" icon="code" />
+  <PageHeader title="Scripts" icon={{ grid: 24, name: "code" }} />
   <div class="hv-detail-body" data-slot="body">
     <Tabs label="Scripts sections" items={tabs.map((key) => ({ key, label: SCRIPTS_TAB_LABELS[key], href: corePaths.scriptsTab(key) }))} data-tabs />
     <div class="hv-tab-panel">

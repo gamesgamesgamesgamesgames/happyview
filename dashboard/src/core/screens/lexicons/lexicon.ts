@@ -1,4 +1,4 @@
-import { openDialog } from "@happyview/design-system/behaviors";
+import { openDialog, type KeptPath } from "@happyview/design-system/behaviors";
 import { lexiconTitle } from "../../data/nsid";
 import { isLocked, type LexiconDetail } from "../../data/types";
 import { confirming } from "../../dom/confirm";
@@ -6,9 +6,9 @@ import { copyButton } from "../../dom/copy";
 import { redraw } from "../../dom/h";
 import { host } from "../../dom/host";
 import { actionMenu, type ActionEntry } from "../../dom/menu";
+import { headerPart } from "../../dom/pageHeader";
 import { resource, staleNotice, viewState } from "../../dom/resource";
 import { saveBar } from "../../dom/saveBar";
-import { unsavedGuard } from "../../dom/unsaved";
 import { formatCount } from "../../format";
 import { corePaths, LEXICON_TABS, resolveCoreRoute, type LexiconTab } from "../../routes";
 import { onInstance, relativePath } from "../../shell/instanceFrame";
@@ -51,7 +51,7 @@ onInstance("[data-screen=lexicon]", (root, instance, signal) => {
   }
   const { nsid } = route;
   const tab: LexiconTab = route.screen === "record" ? "records" : route.tab;
-  const here = `${basePath}${corePaths.lexicon(nsid)}`;
+  const here: KeptPath = `${basePath}${corePaths.lexicon(nsid)}`;
   const handle = handles(api);
   const detail = resource(() => api.getLexicon(nsid), draw, signal, { basePath, key: `lexicon:${nsid}` });
   const deleting = $<HTMLDialogElement>("#lexicon-delete");
@@ -71,6 +71,10 @@ onInstance("[data-screen=lexicon]", (root, instance, signal) => {
     $("[data-slot=save-bar]"),
     {
       label: "Save settings",
+      dialog: $<HTMLDialogElement>("#lexicon-unsaved"),
+      // This lexicon's own pages (its tabs, a record's sheet) keep the edits.
+      keep: [`${here}/*`],
+      keepsDraft: true,
       onDiscard: () => discard(),
       onReview: () => {
         if (!drafts) return;
@@ -91,8 +95,6 @@ onInstance("[data-screen=lexicon]", (root, instance, signal) => {
     },
     signal,
   );
-  // This lexicon's own pages (its tabs, a record's sheet) keep the edits.
-  const guard = unsavedGuard($<HTMLDialogElement>("#lexicon-unsaved"), () => discard(), signal, (path) => path === here || path.startsWith(`${here}/`));
   const discard = () => {
     drafts?.settings.discard();
     drafts?.json.discard();
@@ -130,7 +132,6 @@ onInstance("[data-screen=lexicon]", (root, instance, signal) => {
       error: jsonDirty && problems > 0 ? `${problems} ${problems === 1 ? "problem" : "problems"} to fix in the JSON` : (settings.error() ?? undefined),
       saveDisabled: jsonDirty ? problems > 0 : settings.invalid() !== null,
     });
-    guard(settings.dirty() || jsonDirty);
   };
 
   /** Publish now, and Delete or Remove, where the lexicon allows them. */
@@ -248,7 +249,7 @@ onInstance("[data-screen=lexicon]", (root, instance, signal) => {
     redraw($("[data-slot=meta]"), editedBadge(lexicon.editedSinceDeploy, handle, signal));
     const items = actions(lexicon);
     const actionSlot = $<HTMLElement>("[data-slot=actions]");
-    actionSlot.hidden = items.length === 0;
+    headerPart(actionSlot, "actions").hidden = items.length === 0;
     const menu = actionMenu({ id: "lexicon-actions", label: "Actions", items, appearance: "button", into: actionSlot.querySelector<HTMLElement>("[data-hv-menu]") ?? undefined });
     if (!menu.isConnected) actionSlot.replaceChildren(menu);
     synced.hidden = !(lexicon.source === "project" && !isLocked(lexicon) && lexicon.editedSinceDeploy);

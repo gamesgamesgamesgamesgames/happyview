@@ -4,7 +4,7 @@ import Dialog from "@happyview/design-system/astro/Dialog.astro";
 import Tabs from "@happyview/design-system/astro/Tabs.astro";
 import { corePaths, type GeneralTab } from "../../routes";
 import UnsavedDialog from "../../ui/UnsavedDialog.astro";
-import PageHeader from "../PageHeader.astro";
+import PageHeader from "@happyview/design-system/astro/PageHeader.astro";
 import { GENERAL_TAB_LABELS } from "./settings";
 
 /** Settings › General, each tab its own address (general.ts). */
@@ -15,7 +15,7 @@ const tabs = Object.keys(GENERAL_TAB_LABELS) as GeneralTab[];
   <div class="hv-state hv-state--empty" data-slot="not-found" hidden>
     <h2 class="hv-state-title">There's nothing at this address</h2>
   </div>
-  <PageHeader title="General" icon="sliders" />
+  <PageHeader title="General" icon={{ grid: 24, name: "sliders" }} />
   <div class="hv-detail-body" data-slot="body">
     <Tabs label="General sections" items={tabs.map((key) => ({ key, label: GENERAL_TAB_LABELS[key], href: corePaths.general(key) }))} data-tabs />
     <div class="hv-tab-panel">

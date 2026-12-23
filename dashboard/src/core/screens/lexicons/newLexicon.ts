@@ -1,6 +1,6 @@
 import { host } from "../../dom/host";
+import { headerPart } from "../../dom/pageHeader";
 import { saveBar } from "../../dom/saveBar";
-import { unsavedGuard } from "../../dom/unsaved";
 import { corePaths } from "../../routes";
 import { onInstance } from "../../shell/instanceFrame";
 import { jsonDraft, jsonPanel, type SaveLexicon } from "./lexiconEditor";
@@ -13,7 +13,7 @@ import { LEXICON_TEMPLATE } from "./rules";
  */
 onInstance("[data-screen=new-lexicon]", (root, { api, basePath }, signal) => {
   const $ = <E extends Element>(selector: string) => root.querySelector<E>(selector)!;
-  const actions = $<HTMLElement>("[data-slot=actions]");
+  const actions = headerPart($("[data-slot=actions]"), "actions");
   const open = $<HTMLAnchorElement>("[data-slot=open]");
   actions.hidden = true;
   const draft = jsonDraft(LEXICON_TEMPLATE, { exact: true });
@@ -38,6 +38,7 @@ onInstance("[data-screen=new-lexicon]", (root, { api, basePath }, signal) => {
     panel.bar,
     {
       label: "Save the lexicon JSON",
+      dialog: $<HTMLDialogElement>("#lexicon-new-unsaved"),
       quiet: true,
       onDiscard: () => draft.discard(),
       onSave: () => void draft.save(false, run),
@@ -45,7 +46,6 @@ onInstance("[data-screen=new-lexicon]", (root, { api, basePath }, signal) => {
     },
     signal,
   );
-  const guard = unsavedGuard($<HTMLDialogElement>("#lexicon-new-unsaved"), () => draft.discard(), signal);
 
   const sync = () => {
     const dirty = draft.dirty();
@@ -59,7 +59,6 @@ onInstance("[data-screen=new-lexicon]", (root, { api, basePath }, signal) => {
       saveDisabled: errors > 0,
       review: { reviewing: draft.reviewing(), disabled: errors > 0 },
     });
-    guard(dirty);
   };
   draft.listen(sync, signal);
   sync();

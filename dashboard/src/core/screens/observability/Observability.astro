@@ -5,7 +5,7 @@ import Dialog from "@happyview/design-system/astro/Dialog.astro";
 import Tabs from "@happyview/design-system/astro/Tabs.astro";
 import { corePaths, type ObservabilityTab } from "../../routes";
 import { CATEGORIES, SEVERITIES } from "../logs/eventQuery";
-import PageHeader from "../PageHeader.astro";
+import PageHeader from "@happyview/design-system/astro/PageHeader.astro";
 import { OBSERVABILITY_TAB_LABELS } from "./health";
 
 /** Metrics › Observability, each tab its own address (observability.ts). */
@@ -16,7 +16,7 @@ const tabs = Object.keys(OBSERVABILITY_TAB_LABELS) as ObservabilityTab[];
   <div class="hv-state hv-state--empty" data-slot="not-found" hidden>
     <h2 class="hv-state-title">There's nothing at this address</h2>
   </div>
-  <PageHeader title="Observability" icon="logs" />
+  <PageHeader title="Observability" icon={{ grid: 24, name: "logs" }} />
   <div class="hv-detail-body" data-slot="body">
     <Tabs label="Observability sections" items={tabs.map((key) => ({ key, label: OBSERVABILITY_TAB_LABELS[key], href: corePaths.observability(key) }))} data-tabs />
     <div class="hv-tab-panel">
