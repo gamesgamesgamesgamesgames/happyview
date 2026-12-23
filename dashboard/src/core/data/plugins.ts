@@ -38,10 +38,19 @@ export type InstalledPlugin = {
   name: string;
   version: string;
   description: string | null;
+  iconUrl: string | null;
+  bannerUrl: string | null;
   type: "auth" | "interpreter" | "library" | (string & {});
   namespace: string | null;
   source: string;
   url: string | null;
+  sha256: string | null;
+  /** Whether it's running. One that isn't is summarized from what it was last accepted with. */
+  loaded: boolean;
+  /** What its manifest asked beyond the operator's consent when it loaded, left out until a reload accepts it. */
+  beyondConsent: string[];
+  /** The collections whose record events its own script hears before the operator's. */
+  recordScripts: string[];
   requiredSecrets: SecretDefinition[];
   secretsConfigured: boolean;
   loadedAt: string | null;
@@ -72,6 +81,18 @@ export type InstalledPlugin = {
 };
 
 export type PluginHook = { name: string; description: string | null };
+
+/** A setting a plugin's manifest declares: its type, and the default it reads when the operator sets none. */
+export type PluginSettingDefinition = { key: string; name: string; description: string | null } & (
+  | { type: "string"; default: string | null }
+  | { type: "bool"; default: boolean | null }
+  | { type: "number"; default: number | null; min: number | null; max: number | null }
+  | { type: "list"; default: string[] | null }
+  | { type: "enum"; options: string[]; default: string | null }
+);
+
+/** A plugin's declared settings, and only the values the operator set. */
+export type PluginSettings = { definitions: PluginSettingDefinition[]; stored: Record<string, unknown> };
 
 export type CataloguePlugin = {
   /** The project name; with `publisherDid`, what an install names. */
@@ -112,9 +133,11 @@ export type PluginOrigin =
 /** What an installed plugin needs from its operator, worst first. */
 export function attention(p: InstalledPlugin): string[] {
   const out: string[] = [];
+  if (!p.loaded) out.push("Not loaded");
   if (p.registry?.installedState === "retired") out.push("Retired version");
   if (p.requiredSecrets.length > 0 && !p.secretsConfigured) out.push("Needs configuration");
   if (p.updateAvailable && p.latestInstallable) out.push("Update available");
+  if (p.loaded && p.beyondConsent.length > 0) out.push("Update needs consent");
   return out;
 }
 
@@ -141,6 +164,12 @@ export function newCapabilities(previous: CapabilityReport, next: CapabilityRepo
     return collections.length ? [{ ...c, collections }] : [];
   });
 }
+
+/** What `next` ships that `installed` doesn't. */
+export const newLexicons = (installed: readonly ShippedLexicon[], next: readonly ShippedLexicon[]): ShippedLexicon[] => {
+  const held = new Set(installed.map((l) => l.id));
+  return next.filter((l) => !held.has(l.id));
+};
 
 /** Every lexicon removing `plugin` has to say what becomes of: the ones it owns, then the ones it dropped. */
 export const installedLexicons = (plugin: Pick<InstalledPlugin, "lexicons" | "droppedLexicons">): string[] => [...new Set([...plugin.lexicons, ...plugin.droppedLexicons])];
@@ -204,10 +233,16 @@ export type WirePlugin = {
   name: string;
   version: string;
   description?: string | null;
+  icon_url?: string | null;
+  banner_url?: string | null;
   plugin_type: string;
   namespace?: string | null;
   source?: string;
   url?: string | null;
+  sha256?: string | null;
+  loaded?: boolean;
+  beyond_consent?: string[];
+  record_scripts?: string[];
   required_secrets?: { key: string; name: string; description: string | null }[];
   secrets_configured?: boolean;
   loaded_at?: string | null;
@@ -256,10 +291,16 @@ export function toInstalled(p: WirePlugin): InstalledPlugin {
     name: p.name,
     version: p.version,
     description: p.description ?? null,
+    iconUrl: p.icon_url ?? null,
+    bannerUrl: p.banner_url ?? null,
     type: p.plugin_type,
     namespace: p.namespace ?? null,
     source: p.source ?? "url",
     url: p.url ?? null,
+    sha256: p.sha256 ?? null,
+    loaded: p.loaded ?? true,
+    beyondConsent: p.beyond_consent ?? [],
+    recordScripts: p.record_scripts ?? [],
     requiredSecrets: p.required_secrets ?? [],
     secretsConfigured: p.secrets_configured ?? true,
     loadedAt: p.loaded_at ?? null,
@@ -357,6 +398,16 @@ export const acceptanceBody = (a: Acceptance) => ({
 });
 
 /** The body an install or reload sends for an origin. */
+/** `keep_lexicons` and `remove_lexicons`, each a comma-separated list. */
+export function disposalQuery(lexicons: Record<string, LexiconDisposal>): URLSearchParams {
+  const query = new URLSearchParams();
+  for (const disposal of ["keep", "remove"] as const) {
+    const ids = Object.keys(lexicons).filter((l) => lexicons[l] === disposal);
+    if (ids.length) query.set(`${disposal}_lexicons`, ids.join(","));
+  }
+  return query;
+}
+
 export function originBody(origin: PluginOrigin): Record<string, unknown> {
   if ("url" in origin) return { url: origin.url, ...(origin.sha256 ? { sha256: origin.sha256 } : {}) };
   const r = origin.registry;
@@ -392,3 +443,32 @@ export function releasesByChannel(project: Pick<CataloguePlugin, "channels" | "r
     (b.publishedAt ? Date.parse(b.publishedAt) : -Infinity) - (a.publishedAt ? Date.parse(a.publishedAt) : -Infinity) || b.version.localeCompare(a.version, undefined, { numeric: true });
   return order.map((channel) => ({ channel, current: project.channels[channel]?.version, releases: [...groups.get(channel)!].sort(newest) }));
 }
+
+export type WireSetting = { key: string; name: string; description?: string | null; type: string; default?: unknown; min?: number | null; max?: number | null; options?: string[] };
+
+const strings = (value: unknown): string[] | null => (Array.isArray(value) ? value.filter((v): v is string => typeof v === "string") : null);
+
+/** A declared setting, or null for a type this dashboard doesn't know. */
+export function toSetting(w: WireSetting): PluginSettingDefinition | null {
+  const base = { key: w.key, name: w.name, description: w.description ?? null };
+  const d = w.default;
+  switch (w.type) {
+    case "string":
+      return { ...base, type: "string", default: typeof d === "string" ? d : null };
+    case "bool":
+      return { ...base, type: "bool", default: typeof d === "boolean" ? d : null };
+    case "number":
+      return { ...base, type: "number", default: typeof d === "number" ? d : null, min: w.min ?? null, max: w.max ?? null };
+    case "list":
+      return { ...base, type: "list", default: strings(d) };
+    case "enum":
+      return { ...base, type: "enum", options: w.options ?? [], default: typeof d === "string" ? d : null };
+    default:
+      return null;
+  }
+}
+
+export const toSettings = (w: { definitions?: WireSetting[]; stored?: Record<string, unknown> }): PluginSettings => ({
+  definitions: (w.definitions ?? []).map(toSetting).filter((d): d is PluginSettingDefinition => d !== null),
+  stored: w.stored ?? {},
+});

@@ -25,7 +25,7 @@ function frame() {
 }
 
 const shown = () => [...document.querySelectorAll<HTMLElement>("[data-frame-view]")].filter((v) => !v.hidden).map((v) => v.dataset.frameView);
-const team = (members: unknown[] = []) => ({ listTeam: () => Promise.resolve(members) }) as unknown as AdminApi;
+const team = (members: unknown[] = []) => ({ getCaller: () => Promise.resolve(null), listTeam: () => Promise.resolve(members) }) as unknown as AdminApi;
 const api = team();
 const settled = () => new Promise((resolve) => setTimeout(resolve, 0));
 
@@ -70,8 +70,8 @@ describe("onInstance", () => {
   });
 
   test("waits for the viewer's permissions before setting a screen up (parity audit, Dec 23)", async () => {
-    let answer: (members: unknown[]) => void = () => undefined;
-    const slow = { listTeam: () => new Promise((resolve) => (answer = resolve)) } as unknown as AdminApi;
+    let answer: (caller: unknown) => void = () => undefined;
+    const slow = { getCaller: () => new Promise((resolve) => (answer = resolve)) } as unknown as AdminApi;
     const setups: string[] = [];
     onInstance("[data-screen=test]", (_root, instance) => void setups.push(instance.key));
     frame();
@@ -80,7 +80,7 @@ describe("onInstance", () => {
     hosted.set({ status: "ready", instance: { key: "slow", api: slow, basePath: "" } });
     expect(shown()).toEqual(["loading"]);
     expect(setups).toEqual([]);
-    answer([{ did: "did:plc:owner", isSuper: true, permissions: [] }]);
+    answer({ did: "did:plc:owner", isSuper: true, permissions: [] });
     await settled();
     expect(shown()).toEqual(["ready"]);
     expect(setups).toEqual(["slow"]);

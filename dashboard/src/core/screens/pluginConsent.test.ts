@@ -1,10 +1,10 @@
 import { describe, expect, test } from "bun:test";
 import { AdminApiError } from "../data/api";
 import { createFixtureAdapter } from "../data/fixtures";
-import { capabilityHosts, hostChange, type Acceptance, type InstalledPlugin, type PluginPreview } from "../data/plugins";
+import { attention, capabilityHosts, disposalQuery, hostChange, toInstalled, type Acceptance, type InstalledPlugin, type PluginPreview } from "../data/plugins";
 import { isConsentRefusal, reloadInstalled, reloadPreviewed } from "../data/pluginReload";
 import { withDom } from "../testing/dom";
-import { capabilityList } from "./plugins/parts";
+import { capabilityList, permissionChange } from "./plugins/parts";
 
 withDom();
 
@@ -130,5 +130,78 @@ describe("reloading a plugin", () => {
     expect(isConsentRefusal(new AdminApiError("invalid", "capability consent missing: log", { status: 400 }))).toBe(true);
     expect(isConsentRefusal(new AdminApiError("invalid", "capability consent missing: log", { status: 409 }))).toBe(false);
     expect(isConsentRefusal(new Error("capability consent missing: log"))).toBe(false);
+  });
+});
+
+describe("what a plugin needs from its operator", () => {
+  const base = async (id: string) => (await createFixtureAdapter().listPlugins()).plugins.find((p) => p.id === id)!;
+
+  test("one that didn't load says so first, and a manifest asking more than was accepted asks for consent", async () => {
+    expect(attention(await base("moderation-queue"))).toEqual(["Not loaded"]);
+    expect(attention(await base("webhook-relay"))).toEqual(["Update needs consent"]);
+    expect(attention({ ...(await base("moderation-queue")), loaded: true })).toEqual(["Update needs consent"]);
+  });
+
+  test("HappyView's plugin states map across, and an older release's absent fields read as loaded with nothing pending", () => {
+    const wire = { id: "p", name: "P", version: "1.0.0", plugin_type: "library" };
+    expect(toInstalled(wire)).toMatchObject({ loaded: true, beyondConsent: [], recordScripts: [], sha256: null, iconUrl: null });
+    expect(toInstalled({ ...wire, loaded: false, beyond_consent: ["kv:write"], record_scripts: ["a.b.c"], sha256: "ab" })).toMatchObject({ loaded: false, beyondConsent: ["kv:write"], recordScripts: ["a.b.c"], sha256: "ab" });
+  });
+
+  test("a reload whose manifest now ships another lexicon asks first, naming only the new one", async () => {
+    const modq = await base("moderation-queue");
+    const api = createFixtureAdapter();
+    const outcome = await reloadInstalled(api, modq);
+    if (outcome.kind !== "consent") throw new Error("expected a consent");
+    expect(outcome.added.map((c) => c.name)).toEqual(["network:request"]);
+    expect(outcome.lexicons.map((l) => l.id)).toEqual(["com.example.modq.decision"]);
+    const reloaded = await reloadPreviewed(api, modq.id, outcome.preview);
+    expect(reloaded).toMatchObject({ loaded: true, beyondConsent: [], lexicons: ["com.example.modq.decision"] });
+    const lexiconOnly = { reloadPlugin: () => Promise.reject(new Error("not called")), previewPlugin: () => Promise.resolve({ ...outcome.preview, capabilities: modq.capabilities, allowedHosts: [] }) };
+    const again = await reloadInstalled(lexiconOnly, modq);
+    expect(again.kind === "consent" && again.added.length === 0 && again.lexicons.length === 1).toBe(true);
+  });
+
+  test("the consent lists the new lexicons and a capability's collections", () => {
+    const fragment = permissionChange({
+      added: [{ name: "record_scripts:named", risk: "high", description: "Runs on record events.", collections: ["app.bsky.feed.post"] }],
+      hosts: null,
+      lexicons: [{ id: "com.example.modq.decision", type: "record", status: "adds", indexes: true, backfills: false }],
+      allowedHosts: [],
+      consent: false,
+      onConsent: () => {},
+    });
+    const holder = document.createElement("div");
+    holder.append(fragment);
+    expect(holder.textContent).toContain("Collections: app.bsky.feed.post");
+    expect(holder.textContent).toContain("new lexicons");
+    expect(holder.textContent).toContain("com.example.modq.decision");
+    expect(holder.textContent).toContain("indexed");
+  });
+});
+
+describe("lexicons a plugin no longer ships", () => {
+  test("keeping or removing one takes it off the list; naming none is refused", async () => {
+    const api = createFixtureAdapter();
+    await expect(api.releaseDroppedLexicons("atmosphere-search", {})).rejects.toMatchObject({ status: 400 });
+    await api.releaseDroppedLexicons("atmosphere-search", { "com.example.search.legacyDoc": "keep" });
+    expect((await api.listPlugins()).plugins.find((p) => p.id === "atmosphere-search")!.droppedLexicons).toEqual([]);
+  });
+
+  test("the query names each disposal once", () => {
+    expect(disposalQuery({ "a.b.c": "keep", "d.e.f": "remove", "g.h.i": "keep" }).toString()).toBe("keep_lexicons=a.b.c%2Cg.h.i&remove_lexicons=d.e.f");
+    expect(disposalQuery({}).toString()).toBe("");
+  });
+});
+
+describe("the fixtures' caller", () => {
+  test("is the super user, or the team member named as the viewer", async () => {
+    expect(await createFixtureAdapter().getCaller()).toMatchObject({ isSuper: true });
+    expect(await createFixtureAdapter({ viewer: "did:plc:ragtjsm2j2vknwkz3zp4oxrd" }).getCaller()).toEqual({
+      did: "did:plc:ragtjsm2j2vknwkz3zp4oxrd",
+      isSuper: false,
+      permissions: ["lexicons:read", "lexicons:create", "records:read", "scripts:read", "scripts:manage"],
+    });
+    await expect(createFixtureAdapter({ viewer: "did:plc:nobody" }).getCaller()).rejects.toMatchObject({ status: 403 });
   });
 });

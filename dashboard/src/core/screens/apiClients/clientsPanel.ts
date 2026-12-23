@@ -17,7 +17,6 @@ import { listing } from "../../ui/listing";
 import { applyList } from "@happyview/design-system/behaviors";
 import { splitList } from "../splitList";
 import { viewing } from "../../shell/viewer";
-import { resolveViewer } from "../team/viewer";
 import { focusToolbar } from "../toolbar";
 import {
   BLANK_CLIENT,
@@ -98,11 +97,6 @@ export function clientsPanel(panel: HTMLElement, root: HTMLElement, { api, baseP
   const consentHelp = $<HTMLTemplateElement>("template[data-consent-help]");
   const input = (id: string) => $<HTMLInputElement>(`#${id}`);
   const tableShown = () => viewSlot.querySelector<HTMLElement>("[data-hv-view-toggle]")?.dataset.view === "table";
-  const team = resource(
-    () => api.listTeam(),
-    () => draw(),
-    signal,
-  );
   const defaults = resource(
     () => api.getRateLimitDefaults(),
     () => drawDefaultLimit(),
@@ -154,10 +148,7 @@ export function clientsPanel(panel: HTMLElement, root: HTMLElement, { api, baseP
     return state.status === "ready" ? state.data : [];
   };
   const showing = () => loaded().find((c) => c.id === showingId) ?? null;
-  const canEdit = () => {
-    const viewer = resolveViewer(team.get(), viewerDid);
-    return viewer.ready && viewer.holds("api-clients:edit");
-  };
+  const canEdit = () => viewing({ api, viewerDid }).holds("api-clients:edit");
 
   const setActive = async (client: ApiClient, active: boolean) => {
     busy = client.id;

@@ -1,13 +1,15 @@
 import { icon } from "@happyview/design-system/behaviors";
 import type { AdminApi } from "../../data/api";
-import type { InstalledPlugin } from "../../data/plugins";
+import type { InstalledPlugin, PluginSettingDefinition } from "../../data/plugins";
 import { badge } from "../../dom/bits";
+import { switchRow } from "../../dom/controls";
 import { ariaDisabled, button, h, loading, redraw, skeleton } from "../../dom/h";
+import { choiceMenu } from "../../dom/menu";
 import { failed, resource } from "../../dom/resource";
 import { itemsOf, rowsOf } from "../../ui/listRows";
-import { listField } from "../../ui/listField";
+import { listField, type ListField } from "../../ui/listField";
 import { toast } from "../../ui/toasts";
-import { MASK, secretsBody } from "./rules";
+import { draftFromStored, MASK, secretsBody, valuesFromDraft, type SettingDraft } from "./rules";
 
 /** A secret's field: masked until shown, and never offered to a password manager. */
 function secretField({ id, label, placeholder, helper, disabled, value, onInput }: { id: string; label: string; placeholder: string; helper?: string | null; disabled: boolean; value: string; onInput: (value: string, input: HTMLInputElement) => void }) {
@@ -45,28 +47,41 @@ function secretField({ id, label, placeholder, helper, disabled, value, onInput 
 }
 
 /**
- * A plugin's secrets and, when it declares network:request:defined, the
- * hosts it may reach. Secrets come back masked; a field that wasn't touched
- * sends the mask back, which keeps its stored value, and Clear sends "",
- * which removes it. The hosts are the instance's list (GET allowed-hosts),
- * not the manifest's. Both saves are PUTs.
+ * A plugin's declared settings, its secrets and, when it declares
+ * network:request:defined, the hosts it may reach. Secrets come back masked;
+ * a field that wasn't touched sends the mask back, which keeps its stored
+ * value, and Clear sends "", which removes it. The hosts are the instance's
+ * list (GET allowed-hosts), not the manifest's. Every save is a PUT.
  */
 export function pluginSettings(slot: HTMLElement, api: AdminApi, plugin: InstalledPlugin, changes: boolean, onSaved: () => void, signal: AbortSignal): void {
   const editable = api.capabilities.patchRequests && changes;
   const declaresHosts = plugin.capabilities.declared.some((c) => c.name === "network:request:defined");
-  if (plugin.requiredSecrets.length === 0 && !declaresHosts) return redraw(slot, h("p", { class: "hv-muted" }, "Nothing to set."));
   const secrets = resource(() => (plugin.requiredSecrets.length ? api.getPluginSecrets(plugin.id) : Promise.resolve({} as Record<string, string>)), draw, signal);
   const stored = resource(() => (declaresHosts ? api.getPluginAllowedHosts(plugin.id) : Promise.resolve([] as string[])), draw, signal);
+  // HappyView reads a plugin's settings only while it's loaded.
+  const declared = resource(() => (plugin.loaded ? api.getPluginSettings(plugin.id) : Promise.resolve({ definitions: [], stored: {} })), draw, signal);
   // Only what the operator changed: everything else goes back as it came.
   let edits: Record<string, string> = {};
   // The rows as typed, kept whole so clearing one doesn't shift the next into it (#88 re-review); items only on save.
   let hosts: string[] | null = null;
-  let busy: "secrets" | "hosts" | null = null;
+  let draft: Record<string, SettingDraft> | null = null;
+  const lists = new Map<string, ListField>();
+  let busy: "settings" | "secrets" | "hosts" | null = null;
 
+  const settingsSlot = h("div", { class: "hv-slot" });
   const secretsSlot = h("div", { class: "hv-slot" });
   const hostsSlot = h("div", { class: "hv-slot" });
+  const saveSettings = button({ variant: "primary" }, "Save settings");
   const saveSecrets = button({ variant: "primary" }, "Save secrets");
   const saveHosts = button({ variant: "primary" }, "Save hosts");
+  const settingsSection = h("section", { class: "hv-section", "aria-labelledby": "plugin-settings-heading", hidden: !plugin.loaded }, h("h2", { id: "plugin-settings-heading", class: "hv-section-title" }, "settings"), settingsSlot);
+  const nothing = h("p", { class: "hv-muted", hidden: true }, "Nothing to set.");
+  const settingsChanged = () => {
+    const read = declared.get();
+    if (read.status !== "ready" || !draft) return false;
+    const { definitions } = read.data;
+    return JSON.stringify(valuesFromDraft(definitions, draft)) !== JSON.stringify(valuesFromDraft(definitions, draftFromStored(definitions, read.data.stored)));
+  };
   const hostList = listField({
     label: "hosts",
     help: "A leading *. allows subdomains. Paste a list to add several.",
@@ -80,7 +95,7 @@ export function pluginSettings(slot: HTMLElement, api: AdminApi, plugin: Install
   });
   hostList.element.disabled = !editable;
 
-  const save = async (what: "secrets" | "hosts", work: () => Promise<void>, done: () => void) => {
+  const save = async (what: "settings" | "secrets" | "hosts", work: () => Promise<void>, done: () => void) => {
     busy = what;
     sync();
     try {
@@ -97,6 +112,24 @@ export function pluginSettings(slot: HTMLElement, api: AdminApi, plugin: Install
     }
   };
 
+  saveSettings.addEventListener(
+    "click",
+    () => {
+      const read = declared.get();
+      if (saveSettings.getAttribute("aria-disabled") === "true" || read.status !== "ready" || !draft) return;
+      const values = valuesFromDraft(read.data.definitions, draft);
+      void save(
+        "settings",
+        () => api.setPluginSettings(plugin.id, values).then(() => undefined),
+        () => {
+          draft = null;
+          lists.clear();
+          declared.reload();
+        },
+      );
+    },
+    { signal },
+  );
   saveSecrets.addEventListener(
     "click",
     () => {
@@ -131,6 +164,8 @@ export function pluginSettings(slot: HTMLElement, api: AdminApi, plugin: Install
   );
 
   function sync(): void {
+    loading(saveSettings, busy === "settings");
+    ariaDisabled(saveSettings, busy !== null || !settingsChanged());
     loading(saveSecrets, busy === "secrets");
     ariaDisabled(saveSecrets, busy !== null || Object.keys(edits).length === 0);
     const read = stored.get();
@@ -197,8 +232,76 @@ export function pluginSettings(slot: HTMLElement, api: AdminApi, plugin: Install
     redraw(hostsSlot, h("div", { class: "hv-form" }, hostList.element, editable && h("div", { class: "hv-section-actions" }, saveHosts)));
   }
 
+  function settingField(d: PluginSettingDefinition, value: SettingDraft): HTMLElement {
+    const id = `plugin-setting-${d.key}`;
+    const set = (next: SettingDraft, redrawn = false) => {
+      draft = { ...draft, [d.key]: next };
+      if (redrawn) drawSettings();
+      sync();
+    };
+    if (d.type === "bool") return switchRow({ label: d.name, description: d.description, checked: value === true, disabled: !editable, keep: id, onChange: (on) => set(on, true) });
+    if (d.type === "list") {
+      let field = lists.get(d.key);
+      if (!field) {
+        field = listField({ label: d.name, help: d.description ?? undefined, itemLabel: (i) => `${d.name} ${i + 1}`, split: { newlines: true, commas: false, spaces: false }, onChange: (rows) => set(rows) });
+        field.set(Array.isArray(value) ? value : [""]);
+        field.element.disabled = !editable;
+        lists.set(d.key, field);
+      }
+      return field.element;
+    }
+    const helper = [d.description, d.type === "number" && d.min != null && d.max != null ? `From ${d.min} to ${d.max}.` : null].filter(Boolean).join(" ") || null;
+    const field = h("div", { class: "hv-field" }, h(d.type === "enum" ? "span" : "label", d.type === "enum" ? { id: `${id}-label`, class: "hv-field-label" } : { for: id, class: "hv-field-label" }, d.name));
+    if (d.type === "enum") {
+      field.append(
+        choiceMenu({
+          id,
+          labelledby: `${id}-label`,
+          describedby: helper ? `${id}-helper` : undefined,
+          value: typeof value === "string" ? value : "",
+          disabled: !editable,
+          options: [{ value: "", label: d.default ? `Default (${d.default})` : "Not set" }, ...d.options.map((o) => ({ value: o, label: o }))],
+          onSelect: (next) => set(next, true),
+        }),
+      );
+    } else {
+      const input = h("input", {
+        id,
+        class: "hv-input",
+        inputmode: d.type === "number" ? "decimal" : undefined,
+        placeholder: d.default != null ? String(d.default) : undefined,
+        disabled: !editable,
+        "aria-describedby": helper ? `${id}-helper` : undefined,
+        "data-keep": id,
+        oninput: () => set(input.value),
+      });
+      input.value = typeof value === "string" ? value : "";
+      field.append(input);
+    }
+    if (helper) field.append(h("p", { id: `${id}-helper`, class: "hv-field-helper" }, helper));
+    return field;
+  }
+
+  function drawSettings(): void {
+    const read = declared.get();
+    if (read.status === "loading") return redraw(settingsSlot, skeleton("Loading settings…", 2));
+    if (read.status === "error") return redraw(settingsSlot, failed("the settings", read, declared.reload));
+    const { definitions } = read.data;
+    draft ??= draftFromStored(definitions, read.data.stored);
+    const values = draft;
+    redraw(
+      settingsSlot,
+      h("div", { class: "hv-form" }, definitions.map((d) => settingField(d, values[d.key] ?? "")), editable && h("div", { class: "hv-section-actions" }, saveSettings)),
+    );
+  }
+
   function draw(): void {
     if (signal.aborted) return;
+    const read = declared.get();
+    const none = read.status === "ready" && read.data.definitions.length === 0;
+    settingsSection.hidden = !plugin.loaded || none;
+    nothing.hidden = !(plugin.requiredSecrets.length === 0 && !declaresHosts && (none || !plugin.loaded));
+    if (!settingsSection.hidden) drawSettings();
     if (plugin.requiredSecrets.length) drawSecrets();
     if (declaresHosts) drawHosts();
     sync();
@@ -209,7 +312,9 @@ export function pluginSettings(slot: HTMLElement, api: AdminApi, plugin: Install
     h(
       "div",
       { class: "hv-stack" },
-      !editable && h("p", { class: "hv-notice", role: "note" }, "Changing these needs a newer HappyView release."),
+      !api.capabilities.patchRequests && h("p", { class: "hv-notice", role: "note" }, "Changing these needs a newer HappyView release."),
+      nothing,
+      settingsSection,
       plugin.requiredSecrets.length > 0 &&
         h(
           "section",

@@ -1,4 +1,4 @@
-import type { TeamMember } from "../../data/types";
+import type { Caller, TeamMember } from "../../data/types";
 
 export type Viewer = { ready: boolean; all: boolean; holds: (key: string) => boolean; did?: string; unknown?: boolean; permissions?: readonly string[] };
 
@@ -18,6 +18,12 @@ export function resolveViewer(team: { status: "loading" } | { status: "error" } 
   if (!me) return { ready: true, all: false, holds: () => false };
   const held = new Set(me.permissions);
   return { ready: true, all: me.isSuper, holds: (key) => me.isSuper || held.has(key), did: me.did, permissions: me.permissions };
+}
+
+/** The viewer the instance says the caller is. */
+export function callerViewer(caller: Caller): Viewer {
+  const held = new Set(caller.permissions);
+  return { ready: true, all: caller.isSuper, holds: (key) => caller.isSuper || held.has(key), did: caller.did, permissions: caller.permissions };
 }
 
 /** The Team actions the viewer's users:* permissions allow; none until the viewer is known. */

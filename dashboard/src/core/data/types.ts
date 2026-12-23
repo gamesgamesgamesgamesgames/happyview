@@ -476,6 +476,9 @@ export type XrpcProxy = {
 /** An admin of the instance (GET /admin/users). */
 export type TeamMember = { id: string; did: string; handle?: string; isSuper: boolean; permissions: string[]; createdAt: string; lastUsedAt: string | null };
 
+/** Who a request authenticates as, and what it may do (GET /admin/me). */
+export type Caller = { did: string; isSuper: boolean; permissions: string[] };
+
 /** A labeler the instance subscribes to (GET /admin/labelers). */
 export type Labeler = {
   did: string;

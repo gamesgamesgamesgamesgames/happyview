@@ -1,12 +1,12 @@
 import { AdminApiError, type AdminApi } from "./api";
-import { acceptance, hostChange, newCapabilities, type Capability, type HostChange, type InstalledPlugin, type PluginPreview } from "./plugins";
+import { acceptance, hostChange, newCapabilities, newLexicons, type Capability, type HostChange, type InstalledPlugin, type PluginPreview, type ShippedLexicon } from "./plugins";
 
 /** HappyView's refusal of a reload that doesn't accept every capability the reloaded plugin declares. */
 const CONSENT_MISSING = "capability consent missing";
 
 export type ReloadOutcome =
   | { kind: "reloaded"; plugin: InstalledPlugin }
-  | { kind: "consent"; preview: PluginPreview; added: Capability[]; hosts: HostChange | null };
+  | { kind: "consent"; preview: PluginPreview; added: Capability[]; hosts: HostChange | null; lexicons: ShippedLexicon[] };
 
 type ReloadApi = Pick<AdminApi, "reloadPlugin" | "previewPlugin">;
 
@@ -16,7 +16,7 @@ export const isConsentRefusal = (cause: unknown): boolean =>
 /**
  * Reload a plugin. A registry install fetches the same release again, so
  * what it holds covers it. A URL install fetches its manifest again, which
- * may now ask for more or reach other hosts: it's previewed first, and any
+ * may now ask for more, reach other hosts, or ship other lexicons: it's previewed first, and any
  * change comes back for the operator to consent to.
  */
 export async function reloadInstalled(api: ReloadApi, plugin: InstalledPlugin): Promise<ReloadOutcome> {
@@ -24,7 +24,8 @@ export async function reloadInstalled(api: ReloadApi, plugin: InstalledPlugin): 
   const preview = await api.previewPlugin({ url: plugin.url });
   const added = newCapabilities(plugin.capabilities, preview.capabilities);
   const hosts = hostChange(plugin, preview);
-  if (added.length || hosts) return { kind: "consent", preview, added, hosts };
+  const lexicons = newLexicons(plugin.shippedLexicons, preview.lexicons);
+  if (added.length || hosts || lexicons.length) return { kind: "consent", preview, added, hosts, lexicons };
   return { kind: "reloaded", plugin: await reloadPreviewed(api, plugin.id, preview) };
 }
 

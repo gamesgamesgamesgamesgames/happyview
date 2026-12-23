@@ -7,7 +7,7 @@ import { button, h, redraw, skeleton, type Child } from "../../dom/h";
 import { failed, resource, staleNotice, type Loaded, type Resource } from "../../dom/resource";
 import type { CoreInstance } from "../../shell/instance";
 import { toast } from "../../ui/toasts";
-import { resolveViewer } from "../team/viewer";
+import { viewing } from "../../shell/viewer";
 import { accessSheet } from "./accessSheet";
 import { didWebSheet } from "./didWebSheet";
 import { modeSheet } from "./modeSheet";
@@ -32,7 +32,7 @@ function view<T>(loaded: Loaded<T>, what: string, label: string, rows: number, r
  * one of them (review, Dec 2).
  */
 export function identityPanel(panel: HTMLElement, root: HTMLElement, instance: CoreInstance, signal: AbortSignal): void {
-  const { api, basePath, viewerDid } = instance;
+  const { api, basePath } = instance;
   const $ = <E extends Element>(selector: string) => root.querySelector<E>(selector)!;
   const icons = {
     plus: template(root, "plus"),
@@ -64,7 +64,6 @@ export function identityPanel(panel: HTMLElement, root: HTMLElement, instance: C
     basePath,
     key: "verification-methods",
   });
-  const team = resource(() => api.listTeam(), draw, signal);
   // hv#623: a did:web's domain, shown and changed here; a did:web from before is asked to choose one.
   let webStatus: Resource<Awaited<ReturnType<typeof api.identitySetup.status>>> | null = null;
   let webStatusFor: string | null = null;
@@ -73,10 +72,7 @@ export function identityPanel(panel: HTMLElement, root: HTMLElement, instance: C
     const loaded = r.get();
     return loaded.status === "ready" ? loaded.data : undefined;
   };
-  const canManage = () => {
-    const viewer = resolveViewer(team.get(), viewerDid);
-    return viewer.ready && viewer.holds("settings:manage");
-  };
+  const canManage = () => viewing(instance).holds("settings:manage");
 
   const openMode = modeSheet(root, instance, () => identity.reload(), signal);
   const openDomain = didWebSheet(

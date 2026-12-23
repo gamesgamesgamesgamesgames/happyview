@@ -1,4 +1,5 @@
-import { attention, releasesByChannel, type Acceptance, type Capability, type CataloguePlugin, type HostChange, type InstalledPlugin } from "../../data/plugins";
+import { attention, releasesByChannel, type Acceptance, type Capability, type CataloguePlugin, type HostChange, type InstalledPlugin, type PluginSettingDefinition, type ShippedLexicon } from "../../data/plugins";
+import { itemsOf, rowsOf } from "../../ui/listRows";
 
 export type PluginScope = "installed" | "registry";
 
@@ -138,9 +139,9 @@ export function secretsBody(required: { key: string }[], stored: Record<string, 
 /** A stored secret comes back as this. */
 export const MASK = "********";
 
-export type VersionChange = { version: string; added: Capability[]; hosts: HostChange | null; accepted: Acceptance };
+export type VersionChange = { version: string; added: Capability[]; hosts: HostChange | null; lexicons: ShippedLexicon[]; accepted: Acceptance };
 
-export const asksConsent = (change: Pick<VersionChange, "added" | "hosts">): boolean => change.added.length > 0 || change.hosts !== null;
+export const asksConsent = (change: Pick<VersionChange, "added" | "hosts" | "lexicons">): boolean => change.added.length > 0 || change.hosts !== null || change.lexicons.length > 0;
 
 /** The local name a namespace is bound to in a script: its last segment, made a safe identifier, as HappyView's own dashboard does. */
 export function bindingFor(namespace: string): string {
@@ -161,3 +162,43 @@ export const RISK_TONES: Record<string, "neutral" | "accent" | "warning" | "dang
 
 export const TABS = ["overview", "versions", "permissions", "settings"] as const;
 export type PluginTab = (typeof TABS)[number];
+
+/** What a settings form holds for each: text for a string or number, a flag, rows for a list, an option for an enum. "" reads the default. */
+export type SettingDraft = string | boolean | string[];
+
+/** The form's draft from what the operator stored; a flag or list not stored starts at its default. */
+export function draftFromStored(definitions: readonly PluginSettingDefinition[], stored: Record<string, unknown>): Record<string, SettingDraft> {
+  return Object.fromEntries(
+    definitions.map((d): [string, SettingDraft] => {
+      const value = stored[d.key];
+      if (d.type === "bool") return [d.key, typeof value === "boolean" ? value : (d.default ?? false)];
+      if (d.type === "list") return [d.key, rowsOf(Array.isArray(value) ? value.map(String) : (d.default ?? []))];
+      if (d.type === "number") return [d.key, typeof value === "number" ? String(value) : ""];
+      return [d.key, typeof value === "string" ? value : ""];
+    }),
+  );
+}
+
+const sameList = (a: readonly string[], b: readonly string[]) => a.length === b.length && a.every((item, i) => item === b[i]);
+
+/**
+ * The values to store. One left empty, or a flag or list equal to its
+ * default, goes as null, so it keeps reading the default if an update
+ * changes it. A number that doesn't parse goes as typed, for HappyView to
+ * name in its refusal.
+ */
+export function valuesFromDraft(definitions: readonly PluginSettingDefinition[], draft: Record<string, SettingDraft>): Record<string, unknown> {
+  return Object.fromEntries(
+    definitions.map((d): [string, unknown] => {
+      const value = draft[d.key];
+      if (d.type === "bool") return [d.key, value === (d.default ?? false) ? null : value === true];
+      if (d.type === "list") {
+        const items = itemsOf(Array.isArray(value) ? value : []);
+        return [d.key, sameList(items, d.default ?? []) ? null : items];
+      }
+      const text = typeof value === "string" ? value : "";
+      if (d.type === "number") return [d.key, text.trim() === "" ? null : Number.isFinite(Number(text)) ? Number(text) : text.trim()];
+      return [d.key, text === "" ? null : text];
+    }),
+  );
+}

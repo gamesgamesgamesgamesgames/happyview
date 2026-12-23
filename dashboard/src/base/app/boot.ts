@@ -25,7 +25,7 @@ export function boot(): void {
   if (import.meta.env.DEV && fixture !== null) {
     const query = new URLSearchParams(window.location.search);
     void import("../../core/data/fixtures").then(({ createFixtureAdapter, FIXTURE_MODES }) =>
-      preview(createFixtureAdapter({ mode: FIXTURE_MODES.find((known) => known === fixture) ?? "normal", fresh: query.has("fresh") }), query.get("viewer") ?? undefined),
+      preview(createFixtureAdapter({ mode: FIXTURE_MODES.find((known) => known === fixture) ?? "normal", fresh: query.has("fresh"), viewer: query.get("viewer") ?? undefined }), query.get("viewer") ?? undefined),
     );
     return;
   }

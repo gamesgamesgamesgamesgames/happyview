@@ -8,7 +8,7 @@ import { failed, resource } from "../../dom/resource";
 import { saveBar } from "../../dom/saveBar";
 import { corePaths } from "../../routes";
 import type { CoreInstance } from "../../shell/instance";
-import { resolveViewer } from "../team/viewer";
+import { viewing } from "../../shell/viewer";
 import { handoffSection } from "./handoffSection";
 import { purgeSection } from "./purgeSection";
 import { arrangeSettings, cappedRetention, jsonList, keptFor, settingProblem, SOURCES } from "./settings";
@@ -35,7 +35,6 @@ export function settingsPanel(panel: HTMLElement, { api, basePath, viewerDid }: 
   let resetRow: Row | null = null;
 
   const settings = resource(() => api.listSettings(), () => draw(), signal);
-  const team = resource(() => api.listTeam(), () => draw(), signal);
   // Whether the instance runs a deployed project: only then can settings drift from local files.
   const project = resource(() => api.listProjectEdits().catch(() => null), () => sync(), signal);
 
@@ -236,7 +235,7 @@ export function settingsPanel(panel: HTMLElement, { api, basePath, viewerDid }: 
     if (state.status !== "ready") return;
     $<HTMLElement>("[data-slot=old-release]").hidden = editable;
     drawGroups();
-    handoff(state.data, resolveViewer(team.get(), viewerDid));
+    handoff(state.data, viewing({ api, viewerDid }));
     sync();
   }
 

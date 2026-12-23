@@ -1,7 +1,7 @@
 import { icon, openDialog, selectTab } from "@happyview/design-system/behaviors";
 import { AdminApiError, type AdminApi } from "../../data/api";
 import { reloadInstalled, reloadPreviewed, type ReloadOutcome } from "../../data/pluginReload";
-import { acceptance, hostChange, installedLexicons, newCapabilities, type CataloguePlugin, type InstalledPlugin, type LexiconDisposal } from "../../data/plugins";
+import { acceptance, hostChange, installedLexicons, newCapabilities, newLexicons, type CataloguePlugin, type InstalledPlugin, type LexiconDisposal } from "../../data/plugins";
 import { timestamp } from "../../dom/bits";
 import { codeView } from "../../dom/code";
 import { confirming } from "../../dom/confirm";
@@ -17,7 +17,7 @@ import { toast } from "../../ui/toasts";
 import { forgetExecutors } from "../jobs/backfill";
 import { focusToolbar } from "../toolbar";
 import { pluginHeader } from "./installPreview";
-import { capabilityList, firstDisposal, lexiconChoices, notice, permissionChange, publisherIdentity, releases } from "./parts";
+import { capabilityList, firstDisposal, lexiconChoices, lexiconList, notice, permissionChange, publisherIdentity, releases } from "./parts";
 import { asksConsent, bindingFor, listNames, USAGE_LANGUAGES, type PluginTab, type UsageLanguage, type VersionChange } from "./rules";
 import { pluginSettings } from "./settings";
 
@@ -33,6 +33,7 @@ function changePreview(api: AdminApi, plugin: InstalledPlugin, channel: string, 
           version: p.registry?.version ?? p.version,
           added: newCapabilities(plugin.capabilities, p.capabilities),
           hosts: hostChange(plugin, p),
+          lexicons: newLexicons(plugin.shippedLexicons, p.lexicons),
           accepted: acceptance(p.capabilities, p.lexicons),
         },
         allowedHosts: p.allowedHosts,
@@ -50,7 +51,7 @@ function drawChange(slot: HTMLElement, read: Resource<Change>, consent: boolean,
   if (loaded.status === "error") return redraw(slot, failed("the new version", loaded, read.reload));
   const { change, allowedHosts, secrets } = loaded.data;
   redraw(slot, [
-    asksConsent(change) ? permissionChange({ added: change.added, hosts: change.hosts, allowedHosts, consent, onConsent }) : h("p", { class: "hv-sub" }, "It asks for no new permissions."),
+    asksConsent(change) ? permissionChange({ added: change.added, hosts: change.hosts, lexicons: change.lexicons, allowedHosts, consent, onConsent }) : h("p", { class: "hv-sub" }, "It asks for no new permissions."),
     secrets.length > 0 && h("p", { class: "hv-notice" }, `It newly needs ${secrets.join(", ")}: set them under Settings afterwards.`),
   ]);
 }
@@ -95,7 +96,9 @@ onInstance("[data-screen=plugin]", (root, instance, signal) => {
   const switchDialog = $<HTMLDialogElement>("#plugin-switch");
   const reloadDialog = $<HTMLDialogElement>("#plugin-reload");
   const removeDialog = $<HTMLDialogElement>("#plugin-remove");
+  const droppedDialog = $<HTMLDialogElement>("#plugin-dropped");
   const titled = (dialog: HTMLDialogElement, text: string) => (dialog.querySelector<HTMLElement>(".hv-dialog-title")!.textContent = text);
+  const and = (items: readonly string[]) => new Intl.ListFormat("en", { type: "conjunction" }).format(items);
   const confirmLabel = (dialog: HTMLDialogElement, text: string) => (dialog.querySelector<HTMLElement>("[data-confirm] .hv-button-body > span:last-child")!.textContent = text);
 
   const loaded = resource(
@@ -117,6 +120,7 @@ onInstance("[data-screen=plugin]", (root, instance, signal) => {
   let dependents: string[] | null = null;
   // What becomes of each lexicon the removal takes, and any the instance named beyond those (a dependent's).
   let disposals: Partial<Record<string, LexiconDisposal>> = {};
+  let dropping: Partial<Record<string, LexiconDisposal>> = {};
   let named: string[] = [];
   const viewer = viewing(instance);
   const may = {
@@ -275,10 +279,11 @@ onInstance("[data-screen=plugin]", (root, instance, signal) => {
     const press = reloadDialog.querySelector<HTMLElement>("[data-confirm]")!;
     press.setAttribute("aria-disabled", String(!consent));
     redraw(reloadDialog.querySelector<HTMLElement>("[data-slot=body]")!, [
-      h("p", null, reloadConsent.added.length ? "Its manifest now asks for permissions it doesn't have." : "Its manifest now reaches other hosts."),
+      h("p", null, reloadConsent.added.length ? "Its manifest now asks for permissions it doesn't have." : reloadConsent.lexicons.length ? "Its manifest now ships other lexicons." : "Its manifest now reaches other hosts."),
       permissionChange({
         added: reloadConsent.added,
         hosts: reloadConsent.hosts,
+        lexicons: reloadConsent.lexicons,
         allowedHosts: reloadConsent.preview.allowedHosts,
         consent,
         onConsent: (on) => {
@@ -300,6 +305,17 @@ onInstance("[data-screen=plugin]", (root, instance, signal) => {
     const lexicons = undecided();
     for (const l of lexicons) disposals[l] ??= firstDisposal(may);
     redraw($("#plugin-remove [data-slot=lexicons]"), lexicons.length ? lexiconChoices(lexicons, disposals, may) : null);
+  };
+
+  const drawDropped = () => {
+    const data = current();
+    if (!data) return;
+    const { droppedLexicons } = data.plugin;
+    for (const l of droppedLexicons) dropping[l] ??= firstDisposal(may);
+    redraw(
+      $("#plugin-dropped [data-slot=lexicons]"),
+      lexiconChoices(droppedLexicons, dropping, may, "This version no longer ships these lexicons. Keep each one as your own, or remove it with the records indexed under it."),
+    );
   };
 
   confirming(
@@ -361,6 +377,16 @@ onInstance("[data-screen=plugin]", (root, instance, signal) => {
     { after: focusToolbar, ready: () => undecided().every((l) => disposals[l] !== undefined) },
     signal,
   );
+  confirming(
+    droppedDialog,
+    async () => {
+      const plugin = current()!.plugin;
+      await api.releaseDroppedLexicons(plugin.id, chosen(dropping));
+      done(plugin.droppedLexicons.length === 1 ? "Saved your choice." : "Saved your choices.");
+    },
+    { ready: () => current()?.plugin.droppedLexicons.some((l) => dropping[l] !== undefined) ?? false },
+    signal,
+  );
   for (const dialog of [updateDialog, switchDialog]) dialog.addEventListener("close", () => (previewing.abort(), (change = null)), { signal });
   reloadDialog.addEventListener("close", () => (reloadConsent = null), { signal });
 
@@ -372,7 +398,35 @@ onInstance("[data-screen=plugin]", (root, instance, signal) => {
     const updatable = plugin.updateAvailable && plugin.latestInstallable && fromRegistry;
     const link = (label: string, onclick: (event: Event) => void) => h("button", { type: "button", class: "hv-link-button", onclick }, label);
     const reason = plugin.registry?.installedReason ? `: ${plugin.registry.installedReason}` : "";
+    const changes = viewer.holds("plugins:create");
+    const beyond = plugin.beyondConsent;
+    const reviewReload = (label: string) => changes && link(label, (event) => void reload(plugin, event.currentTarget as Element));
+    const dropped = plugin.droppedLexicons;
     const notices: Child[] = [
+      !plugin.loaded &&
+        notice(
+          [
+            beyond.length ? `Not loaded. It needs ${and(beyond)} to start, which you haven't accepted. ` : "Not loaded. It failed to load when HappyView started. ",
+            plugin.recordScripts.length > 0 && "Its record scripts don't run until it loads. ",
+            reviewReload(beyond.length ? "Review and reload" : "Reload"),
+          ],
+          true,
+        ),
+      plugin.loaded &&
+        beyond.length > 0 &&
+        notice([`Its manifest now asks for ${and(beyond)}, which you haven't accepted. It runs without them until you reload it and accept them. `, reviewReload("Review and reload")]),
+      dropped.length > 0 &&
+        notice([
+          `This version no longer ships ${and(dropped)}, which it installed. ${dropped.length === 1 ? "It stays" : "They stay"} in use until you keep or remove ${dropped.length === 1 ? "it" : "them"}. `,
+          changes &&
+            (may.keep || may.remove) &&
+            link("Keep or remove", (event) => {
+              dropping = {};
+              titled(droppedDialog, dropped.length === 1 ? `Keep or remove ${dropped[0]}?` : `Keep or remove ${dropped.length} lexicons?`);
+              drawDropped();
+              openDialog(droppedDialog, event.currentTarget as Element);
+            }),
+        ]),
       plugin.registry?.installedState === "retired"
         ? notice(
             [
@@ -381,7 +435,9 @@ onInstance("[data-screen=plugin]", (root, instance, signal) => {
             ],
             true,
           )
-        : plugin.registry?.installedState === "deprecated" && notice(`This version is deprecated${reason}.`),
+        : plugin.registry?.installedState === "deprecated"
+          ? notice(`This version is deprecated${reason}.`)
+          : plugin.registry?.installedState === "unavailable" && notice(`This version is no longer available from the registry${reason}. It keeps running, but it can't be reloaded from the registry.`),
       updatable &&
         plugin.registry?.installedState !== "retired" &&
         notice([`${plugin.latestVersion} is out${plugin.registry?.channel ? ` on the ${plugin.registry.channel} channel` : ""}. `, tab !== "versions" && link("See what's new", () => openTab("versions"))]),
@@ -481,6 +537,7 @@ onInstance("[data-screen=plugin]", (root, instance, signal) => {
               )
             : h("span", { class: "hv-mono hv-break" }, plugin.url ?? plugin.source),
         ),
+        plugin.sha256 && fact("SHA-256", h("span", { class: "hv-mono hv-break" }, plugin.sha256), true),
         plugin.registry?.did && fact("Publisher", publisherIdentity(api, plugin.registry.did, Boolean(project?.official), signal), true),
         plugin.loadedAt && fact("Loaded", timestamp(plugin.loadedAt)),
         plugin.allowedHosts.length > 0 && fact("Reaches", plugin.allowedHosts.join(", ")),
@@ -493,9 +550,20 @@ onInstance("[data-screen=plugin]", (root, instance, signal) => {
     usage.hidden = !(plugin.type === "library" && plugin.namespace);
     if (!usage.hidden) pluginUsage(usage, plugin.namespace!, copy, signal);
     redraw(panel("versions"), releases({ channels: project?.channels ?? {}, releases: project?.releases.length ? project.releases : plugin.pendingReleases }, { installed: plugin.version }));
-    redraw(panel("permissions"), capabilityList(plugin.capabilities));
+    redraw(panel("permissions"), [
+      capabilityList(plugin.capabilities),
+      lexiconList(plugin.shippedLexicons),
+      plugin.recordScripts.length > 0 &&
+        h(
+          "section",
+          { class: "hv-section", "aria-label": "record scripts" },
+          h("h2", { class: "hv-section-title" }, "record scripts"),
+          h("p", { class: "hv-sub" }, "Its own script hears these collections' record events before yours."),
+          h("p", { class: "hv-mono hv-break" }, plugin.recordScripts.join(", ")),
+        ),
+    ]);
     // Settings keep what's typed through a reload that doesn't change what they edit.
-    const shape = JSON.stringify([plugin.requiredSecrets, plugin.secretsConfigured, plugin.capabilities.declared.map((c) => c.name)]);
+    const shape = JSON.stringify([plugin.version, plugin.loaded, plugin.requiredSecrets, plugin.secretsConfigured, plugin.capabilities.declared.map((c) => c.name)]);
     if (shape !== settingsShape) {
       settingsShape = shape;
       settings.abort();

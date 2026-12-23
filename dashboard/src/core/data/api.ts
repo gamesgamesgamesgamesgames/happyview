@@ -1,4 +1,4 @@
-import type { Acceptance, CataloguePlugin, InstalledPlugin, LexiconDisposal, PluginOrigin, PluginPreview } from "./plugins";
+import type { Acceptance, CataloguePlugin, InstalledPlugin, LexiconDisposal, PluginOrigin, PluginPreview, PluginSettings } from "./plugins";
 import type {
   PermissionTemplate,
   PublishTarget,
@@ -44,6 +44,7 @@ import type {
   Labeler,
   PublishingRule,
   TeamMember,
+  Caller,
   AdminApiKey,
   DeadLetterPage,
   DeadLetterQuery,
@@ -197,6 +198,8 @@ export interface AdminApi {
   listScriptMetrics(window: MetricsWindow): Promise<{ enabled: boolean; scripts: ScriptMetric[] }>;
 
   listTeam(): Promise<TeamMember[]>;
+  /** The signed-in caller and what it may do; null from a release without GET /admin/me. */
+  getCaller(): Promise<Caller | null>;
   /**
    * A plan limit this instance has refused something over during this
    * session, by name (`seats`, `api_clients`, `log_retention_days`). The
@@ -230,6 +233,12 @@ export interface AdminApi {
    * every lexicon they installed (code `LexiconsUndecided`, one issue each).
    */
   removePlugin(id: string, options?: { force?: boolean; lexicons?: Record<string, LexiconDisposal> }): Promise<{ removed: string[] }>;
+  /** Keep or remove lexicons a plugin installed and no longer ships. Any left out stay waiting. */
+  releaseDroppedLexicons(id: string, lexicons: Record<string, LexiconDisposal>): Promise<void>;
+  /** The settings its manifest declares and what the operator set. A release without them answers none. */
+  getPluginSettings(id: string): Promise<PluginSettings>;
+  /** A PUT of every value; a key left out, or null, reads its default. */
+  setPluginSettings(id: string, values: Record<string, unknown>): Promise<PluginSettings>;
   /** Secret keys with their values masked as ********. */
   getPluginSecrets(id: string): Promise<Record<string, string>>;
   /** A PUT: ******** keeps a stored value, "" clears it. */

@@ -1,18 +1,26 @@
 import type { AdminApi } from "../data/api";
-import { resolveViewer, type Viewer } from "../screens/team/viewer";
+import { callerViewer, resolveViewer, type Viewer } from "../screens/team/viewer";
 import { createStore, type Store } from "../store";
 import { hosted, type CoreInstance } from "./instance";
 
 const viewers = new WeakMap<AdminApi, Store<Viewer>>();
 
-/** The signed-in account's permissions on the instance, read from its team once per adapter. */
+/**
+ * The signed-in account's permissions on the instance, once per adapter: its
+ * own (GET /admin/me), or, from a release without that, its row on the team.
+ */
 export function viewerOf({ api, viewerDid }: Pick<CoreInstance, "api" | "viewerDid">): Store<Viewer> {
   let found = viewers.get(api);
   if (!found) {
     const store = createStore(resolveViewer({ status: "loading" }, viewerDid));
-    api.listTeam().then(
-      (data) => store.set(resolveViewer({ status: "ready", data }, viewerDid)),
-      () => store.set(resolveViewer({ status: "error" }, viewerDid)),
+    const fromTeam = () =>
+      api.listTeam().then(
+        (data) => store.set(resolveViewer({ status: "ready", data }, viewerDid)),
+        () => store.set(resolveViewer({ status: "error" }, viewerDid)),
+      );
+    api.getCaller().then(
+      (caller) => (caller ? store.set(callerViewer(caller)) : fromTeam()),
+      () => fromTeam(),
     );
     viewers.set(api, (found = store));
   }
@@ -23,12 +31,13 @@ const PERMISSION = /^[a-z-]+:[a-z-]+$/;
 
 /**
  * The style that hides what the viewer can't use: an element marked
- * `data-needs="<permission>"` shows only once the viewer is known to hold it.
+ * `data-needs="<permission> …"` shows only once the viewer is known to hold
+ * one of them.
  */
 export function needsRule(viewer: Viewer): string {
   if (viewer.ready && (viewer.all || viewer.unknown)) return "";
   const held = viewer.ready ? (viewer.permissions ?? []).filter((p) => PERMISSION.test(p)) : [];
-  return `[data-needs]${held.map((p) => `:not([data-needs="${p}"])`).join("")} { display: none !important; }`;
+  return `[data-needs]${held.map((p) => `:not([data-needs~="${p}"])`).join("")} { display: none !important; }`;
 }
 
 /** Keeps the page's `data-needs` rule in step with the viewer of the instance the host has. */

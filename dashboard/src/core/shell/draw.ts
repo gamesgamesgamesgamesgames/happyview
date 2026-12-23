@@ -30,7 +30,7 @@ function item({ title, icon: glyph, to, href, needs, badge }: ShellNavItem, curr
       h("span", { class: "hv-visually-hidden" }, `, ${badge.label}`),
     ],
   ];
-  const li = { "data-needs": needs };
+  const li = { "data-needs": typeof needs === "string" ? needs : needs?.join(" ") };
   if (href) {
     return h("li", li, h("a", { class: "hv-nav-item", href, target: "_blank", rel: "noreferrer" }, label, newTab()));
   }

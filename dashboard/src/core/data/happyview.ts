@@ -2,7 +2,7 @@ import { AdminApiError, kindForStatus, lexiconQueryString, listQueryString, SPAC
 import { safeUrl } from "../safeUrl";
 import { handlerSlots, scriptId, splitScriptId } from "./handlers";
 import { nsidAuthority } from "./nsid";
-import { acceptanceBody, originBody, toCatalogue, toInstalled, toPreview, type WireCatalogue, type WirePlugin, type WirePreview } from "./plugins";
+import { acceptanceBody, disposalQuery, originBody, toCatalogue, toInstalled, toPreview, toSettings, type WireCatalogue, type WirePlugin, type WirePreview, type WireSetting } from "./plugins";
 import type {
   DeclarationFile,
   TelemetrySettings,
@@ -1505,6 +1505,16 @@ export function createHappyViewAdapter(options: HappyViewAdapterOptions): AdminA
       return users.map((u) => ({ id: u.id, did: u.did, isSuper: u.is_super, permissions: u.permissions, createdAt: instant(u.created_at), lastUsedAt: instant(u.last_used_at) }));
     },
 
+    async getCaller() {
+      try {
+        const me = await request<{ did: string; is_super: boolean; permissions: string[] }>("GET", "/admin/me");
+        return { did: me.did, isSuper: me.is_super, permissions: me.permissions };
+      } catch (cause) {
+        if (cause instanceof AdminApiError && cause.status === 404) return null;
+        throw cause;
+      }
+    },
+
     async getRunningVersion() {
       const config = await publicConfig();
       return typeof config.version === "string" && config.version ? config.version : null;
@@ -1611,11 +1621,8 @@ export function createHappyViewAdapter(options: HappyViewAdapterOptions): AdminA
     },
 
     async removePlugin(id, { force = false, lexicons = {} } = {}) {
-      const query = new URLSearchParams(force ? { force: "true" } : {});
-      for (const disposal of ["keep", "remove"] as const) {
-        const ids = Object.keys(lexicons).filter((l) => lexicons[l] === disposal);
-        if (ids.length) query.set(`${disposal}_lexicons`, ids.join(","));
-      }
+      const query = disposalQuery(lexicons);
+      if (force) query.set("force", "true");
       let response: Response;
       try {
         response = await options.send({ method: "DELETE", path: `/admin/plugins/${enc(id)}`, query: query.size ? query : undefined });
@@ -1657,6 +1664,23 @@ export function createHappyViewAdapter(options: HappyViewAdapterOptions): AdminA
 
     async setPluginAllowedHosts(id, hosts) {
       await request("PUT", `/admin/plugins/${enc(id)}/allowed-hosts`, { hosts });
+    },
+
+    async releaseDroppedLexicons(id, lexicons) {
+      await request("POST", `/admin/plugins/${enc(id)}/dropped-lexicons?${disposalQuery(lexicons)}`);
+    },
+
+    async getPluginSettings(id) {
+      try {
+        return toSettings(await request<{ definitions?: WireSetting[]; stored?: Record<string, unknown> }>("GET", `/admin/plugins/${enc(id)}/settings`));
+      } catch (cause) {
+        if (cause instanceof AdminApiError && cause.status === 404) return { definitions: [], stored: {} };
+        throw cause;
+      }
+    },
+
+    async setPluginSettings(id, values) {
+      return toSettings(await request<{ definitions?: WireSetting[]; stored?: Record<string, unknown> }>("PUT", `/admin/plugins/${enc(id)}/settings`, { values }));
     },
 
     async listPublishingRules() {

@@ -48,7 +48,7 @@ describe("a plugin search, across installed and the registry", () => {
     expect(all.installed).toHaveLength(plugins.length);
     expect(all.registry).toHaveLength(catalogue.length);
     const libraries = searchPlugins(plugins, catalogue, "", "library");
-    expect(ids(libraries.installed)).toEqual(["webhook-relay"]);
+    expect(ids(libraries.installed)).toEqual(["atmosphere-search", "moderation-queue", "webhook-relay"]);
     expect(ids(libraries.registry)).toEqual(["meilisearch"]);
   });
 

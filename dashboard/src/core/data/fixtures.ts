@@ -1,6 +1,6 @@
 import type { Series, SeriesQuery } from "./types";
 import { AdminApiError, HANDOFF_SETTINGS, type AdminApi, type SpaceIdentityActions, type IdentityMode, type ListPage, type ListPageQuery, type PlanLimit } from "./api";
-import { installedLexicons, type CataloguePlugin, type InstalledPlugin, type PluginPreview } from "./plugins";
+import { installedLexicons, type CataloguePlugin, type InstalledPlugin, type PluginPreview, type PluginSettings } from "./plugins";
 import { handlerSlots, scriptId, splitScriptId } from "./handlers";
 import { nsidAuthority, parseAtUri } from "./nsid";
 import type {
@@ -105,6 +105,37 @@ const relayManifest: PluginPreview = {
   lexicons: [],
   sha256: "ef".repeat(32),
 };
+
+/** A URL plugin with a lexicon it no longer ships, and declared settings. */
+const SEARCH_MANIFEST = "https://plugins.example.com/search/manifest.json";
+/** A URL plugin that didn't load: its manifest asks for more than was accepted. */
+const MODQ_MANIFEST = "https://plugins.example.com/moderation-queue/manifest.json";
+const modqManifest: PluginPreview = {
+  id: "moderation-queue",
+  name: "Moderation queue",
+  version: "0.3.0",
+  description: "Hold new posts for review.",
+  type: "library",
+  namespace: "modq",
+  requiredSecrets: [],
+  dependencies: [],
+  allowedHosts: ["mod.example.com"],
+  capabilities: {
+    declared: [
+      { name: "log", risk: "low", description: "Write to the event log." },
+      { name: "network:request", risk: "medium", description: "Make HTTP requests to the hosts it lists." },
+      { name: "record_scripts:named", risk: "high", description: "Run its own script on record events.", collections: ["app.bsky.feed.post"] },
+    ],
+    requiredByImports: [],
+    undeclared: [],
+  },
+  lexicons: [{ id: "com.example.modq.decision", type: "record", status: "adds", indexes: true, backfills: false }],
+  sha256: "78".repeat(32),
+};
+const manifests = new Map<string, PluginPreview>([
+  [RELAY_MANIFEST, relayManifest],
+  [MODQ_MANIFEST, modqManifest],
+]);
 
 type FixtureLexicon = {
   nsid: string;
@@ -1140,7 +1171,8 @@ function pageOf<T>(list: T[], cursor: string | undefined, limit: number): { item
 const SEARCH_WINDOW = 400;
 
 /** `fresh`: an instance nobody has set up yet, with no identity and the telemetry question unanswered. */
-export type FixtureOptions = { mode?: FixtureMode; latencyMs?: number; fresh?: boolean };
+/** `viewer` is the team member's DID the caller is, the super user when unset. */
+export type FixtureOptions = { mode?: FixtureMode; latencyMs?: number; fresh?: boolean; viewer?: string };
 
 export function createFixtureAdapter(options: FixtureOptions = {}): AdminApi {
   const knownLimits = new Map<string, PlanLimit>();
@@ -1391,6 +1423,21 @@ export function createFixtureAdapter(options: FixtureOptions = {}): AdminApi {
     installable,
   });
   const operatorHosts = new Map<string, string[]>([["steam", ["api.steampowered.com"]]]);
+  const pluginSettings = new Map<string, PluginSettings>([
+    [
+      "atmosphere-search",
+      {
+        definitions: [
+          { key: "index_name", name: "Index name", description: "Where documents are written.", type: "string", default: "records" },
+          { key: "include_deleted", name: "Include deleted records", description: null, type: "bool", default: false },
+          { key: "batch_size", name: "Batch size", description: "Documents sent per request.", type: "number", default: 100, min: 1, max: 1000 },
+          { key: "collections", name: "Collections", description: "Only these are indexed. Leave empty for all.", type: "list", default: [] },
+          { key: "ranking", name: "Ranking", description: null, type: "enum", options: ["relevance", "recency"], default: "relevance" },
+        ],
+        stored: { batch_size: 250 },
+      },
+    ],
+  ]);
   const catalogue: CataloguePlugin[] = [
     {
       id: "happyview-lua",
@@ -1442,6 +1489,12 @@ export function createFixtureAdapter(options: FixtureOptions = {}): AdminApi {
       namespace: "relay",
       source: "url",
       url: RELAY_MANIFEST,
+      iconUrl: null,
+      bannerUrl: null,
+      sha256: "12".repeat(32),
+      loaded: true,
+      beyondConsent: ["network:request", "records:read"],
+      recordScripts: [],
       requiredSecrets: [],
       secretsConfigured: true,
       loadedAt: new Date(NOW - 5 * DAY).toISOString(),
@@ -1471,6 +1524,12 @@ export function createFixtureAdapter(options: FixtureOptions = {}): AdminApi {
       namespace: null,
       source: "url",
       url: null,
+      iconUrl: null,
+      bannerUrl: null,
+      sha256: null,
+      loaded: true,
+      beyondConsent: [],
+      recordScripts: [],
       requiredSecrets: [],
       secretsConfigured: true,
       loadedAt: new Date(NOW - 3 * DAY).toISOString(),
@@ -1496,6 +1555,12 @@ export function createFixtureAdapter(options: FixtureOptions = {}): AdminApi {
       namespace: "steam",
       source: "url",
       url: null,
+      iconUrl: null,
+      bannerUrl: null,
+      sha256: null,
+      loaded: true,
+      beyondConsent: [],
+      recordScripts: [],
       requiredSecrets: [{ key: "STEAM_API_KEY", name: "Steam API key", description: "From your Steam developer account." }],
       secretsConfigured: false,
       loadedAt: new Date(NOW - 10 * DAY).toISOString(),
@@ -1520,6 +1585,75 @@ export function createFixtureAdapter(options: FixtureOptions = {}): AdminApi {
       shippedLexicons: [{ id: "com.example.steam.game", type: "record", status: "owned", indexes: true, backfills: false }],
       hooks: [],
     },
+    {
+      id: "atmosphere-search",
+      name: "Atmosphere search",
+      version: "2.1.0",
+      description: "Full-text search over indexed records.",
+      iconUrl: null,
+      bannerUrl: null,
+      type: "library",
+      namespace: "search",
+      source: "url",
+      url: SEARCH_MANIFEST,
+      sha256: "34".repeat(32),
+      loaded: true,
+      beyondConsent: [],
+      recordScripts: [],
+      requiredSecrets: [],
+      secretsConfigured: true,
+      loadedAt: new Date(NOW - 2 * DAY).toISOString(),
+      updateAvailable: false,
+      latestVersion: null,
+      latestInstallable: true,
+      pendingReleases: [],
+      registry: null,
+      dependencies: [],
+      allowedHosts: [],
+      capabilities: { declared: [{ name: "log", risk: "low", description: "Write to the event log." }], requiredByImports: [], undeclared: [] },
+      lexicons: ["com.example.search.doc"],
+      droppedLexicons: ["com.example.search.legacyDoc"],
+      shippedLexicons: [{ id: "com.example.search.doc", type: "record", status: "owned", indexes: true, backfills: false }],
+      hooks: [],
+    },
+    {
+      id: "moderation-queue",
+      name: "Moderation queue",
+      version: "0.2.0",
+      description: "Hold new posts for review.",
+      iconUrl: null,
+      bannerUrl: null,
+      type: "library",
+      namespace: "modq",
+      source: "url",
+      url: MODQ_MANIFEST,
+      sha256: "56".repeat(32),
+      loaded: false,
+      beyondConsent: ["network:request"],
+      recordScripts: ["app.bsky.feed.post"],
+      requiredSecrets: [],
+      secretsConfigured: true,
+      loadedAt: null,
+      updateAvailable: false,
+      latestVersion: null,
+      latestInstallable: true,
+      pendingReleases: [],
+      registry: null,
+      dependencies: [],
+      allowedHosts: [],
+      capabilities: {
+        declared: [
+          { name: "log", risk: "low", description: "Write to the event log." },
+          { name: "record_scripts:named", risk: "high", description: "Run its own script on record events.", collections: ["app.bsky.feed.post"] },
+        ],
+        requiredByImports: [],
+        undeclared: [],
+      },
+      lexicons: [],
+      droppedLexicons: [],
+      shippedLexicons: [],
+      hooks: [],
+    },
   ];
   const permissionCatalog = () =>
     (
@@ -1537,7 +1671,7 @@ export function createFixtureAdapter(options: FixtureOptions = {}): AdminApi {
   const team = [
     { id: "u1", did: HAPPYPROTO.did, handle: HAPPYPROTO.handle as string | undefined, isSuper: true, permissions: ["*"], createdAt: new Date(NOW - 30 * DAY).toISOString(), lastUsedAt: new Date(NOW - 5 * MINUTE).toISOString() as string | null },
     { id: "u2", did: "did:plc:ragtjsm2j2vknwkz3zp4oxrd", handle: "trezy.codes", isSuper: false, permissions: ["lexicons:read", "lexicons:create", "records:read", "scripts:read", "scripts:manage"], createdAt: new Date(NOW - 12 * DAY).toISOString(), lastUsedAt: new Date(NOW - 2 * DAY).toISOString() },
-    { id: "u3", did: "did:plc:44ybard66vv44zksje25o7dz", handle: "atproto.com", isSuper: false, permissions: ["stats:read", "events:read"], createdAt: new Date(NOW - 3 * DAY).toISOString(), lastUsedAt: null },
+    { id: "u3", did: "did:plc:44ybard66vv44zksje25o7dz", handle: "atproto.com", isSuper: false, permissions: ["stats:read", "events:read", "dead-letters:read"], createdAt: new Date(NOW - 3 * DAY).toISOString(), lastUsedAt: null },
   ];
   let proxy: { mode: string; nsids: string[]; routing: string } = { mode: "allowlist", nsids: ["app.bsky.*", "games.gamesgamesgamesgames.*"], routing: "authority" };
   const rules: { id: string; pattern: string; targetKind: "instance" | "linked_repo"; linkedRepoId: string | null; autoPublish: boolean }[] = [
@@ -2689,6 +2823,13 @@ export function createFixtureAdapter(options: FixtureOptions = {}): AdminApi {
 
     listTeam: () => read(() => (mode === "empty" ? [] : team.map((m) => ({ ...m, permissions: [...m.permissions] })))),
 
+    getCaller: () =>
+      read(() => {
+        const me = options.viewer ? team.find((m) => m.did === options.viewer) : team.find((m) => m.isSuper);
+        if (!me) throw new AdminApiError("forbidden", "Not a user of this instance.", { status: 403 });
+        return { did: me.did, isSuper: me.isSuper, permissions: me.isSuper ? permissionCatalog().map((p) => p.key as string) : [...me.permissions] };
+      }),
+
     listLabelers: () => read(() => (mode === "empty" ? [] : [...labelers].map(([did, l]) => ({ did, ...l })))),
 
     listPlugins: () =>
@@ -2700,7 +2841,8 @@ export function createFixtureAdapter(options: FixtureOptions = {}): AdminApi {
       read(() => {
         if ("url" in origin) {
           if (!/^https?:\/\//.test(origin.url)) throw new AdminApiError("invalid", "Couldn't read that manifest.", { status: 400 });
-          if (origin.url === RELAY_MANIFEST) return structuredClone(relayManifest);
+          const known = manifests.get(origin.url);
+          if (known) return structuredClone(known);
           return { id: "custom-plugin", name: "Custom plugin", version: "0.1.0", description: "Installed from a manifest URL.", type: "library", namespace: "custom", requiredSecrets: [], dependencies: [], allowedHosts: [], capabilities: { declared: [{ name: "log", risk: "low", description: "Write to the event log." }], requiredByImports: [], undeclared: [] }, lexicons: [], sha256: "ab".repeat(32) };
         }
         const project = catalogue.find((c) => c.publisherDid === origin.registry.did && c.id === origin.registry.name);
@@ -2740,6 +2882,12 @@ export function createFixtureAdapter(options: FixtureOptions = {}): AdminApi {
           namespace: id,
           source: "url",
           url: "url" in origin ? origin.url : null,
+          iconUrl: null,
+          bannerUrl: null,
+          sha256: "url" in origin ? (origin.sha256 ?? null) : null,
+          loaded: true,
+          beyondConsent: [],
+          recordScripts: [],
           requiredSecrets: id === "steam" ? [{ key: "STEAM_API_KEY", name: "Steam API key", description: "From your Steam developer account." }] : [],
           secretsConfigured: id !== "steam",
           loadedAt: new Date().toISOString(),
@@ -2767,7 +2915,8 @@ export function createFixtureAdapter(options: FixtureOptions = {}): AdminApi {
         // As HappyView: no accepted capabilities accepts none.
         const accepted = new Set(input.accepted?.capabilities ?? []);
         // A URL install reloads its manifest as it is now.
-        const declared = plugin.url === RELAY_MANIFEST ? relayManifest.capabilities.declared : plugin.capabilities.declared;
+        const manifest = plugin.url ? manifests.get(plugin.url) : undefined;
+        const declared = manifest ? manifest.capabilities.declared : plugin.capabilities.declared;
         const missing = declared.filter((c) => !accepted.has(c.name));
         if (missing.length) throw new AdminApiError("invalid", `capability consent missing: ${missing.map((c) => c.name).join(", ")}`, { status: 400 });
         const project = catalogue.find((c) => c.id === id);
@@ -2779,11 +2928,15 @@ export function createFixtureAdapter(options: FixtureOptions = {}): AdminApi {
           plugin.updateAvailable = false;
           plugin.pendingReleases = [];
         }
-        if (plugin.url === RELAY_MANIFEST) {
-          plugin.version = relayManifest.version;
-          plugin.allowedHosts = [...relayManifest.allowedHosts];
-          plugin.capabilities = structuredClone(relayManifest.capabilities);
+        if (manifest) {
+          plugin.version = manifest.version;
+          plugin.allowedHosts = [...manifest.allowedHosts];
+          plugin.capabilities = structuredClone(manifest.capabilities);
+          plugin.shippedLexicons = manifest.lexicons.map((l) => ({ ...l, status: "owned" as const }));
+          plugin.lexicons = manifest.lexicons.map((l) => l.id);
         }
+        plugin.loaded = true;
+        plugin.beyondConsent = [];
         plugin.loadedAt = new Date().toISOString();
         return structuredClone(plugin);
       }),
@@ -2845,6 +2998,36 @@ export function createFixtureAdapter(options: FixtureOptions = {}): AdminApi {
         }
         for (const host of hosts) if (!/^(\*\.)?[a-z0-9.-]+$/i.test(host)) throw new AdminApiError("invalid", `${host} isn't a host name.`, { status: 400 });
         operatorHosts.set(id, [...hosts]);
+      }),
+
+    releaseDroppedLexicons: (id, lexicons) =>
+      write(() => {
+        const plugin = installed.find((p) => p.id === id);
+        if (!plugin) throw new AdminApiError("not-found", "No such plugin.", { status: 404 });
+        if (Object.keys(lexicons).length === 0) throw new AdminApiError("invalid", "name at least one lexicon in keep_lexicons or remove_lexicons", { status: 400 });
+        plugin.droppedLexicons = plugin.droppedLexicons.filter((l) => !lexicons[l]);
+      }),
+
+    getPluginSettings: (id) =>
+      read(() => {
+        const plugin = installed.find((p) => p.id === id);
+        if (!plugin?.loaded) return { definitions: [], stored: {} };
+        return structuredClone(pluginSettings.get(id) ?? { definitions: [], stored: {} });
+      }),
+
+    setPluginSettings: (id, values) =>
+      write(() => {
+        const settings = pluginSettings.get(id);
+        if (!settings) throw new AdminApiError("invalid", "This plugin declares no settings.", { status: 400 });
+        for (const d of settings.definitions) {
+          const value = values[d.key];
+          if (d.type === "number" && value != null && (typeof value !== "number" || (d.min != null && value < d.min) || (d.max != null && value > d.max))) {
+            throw new AdminApiError("invalid", `${d.key} must be a number from ${d.min} to ${d.max}`, { status: 400 });
+          }
+          if (d.type === "enum" && value != null && !d.options.includes(String(value))) throw new AdminApiError("invalid", `${d.key} must be one of ${d.options.join(", ")}`, { status: 400 });
+        }
+        settings.stored = Object.fromEntries(Object.entries(values).filter(([, v]) => v != null));
+        return structuredClone(settings);
       }),
 
     listPublishingRules: () =>

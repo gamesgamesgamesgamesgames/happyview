@@ -1,6 +1,6 @@
 import type { AdminApi } from "../../data/api";
 import { actorFor } from "../../data/actors";
-import { capabilitiesByRisk, capabilityHosts, releasesByChannel, type Capability, type CapabilityReport, type CataloguePlugin, type HostChange, type LexiconDisposal } from "../../data/plugins";
+import { capabilitiesByRisk, capabilityHosts, releasesByChannel, type Capability, type CapabilityReport, type CataloguePlugin, type HostChange, type LexiconDisposal, type ShippedLexicon } from "../../data/plugins";
 import { badge, timestamp } from "../../dom/bits";
 import { button, fact, h, type Child } from "../../dom/h";
 import { RISK_TONES } from "./rules";
@@ -25,11 +25,41 @@ export function capabilityList(report: CapabilityReport, { allowedHosts, empty =
           h("span", { class: "hv-setting-label hv-mono" }, c.name),
           h("span", { class: "hv-sub" }, c.description),
           hosts && h("span", { class: "hv-sub hv-mono hv-break" }, hosts),
+          c.collections?.length ? h("span", { class: "hv-sub hv-mono hv-break" }, `Collections: ${c.collections.join(", ")}`) : null,
         ),
         badge(`${c.risk} risk`, RISK_TONES[c.risk] ?? "neutral"),
       );
     }),
     report.undeclared.length > 0 && h("li", { class: "hv-danger-text" }, `Uses without declaring: ${report.undeclared.join(", ")}`),
+  );
+}
+
+const lexiconStatus = (l: ShippedLexicon): string | null => {
+  if (l.status === "held_elsewhere") return "already on this instance";
+  if (l.status === "owned") return l.indexes ? "installed and indexed" : "installed";
+  return l.backfills ? "indexed and backfilled" : l.indexes ? "indexed" : null;
+};
+
+/** The lexicons a plugin ships, and what installing each does here. */
+export function lexiconList(lexicons: readonly ShippedLexicon[], { title = "lexicons", level = 2 }: { title?: string; level?: 2 | 3 } = {}): HTMLElement | null {
+  if (lexicons.length === 0) return null;
+  return h(
+    "section",
+    { class: "hv-section", "aria-label": title },
+    h(level === 3 ? "h3" : "h2", { class: "hv-section-title" }, title),
+    h(
+      "ul",
+      { class: "hv-cap-list" },
+      lexicons.map((l) => {
+        const status = lexiconStatus(l);
+        return h(
+          "li",
+          { class: "hv-setting" },
+          h("span", { class: "hv-setting-text" }, h("span", { class: "hv-setting-label hv-mono" }, l.id), l.type && h("span", { class: "hv-sub" }, l.type)),
+          status && badge(status, l.backfills ? "accent" : "neutral"),
+        );
+      }),
+    ),
   );
 }
 
@@ -130,7 +160,12 @@ export function publisherIdentity(api: AdminApi, did: string, official: boolean,
 export const firstDisposal = (may: Record<LexiconDisposal, boolean>): LexiconDisposal | undefined => (may.keep ? "keep" : may.remove ? "remove" : undefined);
 
 /** Keep or Remove for each lexicon a removed plugin installed, written into `choices` as they change. */
-export function lexiconChoices(lexicons: string[], choices: Partial<Record<string, LexiconDisposal>>, may: Record<LexiconDisposal, boolean>): HTMLElement {
+export function lexiconChoices(
+  lexicons: string[],
+  choices: Partial<Record<string, LexiconDisposal>>,
+  may: Record<LexiconDisposal, boolean>,
+  intro = "It installed these lexicons. Keep each one as your own, or remove it with the records indexed under it.",
+): HTMLElement {
   const choice = (lexicon: string, disposal: LexiconDisposal, label: string) =>
     h(
       "label",
@@ -141,7 +176,7 @@ export function lexiconChoices(lexicons: string[], choices: Partial<Record<strin
   return h(
     "div",
     { class: "hv-stack" },
-    h("p", null, "It installed these lexicons. Keep each one as your own, or remove it with the records indexed under it."),
+    h("p", null, intro),
     lexicons.map((lexicon) => h("fieldset", { class: "hv-fieldset" }, h("legend", { class: "hv-mono" }, lexicon), h("div", { class: "hv-radios" }, choice(lexicon, "keep", "Keep"), choice(lexicon, "remove", "Remove")))),
     !may.keep && h("p", { class: "hv-sub" }, "Keeping a lexicon needs the lexicons:create permission."),
     !may.remove && h("p", { class: "hv-sub" }, "Removing a lexicon with its records needs the lexicons:delete, records:delete, and records:delete-collection permissions."),
@@ -162,12 +197,14 @@ export function consentBox(label: string, checked: boolean, onChange: (on: boole
 export function permissionChange({
   added,
   hosts,
+  lexicons = [],
   allowedHosts,
   consent,
   onConsent,
 }: {
   added: Capability[];
   hosts: HostChange | null;
+  lexicons?: readonly ShippedLexicon[];
   allowedHosts: string[];
   consent: boolean;
   onConsent: (on: boolean) => void;
@@ -196,6 +233,8 @@ export function permissionChange({
       ),
     );
   }
-  fragment.append(consentBox(added.length > 0 ? "Allow these permissions" : "Allow these hosts", consent, onConsent));
+  const shipped = lexiconList(lexicons, { title: "new lexicons", level: 3 });
+  if (shipped) fragment.append(shipped);
+  fragment.append(consentBox(added.length > 0 || lexicons.length > 0 ? "Allow these permissions" : "Allow these hosts", consent, onConsent));
   return fragment;
 }

@@ -34,7 +34,8 @@ describe("the sidebar", () => {
     const badges = { scripts: { text: "3", label: "3 unresolved dead letters", tone: "danger" as const } };
     drawNav(element, coreNav("/v3", { badges }), "/v3/jobs");
     const scripts = element.querySelector<HTMLAnchorElement>('a[href="/v3/scripts"]')!;
-    expect(scripts.closest("li")!.dataset.needs).toBe("scripts:read");
+    expect(scripts.closest("li")!.dataset.needs).toBe("scripts:read script-variables:read dead-letters:read metrics:read");
+    expect(element.querySelector('a[href="/v3/plugins"]')!.closest("li")!.dataset.needs).toBe("plugins:read");
     expect(scripts.querySelector(".hv-badge--danger")!.textContent).toBe("3");
     expect(scripts.textContent).toBe("Scripts3, 3 unresolved dead letters");
     expect(element.querySelector('a[href="/v3/lexicons"]')!.closest("li")!.hasAttribute("data-needs")).toBe(false);

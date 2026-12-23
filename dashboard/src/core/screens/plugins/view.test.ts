@@ -49,7 +49,7 @@ describe("the plugins page", () => {
   test("an installed search that misses names the registry's match and links to it", async () => {
     const view = await render("installed", { query: "meili" });
     expect(view.scopes).toEqual({ installed: "Installed 0", registry: "Registry 1" });
-    expect(view.status).toBe("0 of 3 installed");
+    expect(view.status).toBe("0 of 5 installed");
     expect(view.text).toContain("No installed plugin matches “meili”");
     expect(view.text).toContain("In the registry: Meilisearch.");
     expect(view.html).toContain('href="/registry?q=meili"');

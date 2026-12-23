@@ -8,7 +8,7 @@ import { viewerOf } from "../shell/viewer";
 
 withDom();
 
-const api = { listTeam: () => Promise.resolve([{ did: "did:plc:owner", isSuper: true, permissions: [] }]) } as unknown as AdminApi;
+const api = { getCaller: () => Promise.resolve(null), listTeam: () => Promise.resolve([{ did: "did:plc:owner", isSuper: true, permissions: [] }]) } as unknown as AdminApi;
 const settled = () => new Promise((resolve) => setTimeout(resolve, 0));
 
 async function open(screens: HTMLElement[]): Promise<string[]> {

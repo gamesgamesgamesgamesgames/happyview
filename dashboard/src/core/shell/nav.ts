@@ -16,8 +16,8 @@ export type NavIcon = Icon24Name;
 /** A count or word after an item, with what it means for screen readers. */
 export type NavBadge = { text: string; label: string; tone: "accent" | "danger" };
 
-/** `to` is a page here; `href` opens another site in a new tab. `needs` hides it from a viewer without that permission. */
-export type ShellNavItem = { title: string; icon: NavIcon; needs?: string; badge?: NavBadge } & ({ to?: string; href?: never } | { href: string; to?: never });
+/** `to` is a page here; `href` opens another site in a new tab. `needs` hides it from a viewer holding none of its permissions. */
+export type ShellNavItem = { title: string; icon: NavIcon; needs?: string | readonly string[]; badge?: NavBadge } & ({ to?: string; href?: never } | { href: string; to?: never });
 export type ShellNavGroup = {
   id: string;
   label: string;
@@ -71,7 +71,7 @@ export function coreNav(basePath: string, slots: NavSlots = {}): ShellNavGroup[]
       items: [
         { title: "Lexicons", icon: "lexicon", to: at(corePaths.lexicons()) },
         ...(slots.hide?.includes("spaces") ? [] : [{ title: "Spaces", icon: "spaces", to: at(corePaths.spaces()), needs: "spaces:read" } as const]),
-        { title: "Scripts", icon: "code", to: at(corePaths.scripts()), needs: "scripts:read", badge: slots.badges?.scripts },
+        { title: "Scripts", icon: "code", to: at(corePaths.scripts()), needs: ["scripts:read", "script-variables:read", "dead-letters:read", "metrics:read"], badge: slots.badges?.scripts },
         { title: "Jobs", icon: "play", to: at(corePaths.jobs()) },
       ],
     },

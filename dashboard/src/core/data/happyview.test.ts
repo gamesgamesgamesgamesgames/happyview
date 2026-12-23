@@ -631,3 +631,43 @@ describe("editor declarations", () => {
     await expect(api.getEditorDeclarations("lua")).rejects.toMatchObject({ status: 404 });
   });
 });
+
+describe("plugin settings and dropped lexicons", () => {
+  test("reads declared settings, and a release without them answers none", async () => {
+    const { api } = fakeInstance({
+      "GET /admin/plugins/search/settings": { body: { definitions: [{ key: "n", name: "N", type: "number", default: 5, min: 1, max: 9 }, { key: "c", name: "C", type: "color" }], values: { n: 5 }, stored: {} } },
+    });
+    expect(await api.getPluginSettings("search")).toEqual({ definitions: [{ key: "n", name: "N", description: null, type: "number", default: 5, min: 1, max: 9 }], stored: {} });
+    expect(await api.getPluginSettings("old")).toEqual({ definitions: [], stored: {} });
+  });
+
+  test("saves every value as one PUT", async () => {
+    const { api, calls } = fakeInstance({ "PUT /admin/plugins/search/settings": { body: { definitions: [], values: {}, stored: { n: 7 } } } });
+    expect(await api.setPluginSettings("search", { n: 7, c: null })).toEqual({ definitions: [], stored: { n: 7 } });
+    expect(calls).toEqual([{ method: "PUT", url: "/admin/plugins/search/settings", body: { values: { n: 7, c: null } } }]);
+  });
+
+  test("keeps or removes dropped lexicons by name", async () => {
+    const { api, calls } = fakeInstance({ "POST /admin/plugins/search/dropped-lexicons": { body: { dropped_lexicons: [] } } });
+    await api.releaseDroppedLexicons("search", { "a.b.c": "remove" });
+    expect(calls.map((c) => `${c.method} ${c.url}`)).toEqual(["POST /admin/plugins/search/dropped-lexicons?remove_lexicons=a.b.c"]);
+  });
+
+  test("removal still names each disposal, with force", async () => {
+    const { api, calls } = fakeInstance({ "DELETE /admin/plugins/p": { status: 204 } });
+    await api.removePlugin("p", { force: true, lexicons: { "a.b.c": "keep" } });
+    expect(calls.map((c) => c.url)).toEqual(["/admin/plugins/p?keep_lexicons=a.b.c&force=true"]);
+  });
+});
+
+describe("the caller (GET /admin/me)", () => {
+  test("maps the caller's own DID and permissions", async () => {
+    const { api } = fakeInstance({ "GET /admin/me": { body: { did: "did:plc:me", is_super: false, permissions: ["lexicons:read", "scripts:read"] } } });
+    expect(await api.getCaller()).toEqual({ did: "did:plc:me", isSuper: false, permissions: ["lexicons:read", "scripts:read"] });
+  });
+
+  test("a release without the route answers null; any other refusal is passed on", async () => {
+    expect(await fakeInstance({}).api.getCaller()).toBeNull();
+    await expect(fakeInstance({ "GET /admin/me": { status: 401, body: { error: "not authenticated" } } }).api.getCaller()).rejects.toMatchObject({ status: 401 });
+  });
+});

@@ -10,7 +10,7 @@ import { failed, resource } from "../../dom/resource";
 import { corePaths } from "../../routes";
 import { toast } from "../../ui/toasts";
 import { forgetExecutors } from "../jobs/backfill";
-import { capabilityList, consentBox, notice, publisherIdentity, thirdPartyWarning } from "./parts";
+import { capabilityList, consentBox, lexiconList, notice, publisherIdentity, thirdPartyWarning } from "./parts";
 import { defaultChannel, installBlocked, installPlan } from "./rules";
 
 /** A plugin's heading, as the DS PageHeader writes it: the page's, or, in a sheet whose head names the kind, a level lower (review, Dec 2). */
@@ -249,6 +249,8 @@ export function installPreview(slot: HTMLElement, ctx: InstallContext, signal: A
     previewed = p;
     const current = plan();
     const caps = capabilitiesByRisk(p.capabilities);
+    // Installing a lexicon is part of what's agreed to, as a capability is.
+    const asks = caps.length > 0 || p.lexicons.length > 0;
     const chosen = current.pinned ? undefined : project?.channels[current.channel];
     const blocked = installBlocked(project, channel, chosen);
     redraw(slot, [
@@ -284,20 +286,21 @@ export function installPreview(slot: HTMLElement, ctx: InstallContext, signal: A
           h("p", { class: "hv-sub" }, "Installing grants exactly this and nothing more."),
           capabilityList(p.capabilities, { allowedHosts: p.allowedHosts }),
         ),
+        lexiconList(p.lexicons),
         failure && h("p", { class: "hv-field-error", role: "alert" }, failure),
         !ctx.foot && foot,
       ),
     ]);
     press.querySelector(".hv-button-body > span:last-child")!.textContent = `Install ${version ? `${p.name} ${version}` : p.name}`;
     loading(press, installing);
-    ariaDisabled(press, installing || Boolean(blocked) || (caps.length > 0 && !consent));
+    ariaDisabled(press, installing || Boolean(blocked) || (asks && !consent));
     // Trezy (Dec 3): the consent and the button it unlocks, side by side in the sheet's footer.
     redraw(
       foot,
       h(
         "div",
         { class: "hv-footer-split" },
-        caps.length > 0
+        asks
           ? consentBox("Allow these permissions", consent, (on) => {
               consent = on;
               ariaDisabled(press, installing || Boolean(blocked) || !consent);

@@ -90,6 +90,15 @@ import { USAGE_LANGUAGES } from "./rules";
     </Fragment>
   </Dialog>
 
+  <Dialog id="plugin-dropped" title="Keep or remove these lexicons?" description="none">
+    <div class="hv-slot" data-slot="lexicons"></div>
+    <p class="hv-field-error" role="alert" data-slot="error" hidden></p>
+    <Fragment slot="actions">
+      <Button data-hv-close="cancel">Cancel</Button>
+      <Button variant="primary" data-confirm>Save</Button>
+    </Fragment>
+  </Dialog>
+
   <template data-copy><CopyButton label="Copy" /></template>
 </div>
 
