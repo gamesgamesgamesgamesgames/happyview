@@ -1348,6 +1348,13 @@ fieldset.hv-section > legend + .hv-search {
   font-size: var(--hv-text-xs);
 }
 
+.hv-logo-preview {
+  max-width: 10rem;
+  max-height: 3rem;
+  object-fit: contain;
+  align-self: flex-start;
+}
+
 /* A setting's Reset, as a link under its input (Trezy, Dec 3). */
 .hv-reset-link {
   margin-top: var(--hv-space-1);

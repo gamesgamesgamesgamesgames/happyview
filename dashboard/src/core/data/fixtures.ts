@@ -29,6 +29,7 @@ import type {
   JobSchedule,
   JobPage,
   LogEvent,
+  EventPurgeFilter,
   IndexedRecord,
   LexiconDetail,
   LexiconSettings,
@@ -1267,6 +1268,17 @@ const PROTECTED_EVENT = /^(space\.|space_inspector\.|event_logs\.|auth\.reauthen
 export function subjectLike(subject: string | null, filter: string): boolean {
   const pattern = filter.replace(/[.*+?^${}()|[\]\\]/g, "\\$&").replace(/%/g, ".*").replace(/_/g, ".");
   return new RegExp(pattern, "s").test(subject ?? "");
+}
+
+/** Whether a purge with `filter` takes `e`: as HappyView's, it never takes a protected entry. */
+function purged(e: LogEvent, filter: EventPurgeFilter): boolean {
+  if (PROTECTED_EVENT.test(e.type)) return false;
+  if (filter.eventType && e.type !== filter.eventType) return false;
+  if (filter.severity && !filter.severity.split(",").includes(e.severity)) return false;
+  if (filter.category && !filter.category.split(",").some((c) => e.type.startsWith(`${c}.`))) return false;
+  if (filter.subject && !subjectLike(e.subject, filter.subject)) return false;
+  if (filter.after && e.createdAt < filter.after) return false;
+  return !filter.before || e.createdAt < filter.before;
 }
 
 /** What the failed reindex job (seedJobs, i = 4) logged before it timed out. */
@@ -2615,17 +2627,16 @@ export function createFixtureAdapter(options: FixtureOptions = {}): AdminApi {
         return { events: page.items, cursor: page.cursor };
       }),
 
-    countEvents: (filter) => read(() => (mode === "empty" ? [] : events).filter((e) => !PROTECTED_EVENT.test(e.type) && subjectLike(e.subject, filter.subject)).length),
+    countEvents: (filter) => read(() => (mode === "empty" ? [] : events).filter((e) => purged(e, filter)).length),
 
     purgeEvents: (filter) =>
       write(() => {
         const id = `purge-${Date.now()}`;
         for (let i = events.length - 1; i >= 0; i--) {
-          const e = events[i]!;
-          if (!PROTECTED_EVENT.test(e.type) && subjectLike(e.subject, filter.subject)) events.splice(i, 1);
+          if (purged(events[i]!, filter)) events.splice(i, 1);
         }
         const now = new Date().toISOString();
-        jobs.unshift({ id, type: "happyview.purge-event-logs", status: "completed", input: { subject: filter.subject, protected: "exclude" }, progress: null, result: null, error: null, createdBy: HAPPYPROTO.did, attempt: 1, createdAt: now, startedAt: now, completedAt: now });
+        jobs.unshift({ id, type: "happyview.purge-event-logs", status: "completed", input: { ...filter, protected: "exclude" }, progress: null, result: null, error: null, createdBy: HAPPYPROTO.did, attempt: 1, createdAt: now, startedAt: now, completedAt: now });
         return { jobId: id };
       }),
 
@@ -3801,6 +3812,30 @@ export function createFixtureAdapter(options: FixtureOptions = {}): AdminApi {
       }),
 
     getDbInfo: () => read(() => ({ backend: "sqlite", serverMaxConnections: null, mainPoolSize: 32, backfillPoolSize: 16, restartRecommended: false })),
+
+    getCallerBudgets: () =>
+      read(() => {
+        const chosen = settings.get("xrpc_caller_budgets")?.value === "per_caller" ? "per_caller" : "shared";
+        return { chosen, effective: "shared", trustedProxies: false } as const;
+      }),
+
+    uploadLogo: async (file) => {
+      const bytes = new Uint8Array(await file.arrayBuffer());
+      return write(() => {
+        if (!file.type.startsWith("image/")) throw new AdminApiError("invalid", "file must be an image", { status: 400 });
+        if (bytes.length > 5 * 1024 * 1024) throw new AdminApiError("invalid", "logo must be 5MB or smaller", { status: 400 });
+        let binary = "";
+        for (const byte of bytes) binary += String.fromCharCode(byte);
+        settings.set("logo_data", { key: "logo_data", value: btoa(binary), source: "database" });
+        settings.set("logo_content_type", { key: "logo_content_type", value: file.type, source: "database" });
+      });
+    },
+
+    removeLogo: () =>
+      write(() => {
+        settings.delete("logo_data");
+        settings.delete("logo_content_type");
+      }),
 
     listFeatureFlags: () =>
       read(() => [

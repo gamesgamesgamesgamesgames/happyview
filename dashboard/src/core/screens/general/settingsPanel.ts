@@ -2,24 +2,30 @@ import { openDialog, type KeptPath } from "@happyview/design-system/behaviors";
 import { confirming } from "../../dom/confirm";
 import { switchRow } from "../../dom/controls";
 import { overRetention, upgradeLink } from "../../dom/errors";
-import { h, redraw, skeleton } from "../../dom/h";
+import { button, h, loading, redraw, skeleton } from "../../dom/h";
 import { policy } from "../../dom/host";
 import { failed, resource } from "../../dom/resource";
 import { saveBar } from "../../dom/saveBar";
 import { corePaths } from "../../routes";
 import type { CoreInstance } from "../../shell/instance";
 import { viewing } from "../../shell/viewer";
+import { toast } from "../../ui/toasts";
 import { handoffSection } from "./handoffSection";
 import { purgeSection } from "./purgeSection";
-import { arrangeSettings, cappedRetention, jsonList, keptFor, settingProblem, SOURCES } from "./settings";
+import { arrangeSettings, cappedRetention, connectionBudget, jsonList, keptFor, settingProblem, SOURCES, uploadedLogo } from "./settings";
 
 type Row = ReturnType<typeof arrangeSettings>[number]["rows"][number];
+
+const LOGO_MAX_BYTES = 5 * 1024 * 1024;
+const switchOf = (row: Row) => row.switch ?? { on: "true", off: "false" };
 
 /**
  * General › Instance Settings (GET /admin/settings): inputs in place, saved
  * together from the docked bar; Reset to default removes a stored value.
  * Saving is a PUT, so it waits on the release that allows one. Then who may
- * use the space hand-off tools, and deleting event log entries.
+ * use the space hand-off tools, and deleting event log entries. A logo
+ * uploads at once, apart from the rest. Concurrency that would need more
+ * database connections than the database allows isn't saved.
  */
 export function settingsPanel(panel: HTMLElement, { api, basePath, viewerDid }: CoreInstance, signal: AbortSignal): void {
   const $ = <E extends Element>(selector: string) => panel.querySelector<E>(selector)!;
@@ -33,10 +39,16 @@ export function settingsPanel(panel: HTMLElement, { api, basePath, viewerDid }: 
   let saved = false;
   let error: string | null = null;
   let resetRow: Row | null = null;
+  let logoBusy = false;
+  let logoError: string | null = null;
 
   const settings = resource(() => api.listSettings(), () => draw(), signal);
   // Whether the instance runs a deployed project: only then can settings drift from local files.
   const project = resource(() => api.listProjectEdits().catch(() => null), () => sync(), signal);
+  const budgets = resource(() => api.getCallerBudgets().catch(() => null), () => drawGroups(), signal);
+  const pools = resource(() => api.getDbInfo().catch(() => null), () => sync(), signal);
+  const connections = h("p", { class: "hv-sub", role: "status" });
+  const logoFile = h("input", { type: "file", accept: "image/*", hidden: true, "aria-label": "Logo image" });
 
   const rows = () => {
     const state = settings.get();
@@ -44,10 +56,28 @@ export function settingsPanel(panel: HTMLElement, { api, basePath, viewerDid }: 
   };
   const current = (row: Row) => row.setting?.value ?? row.fallback ?? "";
   // A switch with no stored value reads as off: on then off again is no change.
-  const same = (row: Row, value: string) => (row.kind === "boolean" ? (value.trim() === "true") === (current(row) === "true") : value.trim() === current(row));
+  const same = (row: Row, value: string) => {
+    const { on } = switchOf(row);
+    return row.kind === "boolean" ? (value.trim() === on) === (current(row) === on) : value.trim() === current(row);
+  };
   const changed = () => rows().filter((row) => draft[row.key] !== undefined && !same(row, draft[row.key]!));
-  const problemOf = (row: Row, value: string) => settingProblem(row.key, row.kind, value, { bounds: row.bounds, httpsOnly: policy().httpsOnly });
-  const problems = () => changed().map((row) => problemOf(row, draft[row.key]!)).filter((p): p is string => Boolean(p));
+  const problemOf = (row: Row, value: string) => settingProblem(row.key, row.kind, value, { bounds: row.bounds, httpsOnly: policy().httpsOnly, switch: row.switch });
+  const concurrency = (key: string) => {
+    const row = rows().find((r) => r.key === key);
+    const value = row ? (draft[key] ?? current(row)).trim() : "";
+    return /^\d+$/.test(value) ? Number(value) : Number(row?.byDefault ?? 0);
+  };
+  const budget = () => {
+    const state = pools.get();
+    if (state.status !== "ready") return null;
+    return connectionBudget({ pds: concurrency("backfill_concurrent_pds"), dids: concurrency("backfill_concurrent_dids_per_pds"), resolution: concurrency("backfill_concurrent_resolution") }, state.data);
+  };
+  const overBudget = () => {
+    const b = budget();
+    if (!b || b.needed <= b.allowed || !changed().some((row) => row.key.startsWith("backfill_concurrent_"))) return null;
+    return `These settings need about ${b.needed} database connections, ${b.backfill} of them for backfills, but the database allows ${b.allowed}. Lower the concurrency, or raise the database's max_connections.`;
+  };
+  const problems = () => [...changed().map((row) => problemOf(row, draft[row.key]!)), overBudget()].filter((p): p is string => Boolean(p));
   // Reset only where there's a stored value to take away, and it isn't the default already.
   const resettable = (row: Row) => row.setting?.source === "database" && draft[row.key] === undefined && row.setting.value !== (row.byDefault ?? row.fallback);
 
@@ -71,6 +101,9 @@ export function settingsPanel(panel: HTMLElement, { api, basePath, viewerDid }: 
   );
 
   function sync(): void {
+    const b = budget();
+    connections.hidden = !b;
+    if (b) connections.textContent = `Needs about ${b.needed} of the database's ${b.allowed} connections.`;
     const dirty = changed().length > 0;
     const p = project.get();
     const projectMode = p.status === "ready" && p.data !== null;
@@ -134,19 +167,26 @@ export function settingsPanel(panel: HTMLElement, { api, basePath, viewerDid }: 
     return h("ul", { class: "hv-value-list" }, list.map((item) => h("li", null, item)));
   };
 
+  const budgetWarning = (row: Row) => {
+    const state = budgets.get();
+    if (row.key !== "xrpc_caller_budgets" || state.status !== "ready" || !state.data || state.data.trustedProxies) return null;
+    return h("span", { class: "hv-field-error" }, "TRUSTED_PROXIES isn't set, so callers share one budget even with this on.");
+  };
+
   const rowElement = (row: Row) => {
     const value = draft[row.key] ?? current(row);
     const canEdit = editable && row.setting?.source !== "platform" && jsonList(row.setting?.value ?? "") === null;
     const note = row.setting ? SOURCES[row.setting.source] : undefined;
+    const sw = switchOf(row);
     if (canEdit && row.kind === "boolean") {
       return switchRow({
         label: row.label,
-        description: row.help || note ? [row.help && `${row.help} `, note && h("span", { class: "hv-muted" }, note)] : undefined,
+        description: row.help || note ? [row.help && `${row.help} `, note && h("span", { class: "hv-muted" }, note), budgetWarning(row)] : undefined,
         after: resettable(row) && resetLink(row),
-        checked: value === "true",
+        checked: value === sw.on,
         keep: `setting-${row.key}`,
         onChange: (on) => {
-          edit(row.key, on ? "true" : "false");
+          edit(row.key, on ? sw.on : sw.off);
           drawGroups();
           sync();
         },
@@ -188,9 +228,10 @@ export function settingsPanel(panel: HTMLElement, { api, basePath, viewerDid }: 
         h(
           "span",
           { class: "hv-mono" },
-          row.setting ? (row.kind === "boolean" ? (row.setting.value === "true" ? "on" : "off") : valueOf(row.setting.value)) : h("span", { class: "hv-muted" }, "default"),
+          row.setting ? (row.kind === "boolean" ? (row.setting.value === sw.on ? "on" : "off") : valueOf(row.setting.value)) : h("span", { class: "hv-muted" }, "default"),
         ),
         note && h("span", { class: "hv-sub" }, note),
+        budgetWarning(row),
       );
     }
     return h(
@@ -214,13 +255,73 @@ export function settingsPanel(panel: HTMLElement, { api, basePath, viewerDid }: 
     );
   };
 
+  const uploadLogo = async () => {
+    const file = logoFile.files?.[0];
+    logoFile.value = "";
+    if (!file) return;
+    logoError = file.size > LOGO_MAX_BYTES ? "Use an image of 5 MB or less." : null;
+    if (logoError) return drawGroups();
+    logoBusy = true;
+    drawGroups();
+    try {
+      await api.uploadLogo(file);
+      toast("Logo uploaded.");
+      settings.reload();
+    } catch (cause) {
+      logoError = cause instanceof Error ? cause.message : "Couldn't upload the logo.";
+    } finally {
+      logoBusy = false;
+      drawGroups();
+    }
+  };
+  const removeLogo = async () => {
+    logoBusy = true;
+    logoError = null;
+    drawGroups();
+    try {
+      await api.removeLogo();
+      toast("Logo removed.");
+      settings.reload();
+    } catch (cause) {
+      logoError = cause instanceof Error ? cause.message : "Couldn't remove the logo.";
+    } finally {
+      logoBusy = false;
+      drawGroups();
+    }
+  };
+  logoFile.addEventListener("change", () => void uploadLogo(), { signal });
+
+  const logoRow = (logo: string | null) => {
+    const choose = button({ "data-keep": "logo-upload", onclick: () => logoFile.click() }, logo ? "Replace logo" : "Upload logo");
+    if (logoBusy) loading(choose, true);
+    return h(
+      "div",
+      { class: "hv-setting" },
+      h("div", { class: "hv-setting-text" }, h("span", { class: "hv-setting-label" }, "Logo"), h("p", { class: "hv-sub" }, "An image of up to 5 MB. It's shown in place of the logo URL.")),
+      h(
+        "span",
+        { class: "hv-setting-value hv-stack" },
+        logo ? h("img", { class: "hv-logo-preview", src: logo, alt: "The uploaded logo" }) : !editable && h("span", { class: "hv-muted" }, "none"),
+        editable && h("span", { class: "hv-inline" }, choose, logo && button({ variant: "ghost", disabled: logoBusy, "data-keep": "logo-remove", onclick: () => void removeLogo() }, "Remove")),
+        logoError && h("span", { class: "hv-field-error", role: "alert" }, logoError),
+        logoFile,
+      ),
+    );
+  };
+
   function drawGroups(): void {
     const state = settings.get();
     if (state.status !== "ready") return;
     redraw(
       groups,
       arrangeSettings(state.data, policy()).map(({ group, rows: groupRows }) =>
-        h("section", { class: "hv-section", "aria-labelledby": `settings-${group}` }, h("h2", { id: `settings-${group}`, class: "hv-section-title" }, group), groupRows.map(rowElement)),
+        h(
+          "section",
+          { class: "hv-section", "aria-labelledby": `settings-${group}` },
+          h("h2", { id: `settings-${group}`, class: "hv-section-title" }, group),
+          groupRows.map((row) => [rowElement(row), row.key === "logo_uri" && logoRow(uploadedLogo(state.data))]),
+          group === "backfill" && connections,
+        ),
       ),
     );
   }

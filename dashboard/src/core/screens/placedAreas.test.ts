@@ -4,7 +4,7 @@ import { createHappyViewAdapter, type AdminRequest } from "../data/happyview";
 import { formatDuration } from "../format";
 import { corePaths, resolveCoreRoute } from "../routes";
 import { coreNav, placeSettings } from "../shell/nav";
-import { arrangeSettings } from "./general/settings";
+import { arrangeSettings, connectionBudget, settingProblem, uploadedLogo } from "./general/settings";
 import { grantName } from "./linkedRepos/grants";
 import { vacuumState, workerRows } from "./observability/health";
 
@@ -168,7 +168,7 @@ describe("settings and flags", () => {
       { key: "mystery", value: "1", source: "env" },
       { key: "feature.spaces_enabled", value: "true", source: "database" },
     ]);
-    expect(groups.map((g) => g.group)).toEqual(["identity", "backfill", "logging", "other"]);
+    expect(groups.map((g) => g.group)).toEqual(["identity", "backfill", "logging", "scripts", "rate limits", "spaces", "other"]);
     expect(groups[0]!.rows[0]!.setting?.value).toBe("Cartridge");
     expect(groups.at(-1)!.rows.map((r) => r.key)).toEqual(["mystery"]);
   });
@@ -254,7 +254,6 @@ describe("observability", () => {
 
 describe("review fixes for the placed areas", () => {
   test("settings are checked before they're sent", async () => {
-    const { settingProblem } = await import("./general/settings");
     expect(settingProblem("backfill_concurrent_pds", "number", "0")).toBe("Use 1 or more.");
     expect(settingProblem("backfill_concurrent_pds", "number", "4")).toBeNull();
     expect(settingProblem("backfill_retention_days", "number", "0")).toBeNull();
@@ -278,6 +277,51 @@ describe("review fixes for the placed areas", () => {
     expect(() => safeAuthorizeUrl("javascript:alert(1)")).toThrow();
     expect(() => safeAuthorizeUrl("data:text/html,hi")).toThrow();
     expect(() => safeAuthorizeUrl("not a url")).toThrow();
+  });
+
+  test("a logo uploads as multipart, the file in its one part", async () => {
+    const sent: AdminRequest[] = [];
+    const api = createHappyViewAdapter({ send: async (request) => (sent.push(request), new Response(null, { status: 204 })), extrasTimeoutMs: 50 });
+    await api.uploadLogo(new File([new Uint8Array([137, 80, 78, 71])], "logo.png", { type: "image/png" }));
+    await api.removeLogo();
+    expect(sent.map((r) => [r.method, r.path, r.json])).toEqual([
+      ["PUT", "/admin/settings/logo", undefined],
+      ["DELETE", "/admin/settings/logo", undefined],
+    ]);
+    const body = sent[0]!.body!;
+    expect(body.contentType).toMatch(/^multipart\/form-data; boundary=/);
+    const boundary = body.contentType.split("boundary=")[1]!;
+    const head = new TextEncoder().encode(`--${boundary}\r\nContent-Disposition: form-data; name="logo"; filename="logo"\r\nContent-Type: image/png\r\n\r\n`);
+    const tail = new TextEncoder().encode(`\r\n--${boundary}--\r\n`);
+    expect([...body.bytes]).toEqual([...head, 137, 80, 78, 71, ...tail]);
+  });
+
+  test("an uploaded logo shows as the logo, not as two values", () => {
+    const list = [
+      { key: "logo_data", value: "iVBORw0KGgo=", source: "database" as const },
+      { key: "logo_content_type", value: "image/png", source: "database" as const },
+    ];
+    expect(arrangeSettings(list).map((g) => g.group)).not.toContain("other");
+    expect(uploadedLogo(list)).toBe("data:image/png;base64,iVBORw0KGgo=");
+    expect(uploadedLogo([{ ...list[0]!}, { ...list[1]!, value: "text/html" }])).toBeNull();
+    expect(uploadedLogo([])).toBeNull();
+  });
+
+  test("script limits take HappyView's ranges, and the caller budgets switch its two words", () => {
+    const rows = arrangeSettings([]).flatMap((g) => g.rows);
+    const limit = rows.find((r) => r.key === "script_instruction_limit")!;
+    expect(settingProblem(limit.key, limit.kind, "999", { bounds: limit.bounds })).toBe("Use 1,000 to 1,000,000,000.");
+    expect(settingProblem(limit.key, limit.kind, "1000000", { bounds: limit.bounds })).toBeNull();
+    const budgets = rows.find((r) => r.key === "xrpc_caller_budgets")!;
+    expect(settingProblem(budgets.key, budgets.kind, "per_caller", { switch: budgets.switch })).toBeNull();
+    expect(settingProblem(budgets.key, budgets.kind, "true", { switch: budgets.switch })).toBe("Choose on or off.");
+  });
+
+  test("backfill concurrency is held to the database's connections, as HappyView sizes the pool", () => {
+    const info = { backend: "postgres", serverMaxConnections: 200, mainPoolSize: 32, backfillPoolSize: 134, restartRecommended: false };
+    expect(connectionBudget({ pds: 10, dids: 3, resolution: 100 }, info)).toEqual({ needed: 166, allowed: 200, backfill: 134 });
+    expect(connectionBudget({ pds: 100, dids: 10, resolution: 100 }, info)).toEqual({ needed: 288, allowed: 200, backfill: 256 });
+    expect(connectionBudget({ pds: 10, dids: 3, resolution: 100 }, { ...info, backend: "sqlite", serverMaxConnections: null })).toBeNull();
   });
 
   test("a setting the host locks reads as the host's", () => {

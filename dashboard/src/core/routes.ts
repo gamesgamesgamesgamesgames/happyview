@@ -84,6 +84,37 @@ const decode = (segment: string): string | null => {
   }
 };
 
+/**
+ * HappyView's old dashboard's addresses under the same mount, and where
+ * each went: bookmarks, and links already sent, still land.
+ */
+const OLD_SETTINGS: Record<string, string> = {
+  general: "/general",
+  experiments: "/general/feature-flags",
+  "api-clients": "/api/clients",
+  "api-keys": "/api/keys",
+  "xrpc-proxy": "/api/xrpc-proxy",
+  database: "/observability/database",
+  "env-variables": "/scripts/env",
+  labelers: "/labelers",
+  "lexicon-publishing": "/publishing",
+  "linked-repos": "/linked-repos",
+  "oauth-keys": "/service-identity/oauth-keys",
+  "service-identity": "/service-identity",
+  telemetry: "/telemetry",
+  users: "/team",
+};
+const OLD_PAGES: Record<string, string> = { users: "/team", backfill: "/jobs", "dead-letters": "/scripts/dead-letters", events: "/observability/events" };
+
+function oldAddress(parts: string[]): string | null {
+  const [section, a, ...rest] = parts;
+  if (section !== "settings") return parts.length === 1 ? (OLD_PAGES[section!] ?? null) : null;
+  if (!a) return "/general";
+  // Plugins and scripts kept their paths below the section.
+  if (a === "plugins" || a === "scripts") return `/${[a, ...rest].map(enc).join("/")}`;
+  return rest.length === 0 ? (OLD_SETTINGS[a] ?? null) : null;
+}
+
 /** Resolve a path under the mount point (`/lexicons/…`, not `/v3/lexicons/…`). */
 export function resolveCoreRoute(relative: string): CoreRoute {
   const parts = relative.split("/").filter(Boolean).map(decode);
@@ -91,6 +122,8 @@ export function resolveCoreRoute(relative: string): CoreRoute {
   const [section, a, b, c, d] = parts as string[];
 
   if (!section) return { screen: "overview" };
+  const moved = oldAddress(parts as string[]);
+  if (moved) return { screen: "redirect", to: moved };
 
   if (section === "lexicons") {
     if (!a) return { screen: "lexicons" };

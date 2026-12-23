@@ -30,7 +30,7 @@ pub const DEFAULT_WALL_CLOCK_SECONDS: u32 = 10;
 pub const DEFAULT_REQUEST_SECONDS: u32 = 30;
 
 /// The values a budget may take. The dashboard mirrors both ranges in
-/// `web/src/types/settings.ts`, pinned by a test below.
+/// `dashboard/src/core/screens/general/settings.ts`, pinned by a test below.
 ///
 /// The sandbox's own guards run under the hook before any script does, so a
 /// budget below the floor is spent building the VM and every run fails with
@@ -349,7 +349,10 @@ mod tests {
     /// value, so its copy has to move with these constants.
     #[test]
     fn the_dashboard_mirrors_the_defaults_and_the_ranges() {
-        let path = concat!(env!("CARGO_MANIFEST_DIR"), "/web/src/types/settings.ts");
+        let path = concat!(
+            env!("CARGO_MANIFEST_DIR"),
+            "/dashboard/src/core/screens/general/settings.ts"
+        );
         let source = std::fs::read_to_string(path).unwrap();
         for expected in [
             format!("script_instruction_limit: \"{DEFAULT_INSTRUCTION_LIMIT}\""),

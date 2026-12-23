@@ -11,8 +11,8 @@ describe("event log retention", () => {
     const known = KNOWN_SETTINGS.find((s) => s.key === KEY);
     expect(known).toMatchObject({ group: "logging", label: "Event log retention", kind: "number", byDefault: "30" });
     const logging = arrangeSettings([{ key: KEY, value: "30", source: "env" }]).find((g) => g.group === "logging")!;
-    expect(logging.rows.map((r) => r.key)).toEqual(["script_metrics_enabled", "verbose_event_logging", KEY]);
-    expect(logging.rows.at(-1)!.setting?.value).toBe("30");
+    expect(logging.rows.map((r) => r.key)).toEqual(["script_metrics_enabled", "verbose_event_logging", KEY, "space_access_log_retention_days"]);
+    expect(logging.rows.find((r) => r.key === KEY)!.setting?.value).toBe("30");
   });
 
   test("takes HappyView's own range: 0 keeps entries forever (parity audit, Dec 23)", () => {

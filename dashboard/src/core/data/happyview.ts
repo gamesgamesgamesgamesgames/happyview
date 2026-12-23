@@ -4,6 +4,8 @@ import { handlerSlots, scriptId, splitScriptId } from "./handlers";
 import { nsidAuthority } from "./nsid";
 import { acceptanceBody, disposalQuery, originBody, toCatalogue, toInstalled, toPreview, toSettings, type WireCatalogue, type WirePlugin, type WirePreview, type WireSetting } from "./plugins";
 import type {
+  EventPurgeFilter,
+  CallerBudgets,
   DeclarationFile,
   TelemetrySettings,
   UpdateStatus,
@@ -58,12 +60,24 @@ import { filtersRecords, jobMatches, recordMatches } from "./types";
  * when there is no response to give.
  */
 
+export type RawBody = { bytes: Uint8Array; contentType: string };
+
+/** `file` as a one-part multipart upload under `name`, with its boundary in the content type. */
+export async function multipart(name: string, file: Blob): Promise<RawBody> {
+  const boundary = `hv-${crypto.randomUUID()}`;
+  const head = `--${boundary}\r\nContent-Disposition: form-data; name="${name}"; filename="${name}"\r\nContent-Type: ${file.type || "application/octet-stream"}\r\n\r\n`;
+  const bytes = new Uint8Array(await new Blob([head, file, `\r\n--${boundary}--\r\n`]).arrayBuffer());
+  return { bytes, contentType: `multipart/form-data; boundary=${boundary}` };
+}
+
 export type AdminRequest = {
   method: string;
   /** Starts with `/`, no query. */
   path: string;
   query?: URLSearchParams;
   json?: unknown;
+  /** A body other than JSON, such as a file upload. */
+  body?: RawBody;
   /**
    * The browser's HTTP cache mode. "no-cache" revalidates what it holds: the browser sends the
    * stored ETag as If-None-Match itself and turns a 304 into the stored answer. HappyView's CORS
@@ -638,6 +652,12 @@ type WireJetstream = {
   worker_busy_since_ms?: (number | null)[];
 };
 
+/** A purge filter as /admin/events/count and /admin/events/purge take it, unset fields left out. */
+function wirePurge({ eventType, severity, category, subject, after, before }: EventPurgeFilter): Record<string, string> {
+  const wire = { event_type: eventType, severity, category, subject, after, before };
+  return Object.fromEntries(Object.entries(wire).filter((entry): entry is [string, string] => Boolean(entry[1])));
+}
+
 export function createHappyViewAdapter(options: HappyViewAdapterOptions): AdminApi {
   // Plan limits the instance has named in a refusal this session.
   const knownLimits = new Map<string, PlanLimit>((options.planLimits ?? []).map((l) => [l.limit, l]));
@@ -645,11 +665,18 @@ export function createHappyViewAdapter(options: HappyViewAdapterOptions): AdminA
   /** Records seen in a list, by URI: the admin API has no single-record read. */
   const seen = new Map<string, IndexedRecord>();
 
-  async function request<T>(method: string, target: string, json?: unknown, init?: { cache?: RequestCache }): Promise<T> {
+  async function request<T>(method: string, target: string, json?: unknown, init?: { cache?: RequestCache; body?: RawBody }): Promise<T> {
     const [path, search] = target.split("?") as [string, string | undefined];
     let response: Response;
     try {
-      response = await options.send({ method, path, query: search ? new URLSearchParams(search) : undefined, json, ...(init?.cache ? { cache: init.cache } : {}) });
+      response = await options.send({
+        method,
+        path,
+        query: search ? new URLSearchParams(search) : undefined,
+        json,
+        ...(init?.body ? { body: init.body } : {}),
+        ...(init?.cache ? { cache: init.cache } : {}),
+      });
     } catch (cause) {
       if (cause instanceof AdminApiError) throw cause;
       throw new AdminApiError("network", "The instance didn't answer.");
@@ -1570,12 +1597,12 @@ export function createHappyViewAdapter(options: HappyViewAdapterOptions): AdminA
     },
 
     async countEvents(filter) {
-      const params = new URLSearchParams({ subject: filter.subject });
-      return (await request<{ count: number }>("GET", `/admin/events/count?${params}`)).count;
+      const params = new URLSearchParams(Object.entries(wirePurge(filter)));
+      return (await request<{ count: number }>("GET", `/admin/events/count${params.size ? `?${params}` : ""}`)).count;
     },
 
     async purgeEvents(filter) {
-      const answer = await request<{ job_id: string }>("POST", "/admin/events/purge", { subject: filter.subject });
+      const answer = await request<{ job_id: string }>("POST", "/admin/events/purge", wirePurge(filter));
       return { jobId: answer.job_id };
     },
 
@@ -2494,6 +2521,19 @@ export function createHappyViewAdapter(options: HappyViewAdapterOptions): AdminA
         backfillPoolSize: r.backfill_pool_size,
         restartRecommended: r.restart_recommended,
       };
+    },
+
+    async getCallerBudgets() {
+      const r = await request<{ chosen: CallerBudgets["chosen"]; effective: CallerBudgets["effective"]; trusted_proxies_configured: boolean }>("GET", "/admin/settings/caller-budgets");
+      return { chosen: r.chosen, effective: r.effective, trustedProxies: r.trusted_proxies_configured };
+    },
+
+    async uploadLogo(file) {
+      await request("PUT", "/admin/settings/logo", undefined, { body: await multipart("logo", file) });
+    },
+
+    async removeLogo() {
+      await request("DELETE", "/admin/settings/logo");
     },
 
     async setFeatureFlag(key, enabled) {

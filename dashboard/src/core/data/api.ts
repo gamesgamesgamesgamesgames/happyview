@@ -60,6 +60,7 @@ import type {
   ApiClient,
   EventPage,
   EventPurgeFilter,
+  CallerBudgets,
   EventQuery,
   IndexedRecord,
   Job,
@@ -444,6 +445,10 @@ export interface AdminApi {
   /** Remove the stored value, so the environment's (or the default) applies. */
   deleteSetting(key: string): Promise<void>;
   getDbInfo(): Promise<DbInfo>;
+  getCallerBudgets(): Promise<CallerBudgets>;
+  /** Store an image of up to 5 MB as the instance's logo (PUT /admin/settings/logo). It shows in place of `logo_uri`. */
+  uploadLogo(file: Blob): Promise<void>;
+  removeLogo(): Promise<void>;
   listFeatureFlags(): Promise<FeatureFlag[]>;
   /** Turn a feature flag on or off (PUT /admin/feature-flags/{key}, or its setting on older releases). */
   setFeatureFlag(key: string, enabled: boolean): Promise<void>;

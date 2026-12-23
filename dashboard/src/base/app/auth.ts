@@ -34,13 +34,17 @@ export const session = createSession(happyview, ROOT || "/");
 
 /** The admin API, called as the signed-in account. */
 export function sessionSend(current: HappyViewSession): (request: AdminRequest) => Promise<Response> {
-  return async ({ method, path, query, json, cache }) => {
+  return async ({ method, path, query, json, body, cache }) => {
     const search = query?.toString();
     try {
       return await current.fetchHandler(`${path}${search ? `?${search}` : ""}`, {
         method,
         cache,
-        ...(json === undefined ? {} : { headers: { "content-type": "application/json" }, body: JSON.stringify(json) }),
+        ...(body
+          ? { headers: { "content-type": body.contentType }, body: body.bytes as BodyInit }
+          : json === undefined
+            ? {}
+            : { headers: { "content-type": "application/json" }, body: JSON.stringify(json) }),
       });
     } catch (cause) {
       throw new AdminApiError("network", cause instanceof Error ? cause.message : "Couldn't reach the instance.");

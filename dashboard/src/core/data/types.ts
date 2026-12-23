@@ -425,7 +425,8 @@ export type LogEvent = {
 export type EventPage = { events: LogEvent[]; cursor?: string };
 
 /** The entries a purge deletes: those whose subject contains this DID or AT URI. */
-export type EventPurgeFilter = { subject: string };
+/** What POST /admin/events/purge deletes: entries matching every field set, or every entry. Same shapes as EventQuery's; `eventType` matches exactly. */
+export type EventPurgeFilter = { eventType?: string; severity?: string; category?: string; subject?: string; after?: string; before?: string };
 
 /** GET /admin/events filters. `severity` and `category` take comma lists; `subject` matches as a substring (case-insensitive on SQLite, case-sensitive on Postgres); `after` is inclusive, `before` exclusive (RFC 3339). */
 export type EventQuery = { severity?: string; category?: string; subject?: string; after?: string; before?: string; cursor?: string; limit?: number };
@@ -803,6 +804,9 @@ export type LinkedRepoInvite = { id: string; expiresAt: string };
 export type InstanceSetting = { key: string; value: string; source: "database" | "env" | "project" | (string & {}) };
 
 /** Connection pools (GET /admin/settings/db-info). */
+/** How XRPC callers without an API client are rate limited (GET /admin/settings/caller-budgets). Per-caller budgets need TRUSTED_PROXIES. */
+export type CallerBudgets = { chosen: "per_caller" | "shared"; effective: "per_caller" | "shared"; trustedProxies: boolean };
+
 export type DbInfo = {
   backend: string;
   serverMaxConnections: number | null;

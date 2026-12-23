@@ -2,7 +2,7 @@ import { describe, expect, test } from "bun:test";
 import { createFixtureAdapter, subjectLike } from "../../data/fixtures";
 import { createHappyViewAdapter, type AdminRequest } from "../../data/happyview";
 import { withDom } from "../../testing/dom";
-import { matchesText, purgeSubjectProblem, reachesLonger } from "./purge";
+import { matchesText, NO_PURGE_FORM, purgeFilter, purgeProblem, purgeScope, purgeSubjectProblem, reachesLonger } from "./purge";
 import { purgeSection } from "./purgeSection";
 
 withDom();
@@ -59,9 +59,9 @@ describe("the subject a purge deletes by", () => {
     }
   });
 
-  test("never blank or a fragment, which would match far more than one account", () => {
-    expect(purgeSubjectProblem("")).toBe("Enter a DID or an AT URI.");
-    expect(purgeSubjectProblem("   ")).toBe("Enter a DID or an AT URI.");
+  test("blank is any subject, but never a fragment, which would match far more than one account", () => {
+    expect(purgeSubjectProblem("")).toBeNull();
+    expect(purgeSubjectProblem("   ")).toBeNull();
     expect(purgeSubjectProblem("plc")).not.toBeNull();
     expect(purgeSubjectProblem("did:")).not.toBeNull();
     expect(purgeSubjectProblem("did:plc:")).not.toBeNull();
@@ -88,17 +88,49 @@ describe("the subject a purge deletes by", () => {
   });
 });
 
-describe("HappyView's count and purge", () => {
-  test("count sends only the subject", async () => {
-    const { api, calls } = recorder({ "GET /admin/events/count": { count: 17 } });
-    expect(await api.countEvents({ subject: SUBJECT })).toBe(17);
-    expect(calls).toEqual([{ method: "GET", path: "/admin/events/count", query: `subject=${encodeURIComponent(SUBJECT)}`, json: undefined }]);
+describe("the purge form", () => {
+  test("sends the filters set, the dates as whole local days", () => {
+    expect(purgeFilter(NO_PURGE_FORM)).toEqual({});
+    const filter = purgeFilter({ subject: ` ${SUBJECT} `, type: " record.skipped ", severity: ["warn", "error"], category: ["record"], from: "2026-07-01", to: "2026-07-31" });
+    expect(filter).toEqual({
+      subject: SUBJECT,
+      eventType: "record.skipped",
+      severity: "warn,error",
+      category: "record",
+      after: new Date(2026, 6, 1).toISOString(),
+      before: new Date(2026, 7, 1).toISOString(),
+    });
   });
 
-  test("purge sends only the subject and answers the job", async () => {
+  test("refuses a cut-off subject and dates the wrong way round", () => {
+    expect(purgeProblem(NO_PURGE_FORM)).toBeNull();
+    expect(purgeProblem({ ...NO_PURGE_FORM, subject: "did:plc:short" })).toBe("Needs to be a full DID or AT URI.");
+    expect(purgeProblem({ ...NO_PURGE_FORM, from: "2026-08-01", to: "2026-07-01" })).toBe("The start date is after the end date.");
+  });
+
+  test("says what it takes, or that it takes everything", () => {
+    expect(purgeScope(NO_PURGE_FORM)).toEqual([]);
+    expect(purgeScope({ ...NO_PURGE_FORM, severity: ["info", "warn"], to: "2026-07-31" })).toEqual(["Severity is info or warn", "On or before 2026-07-31"]);
+  });
+});
+
+describe("HappyView's count and purge", () => {
+  test("count sends the filters set, and nothing for everything", async () => {
+    const { api, calls } = recorder({ "GET /admin/events/count": { count: 17 } });
+    expect(await api.countEvents({ subject: SUBJECT })).toBe(17);
+    await api.countEvents({});
+    await api.countEvents({ eventType: "record.skipped", severity: "info,warn" });
+    expect(calls).toEqual([
+      { method: "GET", path: "/admin/events/count", query: `subject=${encodeURIComponent(SUBJECT)}`, json: undefined },
+      { method: "GET", path: "/admin/events/count", query: undefined, json: undefined },
+      { method: "GET", path: "/admin/events/count", query: "event_type=record.skipped&severity=info%2Cwarn", json: undefined },
+    ]);
+  });
+
+  test("purge sends the filters set and answers the job", async () => {
     const { api, calls } = recorder({ "POST /admin/events/purge": { job_id: "job-1" } });
-    expect(await api.purgeEvents({ subject: SUBJECT })).toEqual({ jobId: "job-1" });
-    expect(calls).toEqual([{ method: "POST", path: "/admin/events/purge", query: undefined, json: { subject: SUBJECT } }]);
+    expect(await api.purgeEvents({ subject: SUBJECT, after: "2026-07-01T05:00:00.000Z" })).toEqual({ jobId: "job-1" });
+    expect(calls).toEqual([{ method: "POST", path: "/admin/events/purge", query: undefined, json: { subject: SUBJECT, after: "2026-07-01T05:00:00.000Z" } }]);
   });
 });
 
@@ -112,6 +144,13 @@ describe("the fixtures", () => {
     expect(await api.countEvents({ subject: SUBJECT })).toBe(0);
     expect((await api.listEvents({ limit: 1000 })).events.length).toBe(all - before);
     expect((await api.getJob(jobId)).type).toBe("happyview.purge-event-logs");
+  });
+
+  test("purge everything when no filter is set", async () => {
+    const api = createFixtureAdapter();
+    expect(await api.countEvents({})).toBe((await api.listEvents({ limit: 1000 })).events.length);
+    await api.purgeEvents({});
+    expect((await api.listEvents({ limit: 1000 })).events).toEqual([]);
   });
 });
 
@@ -156,13 +195,13 @@ describe("the purge section", () => {
     expect(section.querySelector("#purge-subject-error")!.textContent).toBe("Needs to be a full DID or AT URI.");
     expect(input.getAttribute("aria-invalid")).toBe("true");
     input.value = SUBJECT;
-    input.dispatchEvent(new Event("input"));
+    input.dispatchEvent(new Event("input", { bubbles: true }));
     expect(section.querySelector("#purge-subject-error")).toBeNull();
     buttons(section)[0]!.click();
     for (let i = 0; i < 100 && !section.querySelector("[role=status]"); i++) await new Promise((done) => setTimeout(done, 20));
     expect(section.querySelector("[role=status]")!.textContent).toMatch(/match/);
     input.value = `${SUBJECT}x`;
-    input.dispatchEvent(new Event("input"));
+    input.dispatchEvent(new Event("input", { bubbles: true }));
     expect(section.querySelector("[role=status]")).toBeNull();
     expect(buttons(section)[1]!.disabled).toBe(true);
   });

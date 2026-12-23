@@ -200,3 +200,21 @@ describe("sheets over lists (review, Dec 2)", () => {
     expect(layers).not.toContain("z-index");
   });
 });
+
+test("the old dashboard's addresses go to where their pages are now", () => {
+  const to = (path: string) => {
+    const route = resolveCoreRoute(path);
+    return route.screen === "redirect" ? route.to : route.screen;
+  };
+  expect(to("/settings")).toBe("/general");
+  expect(to("/settings/linked-repos")).toBe("/linked-repos");
+  expect(to("/settings/env-variables")).toBe("/scripts/env");
+  expect(to("/settings/experiments")).toBe("/general/feature-flags");
+  expect(to("/settings/oauth-keys")).toBe("/service-identity/oauth-keys");
+  expect(to("/settings/plugins/add/did:plc:abc/search")).toBe("/plugins/add/did%3Aplc%3Aabc/search");
+  expect(to("/settings/scripts/record.index:com.example.post")).toBe("/scripts/record.index%3Acom.example.post");
+  expect(to("/users")).toBe("/team");
+  expect(to("/backfill")).toBe("/jobs");
+  expect(to("/settings/general/extra")).toBe("not-found");
+  expect(to("/settings/nothing")).toBe("not-found");
+});
