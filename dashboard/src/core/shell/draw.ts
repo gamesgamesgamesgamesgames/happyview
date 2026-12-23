@@ -3,13 +3,7 @@ import { h, redraw } from "../dom/h";
 import { currentItem, type NavIcon, type ShellNavGroup, type ShellNavItem } from "./nav";
 import type { Crumb } from "./trail";
 
-/** A nav icon as the design system's Icon draws it: its own glyph, or a host's in the same frame. */
-export function navGlyph(glyph: NavIcon): SVGSVGElement {
-  if (typeof glyph === "string") return icon({ grid: 24, name: glyph });
-  const svg = icon({ grid: 24, name: "menu" });
-  svg.innerHTML = glyph.svg;
-  return svg;
-}
+export const navGlyph = (name: NavIcon): SVGSVGElement => icon({ grid: 24, name });
 
 function collapsed(): string[] {
   try {

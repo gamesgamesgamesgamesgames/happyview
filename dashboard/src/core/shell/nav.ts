@@ -11,8 +11,7 @@ import { corePaths } from "../routes";
  * Domains, Usage and Billing under Settings); core never names them.
  */
 
-/** A design system icon, or a host's own as the inner markup of a 24-unit SVG. */
-export type NavIcon = Icon24Name | { svg: string };
+export type NavIcon = Icon24Name;
 
 /** A count or word after an item, with what it means for screen readers. */
 export type NavBadge = { text: string; label: string; tone: "accent" | "danger" };
