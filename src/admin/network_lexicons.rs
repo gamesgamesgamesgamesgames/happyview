@@ -11,6 +11,7 @@ use crate::AppState;
 use crate::catalog::{CatalogError, LexiconCatalog, LexiconWrite};
 use crate::db::DatabaseBackend;
 use crate::error::AppError;
+use crate::event_log::{EventLog, Severity, log_event};
 use crate::lexicon::LexiconType;
 use crate::resolve::{fetch_lexicon_from_pds, resolve_nsid_authority};
 
@@ -163,6 +164,28 @@ pub(super) async fn add(
         None
     };
 
+    let event_type = if tracked.revision == 1 {
+        "lexicon.created"
+    } else {
+        "lexicon.updated"
+    };
+
+    log_event(
+        &state.db,
+        EventLog {
+            event_type: event_type.to_string(),
+            severity: Severity::Info,
+            actor_did: Some(auth.did.clone()),
+            subject: Some(nsid.clone()),
+            detail: serde_json::json!({
+                "revision": tracked.revision,
+                "source": "network"
+            }),
+        },
+        state.db_backend,
+    )
+    .await;
+
     Ok((
         StatusCode::CREATED,
         Json(serde_json::json!({
@@ -282,30 +305,52 @@ pub(super) async fn remove(
     }
     notify_collections(&state).await;
 
-    if !params.delete_records {
-        return Ok(StatusCode::NO_CONTENT.into_response());
+    let job_id = if params.delete_records {
+        Some(
+            crate::jobs::db::create_job(
+                &state,
+                "happyview.delete-collection",
+                &serde_json::json!({ "collection": nsid }),
+                &auth.did,
+                false,
+                None,
+                None,
+            )
+            .await?,
+        )
+    } else {
+        None
+    };
+
+    let mut detail = serde_json::json!({ "source": "network" });
+    if let Some(job_id) = &job_id {
+        detail["delete_records_job"] = serde_json::json!(job_id);
+        detail["records_at_delete"] = match counted {
+            Some(n) => serde_json::json!(n),
+            None => Value::Null,
+        };
     }
-    let job_id = crate::jobs::db::create_job(
-        &state,
-        "happyview.delete-collection",
-        &serde_json::json!({ "collection": nsid }),
-        &auth.did,
-        false,
-        None,
-        None,
+    log_event(
+        &state.db,
+        EventLog {
+            event_type: "lexicon.deleted".to_string(),
+            severity: Severity::Info,
+            actor_did: Some(auth.did.clone()),
+            subject: Some(nsid.clone()),
+            detail,
+        },
+        state.db_backend,
     )
-    .await?;
-    tracing::info!(
-        collection = %nsid,
-        job = %job_id,
-        records = ?counted,
-        "deleting a network lexicon's indexed records"
-    );
-    Ok((
-        StatusCode::ACCEPTED,
-        axum::Json(serde_json::json!({ "job_id": job_id, "collection": nsid })),
-    )
-        .into_response())
+    .await;
+
+    Ok(match job_id {
+        Some(job_id) => (
+            StatusCode::ACCEPTED,
+            axum::Json(serde_json::json!({ "job_id": job_id, "collection": nsid })),
+        )
+            .into_response(),
+        None => StatusCode::NO_CONTENT.into_response(),
+    })
 }
 
 pub(crate) struct DeclaredPlan {
