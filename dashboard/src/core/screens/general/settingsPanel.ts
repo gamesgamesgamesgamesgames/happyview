@@ -3,6 +3,7 @@ import { confirming } from "../../dom/confirm";
 import { switchRow } from "../../dom/controls";
 import { overRetention, upgradeLink } from "../../dom/errors";
 import { h, redraw, skeleton } from "../../dom/h";
+import { policy } from "../../dom/host";
 import { failed, resource } from "../../dom/resource";
 import { saveBar } from "../../dom/saveBar";
 import { corePaths } from "../../routes";
@@ -40,13 +41,14 @@ export function settingsPanel(panel: HTMLElement, { api, basePath, viewerDid }: 
 
   const rows = () => {
     const state = settings.get();
-    return state.status === "ready" ? arrangeSettings(state.data).flatMap((g) => g.rows) : [];
+    return state.status === "ready" ? arrangeSettings(state.data, policy()).flatMap((g) => g.rows) : [];
   };
   const current = (row: Row) => row.setting?.value ?? row.fallback ?? "";
   // A switch with no stored value reads as off: on then off again is no change.
   const same = (row: Row, value: string) => (row.kind === "boolean" ? (value.trim() === "true") === (current(row) === "true") : value.trim() === current(row));
   const changed = () => rows().filter((row) => draft[row.key] !== undefined && !same(row, draft[row.key]!));
-  const problems = () => changed().map((row) => settingProblem(row.key, row.kind, draft[row.key]!)).filter((p): p is string => Boolean(p));
+  const problemOf = (row: Row, value: string) => settingProblem(row.key, row.kind, value, { bounds: row.bounds, httpsOnly: policy().httpsOnly });
+  const problems = () => changed().map((row) => problemOf(row, draft[row.key]!)).filter((p): p is string => Boolean(p));
   // Reset only where there's a stored value to take away, and it isn't the default already.
   const resettable = (row: Row) => row.setting?.source === "database" && draft[row.key] === undefined && row.setting.value !== (row.byDefault ?? row.fallback);
 
@@ -165,7 +167,7 @@ export function settingsPanel(panel: HTMLElement, { api, basePath, viewerDid }: 
         autocomplete: "off",
         spellcheck: "false",
         placeholder: row.byDefault ? "default" : row.fallback,
-        "aria-invalid": draft[row.key] !== undefined && settingProblem(row.key, row.kind, value) ? "true" : undefined,
+        "aria-invalid": draft[row.key] !== undefined && problemOf(row, value) ? "true" : undefined,
         // "default" alone isn't the number: the help says what it is.
         "aria-describedby": row.help ? `setting-${row.key}-help` : undefined,
         "data-keep": `setting-${row.key}`,
@@ -174,7 +176,7 @@ export function settingsPanel(panel: HTMLElement, { api, basePath, viewerDid }: 
       const reset = resettable(row) ? resetLink(row) : null;
       input.addEventListener("input", () => {
         edit(row.key, input.value);
-        if (settingProblem(row.key, row.kind, input.value)) input.setAttribute("aria-invalid", "true");
+        if (problemOf(row, input.value)) input.setAttribute("aria-invalid", "true");
         else input.removeAttribute("aria-invalid");
         reset?.remove();
         sync();
@@ -206,7 +208,7 @@ export function settingsPanel(panel: HTMLElement, { api, basePath, viewerDid }: 
         { class: "hv-inline" },
         control,
         over && [
-          row.key === "event_log_retention_days" && h("span", { class: "hv-sub" }, keptFor(cappedRetention(row.setting!.value, limit?.max))),
+          row.key === "event_log_retention_days" && h("span", { class: "hv-sub" }, keptFor(cappedRetention(row.setting!.value, limit?.max), policy().plans)),
           limit?.action && upgradeLink(limit.action),
         ],
       ),
@@ -218,7 +220,7 @@ export function settingsPanel(panel: HTMLElement, { api, basePath, viewerDid }: 
     if (state.status !== "ready") return;
     redraw(
       groups,
-      arrangeSettings(state.data).map(({ group, rows: groupRows }) =>
+      arrangeSettings(state.data, policy()).map(({ group, rows: groupRows }) =>
         h("section", { class: "hv-section", "aria-labelledby": `settings-${group}` }, h("h2", { id: `settings-${group}`, class: "hv-section-title" }, group), groupRows.map(rowElement)),
       ),
     );

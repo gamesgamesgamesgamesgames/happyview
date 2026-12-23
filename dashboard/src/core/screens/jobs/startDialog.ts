@@ -1,21 +1,21 @@
 import { openDialog } from "@happyview/design-system/behaviors";
 import { confirming } from "../../dom/confirm";
 import { h, redraw } from "../../dom/h";
-import { host } from "../../dom/host";
+import { host, policy } from "../../dom/host";
 import { choiceMenu } from "../../dom/menu";
 import { corePaths } from "../../routes";
 import type { CoreInstance } from "../../shell/instance";
 import { listField } from "../../ui/listField";
-import { inBatches, knownExecutor, ownerName, parseAccounts, storeOwned } from "./backfill";
+import { coveredBackfill, inBatches, knownExecutor, parseAccounts, storeOwned } from "./backfill";
 
 type Load = "loading" | "ready" | "error";
 
 /**
  * Start a backfill job (POST /admin/backfill), then open it. Leaving the
  * collection or the accounts empty backfills all of them, as the API does.
- * Start waits until it's known who backfills the chosen collections: on a
- * store tenant the network store backfills them whole, and this would fetch
- * nothing.
+ * Start waits until it's known who backfills the chosen collections: where
+ * another source (the network store) backfills them whole, the records come
+ * from there, and a host that refuses such a backfill keeps Start off.
  */
 export function startDialog(root: HTMLElement, { api, basePath }: CoreInstance, opener: HTMLButtonElement, started: () => void, signal: AbortSignal): void {
   const dialog = root.querySelector<HTMLDialogElement>("#job-start")!;
@@ -39,17 +39,11 @@ export function startDialog(root: HTMLElement, { api, basePath }: CoreInstance, 
 
   const chosen = () => (collection ? [collection] : records);
   const checking = () => (chosen().length > 0 && executors === "loading") || (!collection && lexicons === "loading");
+  const covered = () =>
+    owner === null ? null : coveredBackfill(owner, collection ? h("span", { class: "hv-mono" }, collection) : "every collection here", policy().refuseCoveredBackfills);
   const show = () => {
     notice.hidden = owner === null;
-    notice.replaceChildren(
-      ...(owner === null
-        ? []
-        : [
-            `${ownerName(owner)} already backfills `,
-            collection ? h("span", { class: "hv-mono" }, collection) : "every collection here",
-            " whole, so this backfill wouldn't fetch anything. Its own backfill jobs are in the list.",
-          ]),
-    );
+    redraw(notice, covered()?.words ?? null);
     dialog.dispatchEvent(new Event("input"));
   };
   const drawPick = () =>
@@ -133,7 +127,7 @@ export function startDialog(root: HTMLElement, { api, basePath }: CoreInstance, 
       started();
       host().navigate(`${basePath}${corePaths.job(jobId)}`);
     },
-    { ready: () => owner === null && !checking() },
+    { ready: () => (covered()?.starts ?? true) && !checking() },
     signal,
   );
 }

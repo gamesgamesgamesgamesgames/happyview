@@ -181,11 +181,12 @@ describe("scripts through the adapter", () => {
 describe("API clients", () => {
   const form = { name: "Game", type: "confidential" as const, clientIdUrl: "https://g.example/meta.json", clientUri: "https://g.example", redirects: "https://g.example/cb", origins: "", scopes: "", spaceConsent: null, rateMode: "default" as const, capacity: "", refill: "" };
 
-  test("the form wants a name, a redirect and https everywhere", () => {
+  test("the form wants a name, a redirect, and web addresses", () => {
     expect(clientProblem(form)).toBeNull();
     expect(clientProblem({ ...form, name: " " })).toBe("Name the client.");
     expect(clientProblem({ ...form, redirects: "" })).toBe("Add at least one redirect URI.");
-    expect(clientProblem({ ...form, clientUri: "http://g.example" })).toContain("http://g.example");
+    expect(clientProblem({ ...form, clientUri: "g.example" })).toContain("g.example");
+    expect(clientProblem({ ...form, clientUri: "http://g.example" }, { httpsOnly: true })).toContain("http://g.example");
     expect(clientProblem({ ...form, type: "public" as never, redirects: "com.example.app:/cb\nhttp://127.0.0.1/cb" })).toBeNull();
     expect(splitList("https://a/cb\nhttps://b/cb")).toEqual(["https://a/cb", "https://b/cb"]);
   });

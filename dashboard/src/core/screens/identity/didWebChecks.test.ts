@@ -1,5 +1,5 @@
 import { expect, test } from "bun:test";
-import { didWebChecks as checksOf, didWebFor, hostOfUrl, reachFromServed, webHostOf } from "./didWebChecks";
+import { didWebChecks as checksOf, didWebFor, finishable, hostOfUrl, reachFromServed, webHostOf, type DidWebCheck } from "./didWebChecks";
 
 const didWebChecks = (h: string, doc: unknown, served: Parameters<typeof reachFromServed>[1]) => checksOf(h, doc, reachFromServed(h, served));
 
@@ -60,4 +60,12 @@ test("no service yet is said, but doesn't hold Finish (spaces-fix, Dec 3)", asyn
   expect(checks.find((c) => c.key === "service")!.ok).toBe(false);
   expect(checksPass(checks)).toBe(true);
   expect(checksPass(checksOf(host, { ...good, verificationMethod: [] }, { ok: true }))).toBe(false);
+});
+
+test("setup finishes anyway where the host doesn't hold the instance to https (parity audit, Dec 23)", () => {
+  const failing: DidWebCheck[] = [{ key: "reachable", label: "Served on the domain", ok: false }];
+  expect(finishable(failing, false)).toBe("anyway");
+  expect(finishable(null, false)).toBe("anyway");
+  expect(finishable(failing, true)).toBeNull();
+  expect(finishable([{ ...failing[0]!, ok: true }], true)).toBe("finish");
 });

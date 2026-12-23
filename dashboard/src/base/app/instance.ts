@@ -32,24 +32,29 @@ instance.subscribe(() => {
   hosted.set({ status: "ready", instance: { key: String(++generation), api: current.api, basePath: ROOT, viewerDid: current.viewerDid } });
 });
 
-/** The adapter for `send`: this build ships with its own server, or pairs with a headless one at least as new, so every release-gated feature is there. */
-export const adapterFor = (send: (request: AdminRequest) => Promise<Response>): AdminApi =>
-  createHappyViewAdapter({ send, ruleEdits: true, rateLimitToggle: true, spaceConsent: true, rateLimitOff: true, identityModes: true });
+type ConfigCache = { read: Promise<unknown> | null };
 
-/** Connects to the instance as `session`, once. */
+/**
+ * The adapter for `send`. This build ships with its own server, or pairs with
+ * a headless one at least as new, so every release-gated feature is there.
+ * A server a hosting platform manages keeps its domains to the platform.
+ */
+export const adapterFor = (send: (request: AdminRequest) => Promise<Response>, { configCache, platformManaged }: { configCache?: ConfigCache; platformManaged?: boolean } = {}): AdminApi =>
+  createHappyViewAdapter({ send, configCache, platformManaged, ruleEdits: true, rateLimitToggle: true, spaceConsent: true, rateLimitOff: true, identityModes: true });
+
+/** Connects to the instance as `session`, once its public config says what it offers. */
 export function connect(session: HappyViewSession): void {
   if (connected === session) return;
   connected = session;
-  const api = adapterFor(sessionSend(session));
-  instance.set({ api, viewerDid: session.did });
-  api
+  const send = sessionSend(session);
+  const configCache: ConfigCache = { read: null };
+  // Unknown features read as absent: the nav shows every section, and the screens report their own errors.
+  void adapterFor(send, { configCache })
     .getFeatures()
     .then((features) => {
       if (connected !== session) return;
-      instance.set((current) => current && { ...current, spaceInspector: features.spaceInspector });
-    })
-    // Unknown, the nav shows every section; the screens report their own errors.
-    .catch(() => {});
+      instance.set({ api: adapterFor(send, { configCache, platformManaged: features.platformManaged }), viewerDid: session.did, spaceInspector: features.spaceInspector });
+    });
 }
 
 /** Shows the screens on fixtures, in development. */

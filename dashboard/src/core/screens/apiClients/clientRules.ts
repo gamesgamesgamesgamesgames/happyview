@@ -73,14 +73,16 @@ export const CONSENT_LABEL = "Require user consent for HappyView-held spaces";
 
 /**
  * What's wrong with a new client's form, or null. The metadata and home
- * URLs must be https. Redirects are left to the instance: a native app
- * redirects to its own scheme or a loopback address.
+ * URLs must be web addresses, https only where the host says so.
+ * Redirects are left to the instance: a native app redirects to its own
+ * scheme or a loopback address.
  */
-export function clientProblem(form: ClientForm, editing?: { redirects: boolean }): string | null {
+export function clientProblem(form: ClientForm, { editing, httpsOnly = false }: { editing?: { redirects: boolean }; httpsOnly?: boolean } = {}): string | null {
   if (!form.name.trim()) return "Name the client.";
   if ((!editing || editing.redirects) && splitList(form.redirects).length === 0) return "Add at least one redirect URI.";
-  const bad = (editing ? [form.clientUri] : [form.clientIdUrl, form.clientUri]).find((url) => !/^https:\/\/\S+$/.test(url.trim()));
-  if (bad !== undefined) return `${bad.trim() || "Each URL"} needs to be an https URL.`;
+  const web = httpsOnly ? /^https:\/\/\S+$/ : /^https?:\/\/\S+$/;
+  const bad = (editing ? [form.clientUri] : [form.clientIdUrl, form.clientUri]).find((url) => !web.test(url.trim()));
+  if (bad !== undefined) return `${bad.trim() || "Each URL"} needs to be ${httpsOnly ? "an https" : "an https or http"} URL.`;
   const limit = rateLimitOf(form);
   return typeof limit === "string" ? limit : null;
 }

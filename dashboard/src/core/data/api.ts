@@ -210,7 +210,7 @@ export interface AdminApi {
   listLabelers(): Promise<Labeler[]>;
   /** Installed plugins, and whether the instance can store their secrets. */
   listPlugins(): Promise<{ plugins: InstalledPlugin[]; encryptionConfigured: boolean }>;
-  /** The HappyProto plugin registry, as the instance caches it. */
+  /** The plugin registry the instance follows, as it caches it. */
   listPluginCatalogue(): Promise<CataloguePlugin[]>;
   /** What installing would bring: its version, capabilities and secrets. */
   previewPlugin(origin: PluginOrigin): Promise<PluginPreview>;
@@ -324,8 +324,8 @@ export interface AdminApi {
   deleteApiClient(id: string): Promise<void>;
   /** The instance's default client rate limit (public GET /config), or null where it doesn't say. */
   getRateLimitDefaults(): Promise<{ capacity: number; refill: number } | null>;
-  /** Which optional parts the instance has on (public GET /config `features`); a part it doesn't name is undefined. */
-  getFeatures(options?: { fresh?: boolean }): Promise<{ spaces?: boolean; spaceInspector?: boolean }>;
+  /** Which optional parts the instance has on (public GET /config `features`), and whether a hosting platform manages it; anything it doesn't say is undefined. */
+  getFeatures(options?: { fresh?: boolean }): Promise<{ spaces?: boolean; spaceInspector?: boolean; platformManaged?: boolean }>;
   /** About the instance (public GET /config). */
   getInstanceInfo(): Promise<InstanceInfo>;
   /** What HappyView's update check knows (GET /admin/update-status). */

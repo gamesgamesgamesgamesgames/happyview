@@ -5,10 +5,10 @@ import { cloneFrom } from "../../dom/bits";
 import { codeView } from "../../dom/code";
 import { refusal } from "../../dom/errors";
 import { ariaDisabled, button, h, loading, redraw, type Child } from "../../dom/h";
-import { host } from "../../dom/host";
+import { host, policy } from "../../dom/host";
 import { safeUrl } from "../../safeUrl";
 import type { CoreInstance } from "../../shell/instance";
-import { checksPass, didWebChecks, didWebFor } from "./didWebChecks";
+import { didWebChecks, didWebFor, finishable } from "./didWebChecks";
 import { attachReturn, readPending, readWebSetup, withoutAttach, writePending, type WebSetupRead } from "./rules";
 
 type Icons = {
@@ -111,12 +111,15 @@ function webSetup(slot: HTMLElement, ctx: Context, identity: ServiceIdentity, si
     const checks = read?.host && read.doc.ok ? didWebChecks(read.host, read.doc.value, read.reach) : null;
     const open = checks?.filter((c) => !c.ok) ?? [];
     const failing = open.length === 1 ? "1 check isn't" : `${open.length} checks aren't`;
-    ariaDisabled(finishing, !(checks !== null && checksPass(checks)));
+    const can = read && finishable(checks, policy().httpsOnly);
+    const label = can === "anyway" ? "Finish anyway" : "Finish setup";
+    ariaDisabled(finishing, !can);
+    finishing.querySelector(".hv-button-body > span:last-child")!.textContent = label;
     finishing.querySelector(".hv-button-body > svg")?.remove();
     // Finish says when a check isn't passing (Trezy, Dec 3 round 4), in its name as well as its icon.
     if (open.length) {
       withIcon(finishing, ctx.icons.alert);
-      finishing.setAttribute("aria-label", `Finish setup. ${failing} passing: ${open.map((c) => c.label).join("; ")}.`);
+      finishing.setAttribute("aria-label", `${label}. ${failing} passing: ${open.map((c) => c.label).join("; ")}.`);
       finishing.dataset.tooltip = `${failing} passing`;
     } else {
       finishing.removeAttribute("aria-label");

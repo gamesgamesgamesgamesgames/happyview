@@ -15,13 +15,14 @@ describe("event log retention", () => {
     expect(logging.rows.at(-1)!.setting?.value).toBe("30");
   });
 
-  test("keeps to the DPA's 1 to 30 days", () => {
-    expect(KNOWN_SETTINGS.find((s) => s.key === KEY)!.bounds).toEqual({ min: 1, max: 30 });
-    expect(settingProblem(KEY, "number", "1")).toBeNull();
-    expect(settingProblem(KEY, "number", "30")).toBeNull();
-    expect(settingProblem(KEY, "number", "0")).toBe("Use 1 to 30.");
-    expect(settingProblem(KEY, "number", "31")).toBe("Use 1 to 30.");
-    expect(settingProblem(KEY, "number", "36500")).toBe("Use 1 to 30.");
+  test("takes HappyView's own range: 0 keeps entries forever (parity audit, Dec 23)", () => {
+    const row = arrangeSettings([]).flatMap((g) => g.rows).find((r) => r.key === KEY)!;
+    expect(row.bounds).toBeUndefined();
+    expect(row.help).toContain("0 to keep entries forever");
+    expect(settingProblem(KEY, "number", "0")).toBeNull();
+    expect(settingProblem(KEY, "number", "365")).toBeNull();
+    expect(settingProblem(KEY, "number", "36500")).toBeNull();
+    expect(settingProblem(KEY, "number", "36501")).toContain("36500");
     expect(settingProblem(KEY, "number", "1.5")).toBe("Use a whole number.");
     expect(settingProblem(KEY, "number", "-1")).toBe("Use a whole number.");
     expect(settingProblem(KEY, "number", "")).not.toBeNull();

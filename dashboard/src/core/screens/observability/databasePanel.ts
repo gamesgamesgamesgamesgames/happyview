@@ -3,6 +3,7 @@ import type { DatabaseStatus } from "../../data/types";
 import { badge, settingRow, timestamp } from "../../dom/bits";
 import { confirming } from "../../dom/confirm";
 import { button, h, loading, redraw, skeleton } from "../../dom/h";
+import { policy } from "../../dom/host";
 import { failed, resource } from "../../dom/resource";
 import { formatBytes, formatCount, formatDuration } from "../../format";
 import type { CoreInstance } from "../../shell/instance";
@@ -83,7 +84,7 @@ export function databasePanel(panel: HTMLElement, { api }: CoreInstance, signal:
       );
     }
     arming.querySelector("[data-slot=vacuum-needs]")!.textContent =
-      `SQLite rebuilds the database into a new file before the instance starts serving, so the next start takes longer. It needs ${db.disk ? vacuumNeeds(db.disk) : "twice the database's size free"}. Nothing restarts the instance now: an upgrade, a plan change or a restart does.`;
+      `SQLite rebuilds the database into a new file before the instance starts serving, so the next start takes longer. It needs ${db.disk ? vacuumNeeds(db.disk) : "twice the database's size free"}. Nothing restarts the instance now: ${policy().plans ? "an upgrade, a plan change, or a restart" : "an upgrade or a restart"} does.`;
     redraw(
       slot,
       h(

@@ -164,6 +164,8 @@ describe("screen logic", () => {
     expect(parseTokenCost("0")).toEqual({ ok: true, value: 0 });
     expect(parseTokenCost("-1").ok).toBe(false);
     expect(parseTokenCost("2.5").ok).toBe(false);
+    expect(parseTokenCost("1000001")).toEqual({ ok: true, value: 1_000_001 });
+    expect(parseTokenCost("2147483648").ok).toBe(false);
   });
 
   test("settings save only what changed", () => {

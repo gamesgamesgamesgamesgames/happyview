@@ -104,7 +104,7 @@ onInstance("[data-screen=plugin-install]", (root, instance, signal) => {
             { class: "hv-page" },
             emptyState(
               "The registry doesn't list that plugin",
-              h("p", null, "Only plugins in the HappyProto registry install from here. ", h("span", { class: "hv-mono hv-break" }, did), " doesn't publish ", h("span", { class: "hv-mono" }, name), " there."),
+              h("p", null, "Only plugins in the plugin registry install from here. ", h("span", { class: "hv-mono hv-break" }, did), " doesn't publish ", h("span", { class: "hv-mono" }, name), " there."),
             ),
           ),
       );

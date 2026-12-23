@@ -260,7 +260,7 @@ describe("review fixes for the placed areas", () => {
     expect(settingProblem("backfill_retention_days", "number", "0")).toBeNull();
     expect(settingProblem("backfill_retention_days", "number", "99999")).toContain("36500");
     expect(settingProblem("client_uri", "url", "cartridge.games")).toContain("https://");
-    expect(settingProblem("client_uri", "url", "http://cartridge.games")).toBe("Use an https URL.");
+    expect(settingProblem("client_uri", "url", "http://cartridge.games", { httpsOnly: true })).toBe("Use an https URL.");
     expect(settingProblem("client_uri", "url", "https://cartridge.games")).toBeNull();
     expect(settingProblem("verbose_event_logging", "boolean", "maybe")).toBe("Choose on or off.");
   });

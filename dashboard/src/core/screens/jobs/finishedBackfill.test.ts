@@ -106,6 +106,15 @@ test("the start sheet knows when the store backfills every chosen collection (ob
   expect(ownerName("network-store")).toBe("The network store");
 });
 
+test("a covered backfill starts with its records from the store, unless the host refuses it (parity audit, Dec 23)", async () => {
+  const { coveredBackfill } = await import("./backfill");
+  expect(coveredBackfill("network-store", "every collection here", false)).toEqual({ starts: true, words: ["Records for ", "every collection here", " come from the network store."] });
+  const refused = coveredBackfill("network-store", "a.b.c", true);
+  expect(refused.starts).toBe(false);
+  expect(refused.words.join("")).toBe("The network store already backfills a.b.c whole, so this backfill wouldn't fetch anything. Its own backfill jobs are in the list.");
+  expect(coveredBackfill("Each collection's own backfill", "these", false).words.at(-1)).toBe(" come from each collection's own backfill.");
+});
+
 test("the executor check runs a few at a time, answers in order (review, Dec 3)", async () => {
   const { inBatches } = await import("./backfill");
   let live = 0;

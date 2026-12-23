@@ -534,7 +534,7 @@ export function createHappyViewAdapter(options: HappyViewAdapterOptions): AdminA
       if (wire.error === "LimitReached") {
         const planLimit = toPlanLimit(wire);
         if (planLimit) knownLimits.set(planLimit.limit, planLimit);
-        throw new AdminApiError("forbidden", wire.message ?? "Your plan doesn't allow this.", { status: response.status, code: "LimitReached", planLimit });
+        throw new AdminApiError("forbidden", wire.message ?? "A limit on this instance doesn't allow this.", { status: response.status, code: "LimitReached", planLimit });
       }
       // The identity-mode routes (spaces-fix's contract, Dec 3).
       if (response.status === 409 && wire.error === "confirm") {
@@ -788,6 +788,7 @@ export function createHappyViewAdapter(options: HappyViewAdapterOptions): AdminA
     jetstream_url?: unknown;
     relay_url?: unknown;
     plc_url?: unknown;
+    platform_managed?: unknown;
   };
   const configCache = options.configCache ?? { read: null };
   const publicConfig = (): Promise<PublicConfig> => {
@@ -1988,7 +1989,7 @@ export function createHappyViewAdapter(options: HappyViewAdapterOptions): AdminA
         const config = await publicConfig();
         const features = (config.features ?? {}) as Record<string, unknown>;
         const flag = (v: unknown) => (typeof v === "boolean" ? v : undefined);
-        return { spaces: flag(features.spaces), spaceInspector: flag(features.space_inspector) };
+        return { spaces: flag(features.spaces), spaceInspector: flag(features.space_inspector), platformManaged: flag(config.platform_managed) };
       } catch {
         return {};
       }

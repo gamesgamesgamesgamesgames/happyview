@@ -1,3 +1,4 @@
+import type { Child } from "../../dom/h";
 import { splitList } from "../splitList";
 
 /** Accounts typed one per line, or separated by commas or spaces. */
@@ -14,6 +15,18 @@ export function storeOwned(executors: (string | null)[]): string | null {
 
 /** An executor as the sheet names it. */
 export const ownerName = (executor: string) => (executor === "network-store" ? "The network store" : executor);
+
+/**
+ * What the start dialog says when `owner` already backfills the `chosen`
+ * collections whole, and whether Start stays on: the records come from it,
+ * unless the host refuses a backfill that would fetch nothing itself.
+ */
+export function coveredBackfill(owner: string, chosen: Child, refuse: boolean): { starts: boolean; words: Child[] } {
+  const name = ownerName(owner);
+  return refuse
+    ? { starts: false, words: [`${name} already backfills `, chosen, " whole, so this backfill wouldn't fetch anything. Its own backfill jobs are in the list."] }
+    : { starts: true, words: ["Records for ", chosen, ` come from ${name.replace(/^[A-Z]/, (c) => c.toLowerCase())}.`] };
+}
 
 /** `work` over `items`, at most `size` at a time, the answers in order. */
 export async function inBatches<T, R>(items: T[], size: number, work: (item: T) => Promise<R>): Promise<R[]> {

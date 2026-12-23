@@ -178,13 +178,16 @@ export function sameSettings(a: SettingsDraft, b: SettingsDraft): boolean {
   return a.indexed === b.indexed && a.tokenCost.trim() === b.tokenCost.trim() && a.autoPublish === b.autoPublish && a.rateLimited === b.rateLimited;
 }
 
+/** The most a call can cost: HappyView keeps it as a signed 32-bit number. */
+const MAX_TOKEN_COST = 2_147_483_647;
+
 /** Read the token cost field: empty means the instance default. */
 export function parseTokenCost(value: string): { ok: true; value: number | null } | { ok: false; error: string } {
   const trimmed = value.trim();
   if (trimmed === "") return { ok: true, value: null };
   if (!/^\d+$/.test(trimmed)) return { ok: false, error: "Use a whole number, 0 or more." };
   const n = Number(trimmed);
-  if (n > 1_000_000) return { ok: false, error: "Use a number up to 1,000,000." };
+  if (n > MAX_TOKEN_COST) return { ok: false, error: "Use a number up to 2,147,483,647." };
   return { ok: true, value: n };
 }
 

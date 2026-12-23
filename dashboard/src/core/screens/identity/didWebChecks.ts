@@ -11,6 +11,16 @@ export type DidWebCheck = { key: "id" | "service" | "key" | "reachable"; label: 
 /** Whether setup can finish: every check that isn't advisory passed. */
 export const checksPass = (checks: DidWebCheck[]) => checks.every((c) => c.ok || c.advisory);
 
+/**
+ * How did:web setup can finish once the document is read: when every check
+ * passes, or anyway (a LAN or plain-http install) where the host doesn't
+ * hold the instance to https.
+ */
+export function finishable(checks: DidWebCheck[] | null, httpsOnly: boolean): "finish" | "anyway" | null {
+  if (checks !== null && checksPass(checks)) return "finish";
+  return httpsOnly ? null : "anyway";
+}
+
 /** The host a did:web names (a port is written %3A), or null. */
 export function webHostOf(did: string | null | undefined): string | null {
   if (!did?.startsWith("did:web:")) return null;

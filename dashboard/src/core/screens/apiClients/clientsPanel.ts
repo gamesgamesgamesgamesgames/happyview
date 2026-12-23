@@ -6,6 +6,7 @@ import { identity, switchRow } from "../../dom/controls";
 import { copyButton } from "../../dom/copy";
 import { atCap, errorWords, upgradeLink } from "../../dom/errors";
 import { button, emptyState, fact, frag, h, loading, redraw, skeleton } from "../../dom/h";
+import { policy } from "../../dom/host";
 import { actionMenu, type ActionEntry } from "../../dom/menu";
 import { loadMore, pagedList } from "../../dom/paged";
 import { pending, resource } from "../../dom/resource";
@@ -568,7 +569,7 @@ export function clientsPanel(panel: HTMLElement, root: HTMLElement, { api, baseP
     async () => {
       read();
       const client = editingClient();
-      const problem = clientProblem(form, client ? { redirects: client.redirectUris !== undefined } : undefined);
+      const problem = clientProblem(form, { editing: client ? { redirects: client.redirectUris !== undefined } : undefined, httpsOnly: policy().httpsOnly });
       if (problem) throw new Error(problem);
       const rateLimit = rateLimitOf(form) as RateLimit;
       if (client) {
