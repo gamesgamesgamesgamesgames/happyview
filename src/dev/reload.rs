@@ -58,6 +58,10 @@ pub fn restart_required(running: &Config, edited: &Config) -> Vec<&'static str> 
         ("PLC_URL", running.plc_url != edited.plc_url),
         ("STATIC_DIR", running.static_dir != edited.static_dir),
         (
+            "DASHBOARD_URL",
+            running.dashboard_url != edited.dashboard_url,
+        ),
+        (
             "TELEMETRY_COLLECTOR_URL",
             running.telemetry_collector_url != edited.telemetry_collector_url,
         ),

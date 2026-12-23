@@ -289,6 +289,7 @@ pub fn test_config(backend: crate::db::DatabaseBackend) -> Config {
         relay_url: String::new(),
         plc_url: String::new(),
         static_dir: None,
+        dashboard_url: None,
         base_path: None,
         app_name: None,
         logo_uri: None,

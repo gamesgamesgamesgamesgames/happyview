@@ -69,10 +69,10 @@ fn run_config(config: Config, fixture: &Config) -> Config {
         token_encryption_key_previous: config
             .token_encryption_key
             .and(config.token_encryption_key_previous),
-        // In-process requests name `/xrpc/...` at the root, and a test run
-        // serves no dashboard.
+        // In-process requests name `/xrpc/...` at the root.
         base_path: None,
         static_dir: None,
+        dashboard_url: None,
         // Blank, as the fixture's are, so nothing in a run can reach the real
         // directory, relay, Jetstream or telemetry collector.
         plc_url: String::new(),

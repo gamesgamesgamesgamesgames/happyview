@@ -651,9 +651,13 @@ async fn boot(
         );
     }
 
-    // Before the API clients are loaded below, so hpy is among them.
+    // Before the API clients are loaded below, so hpy and the dashboard are
+    // among them.
     if let Err(e) = crate::auth::cli_client::seed(&db_pool, db_backend).await {
         tracing::error!(error = %e, "hpy cannot sign in to this instance");
+    }
+    if let Err(e) = crate::auth::dashboard_client::seed(&db_pool, db_backend, &config).await {
+        tracing::error!(error = %e, "the dashboard cannot sign in to this instance");
     }
 
     // Seed and load per-instance default token costs from instance_settings.

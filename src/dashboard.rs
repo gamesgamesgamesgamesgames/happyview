@@ -1,177 +1,251 @@
-//! Where the dashboard's static files come from: a directory on disk, or the
-//! copy compiled into the binary.
+//! The dashboard, served under `/dashboard`: its files, from a directory on
+//! disk or the copy compiled into the binary, and the two files it needs that
+//! only the instance can write.
 
-use std::convert::Infallible;
+use std::borrow::Cow;
+use std::collections::HashMap;
 use std::path::PathBuf;
+use std::sync::{Arc, Mutex};
 
 use axum::Router;
+use axum::http::{HeaderValue, StatusCode, Uri, header};
+use axum::response::{IntoResponse, Redirect, Response};
+use axum::routing::get;
 use bytes::Bytes;
-use http_body_util::Full;
-use tower_http::services::ServeDir;
 
 use crate::config::Config;
+
+/// Where the dashboard lives on an instance that serves it.
+pub const MOUNT: &str = "/dashboard";
+
+/// What the build writes in place of the base path. Each text file has it
+/// replaced by the configured `BASE_PATH`, or removed, as it is served.
+pub const BASE_PATH_SENTINEL: &str = "/__HAPPYVIEW_BP__";
+
+const REWRITTEN_EXTENSIONS: &[&str] = &["html", "js", "css"];
 
 pub enum Source {
     Dir(PathBuf),
     Embedded,
+    None,
 }
 
 /// `STATIC_DIR` always wins, so the Docker image and a customised dashboard
-/// keep working. Unset, a binary built with the dashboard serves its own copy;
-/// one built without keeps the source checkout's default.
+/// keep working. Unset, a build with the dashboard serves its own copy, and a
+/// headless build serves none.
 pub fn source(static_dir: Option<&str>) -> Source {
+    source_with(static_dir, cfg!(feature = "embedded-dashboard"))
+}
+
+fn source_with(static_dir: Option<&str>, embedded: bool) -> Source {
     match static_dir {
         Some(dir) => Source::Dir(PathBuf::from(dir)),
-        None if cfg!(feature = "embedded-dashboard") => Source::Embedded,
-        None => Source::Dir(PathBuf::from("./web/out")),
+        None if embedded => Source::Embedded,
+        None => Source::None,
     }
+}
+
+/// Whether this instance serves the dashboard itself.
+pub fn serves_own(config: &Config) -> bool {
+    !matches!(source(config.static_dir.as_deref()), Source::None)
+}
+
+/// Where the dashboard is: `DASHBOARD_URL`, else this instance's own copy,
+/// else nowhere.
+pub fn url(config: &Config) -> Option<String> {
+    if let Some(url) = &config.dashboard_url {
+        return Some(url.trim_end_matches('/').to_string());
+    }
+    serves_own(config).then(|| own_url(config))
+}
+
+fn own_url(config: &Config) -> String {
+    format!(
+        "{}{MOUNT}",
+        config.effective_public_url().trim_end_matches('/')
+    )
+}
+
+/// The dashboard's OAuth client id: the URL of the metadata document below.
+pub fn client_id(config: &Config) -> String {
+    format!("{}/client-metadata.json", own_url(config))
+}
+
+pub fn redirect_uri(config: &Config) -> String {
+    format!("{}/callback", own_url(config))
+}
+
+/// `/dashboard.json`: what the dashboard reads before it signs anyone in.
+fn dashboard_json(config: &Config) -> serde_json::Value {
+    serde_json::json!({
+        "instanceUrl": config.effective_public_url().trim_end_matches('/'),
+        "clientKey": crate::auth::dashboard_client::CLIENT_KEY,
+        "clientId": client_id(config),
+    })
+}
+
+/// The public browser client the dashboard signs in as.
+fn client_metadata(config: &Config) -> serde_json::Value {
+    serde_json::json!({
+        "client_id": client_id(config),
+        "client_name": "HappyView",
+        "client_uri": config.effective_public_url().trim_end_matches('/'),
+        "redirect_uris": [redirect_uri(config)],
+        "grant_types": ["authorization_code", "refresh_token"],
+        "response_types": ["code"],
+        "scope": crate::auth::dashboard_client::SCOPES,
+        "application_type": "web",
+        "token_endpoint_auth_method": "none",
+        "dpop_bound_access_tokens": true,
+    })
 }
 
 pub fn attach<S: Clone + Send + Sync + 'static>(router: Router<S>, config: &Config) -> Router<S> {
-    match source(config.static_dir.as_deref()) {
-        Source::Dir(dir) => dir_fallback(router, dir.to_string_lossy().into_owned()),
-        Source::Embedded => embedded::attach(router, config.base_path.as_deref()),
-    }
-}
-
-/// The files, relative to the export root, that stand in for a path with no
-/// file of its own, best first: the parent's `_/index.html` (the shell Next.js
-/// exports for a dynamic route), then the root `index.html`. Both sources call
-/// this so they cannot disagree about the order.
-///
-/// A route's payload (`index.txt` and the `__next.*.txt` segment files beside
-/// its `index.html`) stands in only for the same file under the parent's `_`.
-/// The client router fetches it on every client-side navigation and reloads
-/// the whole page when the answer is not a payload, so an HTML fallback here
-/// turns every link to an id the export never saw into a full reload. For an
-/// id with a dot in it, an NSID, the router asks for `<id>.txt` rather than
-/// `<id>/index.txt`, since it reads the last segment as a file name.
-fn spa_fallbacks(path: &str) -> Vec<String> {
-    let segments: Vec<&str> = path.trim_matches('/').split('/').collect();
-    if let Some((file, dirs)) = segments.split_last()
-        && let Some(route) = file.strip_suffix(".txt")
-    {
-        if route == "index" || route.starts_with("__next.") {
-            return match dirs.split_last() {
-                Some((_, parent)) => vec![[parent, &["_", file]].concat().join("/")],
-                None => Vec::new(),
+    let assets: Arc<dyn Assets> = match source(config.static_dir.as_deref()) {
+        Source::Dir(dir) => Arc::new(DirAssets(dir)),
+        Source::Embedded => embedded::assets(),
+        Source::None => {
+            return match url(config) {
+                Some(to) => legacy(router, to),
+                None => router,
             };
         }
-        return vec![
-            [dirs, &[route, "index.txt"]].concat().join("/"),
-            [dirs, &["_", "index.txt"]].concat().join("/"),
-        ];
-    }
-    let mut candidates = Vec::with_capacity(2);
-    if segments.len() >= 2 {
-        candidates.push(format!(
-            "{}/_/index.html",
-            segments[..segments.len() - 1].join("/")
-        ));
-    }
-    candidates.push("index.html".to_string());
-    candidates
-}
-
-/// `ServeDir` with an SPA fallback: a path with no file of its own gets the
-/// parent's `_/index.html` (the shell Next.js exports for a dynamic route),
-/// and failing that the root `index.html`.
-fn dir_fallback<S: Clone + Send + Sync + 'static>(
-    router: Router<S>,
-    static_dir: String,
-) -> Router<S> {
-    let fallback_dir = static_dir.clone();
-    let spa_fallback = tower::service_fn(move |req: axum::http::Request<_>| {
-        let dir = fallback_dir.clone();
+    };
+    let dashboard = Arc::new(Dashboard::new(assets, config));
+    let serve = move |uri: Uri| {
+        let dashboard = dashboard.clone();
         async move {
-            for rel in spa_fallbacks(req.uri().path()) {
-                if let Ok(body) = tokio::fs::read(format!("{dir}/{rel}")).await {
-                    let mime = mime_guess::from_path(&rel).first_or_octet_stream();
-                    return Ok::<_, Infallible>(
-                        axum::http::Response::builder()
-                            .header("content-type", mime.as_ref())
-                            .body(Full::new(Bytes::from(body)))
-                            .unwrap(),
-                    );
-                }
-            }
-            Ok(axum::http::Response::builder()
-                .status(axum::http::StatusCode::NOT_FOUND)
-                .body(Full::new(Bytes::new()))
-                .unwrap())
+            let rel = uri.path().strip_prefix(MOUNT).unwrap_or_default();
+            dashboard.respond(rel)
         }
-    });
-    router.fallback_service(ServeDir::new(&static_dir).fallback(spa_fallback))
+    };
+    let to = config.dashboard_url.as_ref().map_or_else(
+        || MOUNT.to_string(),
+        |url| url.trim_end_matches('/').to_string(),
+    );
+    legacy(router, to)
+        .route(MOUNT, get(serve.clone()))
+        .route(&format!("{MOUNT}/"), get(serve.clone()))
+        .route(&format!("{MOUNT}/{{*path}}"), get(serve))
 }
 
-/// What the release build exports `NEXT_PUBLIC_BASE_PATH` as. The served copy
-/// has it replaced by the configured base path, or removed.
-pub const BASE_PATH_SENTINEL: &str = "/__HAPPYVIEW_BP__";
-
-/// The extensions `entrypoint.sh` rewrites on disk; every other asset is
-/// served byte for byte.
-const REWRITTEN_EXTENSIONS: &[&str] = &["html", "js", "css", "txt"];
+/// The root, and the pages the dashboard used to have outside its mount, go
+/// to the dashboard at `to`. An invite link sent before the move still works.
+fn legacy<S: Clone + Send + Sync + 'static>(router: Router<S>, to: String) -> Router<S> {
+    let page = |to: String, path: &'static str| {
+        get(move || async move { Redirect::temporary(&format!("{to}{path}")) })
+    };
+    let link = to.clone();
+    router
+        .route("/", page(to.clone(), "/"))
+        .route("/login", page(to.clone(), "/"))
+        .route("/setup", page(to, "/setup"))
+        .route(
+            "/link/{*rest}",
+            get(move |uri: Uri| async move {
+                let rest = uri.path().strip_prefix("/link").unwrap_or_default();
+                match uri.query() {
+                    Some(query) => Redirect::temporary(&format!("{link}/link{rest}?{query}")),
+                    None => Redirect::temporary(&format!("{link}/link{rest}")),
+                }
+            }),
+        )
+}
 
 pub trait Assets: Send + Sync + 'static {
-    fn get(&self, path: &str) -> Option<std::borrow::Cow<'static, [u8]>>;
+    fn get(&self, path: &str) -> Option<Cow<'static, [u8]>>;
+
+    fn exists(&self, path: &str) -> bool {
+        self.get(path).is_some()
+    }
 }
 
-pub struct EmbeddedDashboard<A: Assets> {
-    assets: A,
+struct DirAssets(PathBuf);
+
+impl Assets for DirAssets {
+    fn get(&self, path: &str) -> Option<Cow<'static, [u8]>> {
+        std::fs::read(self.0.join(path)).ok().map(Cow::Owned)
+    }
+
+    fn exists(&self, path: &str) -> bool {
+        self.0.join(path).is_file()
+    }
+}
+
+pub struct Dashboard {
+    assets: Arc<dyn Assets>,
     base_path: String,
-    /// Rewritten text assets, so the sentinel is replaced once per file
-    /// rather than on every request.
-    rewritten: std::sync::Mutex<std::collections::HashMap<String, Bytes>>,
+    config: Bytes,
+    metadata: Bytes,
+    /// Text files compiled into the binary, rewritten once rather than on
+    /// every request. Files read from disk can change, so they aren't kept.
+    rewritten: Mutex<HashMap<String, Bytes>>,
 }
 
-impl<A: Assets> EmbeddedDashboard<A> {
-    pub fn new(assets: A, base_path: Option<&str>) -> Self {
+impl Dashboard {
+    pub fn new(assets: Arc<dyn Assets>, config: &Config) -> Self {
         Self {
             assets,
-            base_path: base_path.unwrap_or("").to_string(),
+            base_path: config.base_path.clone().unwrap_or_default(),
+            config: Bytes::from(dashboard_json(config).to_string()),
+            metadata: Bytes::from(client_metadata(config).to_string()),
             rewritten: Default::default(),
         }
     }
 
-    /// Mirrors `ServeDir` plus the directory source's SPA fallback: a
-    /// directory path serves its `index.html`, a directory without its
-    /// trailing slash redirects to it, and anything else unknown gets the
-    /// dynamic-route shell or the root.
-    pub fn respond(&self, path: &str) -> axum::response::Response {
-        self.respond_to(path, None)
-    }
-
-    /// `respond`, keeping `query` on the redirect a bare directory gets.
-    pub fn respond_to(&self, path: &str, query: Option<&str>) -> axum::response::Response {
-        use axum::response::IntoResponse;
-
-        let rel = path.trim_start_matches('/');
-        if rel.is_empty() || rel.ends_with('/') {
-            let index = format!("{rel}index.html");
-            if let Some(res) = self.file(&index) {
-                return res;
-            }
-        } else if let Some(res) = self.file(rel) {
-            return res;
-        } else if self.assets.get(&format!("{rel}/index.html")).is_some() {
-            let location = match query {
-                Some(q) => format!("{path}/?{q}"),
-                None => format!("{path}/"),
-            };
-            return (
-                axum::http::StatusCode::TEMPORARY_REDIRECT,
-                [(axum::http::header::LOCATION, location)],
-            )
-                .into_response();
+    /// `rel` is the path under the mount. A page is its `index.html`; a path
+    /// with no page of its own is the most literal `_` shell that fits, as the
+    /// build's `_redirects` says; anything else that isn't a file is the root
+    /// page, which says there's nothing there.
+    pub fn respond(&self, rel: &str) -> Response {
+        let rel = rel.trim_start_matches('/');
+        match rel {
+            "dashboard.json" => return generated(self.config.clone()),
+            "client-metadata.json" => return generated(self.metadata.clone()),
+            _ => {}
         }
-
-        spa_fallbacks(path)
+        let segments: Vec<&str> = rel.split('/').filter(|s| !s.is_empty()).collect();
+        if segments
             .iter()
-            .find_map(|candidate| self.file(candidate))
-            .unwrap_or_else(|| axum::http::StatusCode::NOT_FOUND.into_response())
+            .any(|s| *s == "." || *s == ".." || s.contains('\\'))
+        {
+            return StatusCode::NOT_FOUND.into_response();
+        }
+        let joined = segments.join("/");
+        if !joined.is_empty()
+            && !rel.ends_with('/')
+            && let Some(res) = self.file(&joined)
+        {
+            return res;
+        }
+        if let Some(shell) = self.shell(&segments, String::new())
+            && let Some(res) = self.file(&shell)
+        {
+            return res;
+        }
+        let named_file = segments.last().is_some_and(|last| last.contains('.'));
+        if named_file {
+            return StatusCode::NOT_FOUND.into_response();
+        }
+        self.file("index.html")
+            .unwrap_or_else(|| StatusCode::NOT_FOUND.into_response())
     }
 
-    fn file(&self, rel: &str) -> Option<axum::response::Response> {
+    /// The page for `segments`: each one as written where a page has it,
+    /// else `_`, left to right.
+    fn shell(&self, segments: &[&str], prefix: String) -> Option<String> {
+        match segments.split_first() {
+            None => {
+                let page = format!("{prefix}index.html");
+                self.assets.exists(&page).then_some(page)
+            }
+            Some((first, rest)) => self
+                .shell(rest, format!("{prefix}{first}/"))
+                .or_else(|| self.shell(rest, format!("{prefix}_/"))),
+        }
+    }
+
+    fn file(&self, rel: &str) -> Option<Response> {
         let raw = self.assets.get(rel)?;
         let mime = mime_guess::from_path(rel).first_or_octet_stream();
         let rewrite = std::path::Path::new(rel)
@@ -179,72 +253,96 @@ impl<A: Assets> EmbeddedDashboard<A> {
             .and_then(|e| e.to_str())
             .is_some_and(|e| REWRITTEN_EXTENSIONS.contains(&e));
         let bytes = match raw {
-            std::borrow::Cow::Borrowed(raw) if !rewrite => Bytes::from_static(raw),
-            std::borrow::Cow::Owned(raw) if !rewrite => Bytes::from(raw),
-            // A text asset that is not UTF-8 cannot be searched for the
-            // sentinel without corrupting it, so it goes out as it is.
-            raw => match std::str::from_utf8(&raw) {
-                Ok(text) => {
-                    let mut cache = self.rewritten.lock().unwrap_or_else(|e| e.into_inner());
-                    cache
-                        .entry(rel.to_string())
-                        .or_insert_with(|| {
-                            Bytes::from(text.replace(BASE_PATH_SENTINEL, &self.base_path))
-                        })
-                        .clone()
-                }
-                Err(_) => Bytes::from(raw.into_owned()),
-            },
+            Cow::Borrowed(raw) if !rewrite => Bytes::from_static(raw),
+            Cow::Owned(raw) if !rewrite => Bytes::from(raw),
+            Cow::Borrowed(raw) => {
+                let mut cache = self.rewritten.lock().unwrap_or_else(|e| e.into_inner());
+                cache
+                    .entry(rel.to_string())
+                    .or_insert_with(|| self.rewrite(raw))
+                    .clone()
+            }
+            Cow::Owned(raw) => self.rewrite(&raw),
+        };
+        let cache = if rel.starts_with("_astro/") {
+            "public, max-age=31536000, immutable"
+        } else {
+            "no-cache"
         };
         Some(
-            axum::http::Response::builder()
-                .header(axum::http::header::CONTENT_TYPE, mime.as_ref())
-                .body(axum::body::Body::from(bytes))
-                .unwrap(),
+            (
+                [
+                    (
+                        header::CONTENT_TYPE,
+                        HeaderValue::from_str(mime.as_ref())
+                            .unwrap_or(HeaderValue::from_static("application/octet-stream")),
+                    ),
+                    (header::CACHE_CONTROL, HeaderValue::from_static(cache)),
+                ],
+                bytes,
+            )
+                .into_response(),
         )
     }
+
+    /// A text file that isn't UTF-8 can't be searched for the sentinel
+    /// without corrupting it, so it goes out as it is.
+    fn rewrite(&self, raw: &[u8]) -> Bytes {
+        match std::str::from_utf8(raw) {
+            Ok(text) => Bytes::from(text.replace(BASE_PATH_SENTINEL, &self.base_path)),
+            Err(_) => Bytes::copy_from_slice(raw),
+        }
+    }
+}
+
+fn generated(body: Bytes) -> Response {
+    (
+        [
+            (
+                header::CONTENT_TYPE,
+                HeaderValue::from_static("application/json"),
+            ),
+            (header::CACHE_CONTROL, HeaderValue::from_static("no-cache")),
+        ],
+        body,
+    )
+        .into_response()
 }
 
 #[cfg(feature = "embedded-dashboard")]
 mod embedded {
+    use std::borrow::Cow;
     use std::sync::Arc;
 
-    use axum::Router;
+    use super::Assets;
 
-    use super::{Assets, EmbeddedDashboard};
-
+    /// A checkout without a build compiles with nothing in it, and serves
+    /// the root page's 404 until `dashboard/` is built.
     #[derive(rust_embed::Embed)]
-    #[folder = "web/out/"]
-    pub(super) struct Export;
+    #[folder = "dashboard/dist/"]
+    #[allow_missing = true]
+    pub(super) struct Build;
 
     pub(super) struct RustEmbedAssets;
 
     impl Assets for RustEmbedAssets {
-        fn get(&self, path: &str) -> Option<std::borrow::Cow<'static, [u8]>> {
-            Export::get(path).map(|f| f.data)
+        fn get(&self, path: &str) -> Option<Cow<'static, [u8]>> {
+            Build::get(path).map(|f| f.data)
         }
     }
 
-    pub(super) fn attach<S: Clone + Send + Sync + 'static>(
-        router: Router<S>,
-        base_path: Option<&str>,
-    ) -> Router<S> {
-        let dashboard = Arc::new(EmbeddedDashboard::new(RustEmbedAssets, base_path));
-        router.fallback(move |uri: axum::http::Uri| {
-            let dashboard = dashboard.clone();
-            async move { dashboard.respond_to(uri.path(), uri.query()) }
-        })
+    pub(super) fn assets() -> Arc<dyn Assets> {
+        Arc::new(RustEmbedAssets)
     }
 }
 
 #[cfg(not(feature = "embedded-dashboard"))]
 mod embedded {
-    use axum::Router;
+    use std::sync::Arc;
 
-    pub(super) fn attach<S: Clone + Send + Sync + 'static>(
-        _router: Router<S>,
-        _base_path: Option<&str>,
-    ) -> Router<S> {
+    use super::Assets;
+
+    pub(super) fn assets() -> Arc<dyn Assets> {
         unreachable!("`source` answers Embedded only when the feature is on")
     }
 }
@@ -255,102 +353,19 @@ mod tests {
 
     #[test]
     fn static_dir_wins_whenever_it_is_set() {
-        assert!(matches!(
-            source(Some("/srv/static")),
-            Source::Dir(p) if p == std::path::Path::new("/srv/static")
-        ));
+        for embedded in [true, false] {
+            assert!(matches!(
+                source_with(Some("/srv/static"), embedded),
+                Source::Dir(p) if p == std::path::Path::new("/srv/static")
+            ));
+        }
     }
 
-    /// Without the embedded copy, an unset `STATIC_DIR` keeps today's
-    /// default so a source checkout behaves as it always has.
-    #[cfg(not(feature = "embedded-dashboard"))]
     #[test]
-    fn an_unset_static_dir_falls_back_to_the_checkout() {
-        assert!(matches!(
-            source(None),
-            Source::Dir(p) if p == std::path::Path::new("./web/out")
-        ));
+    fn unset_it_is_the_embedded_copy_or_none() {
+        assert!(matches!(source_with(None, true), Source::Embedded));
+        assert!(matches!(source_with(None, false), Source::None));
     }
-
-    /// A directory's SPA fallback serves a dynamic route's `_/index.html`
-    /// before the root shell, as Next's static export lays them out.
-    #[tokio::test]
-    async fn dir_source_serves_the_dynamic_route_shell() {
-        use axum::body::Body;
-        use http_body_util::BodyExt;
-        use tower::ServiceExt;
-
-        let dir = tempfile::tempdir().unwrap();
-        std::fs::write(dir.path().join("index.html"), "root").unwrap();
-        std::fs::create_dir_all(dir.path().join("dashboard/records/_")).unwrap();
-        std::fs::write(dir.path().join("dashboard/records/_/index.html"), "shell").unwrap();
-
-        let app = dir_fallback(
-            axum::Router::<()>::new(),
-            dir.path().to_str().unwrap().to_string(),
-        );
-        let res = app
-            .clone()
-            .oneshot(
-                axum::http::Request::get("/dashboard/records/abc")
-                    .body(Body::empty())
-                    .unwrap(),
-            )
-            .await
-            .unwrap();
-        assert_eq!(res.into_body().collect().await.unwrap().to_bytes(), "shell");
-
-        let res = app
-            .oneshot(
-                axum::http::Request::get("/nowhere")
-                    .body(Body::empty())
-                    .unwrap(),
-            )
-            .await
-            .unwrap();
-        assert_eq!(res.into_body().collect().await.unwrap().to_bytes(), "root");
-    }
-
-    /// The same as the embedded copy: a payload under an unknown id is the
-    /// shell's payload, and a payload with no shell is a 404, never HTML.
-    #[tokio::test]
-    async fn dir_source_serves_the_dynamic_route_payload() {
-        use axum::body::Body;
-        use http_body_util::BodyExt;
-        use tower::ServiceExt;
-
-        let dir = tempfile::tempdir().unwrap();
-        std::fs::write(dir.path().join("index.html"), "root").unwrap();
-        std::fs::create_dir_all(dir.path().join("dashboard/records/_")).unwrap();
-        std::fs::write(dir.path().join("dashboard/records/_/index.txt"), "payload").unwrap();
-
-        let app = dir_fallback(
-            axum::Router::<()>::new(),
-            dir.path().to_str().unwrap().to_string(),
-        );
-        let get = |uri: &'static str| {
-            app.clone()
-                .oneshot(axum::http::Request::get(uri).body(Body::empty()).unwrap())
-        };
-        let res = get("/dashboard/records/abc/index.txt").await.unwrap();
-        assert_eq!(res.status(), 200);
-        assert!(
-            res.headers()["content-type"]
-                .to_str()
-                .unwrap()
-                .starts_with("text/plain")
-        );
-        assert_eq!(
-            res.into_body().collect().await.unwrap().to_bytes(),
-            "payload"
-        );
-
-        let res = get("/nowhere/at/all/index.txt").await.unwrap();
-        assert_eq!(res.status(), 404);
-    }
-
-    use std::borrow::Cow;
-    use std::collections::HashMap;
 
     struct MapAssets(HashMap<&'static str, &'static [u8]>);
 
@@ -360,171 +375,207 @@ mod tests {
         }
     }
 
-    fn export() -> MapAssets {
-        MapAssets(HashMap::from([
+    fn build() -> Arc<dyn Assets> {
+        Arc::new(MapAssets(HashMap::from([
             (
                 "index.html",
-                b"<a href=\"/__HAPPYVIEW_BP__/dashboard/\">root</a>".as_slice(),
+                b"<a href=\"/__HAPPYVIEW_BP__/dashboard/lexicons\">root</a>".as_slice(),
             ),
-            ("dashboard/index.html", b"dash".as_slice()),
-            ("dashboard/records/_/index.html", b"shell".as_slice()),
-            ("dashboard/records/_/index.txt", b"payload".as_slice()),
+            ("lexicons/index.html", b"lexicons".as_slice()),
+            ("lexicons/new/index.html", b"new".as_slice()),
+            ("lexicons/_/index.html", b"lexicon".as_slice()),
+            ("lexicons/_/records/_/_/index.html", b"record".as_slice()),
+            ("plugins/add/_/_/index.html", b"registry plugin".as_slice()),
+            ("scripts/_/edit/index.html", b"edit".as_slice()),
             (
-                "_next/static/app.js",
+                "_astro/app.js",
                 b"fetch(\"/__HAPPYVIEW_BP__/admin\")".as_slice(),
             ),
             ("logo.png", b"\x89PNG/__HAPPYVIEW_BP__".as_slice()),
-        ]))
+        ])))
     }
 
-    async fn body(res: axum::response::Response) -> String {
+    fn config(base_path: Option<&str>) -> Config {
+        let mut config = crate::test_support::test_config(crate::db::DatabaseBackend::Sqlite);
+        config.public_url = "https://hv.example".into();
+        config.base_path = base_path.map(str::to_string);
+        config
+    }
+
+    fn dashboard(base_path: Option<&str>) -> Dashboard {
+        Dashboard::new(build(), &config(base_path))
+    }
+
+    async fn body(res: Response) -> String {
         use http_body_util::BodyExt;
         String::from_utf8(res.into_body().collect().await.unwrap().to_bytes().to_vec()).unwrap()
     }
 
     #[tokio::test]
-    async fn serves_a_directory_index_for_a_trailing_slash() {
-        let d = EmbeddedDashboard::new(export(), None);
-        let res = d.respond("/dashboard/");
-        assert_eq!(res.status(), 200);
+    async fn serves_a_page_with_or_without_its_slash() {
+        let d = dashboard(None);
+        assert_eq!(body(d.respond("/lexicons")).await, "lexicons");
+        assert_eq!(body(d.respond("/lexicons/")).await, "lexicons");
+        let res = d.respond("/lexicons/new");
         assert_eq!(res.headers()["content-type"], "text/html");
-        assert_eq!(body(res).await, "dash");
+        assert_eq!(res.headers()["cache-control"], "no-cache");
+        assert_eq!(body(res).await, "new");
     }
 
     #[tokio::test]
-    async fn redirects_a_directory_without_its_trailing_slash() {
-        let res = EmbeddedDashboard::new(export(), None).respond("/dashboard");
-        assert_eq!(res.status(), 307);
-        assert_eq!(res.headers()["location"], "/dashboard/");
+    async fn a_path_with_no_page_gets_the_most_literal_shell() {
+        let d = dashboard(None);
+        assert_eq!(
+            body(d.respond("/lexicons/app.bsky.feed.post")).await,
+            "lexicon"
+        );
+        assert_eq!(
+            body(d.respond("/lexicons/a.b.c/records/did:plc:x/3k")).await,
+            "record"
+        );
+        assert_eq!(
+            body(d.respond("/plugins/add/did:plc:x/meili")).await,
+            "registry plugin"
+        );
+        assert_eq!(body(d.respond("/scripts/query.example/edit")).await, "edit");
     }
 
     #[tokio::test]
-    async fn falls_back_to_the_dynamic_shell_then_the_root() {
-        let d = EmbeddedDashboard::new(export(), None);
-        assert_eq!(body(d.respond("/dashboard/records/abc")).await, "shell");
+    async fn anything_else_is_the_root_page_unless_it_names_a_file() {
+        let d = dashboard(None);
         assert_eq!(
             body(d.respond("/nowhere/at/all")).await,
-            "<a href=\"/dashboard/\">root</a>"
+            "<a href=\"/dashboard/lexicons\">root</a>"
         );
+        assert_eq!(d.respond("/_astro/missing.js").status(), 404);
     }
 
     #[tokio::test]
-    async fn rewrites_the_base_path_sentinel_in_text_assets() {
-        let d = EmbeddedDashboard::new(export(), Some("/hv"));
+    async fn never_leaves_the_build() {
+        assert_eq!(dashboard(None).respond("/../Cargo.toml").status(), 404);
+        assert_eq!(dashboard(None).respond("/lexicons/../../x").status(), 404);
+    }
+
+    #[tokio::test]
+    async fn swaps_the_sentinel_for_the_base_path() {
+        let d = dashboard(Some("/hv"));
         assert_eq!(
-            body(d.respond("/_next/static/app.js")).await,
+            body(d.respond("/_astro/app.js")).await,
             "fetch(\"/hv/admin\")"
         );
         assert_eq!(
             body(d.respond("/")).await,
-            "<a href=\"/hv/dashboard/\">root</a>"
+            "<a href=\"/hv/dashboard/lexicons\">root</a>"
         );
-    }
-
-    #[test]
-    fn the_fallback_candidates_run_from_the_shell_to_the_root() {
+        let d = dashboard(None);
+        let res = d.respond("/_astro/app.js");
         assert_eq!(
-            spa_fallbacks("/dashboard/records/abc"),
-            ["dashboard/records/_/index.html", "index.html"]
+            res.headers()["cache-control"],
+            "public, max-age=31536000, immutable"
         );
-        assert_eq!(spa_fallbacks("/nowhere"), ["index.html"]);
-        assert_eq!(spa_fallbacks("/"), ["index.html"]);
-    }
-
-    /// A client-side navigation reads the route's payload, never its HTML, so
-    /// an id the export never saw has to get the shell's payload under the
-    /// same file name, and nothing that is HTML.
-    #[test]
-    fn a_payload_under_an_unknown_id_falls_back_to_the_shell_payload() {
-        assert_eq!(
-            spa_fallbacks("/dashboard/settings/plugins/happyview.jobs/index.txt"),
-            ["dashboard/settings/plugins/_/index.txt"]
-        );
-        assert_eq!(
-            spa_fallbacks(
-                "/dashboard/settings/plugins/happyview.jobs/__next.dashboard.settings.plugins.$d$id.__PAGE__.txt"
-            ),
-            ["dashboard/settings/plugins/_/__next.dashboard.settings.plugins.$d$id.__PAGE__.txt"]
-        );
-        assert!(spa_fallbacks("/index.txt").is_empty());
-    }
-
-    /// The router asks for `<id>.txt` instead of `<id>/index.txt` when the id
-    /// has a dot in it, as an NSID does, because it reads the last segment as
-    /// a file name and adds no trailing slash.
-    #[test]
-    fn a_dotted_ids_payload_falls_back_to_the_shell_payload() {
-        assert_eq!(
-            spa_fallbacks("/dashboard/lexicons/app.bsky.feed.post.txt"),
-            [
-                "dashboard/lexicons/app.bsky.feed.post/index.txt",
-                "dashboard/lexicons/_/index.txt"
-            ]
-        );
+        assert_eq!(body(res).await, "fetch(\"/admin\")");
     }
 
     #[tokio::test]
-    async fn serves_the_shell_payload_as_a_payload() {
-        let d = EmbeddedDashboard::new(export(), None);
-        let res = d.respond("/dashboard/records/abc/index.txt");
-        assert_eq!(res.status(), 200);
-        assert_eq!(res.headers()["content-type"], "text/plain");
-        assert_eq!(body(res).await, "payload");
-
-        let res = d.respond("/dashboard/records/app.bsky.feed.post.txt");
-        assert_eq!(res.status(), 200);
-        assert_eq!(body(res).await, "payload");
-
-        let res = d.respond("/nowhere/at/all/index.txt");
-        assert_eq!(res.status(), 404);
-    }
-
-    #[tokio::test]
-    async fn keeps_the_query_on_the_directory_redirect() {
-        let res = EmbeddedDashboard::new(export(), None).respond_to("/dashboard", Some("a=1"));
-        assert_eq!(res.headers()["location"], "/dashboard/?a=1");
-    }
-
-    #[tokio::test]
-    async fn serves_non_utf8_text_untouched() {
+    async fn leaves_binary_and_non_utf8_files_alone() {
         use http_body_util::BodyExt;
-        let assets = MapAssets(HashMap::from([(
+        let res = dashboard(Some("/hv")).respond("/logo.png");
+        assert_eq!(res.headers()["content-type"], "image/png");
+        let bytes = res.into_body().collect().await.unwrap().to_bytes();
+        assert_eq!(&bytes[..], b"\x89PNG/__HAPPYVIEW_BP__");
+
+        let assets = Arc::new(MapAssets(HashMap::from([(
             "a.js",
             b"\xff/__HAPPYVIEW_BP__".as_slice(),
-        )]));
-        let res = EmbeddedDashboard::new(assets, Some("/hv")).respond("/a.js");
+        )])));
+        let res = Dashboard::new(assets, &config(Some("/hv"))).respond("/a.js");
         let bytes = res.into_body().collect().await.unwrap().to_bytes();
         assert_eq!(&bytes[..], b"\xff/__HAPPYVIEW_BP__");
     }
 
     #[tokio::test]
-    async fn strips_the_sentinel_when_there_is_no_base_path() {
-        let d = EmbeddedDashboard::new(export(), None);
+    async fn writes_its_config_and_client_metadata_for_the_public_url() {
+        let d = dashboard(Some("/hv"));
+        let config: serde_json::Value =
+            serde_json::from_str(&body(d.respond("/dashboard.json")).await).unwrap();
+        assert_eq!(config["instanceUrl"], "https://hv.example/hv");
+        assert_eq!(config["clientKey"], "hvc_dashboard");
         assert_eq!(
-            body(d.respond("/_next/static/app.js")).await,
-            "fetch(\"/admin\")"
+            config["clientId"],
+            "https://hv.example/hv/dashboard/client-metadata.json"
         );
+        let metadata: serde_json::Value =
+            serde_json::from_str(&body(d.respond("/client-metadata.json")).await).unwrap();
+        assert_eq!(metadata["client_id"], config["clientId"]);
+        assert_eq!(
+            metadata["redirect_uris"],
+            serde_json::json!(["https://hv.example/hv/dashboard/callback"])
+        );
+        assert_eq!(metadata["scope"], "atproto include:dev.happyview.adminFull");
+        assert_eq!(metadata["token_endpoint_auth_method"], "none");
+    }
+
+    #[test]
+    fn the_dashboard_url_is_dashboard_url_then_the_own_copy() {
+        let mut c = config(None);
+        c.static_dir = Some("/srv/static".into());
+        assert_eq!(url(&c).as_deref(), Some("https://hv.example/dashboard"));
+        c.dashboard_url = Some("https://admin.example/".into());
+        assert_eq!(url(&c).as_deref(), Some("https://admin.example"));
     }
 
     #[tokio::test]
-    async fn leaves_binary_assets_untouched() {
-        use http_body_util::BodyExt;
-        let res = EmbeddedDashboard::new(export(), Some("/hv")).respond("/logo.png");
-        assert_eq!(res.headers()["content-type"], "image/png");
-        let bytes = res.into_body().collect().await.unwrap().to_bytes();
-        assert_eq!(&bytes[..], b"\x89PNG/__HAPPYVIEW_BP__");
+    async fn old_pages_and_the_root_go_to_the_dashboard() {
+        use axum::body::Body;
+        use tower::ServiceExt;
+
+        let mut c = config(None);
+        c.static_dir = Some(tempfile::tempdir().unwrap().path().to_str().unwrap().into());
+        let app = attach(Router::<()>::new(), &c);
+        let location = |uri: &'static str| {
+            let app = app.clone();
+            async move {
+                let res = app
+                    .oneshot(axum::http::Request::get(uri).body(Body::empty()).unwrap())
+                    .await
+                    .unwrap();
+                res.headers()["location"].to_str().unwrap().to_string()
+            }
+        };
+        assert_eq!(location("/").await, "/dashboard/");
+        assert_eq!(location("/login").await, "/dashboard/");
+        assert_eq!(location("/setup").await, "/dashboard/setup");
+        assert_eq!(
+            location("/link/start?token=abc").await,
+            "/dashboard/link/start?token=abc"
+        );
+
+        let mut c = config(None);
+        c.dashboard_url = Some("https://admin.example".into());
+        let app = attach(Router::<()>::new(), &c);
+        let res = app
+            .oneshot(
+                axum::http::Request::get("/link/result?status=ok")
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(
+            res.headers()["location"],
+            "https://admin.example/link/result?status=ok"
+        );
     }
 
-    /// Only meaningful in a build that embedded a real export: an empty
-    /// `web/out` compiles, and this is what notices.
+    /// Only meaningful where a real build was embedded: a checkout without
+    /// one compiles too, and this is what notices.
     #[cfg(feature = "embedded-dashboard")]
     #[test]
+    #[ignore = "needs dashboard/dist; CI's frontend job runs it"]
     fn the_embedded_copy_holds_the_dashboard() {
-        use embedded::{Export, RustEmbedAssets};
+        use embedded::{Build, RustEmbedAssets};
 
-        // A frontend built without `NEXT_PUBLIC_BASE_PATH=/__HAPPYVIEW_BP__`
-        // embeds fine and then ignores the configured base path.
-        let has_sentinel = Export::iter().any(|name| {
+        let has_sentinel = Build::iter().any(|name| {
             (name.ends_with(".html") || name.ends_with(".js"))
                 && RustEmbedAssets.get(&name).is_some_and(|bytes| {
                     String::from_utf8_lossy(&bytes).contains(BASE_PATH_SENTINEL)
@@ -532,13 +583,9 @@ mod tests {
         });
         assert!(
             has_sentinel,
-            "web/out was not exported with the base path sentinel"
+            "dashboard/dist was not built with the base path sentinel"
         );
-        assert!(embedded::RustEmbedAssets.get("index.html").is_some());
-        assert!(
-            embedded::RustEmbedAssets
-                .get("dashboard/index.html")
-                .is_some()
-        );
+        assert!(RustEmbedAssets.get("index.html").is_some());
+        assert!(RustEmbedAssets.get("lexicons/_/index.html").is_some());
     }
 }
