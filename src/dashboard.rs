@@ -59,6 +59,11 @@ pub fn url(config: &Config) -> Option<String> {
     serves_own(config).then(|| own_url(config))
 }
 
+/// A page of the dashboard, such as `/linked-repos`, where it has one.
+pub fn page(config: &Config, path: &str) -> Option<String> {
+    url(config).map(|dashboard| format!("{dashboard}{path}"))
+}
+
 fn own_url(config: &Config) -> String {
     format!(
         "{}{MOUNT}",
@@ -522,6 +527,10 @@ mod tests {
         assert_eq!(url(&c).as_deref(), Some("https://hv.example/dashboard"));
         c.dashboard_url = Some("https://admin.example/".into());
         assert_eq!(url(&c).as_deref(), Some("https://admin.example"));
+        assert_eq!(
+            page(&c, "/linked-repos").as_deref(),
+            Some("https://admin.example/linked-repos")
+        );
     }
 
     #[tokio::test]
