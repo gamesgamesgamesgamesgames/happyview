@@ -496,20 +496,34 @@ export type ConfidentialityCheck = { confidential: boolean; reason: string; chec
  */
 export type ScriptVariable = { key: string; updatedAt?: string; unreadable: boolean };
 
-/** An event a script failed on every retry (GET /admin/dead-letters). */
+/**
+ * An event a script failed on every retry (GET /admin/dead-letters). A
+ * record's names its lexicon, record, and action; a label's has action
+ * "label"; an identity, account, or sync event's has no lexicon, and its
+ * action is the event's trigger.
+ */
 export type DeadLetter = {
   id: string;
-  lexicon: string;
+  lexicon: string | null;
   uri: string | null;
+  did: string | null;
   collection: string | null;
   action: string;
   error: string;
   attempts: number;
   createdAt: string;
   resolvedAt?: string;
+  /** The plugin whose record script failed. */
+  pluginId: string | null;
 };
+export type DeadLetterDetail = DeadLetter & { record: unknown };
 export type DeadLetterPage = { deadLetters: DeadLetter[]; cursor?: string };
-export type DeadLetterQuery = { resolved?: boolean; cursor?: string; limit?: number };
+export type DeadLetterStatus = "unresolved" | "resolved" | "all";
+export type DeadLetterQuery = { status?: DeadLetterStatus; collection?: string; cursor?: string; limit?: number };
+/** The dead letters a bulk action covers: these, or every unresolved one, in one collection if given. */
+export type DeadLetterTarget = { ids: string[] } | { all: true; collection?: string };
+/** A bulk action's outcome. A dismiss of every one doesn't say how many. */
+export type BulkOutcome = { succeeded: number | null; failed: number; firstError: string | null };
 
 /** One script's runs over a window (GET /admin/metrics/scripts). */
 export type ScriptMetric = {

@@ -15,6 +15,7 @@ export const CORE_SHAPES = [
   "/scripts/new/_",
   "/scripts/_",
   "/scripts/_/edit",
+  "/scripts/dead-letters/_",
   "/jobs",
   "/jobs/_",
   "/jobs/schedules/_",

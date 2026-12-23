@@ -3,6 +3,7 @@ import type { InstalledPlugin } from "../../core/data/plugins";
 import type { DatabaseStatus, DbInfo, IngestStatus, TelemetrySettings, UpdateStatus } from "../../core/data/types";
 import { redraw } from "../../core/dom/h";
 import { corePaths } from "../../core/routes";
+import { DEAD_LETTERS_CHANGED } from "../../core/screens/scripts/deadLetterRules";
 import type { NavSlots } from "../../core/shell/nav";
 import { viewerOf } from "../../core/shell/viewer";
 import { createStore } from "../../core/store";
@@ -76,6 +77,7 @@ let configErrors: string[] = [];
 let database: DatabaseStatus | null = null;
 let pools: DbInfo | null = null;
 let plugins: InstalledPlugin[] = [];
+let recount: (() => void) | undefined;
 const vacuumSeen = (): VacuumSeen => ({ result: stored(VACUUM_RESULT_KEY), prompt: stored(VACUUM_PROMPT_KEY) === "1" });
 
 function draw() {
@@ -148,7 +150,9 @@ function start(api: AdminApi, holds: (permission: string) => boolean) {
     );
   }
   if (holds("dead-letters:read")) {
-    every(api, DEAD_LETTERS_MS, () => api.countDeadLetters().then(mine((n) => navBadges.set({ ...navBadges.get(), scripts: deadLetterBadge(n) }))));
+    const count = () => api.countDeadLetters().then(mine((n) => navBadges.set({ ...navBadges.get(), scripts: deadLetterBadge(n) })));
+    every(api, DEAD_LETTERS_MS, count);
+    recount = () => void count().catch(() => undefined);
   }
 }
 
@@ -165,6 +169,7 @@ function watch() {
   update = ingest = telemetry = database = pools = null;
   configErrors = [];
   plugins = [];
+  recount = undefined;
   navBadges.set({});
   draw();
   if (!api || !current) return;
@@ -187,6 +192,7 @@ function watch() {
 
 instance.subscribe(watch);
 admission.subscribe(watch);
+document.addEventListener(DEAD_LETTERS_CHANGED, () => recount?.());
 document.addEventListener("astro:page-load", () => {
   // A vacuum scheduled or cancelled on another page shows here without waiting for the poll.
   const api = watching;

@@ -46,6 +46,7 @@ export type CoreRoute =
   | { screen: "lexicon"; nsid: string; tab: LexiconTab }
   | { screen: "record"; nsid: string; did: string; rkey: string }
   | { screen: "scripts"; tab: ScriptsTab }
+  | { screen: "dead-letter"; id: string }
   | { screen: "script"; id: string }
   /** A new script; `id` prefills the trigger and lexicon (from a handler slot). */
   | { screen: "new-script"; id?: string }
@@ -113,6 +114,7 @@ export function resolveCoreRoute(relative: string): CoreRoute {
     if (!a) return { screen: "scripts", tab: "list" };
     // A script id is "<trigger>:<nsid>", so it can't be one of these.
     if (!b && SCRIPTS_TABS.has(a)) return { screen: "scripts", tab: a as ScriptsTab };
+    if (a === "dead-letters" && b && !c) return { screen: "dead-letter", id: b };
     if (a === "new" && !c) return b ? { screen: "new-script", id: b } : { screen: "new-script" };
     if (!b) return { screen: "script", id: a };
     if (b === "edit" && !c) return { screen: "script-edit", id: a };
@@ -181,6 +183,7 @@ export const corePaths = {
   newScript: (id?: string) => (id ? `/scripts/new/${enc(id)}` : "/scripts/new"),
   editScript: (id: string) => `/scripts/${enc(id)}/edit`,
   scriptsTab: (tab: ScriptsTab) => (tab === "list" ? "/scripts" : `/scripts/${tab}`),
+  deadLetter: (id: string) => `/scripts/dead-letters/${enc(id)}`,
   jobs: () => "/jobs",
   job: (id: string) => `/jobs/${enc(id)}`,
   schedules: () => "/jobs/schedules",

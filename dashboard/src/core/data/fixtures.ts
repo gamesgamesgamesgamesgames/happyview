@@ -17,7 +17,8 @@ import type {
   OAuthKey,
   ClientSecret,
   AdminApiKey,
-  DeadLetter,
+  BulkOutcome,
+  DeadLetterDetail,
   ScriptMetric,
   ApiClient,
   BackfillInfo,
@@ -1382,21 +1383,68 @@ function seedApiClients(): ApiClient[] {
   ];
 }
 
-function seedDeadLetters(): DeadLetter[] {
-  return Array.from({ length: 14 }, (_, i): DeadLetter => {
+function seedDeadLetters(): DeadLetterDetail[] {
+  const author = "did:plc:ragtjsm2j2vknwkz3zp4oxrd";
+  const records = Array.from({ length: 14 }, (_, i): DeadLetterDetail => {
     const rkey = `igdb-${428000 + i * 17}`;
+    const collection = i % 4 === 3 ? `${NS}.platform` : `${NS}.game`;
     return {
       id: String(100 + i),
-      lexicon: `${NS}.game`,
-      uri: `at://did:plc:ragtjsm2j2vknwkz3zp4oxrd/${NS}.game/${rkey}`,
-      collection: `${NS}.game`,
+      lexicon: collection,
+      uri: `at://${author}/${collection}/${rkey}`,
+      did: author,
+      collection,
       action: i % 3 === 0 ? "delete" : "create",
       error: i % 2 ? "script error: attempt to index a nil value (field 'name')" : "timeout: the script ran past 30s",
       attempts: 4,
       createdAt: new Date(NOW - (i + 1) * 3 * HOUR).toISOString(),
       resolvedAt: i >= 11 ? new Date(NOW - i * HOUR).toISOString() : undefined,
+      pluginId: null,
+      record: i % 3 === 0 ? null : { $type: collection, name: `Game ${i}`, slug: rkey, createdAt: new Date(NOW - 30 * DAY).toISOString() },
     };
   });
+  return [
+    ...records,
+    {
+      id: "200",
+      lexicon: `${NS}.game`,
+      uri: `at://did:plc:2iegxpdalcsx3mrmazrkd4vo/${NS}.game/igdb-9921`,
+      did: "did:plc:2iegxpdalcsx3mrmazrkd4vo",
+      collection: `${NS}.game`,
+      action: "update",
+      error: "script error: search index refused the document (413)",
+      attempts: 3,
+      createdAt: new Date(NOW - 50 * MINUTE).toISOString(),
+      pluginId: "atmosphere-search",
+      record: { $type: `${NS}.game`, name: "A very long game", summary: "…" },
+    },
+    {
+      id: "201",
+      lexicon: "label:com.example.moderation",
+      uri: null,
+      did: "did:plc:njcjrdnjulr67pvpe4voh7yr",
+      collection: "com.example.moderation",
+      action: "label",
+      error: "script error: unknown label value 'spam-ish'",
+      attempts: 3,
+      createdAt: new Date(NOW - 70 * MINUTE).toISOString(),
+      pluginId: null,
+      record: null,
+    },
+    {
+      id: "202",
+      lexicon: null,
+      uri: null,
+      did: "did:plc:jsefe57h67huzlql7xqjc3um",
+      collection: null,
+      action: "account:delete",
+      error: "script error: db.delete failed: record locked",
+      attempts: 3,
+      createdAt: new Date(NOW - 95 * MINUTE).toISOString(),
+      pluginId: null,
+      record: null,
+    },
+  ].sort((a, b) => b.createdAt.localeCompare(a.createdAt));
 }
 
 function seedApiKeys(): AdminApiKey[] {
@@ -1459,6 +1507,14 @@ export function createFixtureAdapter(options: FixtureOptions = {}): AdminApi {
   const extraEntries: ServiceEntry[] = [];
   const removedEntries = new Set<string>();
   const deadLetters = seedDeadLetters();
+  /** HappyView refuses to retry a label's dead letter, and to re-index anything but a record's. */
+  const deadLetterAction = (action: "retry" | "reindex" | "dismiss", id: string) => {
+    const letter = deadLetters.find((d) => d.id === id);
+    if (!letter) throw new AdminApiError("not-found", "No dead letter with that id.", { status: 404 });
+    if (action === "retry" && letter.action === "label") throw new AdminApiError("invalid", "label-arrival dead letters can't be retried.", { status: 400 });
+    if (action === "reindex" && (letter.action === "label" || !letter.lexicon)) throw new AdminApiError("invalid", "this dead letter has no record to fetch; retry instead.", { status: 400 });
+    letter.resolvedAt = new Date().toISOString();
+  };
   const apiKeys = seedApiKeys();
   // IGDB_SECRET was set under an earlier key, so this instance can't read it.
   const variables = new Map(
@@ -3158,27 +3214,40 @@ export function createFixtureAdapter(options: FixtureOptions = {}): AdminApi {
 
     listDeadLetters: (query = {}) =>
       read(() => {
-        const list = (mode === "empty" ? [] : deadLetters).filter((d) =>
-          query.resolved === undefined ? true : query.resolved ? Boolean(d.resolvedAt) : !d.resolvedAt,
+        const status = query.status ?? "unresolved";
+        const list = (mode === "empty" ? [] : deadLetters).filter(
+          (d) => (status === "all" || (status === "resolved") === Boolean(d.resolvedAt)) && (!query.collection || d.collection === query.collection),
         );
         const page = pageOf(list, query.cursor, query.limit ?? 25);
-        return { deadLetters: page.items.map((d) => ({ ...d })), cursor: page.cursor };
+        return { deadLetters: page.items.map(({ record: _record, ...d }) => d), cursor: page.cursor };
+      }),
+
+    getDeadLetter: (id) =>
+      read(() => {
+        const letter = deadLetters.find((d) => d.id === id);
+        if (!letter) throw new AdminApiError("not-found", "No dead letter with that id.", { status: 404 });
+        return structuredClone(letter);
       }),
 
     countDeadLetters: () => read(() => (mode === "empty" ? 0 : deadLetters.filter((d) => !d.resolvedAt).length)),
 
-    retryDeadLetter: (id) =>
-      write(() => {
-        const letter = deadLetters.find((d) => d.id === id);
-        if (!letter) throw new AdminApiError("not-found", "No dead letter with that id.", { status: 404 });
-        letter.resolvedAt = new Date().toISOString();
-      }),
+    retryDeadLetter: (id) => write(() => deadLetterAction("retry", id)),
+    reindexDeadLetter: (id) => write(() => deadLetterAction("reindex", id)),
+    dismissDeadLetter: (id) => write(() => deadLetterAction("dismiss", id)),
 
-    dismissDeadLetter: (id) =>
-      write(() => {
-        const letter = deadLetters.find((d) => d.id === id);
-        if (!letter) throw new AdminApiError("not-found", "No dead letter with that id.", { status: 404 });
-        letter.resolvedAt = new Date().toISOString();
+    bulkDeadLetters: (action, target) =>
+      write((): BulkOutcome => {
+        const ids = "ids" in target ? target.ids : deadLetters.filter((d) => !d.resolvedAt && (!target.collection || d.collection === target.collection)).map((d) => d.id);
+        const errors: string[] = [];
+        for (const id of ids) {
+          try {
+            deadLetterAction(action, id);
+          } catch (cause) {
+            errors.push(cause instanceof Error ? cause.message : String(cause));
+          }
+        }
+        if (action === "dismiss") return { succeeded: "ids" in target ? ids.length : null, failed: 0, firstError: null };
+        return { succeeded: ids.length - errors.length, failed: errors.length, firstError: errors[0] ?? null };
       }),
 
     listScriptMetrics: (window) => read(() => ({ enabled: true, scripts: mode === "empty" ? [] : metricsFor(scripts, window) })),

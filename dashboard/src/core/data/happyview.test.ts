@@ -821,3 +821,62 @@ describe("backfills in detail, and job schedules", () => {
     expect(await fakeInstance({}).api.listJobSchedules()).toEqual([]);
   });
 });
+
+describe("dead letters", () => {
+  const row = {
+    id: "7",
+    lexicon_id: "",
+    uri: "",
+    did: "did:plc:a",
+    collection: "",
+    rkey: "",
+    action: "account:delete",
+    error: "boom",
+    attempts: 3,
+    created_at: at0,
+    plugin_id: null,
+  };
+
+  test("listed by status and collection; what a dead letter doesn't have is null, not empty", async () => {
+    const { api, calls } = fakeInstance({ "GET /admin/dead-letters": { body: { dead_letters: [row], cursor: null } } });
+    const page = await api.listDeadLetters({ status: "all", collection: "com.example.post" });
+    expect(calls[0]!.url).toBe("/admin/dead-letters?limit=25&resolved=all&collection=com.example.post");
+    expect(page.deadLetters[0]).toEqual({
+      id: "7",
+      lexicon: null,
+      uri: null,
+      did: "did:plc:a",
+      collection: null,
+      action: "account:delete",
+      error: "boom",
+      attempts: 3,
+      createdAt: at0,
+      resolvedAt: undefined,
+      pluginId: null,
+    });
+    await api.listDeadLetters();
+    expect(calls.at(-1)!.url).toBe("/admin/dead-letters?limit=25&resolved=false");
+  });
+
+  test("one with its record; re-indexed", async () => {
+    const { api, calls } = fakeInstance({
+      "GET /admin/dead-letters/7": { body: { ...row, record: { text: "hi" } } },
+      "POST /admin/dead-letters/7/reindex": { status: 204 },
+    });
+    expect((await api.getDeadLetter("7")).record).toEqual({ text: "hi" });
+    await api.reindexDeadLetter("7");
+    expect(calls.at(-1)!.url).toBe("/admin/dead-letters/7/reindex");
+  });
+
+  test("bulk: these, or every unresolved one in a collection; each one's outcome counted", async () => {
+    const { api, calls } = fakeInstance({
+      "POST /admin/dead-letters/bulk/retry": { body: { ok: false, succeeded: 1, failed: 1, results: [{ id: "1", ok: true }, { id: "2", ok: false, error: "label-arrival dead letters can't be retried" }] } },
+      "POST /admin/dead-letters/bulk/dismiss": { body: { ok: true } },
+    });
+    expect(await api.bulkDeadLetters("retry", { ids: ["1", "2"] })).toEqual({ succeeded: 1, failed: 1, firstError: "label-arrival dead letters can't be retried" });
+    expect(calls.at(-1)!.body).toEqual({ ids: ["1", "2"] });
+    expect(await api.bulkDeadLetters("dismiss", { all: true, collection: "com.example.post" })).toEqual({ succeeded: null, failed: 0, firstError: null });
+    expect(calls.at(-1)!.body).toEqual({ all: true, collection: "com.example.post" });
+    expect(await api.bulkDeadLetters("dismiss", { ids: ["1", "2", "3"] })).toEqual({ succeeded: 3, failed: 0, firstError: null });
+  });
+});

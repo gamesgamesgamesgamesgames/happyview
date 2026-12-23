@@ -26,6 +26,8 @@ export function trail(route: CoreRoute, basePath: string): Crumb[] {
       return [lexicons, mono(route.nsid, at(corePaths.lexicon(route.nsid, "records"))), mono(route.rkey)];
     case "scripts":
       return route.tab === "list" ? [{ label: "Scripts" }] : [scripts, { label: SCRIPTS_TAB_LABELS[route.tab] }];
+    case "dead-letter":
+      return [scripts, { label: SCRIPTS_TAB_LABELS["dead-letters"], to: at(corePaths.scriptsTab("dead-letters")) }, mono(route.id)];
     case "script":
       return [scripts, mono(route.id)];
     case "new-script":

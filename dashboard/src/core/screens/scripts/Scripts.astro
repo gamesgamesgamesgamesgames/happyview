@@ -55,9 +55,13 @@ const tabs = Object.keys(SCRIPTS_TAB_LABELS) as ScriptsTab[];
       </div>
       <div class="hv-slot" data-panel="dead-letters" hidden>
         <div class="hv-toolbar">
-          <div class="hv-toolbar-end"><span class="hv-slot" data-slot="filter"></span></div>
+          <div class="hv-inline" data-slot="selection"></div>
+          <div class="hv-toolbar-end">
+            <span class="hv-slot" data-slot="collection"></span>
+            <span class="hv-slot" data-slot="filter"></span>
+            <span class="hv-slot" data-slot="all" data-needs="dead-letters:manage"></span>
+          </div>
         </div>
-        <p class="hv-field-error" role="alert" data-slot="failure" hidden></p>
         <div class="hv-slot" data-slot="list"></div>
         <div class="hv-slot" data-slot="pager"></div>
       </div>
@@ -108,12 +112,39 @@ const tabs = Object.keys(SCRIPTS_TAB_LABELS) as ScriptsTab[];
     </Fragment>
   </Dialog>
   <Dialog id="script-dead-dismiss" title="Dismiss this failure?">
-    <p>Its event won't be run again.</p>
+    <p data-slot="body">Its event won't be run again.</p>
     <p class="hv-field-error" role="alert" data-slot="error" hidden></p>
     <Fragment slot="actions">
       <Button data-hv-close="cancel" autofocus>Cancel</Button>
       <Button variant="danger" data-confirm>Dismiss</Button>
     </Fragment>
+  </Dialog>
+  <Dialog id="script-dead-all" title="Retry every unresolved failure?">
+    <p data-slot="body"></p>
+    <p class="hv-field-error" role="alert" data-slot="error" hidden></p>
+    <Fragment slot="actions">
+      <Button data-hv-close="cancel" autofocus>Cancel</Button>
+      <Button variant="primary" data-confirm>Retry all</Button>
+    </Fragment>
+  </Dialog>
+  <Dialog id="script-dead-sheet" variant="sheet" size="wide" title="Dead letter">
+    <div class="hv-page hv-page--detail">
+      <div class="hv-slot" data-slot="state"></div>
+      <PageHeader level={3} title="" titleProps={{ "data-slot": "title" }} hidden>
+        <span slot="subtitle" class="hv-mono" data-slot="id"></span>
+        <div slot="actions" class="hv-slot" data-slot="actions"></div>
+      </PageHeader>
+      <div class="hv-stack" data-slot="body" hidden>
+        <div class="hv-slot" data-slot="note"></div>
+        <div class="hv-slot" data-slot="facts"></div>
+        <section class="hv-section" aria-labelledby="script-dead-error-heading">
+          <h2 id="script-dead-error-heading" class="hv-section-title">error</h2>
+          <p class="hv-prewrap hv-danger-text hv-dead-error" data-slot="error"></p>
+        </section>
+        <div class="hv-slot" data-slot="code"></div>
+      </div>
+      <div class="hv-slot" data-slot="back"></div>
+    </div>
   </Dialog>
 
   <template data-icon="cards"><Icon grid={24} name="cards" /></template>

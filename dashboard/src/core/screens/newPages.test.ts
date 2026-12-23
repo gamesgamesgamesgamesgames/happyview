@@ -121,10 +121,10 @@ describe("scripts and API sub-pages", () => {
   test("variables, dead letters, performance, keys and the proxy", async () => {
     const a = api();
     expect((await a.listScriptVariables()).map((v) => v.key)).toContain("MEILISEARCH_KEY");
-    const open = await a.listDeadLetters({ resolved: false });
+    const open = await a.listDeadLetters({ status: "unresolved" });
     expect(open.deadLetters.every((d) => !d.resolvedAt)).toBe(true);
     await a.retryDeadLetter(open.deadLetters[0]!.id);
-    expect((await a.listDeadLetters({ resolved: false })).deadLetters).toHaveLength(open.deadLetters.length - 1);
+    expect((await a.listDeadLetters({ status: "unresolved" })).deadLetters).toHaveLength(open.deadLetters.length - 1);
     const { scripts: metrics } = await a.listScriptMetrics("24h");
     expect(metrics[0]!.runs).toBeGreaterThanOrEqual(metrics.at(-1)!.runs);
     expect((await a.listApiKeys()).some((k) => k.revokedAt)).toBe(true);

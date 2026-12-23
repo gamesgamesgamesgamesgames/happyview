@@ -1338,6 +1338,16 @@ fieldset.hv-section > legend + .hv-search {
   justify-self: start;
 }
 
+/* A dead letter's checkbox before its title, and its whole error. */
+.hv-row-title > .hv-check {
+  margin-inline-end: var(--hv-space-2);
+}
+.hv-dead-error {
+  margin: 0;
+  font-family: var(--hv-font-mono);
+  font-size: var(--hv-text-xs);
+}
+
 /* A setting's Reset, as a link under its input (Trezy, Dec 3). */
 .hv-reset-link {
   margin-top: var(--hv-space-1);

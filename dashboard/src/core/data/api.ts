@@ -46,8 +46,11 @@ import type {
   TeamMember,
   Caller,
   AdminApiKey,
+  BulkOutcome,
+  DeadLetterDetail,
   DeadLetterPage,
   DeadLetterQuery,
+  DeadLetterTarget,
   MetricsWindow,
   Series,
   SeriesQuery,
@@ -212,10 +215,16 @@ export interface AdminApi {
   listDeadLetters(query?: DeadLetterQuery): Promise<DeadLetterPage>;
   /** How many are unresolved (GET /admin/dead-letters/count). */
   countDeadLetters(): Promise<number>;
+  /** One with the record it failed on (GET /admin/dead-letters/{id}). */
+  getDeadLetter(id: string): Promise<DeadLetterDetail>;
   /** Run the dead letter's event through its script again. */
   retryDeadLetter(id: string): Promise<void>;
+  /** Fetch its record from the data server and index it again. */
+  reindexDeadLetter(id: string): Promise<void>;
   /** Mark it resolved without running it. */
   dismissDeadLetter(id: string): Promise<void>;
+  /** Retry, re-index, or dismiss many at once (POST /admin/dead-letters/bulk/{action}). */
+  bulkDeadLetters(action: "retry" | "reindex" | "dismiss", target: DeadLetterTarget): Promise<BulkOutcome>;
   /** `enabled` is false while recording is off; what was held stays readable. */
   listScriptMetrics(window: MetricsWindow): Promise<{ enabled: boolean; scripts: ScriptMetric[] }>;
 

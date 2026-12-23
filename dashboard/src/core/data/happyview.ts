@@ -18,6 +18,7 @@ import type {
   SigningKeyStatus,
   IndexedRecord,
   BackfillInfo,
+  DeadLetter,
   HookStats,
   Job,
   JobSchedule,
@@ -359,6 +360,37 @@ const toJob = (j: WireJob): Job => ({
   maxRetries: j.max_retries ?? 0,
   notBefore: typeof j.not_before === "number" ? new Date(j.not_before).toISOString() : null,
   scheduleId: j.schedule_id ?? null,
+});
+
+type WireDeadLetter = {
+  id: string;
+  lexicon_id?: string | null;
+  uri?: string | null;
+  did?: string | null;
+  collection?: string | null;
+  action: string;
+  error: string;
+  attempts: number;
+  created_at: string;
+  resolved_at?: string | null;
+  plugin_id?: string | null;
+};
+
+/** HappyView answers "" for what a dead letter doesn't have. */
+const present = (value: string | null | undefined) => (value ? value : null);
+
+export const toDeadLetter = (d: WireDeadLetter): DeadLetter => ({
+  id: d.id,
+  lexicon: present(d.lexicon_id),
+  uri: present(d.uri),
+  did: present(d.did),
+  collection: present(d.collection),
+  action: d.action,
+  error: d.error,
+  attempts: d.attempts,
+  createdAt: instant(d.created_at),
+  resolvedAt: instant(d.resolved_at) ?? undefined,
+  pluginId: present(d.plugin_id),
 });
 
 type WireSchedule = {
@@ -1644,44 +1676,35 @@ export function createHappyViewAdapter(options: HappyViewAdapterOptions): AdminA
 
     async listDeadLetters(query = {}) {
       const params = new URLSearchParams({ limit: String(query.limit ?? 25) });
-      if (query.resolved !== undefined) params.set("resolved", String(query.resolved));
+      params.set("resolved", query.status === "resolved" ? "true" : query.status === "all" ? "all" : "false");
+      if (query.collection) params.set("collection", query.collection);
       if (query.cursor) params.set("cursor", query.cursor);
-      const page = await request<{
-        dead_letters: {
-          id: string;
-          lexicon_id: string;
-          uri: string | null;
-          collection: string | null;
-          action: string;
-          error: string;
-          attempts: number;
-          created_at: string;
-          resolved_at?: string | null;
-        }[];
-        cursor?: string | null;
-      }>("GET", `/admin/dead-letters?${params}`);
-      return {
-        deadLetters: page.dead_letters.map((d) => ({
-          id: d.id,
-          lexicon: d.lexicon_id,
-          uri: d.uri,
-          collection: d.collection,
-          action: d.action,
-          error: d.error,
-          attempts: d.attempts,
-          createdAt: instant(d.created_at),
-          resolvedAt: instant(d.resolved_at) ?? undefined,
-        })),
-        cursor: page.cursor ?? undefined,
-      };
+      const page = await request<{ dead_letters: WireDeadLetter[]; cursor?: string | null }>("GET", `/admin/dead-letters?${params}`);
+      return { deadLetters: page.dead_letters.map(toDeadLetter), cursor: page.cursor ?? undefined };
+    },
+
+    async getDeadLetter(id) {
+      const d = await request<WireDeadLetter & { record?: unknown }>("GET", `/admin/dead-letters/${enc(id)}`);
+      return { ...toDeadLetter(d), record: d.record ?? null };
     },
 
     async retryDeadLetter(id) {
       await request("POST", `/admin/dead-letters/${enc(id)}/retry`);
     },
 
+    async reindexDeadLetter(id) {
+      await request("POST", `/admin/dead-letters/${enc(id)}/reindex`);
+    },
+
     async dismissDeadLetter(id) {
       await request("POST", `/admin/dead-letters/${enc(id)}/dismiss`);
+    },
+
+    async bulkDeadLetters(action, target) {
+      const body = "ids" in target ? { ids: target.ids } : { all: true, ...(target.collection ? { collection: target.collection } : {}) };
+      const answer = await request<{ succeeded?: number; failed?: number; results?: { ok: boolean; error?: string }[] }>("POST", `/admin/dead-letters/bulk/${action}`, body);
+      if (answer.succeeded === undefined) return { succeeded: "ids" in target ? target.ids.length : null, failed: 0, firstError: null };
+      return { succeeded: answer.succeeded, failed: answer.failed ?? 0, firstError: answer.results?.find((r) => !r.ok)?.error ?? null };
     },
 
     async listScriptMetrics(window) {

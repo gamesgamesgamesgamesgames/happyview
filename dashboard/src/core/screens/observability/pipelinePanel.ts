@@ -16,7 +16,7 @@ export function pipelinePanel(panel: HTMLElement, { api, basePath }: CoreInstanc
   const ingest = resource(() => api.listIngestMetrics("24h"), () => draw(), signal);
   const scripts = resource(() => api.listScriptMetrics("24h").catch(() => null), () => draw(), signal);
   const deadLetters = resource(
-    () => api.listDeadLetters({ resolved: false, limit: 100 }).then((p) => ({ count: p.deadLetters.length, more: Boolean(p.cursor) })).catch(() => null),
+    () => api.listDeadLetters({ status: "unresolved", limit: 100 }).then((p) => ({ count: p.deadLetters.length, more: Boolean(p.cursor) })).catch(() => null),
     () => draw(),
     signal,
   );
