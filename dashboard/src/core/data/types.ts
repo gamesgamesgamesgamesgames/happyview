@@ -307,6 +307,77 @@ export type Job = {
   createdAt: string;
   startedAt: string | null;
   completedAt: string | null;
+  /** Failed runs retried under its retry policy, and how many it allows. */
+  retries?: number;
+  maxRetries?: number;
+  /** Not run before this time: a delayed run, or a retry waiting out its backoff. */
+  notBefore?: string | null;
+  /** The schedule that queued it. */
+  scheduleId?: string | null;
+  /** A backfill's own record, from HappyView's backfill routes. */
+  backfill?: BackfillInfo;
+};
+
+/** A backfill as HappyView's backfill routes keep it (GET /admin/backfill/status). */
+export type BackfillInfo = {
+  collection: string | null;
+  did: string | null;
+  /** `network` for every account, `dids` for the accounts it was given. */
+  scope: string;
+  /** auto, replay, crawl, or the executor that runs it, such as `store-pass`. */
+  source: string;
+  stage: string;
+  totalRepos: number | null;
+  resolvedRepos: number | null;
+  processedRepos: number | null;
+  totalRecords: number | null;
+  /** False while a crawl is still listing repos from the relay. */
+  discoveryComplete: boolean;
+  /** Collections whose relay listing stopped short, and the cursor it stopped at. */
+  discoveryUnfinished: { collection: string; relayCursor: string | null }[];
+  /** A bounded job lists only this many of its latest fetched repos; null lists every one. */
+  recentCompletionsLimit: number | null;
+  note: string | null;
+  replay: ReplayProgress | null;
+  /** Its record scripts while it runs, or what was kept when it ended. */
+  hooks: HookStats | null;
+  /** 429 answers from data servers, each waited out and sent again. */
+  rateLimited: number;
+};
+
+export type ReplayProgress = { afterSeq: number; throughSeq: number | null; tipSeq: number | null; bytes: number; blocksFailed: number };
+
+export type HookStats = {
+  done: number;
+  failed: number;
+  timeouts: number;
+  deadLettered: number;
+  ratePerS: number;
+  avgRatePerS: number;
+  etaS: number | null;
+  /** Script time over record time, 0 to 1. */
+  scriptShare: number | null;
+};
+
+/** A recurring job schedule (GET /admin/job-schedules). */
+export type JobSchedule = {
+  id: string;
+  jobType: string;
+  cron: string | null;
+  intervalSecs: number | null;
+  input: unknown;
+  enabled: boolean;
+  /** What happens to runs that came due while nothing ran. */
+  missed: "run_once" | "skip";
+  maxRetries: number;
+  backoffMs: number | null;
+  nextRunAt: string;
+  lastJobId: string | null;
+  lastRunAt: string | null;
+  createdBy: string;
+  createdAt: string;
+  /** `admin` schedules are the API's to change; happyview.toml and warm caches own the others. */
+  source: "admin" | "project" | "cache";
 };
 
 export type JobPage = {
@@ -321,7 +392,7 @@ export type JobQuery = {
   limit?: number;
   /** HAP-623 (happyview#613): one job type, `happyview.backfill` for backfills. */
   type?: string;
-  /** Text in the id, the type or the error. */
+  /** Text in the id, the type, the error, or a backfill's collection. */
   q?: string;
   /** Newest first (the default) or oldest first. */
   dir?: "asc" | "desc";
@@ -329,12 +400,12 @@ export type JobQuery = {
   includeBackfills?: boolean;
 };
 
-/** Whether a job passes a query's type and text, as HappyView decides them. */
-export function jobMatches(job: Pick<Job, "id" | "type" | "error" | "status">, q: JobQuery): boolean {
+/** Whether a job passes a query's type and text, as HappyView decides them: text in its id, type, error, or a backfill's collection. */
+export function jobMatches(job: Pick<Job, "id" | "type" | "error" | "status" | "backfill">, q: JobQuery): boolean {
   if (q.status && job.status !== q.status) return false;
   if (q.type && job.type !== q.type) return false;
   const text = q.q?.trim().toLowerCase();
-  if (text && ![job.id, job.type, job.error ?? ""].some((v) => v.toLowerCase().includes(text))) return false;
+  if (text && ![job.id, job.type, job.error ?? "", job.backfill?.collection ?? ""].some((v) => v.toLowerCase().includes(text))) return false;
   return true;
 }
 

@@ -671,3 +671,153 @@ describe("the caller (GET /admin/me)", () => {
     await expect(fakeInstance({ "GET /admin/me": { status: 401, body: { error: "not authenticated" } } }).api.getCaller()).rejects.toMatchObject({ status: 401 });
   });
 });
+
+describe("backfills in detail, and job schedules", () => {
+  const wire = {
+    id: "bf1",
+    collection: "com.example.post",
+    did: null,
+    scope: "network",
+    source: "crawl",
+    status: "completed",
+    stage: "completed",
+    total_repos: 10,
+    resolved_repos: 9,
+    processed_repos: 8,
+    total_records: 120,
+    error: null,
+    started_at: null,
+    completed_at: null,
+    created_at: at0,
+    discovery_complete: true,
+    discovery_unfinished: [{ collection: "com.example.post", relay_cursor: "c1" }],
+    recent_completions_limit: 1000,
+    replay: null,
+    hooks: null,
+    hook_stats: { done: 120, failed: 2, timeouts: 1, dead_lettered: 1, rate_per_s: 0, avg_rate_per_s: 3.5, eta_s: null, script_share: 0.2 },
+    rate_limited: 7,
+    note: null,
+  };
+
+  test("a backfill keeps its own record: phases' counts, the cursor it stopped at, and the hook stats it kept", async () => {
+    const { api } = fakeInstance({ "GET /admin/backfill/status": { body: [wire] } });
+    const [job] = await api.listBackfills();
+    expect(job!.backfill).toEqual({
+      collection: "com.example.post",
+      did: null,
+      scope: "network",
+      source: "crawl",
+      stage: "completed",
+      totalRepos: 10,
+      resolvedRepos: 9,
+      processedRepos: 8,
+      totalRecords: 120,
+      discoveryComplete: true,
+      discoveryUnfinished: [{ collection: "com.example.post", relayCursor: "c1" }],
+      recentCompletionsLimit: 1000,
+      note: null,
+      replay: null,
+      hooks: { done: 120, failed: 2, timeouts: 1, deadLettered: 1, ratePerS: 0, avgRatePerS: 3.5, etaS: null, scriptShare: 0.2 },
+      rateLimited: 7,
+    });
+  });
+
+  test("a job's retries, its delay and its schedule", async () => {
+    const { api } = fakeInstance({
+      "GET /admin/jobs/j1": {
+        body: { id: "j1", job_type: "reindex", status: "pending", input: {}, progress: {}, result: null, error: null, created_by: "did:plc:a", attempt: 1, started_at: null, completed_at: null, created_at: at0, retries: 1, max_retries: 3, not_before: Date.parse(at0), schedule_id: "nightly" },
+      },
+    });
+    expect(await api.getJob("j1")).toMatchObject({ retries: 1, maxRetries: 3, notBefore: "2026-11-29T00:00:00.000Z", scheduleId: "nightly" });
+  });
+
+  test("start: the source and a relay cursor go as the API names them, and only when given", async () => {
+    const { api, calls } = fakeInstance({ "POST /admin/backfill": { status: 201, body: { id: "bf2" } } });
+    await api.startBackfill({ collection: "com.example.post", source: "crawl", relayCursor: "c1" });
+    expect(calls.at(-1)!.body).toEqual({ collection: "com.example.post", source: "crawl", relay_cursor: "c1" });
+    await api.startBackfill({});
+    expect(calls.at(-1)!.body).toEqual({});
+  });
+
+  test("the accounts, data servers and failures behind a backfill, a page at a time; clearing its details", async () => {
+    const { api, calls } = fakeInstance({
+      "GET /admin/backfill/bf1/repos?phase=fetched&limit=25&cursor=9": { body: { repos: [{ did: "did:plc:a", pds_endpoint: "https://pds.example", status: "completed", records_fetched: 4 }], cursor: null } },
+      "GET /admin/backfill/bf1/pds-summary": { body: { pds_endpoints: [{ pds_endpoint: "https://pds.example", total_repos: 3, completed_repos: 2, total_records: 40, rate_limited: 1 }] } },
+      "GET /admin/backfill/bf1/errors?kind=timeout&limit=25": { body: { errors: [{ did: "did:plc:b", collection: null, phase: "fetch", kind: "timeout", message: "timed out", attempts: 3, last_at: "2026-11-29 00:00:00" }], cursor: "did:plc:b", counts: [], capped: false, cap: 50000 } },
+      "GET /admin/backfill/bf1/errors?limit=1": { body: { errors: [], cursor: null, counts: [{ kind: "timeout", count: 4, retryable: true }], capped: true, cap: 50000 } },
+      "DELETE /admin/backfill/bf1/details": { status: 204 },
+      "DELETE /admin/backfill/details": { status: 204 },
+    });
+    expect(await api.backfillRepos("bf1", { phase: "fetched", cursor: "9" })).toEqual({ repos: [{ did: "did:plc:a", pdsEndpoint: "https://pds.example", recordsFetched: 4 }], cursor: null });
+    expect(await api.backfillPdsSummary("bf1")).toEqual([{ pdsEndpoint: "https://pds.example", totalRepos: 3, completedRepos: 2, totalRecords: 40, rateLimited: 1 }]);
+    expect(await api.backfillErrors("bf1", { kind: "timeout" })).toEqual({
+      errors: [{ did: "did:plc:b", collection: null, message: "timed out", attempts: 3, lastAt: "2026-11-29T00:00:00Z" }],
+      cursor: "did:plc:b",
+    });
+    expect(await api.backfillFailures("bf1")).toEqual({ counts: [{ kind: "timeout", count: 4, retryable: true }], capped: true, cap: 50000 });
+    await api.clearBackfillDetails("bf1");
+    await api.clearAllBackfillDetails();
+    expect(calls.slice(-2).map((c) => `${c.method} ${c.url}`)).toEqual(["DELETE /admin/backfill/bf1/details", "DELETE /admin/backfill/details"]);
+  });
+
+  test("who backfills a collection, and what it says; a release without the route says nobody", async () => {
+    const { api } = fakeInstance({
+      "GET /admin/backfill/collections/com.example.post": {
+        body: { collection: "com.example.post", executor: "network-store", summary: { message: "Held.", records: 12, state: "complete", retry_at: null } },
+      },
+    });
+    expect(await api.backfillCollection("com.example.post")).toEqual({ executor: "network-store", summary: { message: "Held.", records: 12, state: "complete", retryAt: null } });
+    expect(await api.backfillExecutor("com.example.post")).toBe("network-store");
+    expect(await api.backfillCollection("com.example.like")).toEqual({ executor: null, summary: null });
+  });
+
+  test("schedules: listed, paused, resumed and deleted; none on a release without them", async () => {
+    const schedule = {
+      id: "nightly",
+      job_type: "reindex",
+      cron: "0 3 * * *",
+      interval_secs: null,
+      input: {},
+      enabled: true,
+      missed: "skip",
+      max_retries: 2,
+      backoff_ms: null,
+      next_run_at: Date.parse(at0),
+      last_job_id: null,
+      last_run_at: null,
+      created_by: "did:plc:a",
+      created_at: at0,
+      updated_at: at0,
+      source: "project",
+    };
+    const { api, calls } = fakeInstance({
+      "GET /admin/job-schedules": { body: { schedules: [schedule] } },
+      "POST /admin/job-schedules/nightly/pause": { body: { ...schedule, enabled: false } },
+      "POST /admin/job-schedules/nightly/resume": { body: schedule },
+      "DELETE /admin/job-schedules/nightly": { status: 204 },
+    });
+    const [found] = await api.listJobSchedules();
+    expect(found).toEqual({
+      id: "nightly",
+      jobType: "reindex",
+      cron: "0 3 * * *",
+      intervalSecs: null,
+      input: {},
+      enabled: true,
+      missed: "skip",
+      maxRetries: 2,
+      backoffMs: null,
+      nextRunAt: "2026-11-29T00:00:00.000Z",
+      lastJobId: null,
+      lastRunAt: null,
+      createdBy: "did:plc:a",
+      createdAt: at0,
+      source: "project",
+    });
+    expect((await api.pauseJobSchedule("nightly")).enabled).toBe(false);
+    expect((await api.resumeJobSchedule("nightly")).enabled).toBe(true);
+    await api.deleteJobSchedule("nightly");
+    expect(calls.map((c) => `${c.method} ${c.url}`).slice(1)).toEqual(["POST /admin/job-schedules/nightly/pause", "POST /admin/job-schedules/nightly/resume", "DELETE /admin/job-schedules/nightly"]);
+    expect(await fakeInstance({}).api.listJobSchedules()).toEqual([]);
+  });
+});

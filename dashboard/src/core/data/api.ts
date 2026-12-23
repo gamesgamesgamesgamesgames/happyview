@@ -63,6 +63,7 @@ import type {
   JobLogPage,
   JobPage,
   JobQuery,
+  JobSchedule,
   LexiconDetail,
   LexiconSettingsPatch,
   LexiconSource,
@@ -144,10 +145,31 @@ export interface AdminApi {
    * nothing; null when HappyView's crawl does it, or the release can't say.
    */
   backfillExecutor(nsid: string): Promise<string | null>;
+  /** Who backfills a collection, and what that executor says about it now (GET /admin/backfill/collections/{nsid}). */
+  backfillCollection(nsid: string): Promise<BackfillCollection>;
   /** What a backfill couldn't fetch, by kind (GET /admin/backfill/{id}/errors): exact counts, and which a retry takes. */
   backfillFailures(id: string): Promise<BackfillFailures>;
+  /** One kind of a backfill's failures, account by account, a page at a time. */
+  backfillErrors(id: string, query: { kind: string; cursor?: string; limit?: number }): Promise<BackfillErrorPage>;
   /** Start a new backfill for a finished one's retryable failures (POST /admin/backfill/{id}/retry-failed). Answers the new job's id. */
   retryBackfillFailures(id: string, kinds?: string[]): Promise<{ id: string }>;
+  /** The accounts a backfill found, or the ones it fetched, a page at a time (GET /admin/backfill/{id}/repos). */
+  backfillRepos(id: string, query: { phase: "discovered" | "fetched"; cursor?: string; limit?: number }): Promise<BackfillRepoPage>;
+  /** A backfill's accounts by data server (GET /admin/backfill/{id}/pds-summary). */
+  backfillPdsSummary(id: string): Promise<PdsSummary[]>;
+  /** Delete a finished backfill's per-account detail. The backfill stays listed. */
+  clearBackfillDetails(id: string): Promise<void>;
+  /** Delete the per-account detail of every finished backfill. */
+  clearAllBackfillDetails(): Promise<void>;
+  /** Recurring job schedules (GET /admin/job-schedules); none on a release without them. */
+  listJobSchedules(): Promise<JobSchedule[]>;
+  getJobSchedule(id: string): Promise<JobSchedule>;
+  /** Stop queuing runs until resumed. */
+  pauseJobSchedule(id: string): Promise<JobSchedule>;
+  /** Queue runs again, from the next time it comes due. */
+  resumeJobSchedule(id: string): Promise<JobSchedule>;
+  /** Delete a schedule saved through the API. Jobs it already queued keep running. */
+  deleteJobSchedule(id: string): Promise<void>;
   listJobs(query?: JobQuery): Promise<JobPage>;
   getJob(id: string): Promise<Job>;
   /** Ask a job to stop: at once if it hasn't started, at its next check if it has. */
@@ -328,8 +350,12 @@ export interface AdminApi {
   /** Change only the named fields (PATCH /admin/scripts/{id}), so an unchanged body is never rechecked. */
   updateScript(id: string, patch: ScriptPatch): Promise<void>;
   deleteScript(id: string): Promise<void>;
-  /** Start a backfill job; without a collection it backfills every one. */
-  startBackfill(input: { collection?: string; dids?: string[] }): Promise<{ jobId: string }>;
+  /**
+   * Start a backfill job; without a collection it backfills every one. A
+   * source picks replay or crawl over the instance's default; a relay cursor
+   * continues a crawl's listing of the collection from where it stopped.
+   */
+  startBackfill(input: { collection?: string; dids?: string[]; source?: BackfillSource; relayCursor?: string }): Promise<{ jobId: string }>;
   /** Register an app. A confidential client's secret is in this answer only. */
   createApiClient(input: ApiClientInput): Promise<{ client: ApiClient; secret: string | null }>;
   deleteApiClient(id: string): Promise<void>;
@@ -717,5 +743,20 @@ export type IdentitySetup = {
   complete(): Promise<void>;
 };
 
-/** A backfill's failures by kind, as HappyView counts them. */
-export type BackfillFailures = { counts: { kind: string; count: number; retryable: boolean }[] };
+/** A backfill's failures by kind, as HappyView counts them. Past `cap` failures, only counts are kept. */
+export type BackfillFailures = { counts: { kind: string; count: number; retryable: boolean }[]; capped?: boolean; cap?: number };
+
+export type BackfillError = { did: string; collection: string | null; message: string; attempts: number; lastAt: string };
+export type BackfillErrorPage = { errors: BackfillError[]; cursor: string | null };
+
+export type BackfillRepo = { did: string; pdsEndpoint: string | null; recordsFetched: number };
+export type BackfillRepoPage = { repos: BackfillRepo[]; cursor: string | null };
+
+export type PdsSummary = { pdsEndpoint: string; totalRepos: number; completedRepos: number; totalRecords: number; rateLimited: number };
+
+/** What an executor says about a collection it backfills, such as the network store's crawl of it. */
+export type CollectionSummary = { message: string; records: number | null; state: "queued" | "running" | "complete" | "failed" | null; retryAt: string | null };
+export type BackfillCollection = { executor: string | null; summary: CollectionSummary | null };
+
+/** The sources a backfill may ask for; with none, the instance's default decides. */
+export type BackfillSource = "replay" | "crawl";

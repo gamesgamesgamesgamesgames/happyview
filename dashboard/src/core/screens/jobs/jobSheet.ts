@@ -1,5 +1,4 @@
 import { openDialog } from "@happyview/design-system/behaviors";
-import type { BackfillFailures } from "../../data/api";
 import type { Job } from "../../data/types";
 import { badge, stacked } from "../../dom/bits";
 import { codeView } from "../../dom/code";
@@ -8,14 +7,14 @@ import { copyButton } from "../../dom/copy";
 import { button, fact, h, loading, redraw } from "../../dom/h";
 import { host } from "../../dom/host";
 import { headerPart } from "../../dom/pageHeader";
-import { resource, staleNotice, viewState, type Resource } from "../../dom/resource";
-import { formatCount } from "../../format";
+import { resource, staleNotice, viewState } from "../../dom/resource";
 import { corePaths } from "../../routes";
 import type { CoreInstance } from "../../shell/instance";
 import { memberNames } from "../../ui/memberName";
 import { toast } from "../../ui/toasts";
-import { kindLabel, retryPlan } from "./failures";
-import { duration, isActive, isBackfill, jobNote, jobOutcome, progressLine, runByExecutor } from "./jobFormat";
+import { backfillView } from "./backfillDetail";
+import { resumable, restartsUnlessPaused } from "./backfillRules";
+import { duration, isActive, isBackfill, jobNote, jobOutcome, progressLine } from "./jobFormat";
 import { jobLogs } from "./logs";
 import { backfillProgressView, jobStats } from "./progress";
 import { summaryOf, type ProgressPoint } from "./stats";
@@ -44,7 +43,6 @@ export function jobSheet(root: HTMLElement, instance: CoreInstance, id: string, 
   const detail = resource(() => api.getJob(id), draw, signal);
   let busy: "pause" | "resume" | null = null;
   let logsActive: ((active: boolean) => void) | undefined;
-  let failures: Resource<BackfillFailures> | undefined;
   let code = "";
   let timer: ReturnType<typeof setInterval> | undefined;
   let moving = false;
@@ -82,23 +80,27 @@ export function jobSheet(root: HTMLElement, instance: CoreInstance, id: string, 
     }
   };
 
-  const actions = (job: Job): HTMLButtonElement[] => {
-    if (!isActive(job)) return [];
-    const shown: HTMLButtonElement[] = [];
+  const backfill = backfillView(root, sheet, instance, id, () => draw(), signal);
+
+  const actions = (job: Job): HTMLElement[] => {
+    const b = job.backfill;
+    // A backfill's controls are HappyView's backfill routes, which ask for backfill:create.
+    const needs = b ? "backfill:create" : "jobs:manage";
+    const shown: HTMLElement[] = [];
     const press = (action: "pause" | "resume", variant: "primary" | "secondary", label: string) => {
-      const pressed = button({ variant, "data-keep": "job-run", "data-needs": "jobs:manage", onclick: () => busy || void act(action) }, label);
+      const pressed = button({ variant, "data-keep": "job-run", "data-needs": needs, onclick: () => busy || void act(action) }, label);
       if (busy === action) loading(pressed, true);
       shown.push(pressed);
     };
     if (job.status === "running") press("pause", "secondary", "Pause");
-    if (job.status === "paused") press("resume", "primary", "Resume");
-    if (job.status !== "cancelling") {
+    if (b ? resumable(job, b) : job.status === "paused") press("resume", "primary", "Resume");
+    if (isActive(job) && job.status !== "cancelling" && !(b && restartsUnlessPaused(b))) {
       shown.push(
         button(
           {
             variant: "danger",
             "data-keep": "job-cancel",
-            "data-needs": "jobs:manage",
+            "data-needs": needs,
             onclick: (event) => {
               cancelling.querySelector(".hv-dialog-title")!.textContent = `Cancel this ${job.type} job?`;
               cancelling.querySelector("[data-slot=body]")!.textContent =
@@ -110,6 +112,7 @@ export function jobSheet(root: HTMLElement, instance: CoreInstance, id: string, 
         ),
       );
     }
+    if (b) shown.push(...backfill.actions(job, b));
     return shown;
   };
 
@@ -127,11 +130,14 @@ export function jobSheet(root: HTMLElement, instance: CoreInstance, id: string, 
       fact("status", badge(outcome.label, outcome.tone)),
       !summarised && fact("progress", progressLine(job.progress) ?? muted("none reported")),
       fact(job.completedAt ? "ran for" : "running for", [ran ?? muted("not started"), job.attempt > 1 && h("span", { class: "hv-sub" }, `attempt ${job.attempt}`)]),
+      !!job.maxRetries && fact("retries", `${job.retries ?? 0} of ${job.maxRetries}`),
+      job.notBefore && job.status === "pending" && fact("runs after", stacked(job.notBefore)),
+      job.scheduleId && fact("schedule", h("a", { class: "hv-mono", href: `${basePath}${corePaths.schedule(job.scheduleId)}` }, job.scheduleId)),
       fact("created at", stacked(job.createdAt)),
       fact("started at", job.startedAt ? stacked(job.startedAt) : muted("not yet")),
       fact("completed at", job.completedAt ? stacked(job.completedAt) : muted("not yet")),
       job.createdBy && fact("created by", createdBy(job.createdBy), true),
-      job.error && fact("error", h("span", { class: "hv-danger-text" }, job.error), true),
+      ...(job.backfill ? backfill.facts(job, job.backfill) : [job.error && fact("error", h("span", { class: "hv-danger-text" }, job.error), true)]),
     );
   };
 
@@ -190,18 +196,7 @@ export function jobSheet(root: HTMLElement, instance: CoreInstance, id: string, 
           ? jobStats(job, summary, history)
           : isBackfill(job) && backfillProgressView(job),
     );
-    const leftOut =
-      isBackfill(job) &&
-      !outcome.handedOff &&
-      !runByExecutor(job) &&
-      job.status === "completed" &&
-      summary !== null &&
-      summary.total !== null &&
-      summary.processed !== null &&
-      summary.processed < summary.total;
-    if (leftOut && !failures) failures = resource(() => api.backfillFailures(job.id), drawFailures, signal);
-    if (leftOut) drawFailures();
-    else redraw($("[data-slot=failures]"), null);
+    if (job.backfill) backfill.draw(job, job.backfill);
     redraw($("[data-slot=facts]"), facts(job, summary !== null));
     const logs = $<HTMLElement>("[data-slot=logs-section]");
     logs.hidden = isBackfill(job);
@@ -212,80 +207,12 @@ export function jobSheet(root: HTMLElement, instance: CoreInstance, id: string, 
     drawCode(job, summary !== null);
   }
 
-  /** Why a finished backfill left some repos out, by kind, and Retry failed for the kinds HappyView retries. */
-  function drawFailures(): void {
-    const slot = $<HTMLElement>("[data-slot=failures]");
-    const loaded = failures!.get();
-    // An older release without the route, or nothing recorded: nothing to say.
-    if (loaded.status === "loading" || (loaded.status === "error" && loaded.kind === "not-found")) return redraw(slot, null);
-    const heading = h("h2", { id: "failures-heading", class: "hv-section-title" }, "couldn't be fetched");
-    if (loaded.status === "error") {
-      return redraw(
-        slot,
-        h(
-          "section",
-          { class: "hv-section", "aria-labelledby": "failures-heading" },
-          heading,
-          h("div", { class: "hv-inline", role: "alert" }, h("p", { class: "hv-muted" }, "Couldn't load what failed."), button({ onclick: failures!.reload }, "Try again")),
-        ),
-      );
-    }
-    if (loaded.data.counts.length === 0) return redraw(slot, null);
-    const plan = retryPlan(loaded.data);
-    const retry = root.querySelector<HTMLDialogElement>("#job-retry")!;
-    redraw(
-      slot,
-      h(
-        "section",
-        { class: "hv-section", "aria-labelledby": "failures-heading" },
-        h(
-          "div",
-          { class: "hpu-section-head" },
-          heading,
-          plan.count > 0 &&
-            button(
-              {
-                "data-keep": "job-retry",
-                "data-needs": "backfill:create",
-                onclick: (event) => {
-                  retry.querySelector(".hv-dialog-title")!.textContent = `Retry ${formatCount(plan.count)} ${plan.noun}?`;
-                  redraw(retry.querySelector("[data-slot=body]")!, [
-                    h("p", null, `A new backfill tries these again: ${plan.words}.`),
-                    plan.left && h("p", { class: "hv-sub" }, `Not retried: ${plan.left}.`),
-                  ]);
-                  retryKinds = plan.kinds;
-                  openDialog(retry, event.currentTarget as HTMLElement);
-                },
-              },
-              "Retry failed",
-            ),
-        ),
-        h(
-          "ul",
-          { class: "hv-list" },
-          loaded.data.counts.map((c) =>
-            h("li", null, h("span", { class: "hv-num" }, formatCount(c.count)), ` ${kindLabel(c.kind)}`, !c.retryable && h("span", { class: "hv-sub" }, " (not retried)")),
-          ),
-        ),
-      ),
-    );
-  }
-  let retryKinds: string[] = [];
 
   confirming(
     cancelling,
     async () => {
       await api.cancelJob(id);
       detail.reload();
-    },
-    {},
-    signal,
-  );
-  confirming(
-    root.querySelector<HTMLDialogElement>("#job-retry")!,
-    async () => {
-      const { id: next } = await api.retryBackfillFailures(id, retryKinds);
-      host().navigate(`${basePath}${corePaths.job(next)}`);
     },
     {},
     signal,

@@ -7,9 +7,14 @@ import ListControls from "@happyview/design-system/astro/ListControls.astro";
 import ListFilters from "@happyview/design-system/astro/ListFilters.astro";
 import SearchField from "@happyview/design-system/astro/SearchField.astro";
 import PageHeader from "@happyview/design-system/astro/PageHeader.astro";
+import Tabs from "@happyview/design-system/astro/Tabs.astro";
+import { corePaths } from "../../routes";
 import { JOB_SORTS } from "./list";
 
-/** Background jobs, newest first, and one job in a sheet over them at its own address (jobs.ts). */
+/**
+ * Background jobs, newest first, and their recurring schedules, each with
+ * one in a sheet over the list at its own address (jobs.ts, schedules.ts).
+ */
 const filters = [
   { kind: "choice", id: "type", label: "Type", options: [{ value: "happyview.backfill", label: "happyview.backfill" }] },
   { kind: "dates", id: "created", label: "Created" },
@@ -20,18 +25,38 @@ const filters = [
 
 <div class="hv-page" data-screen="jobs">
   <PageHeader title="Jobs" icon={{ grid: 24, name: "play" }} />
-  <div class="hv-toolbar">
-    <SearchField label="Search" hideLabel placeholder="Search" />
-    <div class="hv-toolbar-end">
-      <div class="hv-slot" data-slot="status"></div>
-      <ListControls id="job" sorts={JOB_SORTS} sort="created" descending filters />
-      <button type="button" class="hv-button hv-button--primary" data-action="start" data-needs="backfill:create" hidden>
-        <span class="hv-button-body"><Icon grid={24} name="plus" /><span>Start backfill</span></span>
-      </button>
+  <div class="hv-detail-body">
+    <Tabs
+      label="Jobs sections"
+      items={[
+        { key: "jobs", label: "Jobs", href: corePaths.jobs() },
+        { key: "schedules", label: "Schedules", href: corePaths.schedules() },
+      ]}
+      data-tabs
+    />
+    <div class="hv-tab-panel">
+      <div class="hv-slot" data-panel="jobs" hidden>
+        <div class="hv-toolbar">
+          <SearchField label="Search" hideLabel placeholder="Search" />
+          <div class="hv-toolbar-end">
+            <div class="hv-slot" data-slot="status"></div>
+            <ListControls id="job" sorts={JOB_SORTS} sort="created" descending filters />
+            <button type="button" class="hv-button hv-button--secondary" data-action="clear-all" data-needs="backfill:create" hidden>
+              <span class="hv-button-body"><span>Clear backfill details</span></span>
+            </button>
+            <button type="button" class="hv-button hv-button--primary" data-action="start" data-needs="backfill:create" hidden>
+              <span class="hv-button-body"><Icon grid={24} name="plus" /><span>Start backfill</span></span>
+            </button>
+          </div>
+        </div>
+        <ListFilters id="job" filters={filters} />
+        <div class="hv-slot" data-slot="list"></div>
+      </div>
+      <div class="hv-slot" data-panel="schedules" hidden>
+        <div class="hv-slot" data-slot="list"></div>
+      </div>
     </div>
   </div>
-  <ListFilters id="job" filters={filters} />
-  <div class="hv-slot" data-slot="list"></div>
 
   <Dialog id="job-start" description="none" title="Start a backfill">
     <div class="hv-form">
@@ -40,6 +65,11 @@ const filters = [
         <div class="hv-slot" data-slot="collection"></div>
       </div>
       <div class="hv-slot" data-slot="accounts"></div>
+      <div class="hv-field" data-slot="source-field">
+        <label id="job-source-label" for="job-source-button" class="hv-field-label">Source</label>
+        <div class="hv-slot" data-slot="source"></div>
+        <p class="hv-field-helper" data-slot="source-help"></p>
+      </div>
       <p class="hv-notice" role="note" data-slot="owner" hidden></p>
     </div>
     <p class="hv-field-error" role="alert" data-slot="error" hidden></p>
@@ -57,7 +87,10 @@ const filters = [
         <div slot="actions" class="hv-slot" data-slot="actions"></div>
       </PageHeader>
       <div class="hv-stack" data-slot="body" hidden>
+        <div class="hv-slot" data-slot="notices"></div>
         <div class="hv-slot" data-slot="progress"></div>
+        <div class="hv-slot" data-slot="stages"></div>
+        <div class="hv-slot" data-slot="store"></div>
         <div class="hv-slot" data-slot="failures"></div>
         <div class="hv-slot" data-slot="facts"></div>
         <section class="hv-section" aria-labelledby="job-logs-heading" data-slot="logs-section" hidden>
@@ -67,6 +100,21 @@ const filters = [
         <div class="hv-slot" data-slot="code"></div>
       </div>
       <div class="hv-slot" data-slot="all-jobs"></div>
+    </div>
+  </Dialog>
+
+  <Dialog id="schedule-sheet" variant="sheet" size="wide" title="Schedule">
+    <div class="hv-page hv-page--detail">
+      <div class="hv-slot" data-slot="state"></div>
+      <PageHeader level={3} title="" titleProps={{ "data-slot": "title" }} hidden>
+        <span slot="subtitle" data-slot="type"></span>
+        <div slot="actions" class="hv-slot" data-slot="actions"></div>
+      </PageHeader>
+      <div class="hv-stack" data-slot="body" hidden>
+        <div class="hv-slot" data-slot="facts"></div>
+        <div class="hv-slot" data-slot="code"></div>
+      </div>
+      <div class="hv-slot" data-slot="all"></div>
     </div>
   </Dialog>
 
@@ -85,6 +133,33 @@ const filters = [
     <Fragment slot="actions">
       <Button data-hv-close="cancel">Cancel</Button>
       <Button variant="primary" data-confirm>Start the retry</Button>
+    </Fragment>
+  </Dialog>
+
+  <Dialog id="job-clear" title="Clear this backfill's details?">
+    <p>Deletes the accounts it found and fetched, and its data servers. The backfill and its failures stay.</p>
+    <p class="hv-field-error" role="alert" data-slot="error" hidden></p>
+    <Fragment slot="actions">
+      <Button data-hv-close="cancel">Keep them</Button>
+      <Button variant="danger" data-confirm>Clear details</Button>
+    </Fragment>
+  </Dialog>
+
+  <Dialog id="job-clear-all" title="Clear every finished backfill's details?">
+    <p>Deletes the accounts each finished backfill found and fetched, and its data servers. The backfills stay in the list.</p>
+    <p class="hv-field-error" role="alert" data-slot="error" hidden></p>
+    <Fragment slot="actions">
+      <Button data-hv-close="cancel">Keep them</Button>
+      <Button variant="danger" data-confirm>Clear details</Button>
+    </Fragment>
+  </Dialog>
+
+  <Dialog id="schedule-delete" title="Delete this schedule?">
+    <p data-slot="body"></p>
+    <p class="hv-field-error" role="alert" data-slot="error" hidden></p>
+    <Fragment slot="actions">
+      <Button data-hv-close="cancel" autofocus>Keep it</Button>
+      <Button variant="danger" data-confirm>Delete schedule</Button>
     </Fragment>
   </Dialog>
 

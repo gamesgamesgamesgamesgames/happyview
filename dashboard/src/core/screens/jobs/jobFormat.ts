@@ -115,7 +115,8 @@ export function jobNote(job: Pick<Job, "result" | "progress">): string | null {
  * the collections' own backfills (it says so in its note) is completed. One
  * that finished with repos it couldn't fetch, and no error, finished with
  * errors: its failures are counted on its page. A source's own pass against
- * an estimate is complete when it says so.
+ * an estimate is complete when it says so. One HappyView paused itself
+ * says so.
  */
 export function jobOutcome(job: Pick<Job, "status" | "progress" | "error"> & Partial<Pick<Job, "type" | "input" | "result">>): {
   label: string;
@@ -124,6 +125,8 @@ export function jobOutcome(job: Pick<Job, "status" | "progress" | "error"> & Par
   handedOff: boolean;
 } {
   if (job.status === "completed" && job.error) return { label: "failed", tone: "danger", handedOff: false };
+  // Only HappyView's own pause carries an error: work it couldn't finish.
+  if (job.status === "paused" && job.error) return { label: "paused automatically", tone: "warning", handedOff: false };
   const p = job.status === "completed" ? backfillProgress(job) : null;
   const note = jobNote({ result: job.result ?? null, progress: job.progress });
   if (p && note && p.done < p.total) return { label: "completed", tone: statusTone("completed"), handedOff: true };

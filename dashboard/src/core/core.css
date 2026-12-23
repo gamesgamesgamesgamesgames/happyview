@@ -1296,6 +1296,48 @@ fieldset.hv-section > legend + .hv-search {
   padding-inline-start: 1.25em;
 }
 
+/* A backfill's phases, and its failures by kind, each with its accounts in a disclosure. */
+.hv-phases,
+.hv-failure-kinds {
+  display: grid;
+  gap: var(--hv-space-3);
+}
+.hv-phase-head {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: baseline;
+  gap: var(--hv-space-2);
+  margin-bottom: var(--hv-space-1);
+}
+.hv-failure-kinds > li {
+  display: flex;
+  align-items: baseline;
+  justify-content: space-between;
+  gap: var(--hv-space-2);
+}
+.hv-failure-kinds > li > details {
+  flex: 1;
+  min-width: 0;
+}
+.hv-failure-kinds > li > details > summary {
+  font-size: var(--hv-text-sm);
+  color: inherit;
+}
+.hv-lazy-list {
+  display: grid;
+  gap: var(--hv-space-2);
+  max-height: 18rem;
+  overflow-y: auto;
+}
+.hv-lazy-list > ul {
+  display: grid;
+  gap: var(--hv-space-1);
+  font-size: var(--hv-text-xs);
+}
+.hv-lazy-list > .hv-button {
+  justify-self: start;
+}
+
 /* A setting's Reset, as a link under its input (Trezy, Dec 3). */
 .hv-reset-link {
   margin-top: var(--hv-space-1);

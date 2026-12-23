@@ -36,6 +36,10 @@ export function trail(route: CoreRoute, basePath: string): Crumb[] {
       return [{ label: "Jobs" }];
     case "job":
       return [{ label: "Jobs", to: at(corePaths.jobs()) }, mono(route.id.slice(0, 8))];
+    case "schedules":
+      return [{ label: "Jobs", to: at(corePaths.jobs()) }, { label: "Schedules" }];
+    case "schedule":
+      return [{ label: "Jobs", to: at(corePaths.jobs()) }, { label: "Schedules", to: at(corePaths.schedules()) }, mono(route.id)];
     case "observability":
       return route.tab === "pipeline"
         ? [{ label: "Observability" }]

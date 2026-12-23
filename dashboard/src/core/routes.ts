@@ -52,6 +52,8 @@ export type CoreRoute =
   | { screen: "script-edit"; id: string }
   | { screen: "jobs" }
   | { screen: "job"; id: string }
+  | { screen: "schedules" }
+  | { screen: "schedule"; id: string }
   | { screen: "observability"; tab: ObservabilityTab }
   | { screen: "team" }
   | { screen: "spaces" }
@@ -118,7 +120,11 @@ export function resolveCoreRoute(relative: string): CoreRoute {
 
   if (section === "jobs") {
     if (!a) return { screen: "jobs" };
-    if (!b) return { screen: "job", id: a };
+    // A job's id is a UUID, so it can't be "schedules".
+    if (a === "schedules") {
+      if (!b) return { screen: "schedules" };
+      if (!c) return { screen: "schedule", id: b };
+    } else if (!b) return { screen: "job", id: a };
   }
 
   if (section === "observability") {
@@ -177,6 +183,8 @@ export const corePaths = {
   scriptsTab: (tab: ScriptsTab) => (tab === "list" ? "/scripts" : `/scripts/${tab}`),
   jobs: () => "/jobs",
   job: (id: string) => `/jobs/${enc(id)}`,
+  schedules: () => "/jobs/schedules",
+  schedule: (id: string) => `/jobs/schedules/${enc(id)}`,
   observability: (tab: ObservabilityTab = "pipeline") => (tab === "pipeline" ? "/observability" : `/observability/${tab}`),
   team: () => "/team",
   spaces: () => "/spaces",

@@ -1,4 +1,4 @@
-import { AdminApiError, kindForStatus, lexiconQueryString, listQueryString, SPACE_IDENTITY_UNAVAILABLE, type AdminApi, type SpaceIdentityActions, type IdentityMode, type IdentitySetup, type LexiconQuery, type ListPage, type ListPageQuery, type PlanLimit } from "./api";
+import { AdminApiError, kindForStatus, lexiconQueryString, listQueryString, SPACE_IDENTITY_UNAVAILABLE, type AdminApi, type BackfillCollection, type SpaceIdentityActions, type IdentityMode, type IdentitySetup, type LexiconQuery, type ListPage, type ListPageQuery, type PlanLimit } from "./api";
 import { safeUrl } from "../safeUrl";
 import { handlerSlots, scriptId, splitScriptId } from "./handlers";
 import { nsidAuthority } from "./nsid";
@@ -17,7 +17,10 @@ import type {
   KeyRotation,
   SigningKeyStatus,
   IndexedRecord,
+  BackfillInfo,
+  HookStats,
   Job,
+  JobSchedule,
   LexiconDetail,
   LexiconSettingsPatch,
   LexiconSource,
@@ -209,6 +212,11 @@ type WireJob = {
   started_at: string | null;
   completed_at: string | null;
   created_at: string;
+  retries?: number;
+  max_retries?: number;
+  /** Epoch milliseconds. */
+  not_before?: number | null;
+  schedule_id?: string | null;
 };
 
 /**
@@ -224,6 +232,7 @@ type WireBackfill = {
   status: string;
   stage: string;
   total_repos: number | null;
+  resolved_repos?: number | null;
   processed_repos: number | null;
   total_records: number | null;
   /** hv#620: what's counted (null: repos), and whether the total is an estimate. */
@@ -233,9 +242,68 @@ type WireBackfill = {
   started_at: string | null;
   completed_at: string | null;
   created_at: string;
-  hooks?: { rate_per_s?: number } | null;
+  hooks?: WireHooks | null;
+  /** The hook stats kept with the job when it ended. */
+  hook_stats?: WireHooks | null;
   note?: string | null;
+  discovery_complete?: boolean;
+  discovery_unfinished?: { collection: string; relay_cursor?: string | null }[];
+  recent_completions_limit?: number | null;
+  replay?: { after_seq?: number; through_seq?: number | null; tip_seq?: number | null; bytes?: number; blocks_failed?: number } | null;
+  rate_limited?: number;
 };
+
+type WireHooks = {
+  done?: number;
+  failed?: number;
+  timeouts?: number;
+  dead_lettered?: number;
+  rate_per_s?: number;
+  avg_rate_per_s?: number;
+  eta_s?: number | null;
+  script_share?: number | null;
+};
+
+const count = (v: unknown) => (typeof v === "number" && Number.isFinite(v) ? v : 0);
+
+/** A backfill's hook stats, or null when it carries none. */
+export function toHooks(w: WireHooks | null | undefined): HookStats | null {
+  if (!w || typeof w !== "object" || typeof w.done !== "number") return null;
+  return {
+    done: w.done,
+    failed: count(w.failed),
+    timeouts: count(w.timeouts),
+    deadLettered: count(w.dead_lettered),
+    ratePerS: count(w.rate_per_s),
+    avgRatePerS: count(w.avg_rate_per_s),
+    etaS: num(w.eta_s),
+    scriptShare: num(w.script_share),
+  };
+}
+
+/** A backfill's own record, typed. */
+export function toBackfillInfo(b: WireBackfill): BackfillInfo {
+  return {
+    collection: b.collection,
+    did: b.did,
+    scope: b.scope,
+    source: b.source ?? "auto",
+    stage: b.stage,
+    totalRepos: num(b.total_repos),
+    resolvedRepos: num(b.resolved_repos),
+    processedRepos: num(b.processed_repos),
+    totalRecords: num(b.total_records),
+    discoveryComplete: b.discovery_complete !== false,
+    discoveryUnfinished: (b.discovery_unfinished ?? []).map((d) => ({ collection: d.collection, relayCursor: d.relay_cursor ?? null })),
+    recentCompletionsLimit: num(b.recent_completions_limit),
+    note: b.note ?? null,
+    replay: b.replay
+      ? { afterSeq: count(b.replay.after_seq), throughSeq: num(b.replay.through_seq), tipSeq: num(b.replay.tip_seq), bytes: count(b.replay.bytes), blocksFailed: count(b.replay.blocks_failed) }
+      : null,
+    hooks: toHooks(b.hooks) ?? toHooks(b.hook_stats),
+    rateLimited: count(b.rate_limited),
+  };
+}
 
 /** A backfill as a job: its progress is repos processed against repos found. */
 export const backfillToJob = (b: WireBackfill): Job => ({
@@ -270,6 +338,7 @@ export const backfillToJob = (b: WireBackfill): Job => ({
   createdAt: instant(b.created_at),
   startedAt: instant(b.started_at),
   completedAt: instant(b.completed_at),
+  backfill: toBackfillInfo(b),
 });
 
 const toJob = (j: WireJob): Job => ({
@@ -286,6 +355,46 @@ const toJob = (j: WireJob): Job => ({
   createdAt: instant(j.created_at),
   startedAt: instant(j.started_at),
   completedAt: instant(j.completed_at),
+  retries: j.retries ?? 0,
+  maxRetries: j.max_retries ?? 0,
+  notBefore: typeof j.not_before === "number" ? new Date(j.not_before).toISOString() : null,
+  scheduleId: j.schedule_id ?? null,
+});
+
+type WireSchedule = {
+  id: string;
+  job_type: string;
+  cron: string | null;
+  interval_secs: number | null;
+  input: unknown;
+  enabled: boolean;
+  missed: string;
+  max_retries: number;
+  backoff_ms: number | null;
+  next_run_at: number;
+  last_job_id: string | null;
+  last_run_at: number | null;
+  created_by: string;
+  created_at: string;
+  source: string;
+};
+
+export const toSchedule = (w: WireSchedule): JobSchedule => ({
+  id: w.id,
+  jobType: w.job_type,
+  cron: w.cron,
+  intervalSecs: w.interval_secs,
+  input: w.input,
+  enabled: w.enabled,
+  missed: w.missed === "skip" ? "skip" : "run_once",
+  maxRetries: w.max_retries,
+  backoffMs: w.backoff_ms,
+  nextRunAt: new Date(w.next_run_at).toISOString(),
+  lastJobId: w.last_job_id,
+  lastRunAt: typeof w.last_run_at === "number" ? new Date(w.last_run_at).toISOString() : null,
+  createdBy: w.created_by,
+  createdAt: instant(w.created_at),
+  source: w.source === "project" || w.source === "cache" ? w.source : "admin",
 });
 
 type WireEvent = {
@@ -948,6 +1057,29 @@ export function createHappyViewAdapter(options: HappyViewAdapterOptions): AdminA
   let backfillsRefused = false;
   // Backfills seen, so their controls go to HappyView's backfill routes.
   const backfillIds = new Set<string>();
+  const backfillCollection = async (nsid: string): Promise<BackfillCollection> => {
+    let r: { executor?: string | null; summary?: { message?: string; records?: number | null; state?: string | null; retry_at?: string | null } | null };
+    try {
+      r = await request("GET", `/admin/backfill/collections/${enc(nsid)}`);
+    } catch (cause) {
+      if (cause instanceof AdminApiError && (cause.status === 404 || cause.status === 405)) return { executor: null, summary: null };
+      throw cause;
+    }
+    const state = r.summary?.state;
+    return {
+      executor: typeof r.executor === "string" && r.executor ? r.executor : null,
+      summary:
+        r.summary && typeof r.summary.message === "string"
+          ? {
+              message: r.summary.message,
+              records: num(r.summary.records),
+              state: state === "queued" || state === "running" || state === "complete" || state === "failed" ? state : null,
+              retryAt: typeof r.summary.retry_at === "string" ? instant(r.summary.retry_at) : null,
+            }
+          : null,
+    };
+  };
+
   const listBackfills = async (): Promise<Job[]> => {
     try {
       const rows = await request<WireBackfill[]>("GET", "/admin/backfill/status");
@@ -1282,8 +1414,82 @@ export function createHappyViewAdapter(options: HappyViewAdapterOptions): AdminA
 
     async backfillFailures(id) {
       // One row is enough: the counts are exact for the whole job.
-      const answer = await request<{ counts?: { kind: string; count: number; retryable: boolean }[] }>("GET", `/admin/backfill/${enc(id)}/errors?limit=1`);
-      return { counts: (answer.counts ?? []).filter((c) => c.count > 0) };
+      const answer = await request<{ counts?: { kind: string; count: number; retryable: boolean }[]; capped?: boolean; cap?: number }>(
+        "GET",
+        `/admin/backfill/${enc(id)}/errors?limit=1`,
+      );
+      return { counts: (answer.counts ?? []).filter((c) => c.count > 0), capped: answer.capped === true, cap: answer.cap };
+    },
+
+    async backfillErrors(id, query) {
+      const params = new URLSearchParams({ kind: query.kind, limit: String(query.limit ?? 25) });
+      if (query.cursor) params.set("cursor", query.cursor);
+      const page = await request<{ errors?: { did: string; collection: string | null; message: string; attempts: number; last_at: string }[]; cursor?: string | null }>(
+        "GET",
+        `/admin/backfill/${enc(id)}/errors?${params}`,
+      );
+      return {
+        errors: (page.errors ?? []).map((e) => ({ did: e.did, collection: e.collection, message: e.message, attempts: e.attempts, lastAt: instant(e.last_at) })),
+        cursor: page.cursor ?? null,
+      };
+    },
+
+    async backfillRepos(id, query) {
+      const params = new URLSearchParams({ phase: query.phase, limit: String(query.limit ?? 25) });
+      if (query.cursor) params.set("cursor", query.cursor);
+      const page = await request<{ repos?: { did: string; pds_endpoint: string | null; records_fetched: number }[]; cursor?: string | null }>(
+        "GET",
+        `/admin/backfill/${enc(id)}/repos?${params}`,
+      );
+      return { repos: (page.repos ?? []).map((r) => ({ did: r.did, pdsEndpoint: r.pds_endpoint, recordsFetched: r.records_fetched })), cursor: page.cursor ?? null };
+    },
+
+    async backfillPdsSummary(id) {
+      const answer = await request<{ pds_endpoints?: { pds_endpoint: string; total_repos: number; completed_repos: number; total_records: number; rate_limited?: number }[] }>(
+        "GET",
+        `/admin/backfill/${enc(id)}/pds-summary`,
+      );
+      return (answer.pds_endpoints ?? []).map((p) => ({
+        pdsEndpoint: p.pds_endpoint,
+        totalRepos: p.total_repos,
+        completedRepos: p.completed_repos,
+        totalRecords: p.total_records,
+        rateLimited: p.rate_limited ?? 0,
+      }));
+    },
+
+    async clearBackfillDetails(id) {
+      await request("DELETE", `/admin/backfill/${enc(id)}/details`);
+    },
+
+    async clearAllBackfillDetails() {
+      await request("DELETE", "/admin/backfill/details");
+    },
+
+    async listJobSchedules() {
+      try {
+        const answer = await request<{ schedules?: WireSchedule[] }>("GET", "/admin/job-schedules");
+        return (answer.schedules ?? []).map(toSchedule);
+      } catch (cause) {
+        if (cause instanceof AdminApiError && cause.kind === "not-found") return [];
+        throw cause;
+      }
+    },
+
+    async getJobSchedule(id) {
+      return toSchedule(await request<WireSchedule>("GET", `/admin/job-schedules/${enc(id)}`));
+    },
+
+    async pauseJobSchedule(id) {
+      return toSchedule(await request<WireSchedule>("POST", `/admin/job-schedules/${enc(id)}/pause`));
+    },
+
+    async resumeJobSchedule(id) {
+      return toSchedule(await request<WireSchedule>("POST", `/admin/job-schedules/${enc(id)}/resume`));
+    },
+
+    async deleteJobSchedule(id) {
+      await request("DELETE", `/admin/job-schedules/${enc(id)}`);
     },
 
     async retryBackfillFailures(id, kinds) {
@@ -1521,14 +1727,10 @@ export function createHappyViewAdapter(options: HappyViewAdapterOptions): AdminA
     },
 
     async backfillExecutor(nsid) {
-      try {
-        const r = await request<{ executor?: string | null }>("GET", `/admin/backfill/collections/${enc(nsid)}`);
-        return typeof r.executor === "string" && r.executor ? r.executor : null;
-      } catch (cause) {
-        if (cause instanceof AdminApiError && (cause.status === 404 || cause.status === 405)) return null;
-        throw cause;
-      }
+      return (await backfillCollection(nsid)).executor;
     },
+
+    backfillCollection,
 
     async listProjectEdits() {
       let project: { drift?: Omit<ProjectEdit, "exists">[] };
@@ -1961,6 +2163,8 @@ export function createHappyViewAdapter(options: HappyViewAdapterOptions): AdminA
       const created = await request<{ id: string }>("POST", "/admin/backfill", {
         ...(input.collection ? { collection: input.collection } : {}),
         ...(input.dids && input.dids.length > 0 ? { dids: input.dids } : {}),
+        ...(input.source ? { source: input.source } : {}),
+        ...(input.relayCursor ? { relay_cursor: input.relayCursor } : {}),
       });
       return { jobId: created.id };
     },

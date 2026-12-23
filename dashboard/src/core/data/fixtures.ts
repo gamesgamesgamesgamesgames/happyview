@@ -1,5 +1,5 @@
 import type { Series, SeriesQuery } from "./types";
-import { AdminApiError, HANDOFF_SETTINGS, type AdminApi, type SpaceIdentityActions, type IdentityMode, type ListPage, type ListPageQuery, type PlanLimit } from "./api";
+import { AdminApiError, HANDOFF_SETTINGS, type AdminApi, type BackfillCollection, type BackfillFailures, type SpaceIdentityActions, type IdentityMode, type ListPage, type ListPageQuery, type PlanLimit } from "./api";
 import { installedLexicons, type CataloguePlugin, type InstalledPlugin, type PluginPreview, type PluginSettings } from "./plugins";
 import { handlerSlots, scriptId, splitScriptId } from "./handlers";
 import { nsidAuthority, parseAtUri } from "./nsid";
@@ -20,9 +20,12 @@ import type {
   DeadLetter,
   ScriptMetric,
   ApiClient,
+  BackfillInfo,
   EventPage,
+  HookStats,
   Job,
   JobLog,
+  JobSchedule,
   JobPage,
   LogEvent,
   IndexedRecord,
@@ -859,6 +862,40 @@ function recordAt(lexicon: FixtureLexicon, index: number): IndexedRecord {
   };
 }
 
+/** A backfill's own record, as HappyView's backfill routes keep it. */
+function backfillInfo(info: Partial<BackfillInfo>): BackfillInfo {
+  return {
+    collection: null,
+    did: null,
+    scope: "network",
+    source: "crawl",
+    stage: "completed",
+    totalRepos: null,
+    resolvedRepos: null,
+    processedRepos: null,
+    totalRecords: null,
+    discoveryComplete: true,
+    discoveryUnfinished: [],
+    recentCompletionsLimit: null,
+    note: null,
+    replay: null,
+    hooks: null,
+    rateLimited: 0,
+    ...info,
+  };
+}
+
+const hookStats = (stats: Partial<HookStats> & { done: number }): HookStats => ({
+  failed: 0,
+  timeouts: 0,
+  deadLettered: 0,
+  ratePerS: 0,
+  avgRatePerS: 0,
+  etaS: null,
+  scriptShare: null,
+  ...stats,
+});
+
 function seedJobs(): Job[] {
   const types = ["happyview.backfill", "happyview.delete-collection", "export", "happyview.reconcile-collection", "reindex"];
   const jobs: Job[] = [];
@@ -877,6 +914,18 @@ function seedJobs(): Job[] {
     createdAt: iso(3 * HOUR + 40 * MINUTE),
     startedAt: iso(3 * HOUR + 39 * MINUTE),
     completedAt: null,
+    backfill: backfillInfo({
+      collection: `${NS}.game`,
+      stage: "resolving_and_fetching",
+      totalRepos: 48_210,
+      resolvedRepos: 40_118,
+      processedRepos: 31_877,
+      totalRecords: 812_004_221,
+      discoveryComplete: false,
+      recentCompletionsLimit: 1000,
+      hooks: hookStats({ done: 811_990_004, failed: 18, timeouts: 4, deadLettered: 3, ratePerS: 41_822, avgRatePerS: 39_410, etaS: 11_470, scriptShare: 0.024 }),
+      rateLimited: 37,
+    }),
   });
   // Trezy's walk (Dec 3): a finished store pass, which reads records against an estimated total: complete.
   jobs.push({
@@ -893,6 +942,14 @@ function seedJobs(): Job[] {
     createdAt: iso(4 * HOUR + 30 * MINUTE),
     startedAt: iso(4 * HOUR + 30 * MINUTE),
     completedAt: iso(31 * MINUTE),
+    backfill: backfillInfo({
+      collection: "site.standard.document",
+      source: "store-pass",
+      stage: "pending",
+      totalRepos: 6_431_717,
+      processedRepos: 6_039_999,
+      hooks: hookStats({ done: 6_039_999, failed: 12, timeouts: 3, deadLettered: 2, avgRatePerS: 3_270, scriptShare: 0.041 }),
+    }),
   });
   // Trezy's walk (Dec 3 round 2), ob-ops' cause: a one-repo backfill on a store tenant. Every collection is the
   // store's to backfill, so it skips the repo, completes in milliseconds and says why in its note. Nothing failed.
@@ -910,6 +967,15 @@ function seedJobs(): Job[] {
     createdAt: iso(2 * HOUR),
     startedAt: iso(2 * HOUR),
     completedAt: iso(2 * HOUR),
+    backfill: backfillInfo({
+      scope: "dids",
+      did: "did:plc:ragtjsm2j2vknwkz3zp4oxrd",
+      source: "auto",
+      totalRepos: 1,
+      processedRepos: 0,
+      totalRecords: 0,
+      note: "Each collection is backfilled by its own job.",
+    }),
   });
   // A backfill that really failed: its error says why.
   jobs.push({
@@ -926,6 +992,80 @@ function seedJobs(): Job[] {
     createdAt: iso(2 * HOUR + 10 * MINUTE),
     startedAt: iso(2 * HOUR + 10 * MINUTE),
     completedAt: iso(2 * HOUR + 9 * MINUTE),
+    backfill: backfillInfo({ collection: `${NS}.platform`, stage: "discovering_repos", totalRepos: 0, processedRepos: 0 }),
+  });
+  // A crawl from before discovery paused on relay errors: it completed with the listing unfinished.
+  jobs.push({
+    id: "9a8b7c6d-5e4f-4a3b-8c2d-1e0f9a8b7c6d",
+    type: "happyview.backfill",
+    status: "completed",
+    input: { collection: `${NS}.genre`, source: "crawl" },
+    progress: { processed: 3_812, total: 3_812, unit: "repos" },
+    summary: null,
+    result: null,
+    error: null,
+    createdBy: HAPPYPROTO.did,
+    attempt: 1,
+    createdAt: iso(2 * HOUR + 30 * MINUTE),
+    startedAt: iso(2 * HOUR + 30 * MINUTE),
+    completedAt: iso(2 * HOUR + 12 * MINUTE),
+    backfill: backfillInfo({
+      collection: `${NS}.genre`,
+      totalRepos: 3_812,
+      resolvedRepos: 3_812,
+      processedRepos: 3_812,
+      totalRecords: 41_906,
+      discoveryUnfinished: [{ collection: `${NS}.genre`, relayCursor: "3m2xq7c4kb22" }],
+    }),
+  });
+  // Paused by HappyView itself: the relay kept failing partway through the listing.
+  jobs.push({
+    id: "f1e2d3c4-b5a6-4978-8a6b-5c4d3e2f1a0b",
+    type: "happyview.backfill",
+    status: "paused",
+    input: { collection: `${NS}.company`, scope: "network", source: "crawl" },
+    progress: { processed: 2_204, total: 5_120, unit: "repos", stage: "resolving_and_fetching" },
+    result: null,
+    error: "Discovery paused: the relay failed 5 pages in a row. Resume lists the collection again from its saved cursor.",
+    createdBy: HAPPYPROTO.did,
+    attempt: 1,
+    createdAt: iso(70 * MINUTE),
+    startedAt: iso(70 * MINUTE),
+    completedAt: null,
+    backfill: backfillInfo({
+      collection: `${NS}.company`,
+      stage: "resolving_and_fetching",
+      totalRepos: 5_120,
+      resolvedRepos: 3_410,
+      processedRepos: 2_204,
+      totalRecords: 19_870,
+      discoveryComplete: false,
+      discoveryUnfinished: [{ collection: `${NS}.company`, relayCursor: "3m2yd5w6ab01" }],
+      recentCompletionsLimit: 1000,
+      rateLimited: 4,
+    }),
+  });
+  // A replay that failed partway: it resumes from its saved sweeps.
+  jobs.push({
+    id: "d4c3b2a1-0f9e-48d7-b6a5-948372615a0b",
+    type: "happyview.backfill",
+    status: "failed",
+    input: { collection: `${NS}.review`, scope: "network", source: "replay" },
+    progress: { unit: "repos", stage: "replaying" },
+    result: null,
+    error: "The archive answered 503 for segment 1841.",
+    createdBy: HAPPYPROTO.did,
+    attempt: 1,
+    createdAt: iso(6 * HOUR),
+    startedAt: iso(6 * HOUR),
+    completedAt: iso(5 * HOUR + 12 * MINUTE),
+    backfill: backfillInfo({
+      collection: `${NS}.review`,
+      source: "replay",
+      stage: "replaying",
+      totalRecords: 412_908,
+      replay: { afterSeq: 0, throughSeq: 41_220_877, tipSeq: 92_004_112, bytes: 3_412_771_840, blocksFailed: 4 },
+    }),
   });
   // A finished crawl that gave up on some repos (their failures recorded, some retryable).
   jobs.push({
@@ -942,6 +1082,16 @@ function seedJobs(): Job[] {
     createdAt: iso(9 * HOUR),
     startedAt: iso(9 * HOUR),
     completedAt: iso(8 * HOUR),
+    backfill: backfillInfo({
+      collection: `${NS}.review`,
+      totalRepos: 10_000,
+      resolvedRepos: 9_850,
+      processedRepos: 9_610,
+      totalRecords: 88_410,
+      recentCompletionsLimit: 1000,
+      hooks: hookStats({ done: 88_410, failed: 6, timeouts: 1, avgRatePerS: 512, scriptShare: 0.12 }),
+      rateLimited: 214,
+    }),
   });
   jobs.push({
     id: "a3bb189e-8bf9-3888-9912-ace4e6543002",
@@ -970,6 +1120,7 @@ function seedJobs(): Job[] {
     createdAt: iso(2 * MINUTE),
     startedAt: null,
     completedAt: null,
+    notBefore: new Date(NOW + 10 * MINUTE).toISOString(),
   });
   for (let i = 0; i < 42; i++) {
     const failed = i % 9 === 4;
@@ -987,10 +1138,126 @@ function seedJobs(): Job[] {
       createdAt: iso(created),
       startedAt: iso(created - 4_000),
       completedAt: iso(created - 4_000 - (20 + i) * MINUTE),
+      ...(types[i % types.length] === "happyview.reconcile-collection" ? { scheduleId: "nightly-reconcile", maxRetries: 3, retries: failed ? 3 : 0 } : {}),
+      ...(types[i % types.length] === "happyview.backfill"
+        ? { backfill: backfillInfo({ collection: i % 2 ? `${NS}.game` : `${NS}.platform`, totalRepos: 1000 + i * 137, processedRepos: 1000 + i * 137 }) }
+        : {}),
     });
   }
   return jobs;
 }
+
+function seedSchedules(): JobSchedule[] {
+  const at = (ms: number) => new Date(NOW + ms).toISOString();
+  return [
+    {
+      id: "nightly-reconcile",
+      jobType: "happyview.reconcile-collection",
+      cron: "0 3 * * *",
+      intervalSecs: null,
+      input: { collection: `${NS}.platform`, dry_run: false },
+      enabled: true,
+      missed: "run_once",
+      maxRetries: 3,
+      backoffMs: 30_000,
+      nextRunAt: at(9 * HOUR),
+      lastJobId: "00000003-0000-4000-8000-100000023757",
+      lastRunAt: at(-15 * HOUR),
+      createdBy: HAPPYPROTO.did,
+      createdAt: at(-30 * DAY),
+      source: "admin",
+    },
+    {
+      id: "weekly-digest",
+      jobType: "digest",
+      cron: null,
+      intervalSecs: 7 * 86_400,
+      input: {},
+      enabled: true,
+      missed: "skip",
+      maxRetries: 0,
+      backoffMs: null,
+      nextRunAt: at(2 * DAY),
+      lastJobId: null,
+      lastRunAt: null,
+      createdBy: HAPPYPROTO.did,
+      createdAt: at(-12 * DAY),
+      source: "project",
+    },
+    {
+      id: "cache.com.example.feed.getHot",
+      jobType: "happyview.cache-refresh",
+      cron: null,
+      intervalSecs: 300,
+      input: { nsid: "com.example.feed.getHot" },
+      enabled: false,
+      missed: "skip",
+      maxRetries: 1,
+      backoffMs: 5_000,
+      nextRunAt: at(4 * MINUTE),
+      lastJobId: null,
+      lastRunAt: at(-2 * DAY),
+      createdBy: HAPPYPROTO.did,
+      createdAt: at(-5 * DAY),
+      source: "cache",
+    },
+  ];
+}
+
+/** What the fixture's backfills couldn't fetch, by kind. */
+function seedFailures(): Map<string, BackfillFailures["counts"]> {
+  return new Map([
+    [
+      "7c9e6679-7425-40de-944b-e07fc1f90ae7",
+      [
+        { kind: "timeout", count: 120, retryable: true },
+        { kind: "dns_failure", count: 14, retryable: false },
+      ],
+    ],
+    [
+      "c0a1f2e3-5b6d-4e7f-8a9b-0c1d2e3f4a5b",
+      [
+        { kind: "timeout", count: 234, retryable: true },
+        { kind: "repo_deactivated", count: 117, retryable: false },
+        { kind: "did_doc_not_found", count: 39, retryable: false },
+      ],
+    ],
+    ["d4c3b2a1-0f9e-48d7-b6a5-948372615a0b", [{ kind: "replay_block", count: 4, retryable: true }]],
+  ]);
+}
+
+const FAILURE_MESSAGES: Record<string, string> = {
+  timeout: "the data server didn't answer within 30s",
+  dns_failure: "the data server's domain didn't resolve",
+  repo_deactivated: "RepoDeactivated: the account is deactivated",
+  did_doc_not_found: "the DID document answered 404",
+  replay_block: "the archive answered 503 for this block",
+};
+
+/** A fixture DID: did:plc and 24 base32 characters. */
+function fixtureDid(seed: number): string {
+  const alphabet = "abcdefghijklmnopqrstuvwxyz234567";
+  let n = seed * 2_654_435_761 + 97;
+  let out = "";
+  for (let i = 0; i < 24; i++) {
+    out += alphabet[Math.abs(n) % 32];
+    n = Math.floor(n / 7) + i * 131 + seed;
+  }
+  return `did:plc:${out}`;
+}
+
+/** Who backfills a collection in the fixture, and what it says about it. */
+function collectionSummary(nsid: string): BackfillCollection {
+  if (nsid === `${NS}.game`) {
+    return { executor: "network-store", summary: { message: "The network store is crawling this collection.", records: 1_292_879_745, state: "running", retryAt: null } };
+  }
+  if (nsid === "site.standard.document") {
+    return { executor: "network-store", summary: { message: "The network store holds this collection.", records: 6_431_717, state: "complete", retryAt: null } };
+  }
+  return { executor: null, summary: null };
+}
+
+const PDS_HOSTS = ["https://pds-1.example.net", "https://pds-2.example.net", "https://pds.self-hosted.example.org"];
 
 /** Some of HappyView's protected types (event_log.rs): a purge leaves them. */
 const PROTECTED_EVENT = /^(space\.|space_inspector\.|event_logs\.|auth\.reauthenticated)/;
@@ -1183,6 +1450,9 @@ export function createFixtureAdapter(options: FixtureOptions = {}): AdminApi {
   const services = seedServices();
   const deletedRecords = new Set<string>();
   const jobs = seedJobs();
+  const schedules = seedSchedules();
+  const failures = seedFailures();
+  const clearedDetails = new Set<string>();
   const jobLogs = seedJobLogs();
   const events = seedEvents();
   const apiClients = seedApiClients();
@@ -2097,36 +2367,128 @@ export function createFixtureAdapter(options: FixtureOptions = {}): AdminApi {
     listScripts: () => read(() => visibleScripts().map(summarizeScript)),
 
     // As HappyView: backfills are listed apart from the other jobs.
-    // A finished backfill that gave up on some repos, as HappyView counts them.
     backfillFailures: (id) =>
       read(() => {
         const job = jobs.find((j) => j.id === id);
         if (!job) throw new AdminApiError("not-found", "No backfill with that id.", { status: 404 });
-        const left = (job.summary?.total ?? 0) - (job.summary?.processed ?? 0);
-        // A source's own pass records nothing here (spaces-fix, Dec 3).
-        const source = (job.input as { source?: string }).source;
-        if (job.status !== "completed" || left <= 0 || (source && !["auto", "crawl", "replay"].includes(source))) return { counts: [] };
-        const timeouts = Math.round(left * 0.6);
-        const missing = Math.round(left * 0.1);
-        return {
-          counts: [
-            { kind: "timeout", count: timeouts, retryable: true },
-            { kind: "repo_deactivated", count: left - timeouts - missing, retryable: false },
-            { kind: "did_doc_not_found", count: missing, retryable: false },
-          ],
-        };
+        return { counts: failures.get(id) ?? [], capped: false, cap: 50_000 };
       }),
-    retryBackfillFailures: (id) =>
+    backfillErrors: (id, query) =>
+      read(() => {
+        const kind = (failures.get(id) ?? []).find((c) => c.kind === query.kind);
+        const all = Array.from({ length: Math.min(kind?.count ?? 0, 60) }, (_, i) => ({
+          did: fixtureDid(i + query.kind.length * 1000),
+          collection: (jobs.find((j) => j.id === id)?.backfill?.collection ?? null) as string | null,
+          message: FAILURE_MESSAGES[query.kind] ?? "it failed",
+          attempts: query.kind === "timeout" ? 3 : 1,
+          lastAt: new Date(NOW - (i + 1) * MINUTE).toISOString(),
+        }));
+        const start = query.cursor ? Number(query.cursor) : 0;
+        const limit = query.limit ?? 25;
+        return { errors: all.slice(start, start + limit), cursor: start + limit < all.length ? String(start + limit) : null };
+      }),
+    retryBackfillFailures: (id, kinds) =>
       write(() => {
         const job = jobs.find((j) => j.id === id);
         if (!job) throw new AdminApiError("not-found", "No backfill with that id.", { status: 404 });
-        return { id: jobs.find((j) => j.status === "running" && j.type === "happyview.backfill")?.id ?? id };
+        const taken = (failures.get(id) ?? []).filter((c) => c.retryable && (!kinds || kinds.includes(c.kind)));
+        if (taken.length === 0) throw new AdminApiError("invalid", "no retryable failures for this job", { status: 400 });
+        const now = new Date().toISOString();
+        const next = `bf-retry-${Date.now()}`;
+        const repos = taken.reduce((n, c) => n + c.count, 0);
+        jobs.unshift({
+          id: next,
+          type: "happyview.backfill",
+          status: "running",
+          input: { collection: job.backfill?.collection, scope: "dids", source: "crawl" },
+          progress: { processed: 0, total: repos, unit: "repos" },
+          result: null,
+          error: null,
+          createdBy: "",
+          attempt: 1,
+          createdAt: now,
+          startedAt: now,
+          completedAt: null,
+          backfill: backfillInfo({ collection: job.backfill?.collection ?? null, scope: "dids", stage: "resolving_pds", totalRepos: repos, processedRepos: 0 }),
+        });
+        return { id: next };
+      }),
+    backfillRepos: (id, query) =>
+      read(() => {
+        const info = jobs.find((j) => j.id === id)?.backfill;
+        const done = info?.processedRepos ?? 0;
+        const found = info?.totalRepos ?? 0;
+        const size = clearedDetails.has(id) ? 0 : Math.min(query.phase === "fetched" ? done : Math.max(0, found - done), info?.recentCompletionsLimit ?? 70, 70);
+        const all = Array.from({ length: size }, (_, i) => ({
+          did: fixtureDid(i + (query.phase === "fetched" ? 5000 : 9000)),
+          pdsEndpoint: query.phase === "fetched" ? PDS_HOSTS[i % PDS_HOSTS.length]! : null,
+          recordsFetched: query.phase === "fetched" ? (i * 37) % 400 : 0,
+        }));
+        const start = query.cursor ? Number(query.cursor) : 0;
+        const limit = query.limit ?? 25;
+        return { repos: all.slice(start, start + limit), cursor: start + limit < all.length ? String(start + limit) : null };
+      }),
+    backfillPdsSummary: (id) =>
+      read(() => {
+        const info = jobs.find((j) => j.id === id)?.backfill;
+        if (!info?.resolvedRepos || clearedDetails.has(id)) return [];
+        const shares = [0.71, 0.24, 0.05];
+        return PDS_HOSTS.map((host, i) => ({
+          pdsEndpoint: host,
+          totalRepos: Math.round(info.resolvedRepos! * shares[i]!),
+          completedRepos: Math.round((info.processedRepos ?? 0) * shares[i]!),
+          totalRecords: Math.round((info.totalRecords ?? 0) * shares[i]!),
+          rateLimited: i === 2 ? info.rateLimited : 0,
+        }));
+      }),
+    clearBackfillDetails: (id) =>
+      write(() => {
+        const job = jobs.find((j) => j.id === id);
+        if (!job?.backfill) throw new AdminApiError("not-found", "backfill job not found", { status: 404 });
+        if (["running", "pausing", "paused", "cancelling"].includes(job.status)) {
+          throw new AdminApiError("invalid", `job is ${job.status}; only completed, cancelled or failed jobs can be flushed`, { status: 409 });
+        }
+        clearedDetails.add(id);
+      }),
+    clearAllBackfillDetails: () =>
+      write(() => {
+        for (const job of jobs) if (job.backfill && ["completed", "cancelled", "failed"].includes(job.status)) clearedDetails.add(job.id);
+      }),
+
+    listJobSchedules: () => read(() => (mode === "empty" ? [] : schedules.map((s) => ({ ...s })))),
+    getJobSchedule: (id) =>
+      read(() => {
+        const found = schedules.find((s) => s.id === id);
+        if (!found) throw new AdminApiError("not-found", "job schedule not found", { status: 404 });
+        return { ...found };
+      }),
+    pauseJobSchedule: (id) =>
+      write(() => {
+        const found = schedules.find((s) => s.id === id);
+        if (!found) throw new AdminApiError("not-found", "job schedule not found", { status: 404 });
+        found.enabled = false;
+        return { ...found };
+      }),
+    resumeJobSchedule: (id) =>
+      write(() => {
+        const found = schedules.find((s) => s.id === id);
+        if (!found) throw new AdminApiError("not-found", "job schedule not found", { status: 404 });
+        found.enabled = true;
+        return { ...found };
+      }),
+    deleteJobSchedule: (id) =>
+      write(() => {
+        const at = schedules.findIndex((s) => s.id === id);
+        if (at < 0) throw new AdminApiError("not-found", "job schedule not found", { status: 404 });
+        if (schedules[at]!.source !== "admin") throw new AdminApiError("invalid", `job schedule ${id} is declared in happyview.toml; change it there, or pause it`, { status: 409 });
+        schedules.splice(at, 1);
       }),
 
     getRunningVersion: () => read(() => "3.0.0-beta.40"),
 
-    // The fixture's store backfills the game collection whole; the rest are crawled.
-    backfillExecutor: (nsid) => read(() => (nsid === `${NS}.game` ? "network-store" : null)),
+    // The fixture's store backfills the game collection and the standard documents whole; the rest are crawled.
+    backfillCollection: (nsid) => read((): BackfillCollection => collectionSummary(nsid)),
+    backfillExecutor: (nsid) => read(() => collectionSummary(nsid).executor),
 
     listBackfills: () => read(() => (mode === "empty" ? [] : jobs.filter((j) => j.type === "happyview.backfill").map((j) => ({ ...j })))),
 
@@ -2175,8 +2537,13 @@ export function createFixtureAdapter(options: FixtureOptions = {}): AdminApi {
     resumeJob: (id) =>
       write(() => {
         const job = jobs.find((j) => j.id === id);
-        if (!job || job.status !== "paused") throw new AdminApiError("invalid", "Only a paused job can be resumed.", { status: 409 });
-        job.status = "pending";
+        const replay = job?.status === "failed" && job.backfill?.source === "replay";
+        if (!job || (job.status !== "paused" && !replay)) throw new AdminApiError("invalid", "Only a paused job can be resumed.", { status: 409 });
+        job.status = job.backfill ? "running" : "pending";
+        if (job.backfill) {
+          job.error = null;
+          job.completedAt = null;
+        }
       }),
 
     listEvents: (query = {}) =>
@@ -2362,13 +2729,19 @@ export function createFixtureAdapter(options: FixtureOptions = {}): AdminApi {
 
     startBackfill: (input) =>
       write(() => {
+        // As HappyView refuses them (POST /admin/backfill).
+        if (input.source === "replay" && input.dids?.length) {
+          throw new AdminApiError("invalid", "replay is only available for collection backfills; account backfills always crawl", { status: 400 });
+        }
+        if (input.relayCursor && !input.collection) throw new AdminApiError("invalid", "relay_cursor needs the collection it is a cursor of", { status: 400 });
         const now = new Date().toISOString();
         const id = `bf-${Math.random().toString(16).slice(2, 10)}-4000-8000-${Date.now()}`;
+        const source = input.source ?? "auto";
         jobs.unshift({
           id,
           type: "happyview.backfill",
           status: "running",
-          input: { collection: input.collection ?? "all", dids: input.dids ?? "all" },
+          input: { collection: input.collection ?? "all", dids: input.dids ?? "all", source },
           progress: { processed: 0, total: input.collection ? (lexicons.find((l) => l.nsid === input.collection)?.recordCount ?? 0) : 0, rate_per_s: 0 },
           result: null,
           error: null,
@@ -2377,6 +2750,14 @@ export function createFixtureAdapter(options: FixtureOptions = {}): AdminApi {
           createdAt: now,
           startedAt: now,
           completedAt: null,
+          backfill: backfillInfo({
+            collection: input.collection ?? null,
+            scope: input.dids?.length ? "dids" : "network",
+            did: input.dids?.length === 1 ? input.dids[0]! : null,
+            source,
+            stage: input.relayCursor ? "discovering_repos" : "pending",
+            discoveryComplete: false,
+          }),
         });
         return { jobId: id };
       }),

@@ -19,13 +19,14 @@ export const ownerName = (executor: string) => (executor === "network-store" ? "
 /**
  * What the start dialog says when `owner` already backfills the `chosen`
  * collections whole, and whether Start stays on: the records come from it,
- * unless the host refuses a backfill that would fetch nothing itself.
+ * with what it says it holds, unless the host refuses a backfill that would
+ * fetch nothing itself.
  */
-export function coveredBackfill(owner: string, chosen: Child, refuse: boolean): { starts: boolean; words: Child[] } {
+export function coveredBackfill(owner: string, chosen: Child, refuse: boolean, holds: string[] = []): { starts: boolean; words: Child[] } {
   const name = ownerName(owner);
   return refuse
     ? { starts: false, words: [`${name} already backfills `, chosen, " whole, so this backfill wouldn't fetch anything. Its own backfill jobs are in the list."] }
-    : { starts: true, words: ["Records for ", chosen, ` come from ${name.replace(/^[A-Z]/, (c) => c.toLowerCase())}.`] };
+    : { starts: true, words: ["Records for ", chosen, ` come from ${name.replace(/^[A-Z]/, (c) => c.toLowerCase())}${holds.length ? `: ${holds.join(", ")}` : ""}.`] };
 }
 
 /** `work` over `items`, at most `size` at a time, the answers in order. */
