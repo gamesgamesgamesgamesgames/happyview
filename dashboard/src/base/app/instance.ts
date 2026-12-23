@@ -1,9 +1,8 @@
 import type { HappyViewSession } from "@happyview/oauth-client-browser";
 import type { AdminApi } from "../../core/data/api";
-import { createHappyViewAdapter } from "../../core/data/happyview";
+import { createHappyViewAdapter, type AdminRequest } from "../../core/data/happyview";
 import { hosted } from "../../core/shell/instance";
 import { createStore } from "../../core/store";
-import { atLeast, IDENTITY_MODES_SINCE, RATE_LIMIT_OFF_SINCE, RATE_LIMIT_TOGGLE_SINCE, RULE_EDITS_SINCE, SPACE_CONSENT_SINCE } from "../version";
 import { ROOT } from "../root";
 import { sessionSend } from "./auth";
 
@@ -33,32 +32,17 @@ instance.subscribe(() => {
   hosted.set({ status: "ready", instance: { key: String(++generation), api: current.api, basePath: ROOT, viewerDid: current.viewerDid } });
 });
 
-/** Connects to the instance as `session`, once, then gates its features by the version it runs. */
+/** The adapter for `send`: this build ships with its own server, or pairs with a headless one at least as new, so every release-gated feature is there. */
+export const adapterFor = (send: (request: AdminRequest) => Promise<Response>): AdminApi =>
+  createHappyViewAdapter({ send, ruleEdits: true, rateLimitToggle: true, spaceConsent: true, rateLimitOff: true, identityModes: true });
+
+/** Connects to the instance as `session`, once. */
 export function connect(session: HappyViewSession): void {
   if (connected === session) return;
   connected = session;
-  const send = sessionSend(session);
-  const configCache: { read: Promise<unknown> | null } = { read: null };
-  const adapter = (running?: string) =>
-    createHappyViewAdapter({
-      send,
-      configCache,
-      ruleEdits: atLeast(running, RULE_EDITS_SINCE),
-      rateLimitToggle: atLeast(running, RATE_LIMIT_TOGGLE_SINCE),
-      spaceConsent: atLeast(running, SPACE_CONSENT_SINCE),
-      rateLimitOff: atLeast(running, RATE_LIMIT_OFF_SINCE),
-      identityModes: atLeast(running, IDENTITY_MODES_SINCE),
-    });
-  const first = adapter();
-  instance.set({ api: first, viewerDid: session.did });
-  first
-    .getRunningVersion()
-    .then((running) => {
-      if (connected !== session || !running) return;
-      instance.set((current) => current && { ...current, api: adapter(running) });
-    })
-    .catch(() => {});
-  first
+  const api = adapterFor(sessionSend(session));
+  instance.set({ api, viewerDid: session.did });
+  api
     .getFeatures()
     .then((features) => {
       if (connected !== session) return;

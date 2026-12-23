@@ -2,7 +2,7 @@ import { AdminApiError, kindForStatus, lexiconQueryString, listQueryString, SPAC
 import { safeUrl } from "../safeUrl";
 import { handlerSlots, scriptId, splitScriptId } from "./handlers";
 import { nsidAuthority } from "./nsid";
-import { originBody, toCatalogue, toInstalled, toPreview, type WireCatalogue, type WirePlugin, type WirePreview } from "./plugins";
+import { acceptanceBody, originBody, toCatalogue, toInstalled, toPreview, type WireCatalogue, type WirePlugin, type WirePreview } from "./plugins";
 import type {
   DeclarationFile,
   TelemetrySettings,
@@ -1579,8 +1579,8 @@ export function createHappyViewAdapter(options: HappyViewAdapterOptions): AdminA
       return toPreview(await request<WirePreview>("POST", "/admin/plugins/preview", originBody(origin)));
     },
 
-    async installPlugin(origin, acceptedCapabilities) {
-      return toInstalled(await request<WirePlugin>("POST", "/admin/plugins", { ...originBody(origin), accepted_capabilities: acceptedCapabilities }));
+    async installPlugin(origin, accepted) {
+      return toInstalled(await request<WirePlugin>("POST", "/admin/plugins", { ...originBody(origin), ...acceptanceBody(accepted) }));
     },
 
     async reloadPlugin(id, input = {}) {
@@ -1595,7 +1595,7 @@ export function createHappyViewAdapter(options: HappyViewAdapterOptions): AdminA
               },
             }
           : {}),
-        ...(input.acceptedCapabilities ? { accepted_capabilities: input.acceptedCapabilities } : {}),
+        ...(input.accepted ? acceptanceBody(input.accepted) : {}),
       };
       return toInstalled(await request<WirePlugin>("POST", `/admin/plugins/${enc(id)}/reload`, Object.keys(body).length ? body : undefined));
     },
@@ -1604,21 +1604,34 @@ export function createHappyViewAdapter(options: HappyViewAdapterOptions): AdminA
       return toInstalled(await request<WirePlugin>("POST", `/admin/plugins/${enc(id)}/check-update`));
     },
 
-    async removePlugin(id, force = false) {
+    async removePlugin(id, { force = false, lexicons = {} } = {}) {
+      const query = new URLSearchParams(force ? { force: "true" } : {});
+      for (const disposal of ["keep", "remove"] as const) {
+        const ids = Object.keys(lexicons).filter((l) => lexicons[l] === disposal);
+        if (ids.length) query.set(`${disposal}_lexicons`, ids.join(","));
+      }
       let response: Response;
       try {
-        response = await options.send({ method: "DELETE", path: `/admin/plugins/${enc(id)}`, query: force ? new URLSearchParams({ force: "true" }) : undefined });
+        response = await options.send({ method: "DELETE", path: `/admin/plugins/${enc(id)}`, query: query.size ? query : undefined });
       } catch (cause) {
         if (cause instanceof AdminApiError) throw cause;
         throw new AdminApiError("network", "The instance didn't answer.");
       }
       if (response.status === 204) return { removed: [id] };
-      const body = (await response.json().catch(() => ({}))) as { error?: string; message?: string; dependents?: string[]; removed?: string[] };
+      const body = (await response.json().catch(() => ({}))) as { error?: string; message?: string; dependents?: string[]; lexicons?: string[]; removed?: string[] };
       if (response.ok) return { removed: body.removed ?? [id] };
       if (response.status === 409 && body.dependents) {
         throw new AdminApiError("invalid", `Other plugins depend on it: ${body.dependents.join(", ")}.`, {
           status: 409,
+          code: "HasDependents",
           issues: body.dependents.map((d) => ({ path: d, message: "depends on it", severity: "error" as const })),
+        });
+      }
+      if (response.status === 409 && body.lexicons) {
+        throw new AdminApiError("invalid", `Choose whether to keep or remove ${body.lexicons.join(", ")}.`, {
+          status: 409,
+          code: "LexiconsUndecided",
+          issues: body.lexicons.map((l) => ({ path: l, message: "needs a choice", severity: "error" as const })),
         });
       }
       throw new AdminApiError(kindForStatus(response.status), body.message ?? body.error ?? `The instance answered ${response.status}.`, { status: response.status });

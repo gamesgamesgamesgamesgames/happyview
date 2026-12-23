@@ -1,10 +1,27 @@
 /** Plugins (GET /admin/plugins and the registry catalogue), as HappyUI uses them. */
 
 export type CapabilityRisk = "low" | "medium" | "high" | "critical" | (string & {});
-export type Capability = { name: string; risk: CapabilityRisk; description: string };
+export type Capability = {
+  name: string;
+  risk: CapabilityRisk;
+  description: string;
+  /** For a record-script capability, the collections its script covers. */
+  collections?: string[];
+  /** For network:request, the hosts the manifest lets it reach. */
+  hosts?: string[];
+};
 export type CapabilityReport = { declared: Capability[]; requiredByImports: Capability[]; undeclared: string[] };
 export type LifecycleState = "active" | "deprecated" | "unavailable" | "retired" | (string & {});
 export type SecretDefinition = { key: string; name: string; description: string | null };
+
+/** A lexicon a plugin ships, and what installing it does here: adds it, already owns it, or leaves it to the source that holds it. */
+export type ShippedLexicon = { id: string; type: string | null; status: "adds" | "owned" | "held_elsewhere"; indexes: boolean; backfills: boolean };
+
+/** What becomes of a lexicon a removed plugin installed: kept as the operator's own, or removed with its records. */
+export type LexiconDisposal = "keep" | "remove";
+
+/** What an install or reload agrees to. HappyView refuses one that leaves out anything the plugin declares or ships. */
+export type Acceptance = { capabilities: string[]; collections: Record<string, string[]>; hosts: string[]; lexicons: string[] };
 
 export type PluginRelease = {
   version: string;
@@ -44,6 +61,12 @@ export type InstalledPlugin = {
   dependencies: { id: string; version: string }[];
   allowedHosts: string[];
   capabilities: CapabilityReport;
+  /** The lexicons it installed and still owns. Removing it asks what to do with each. */
+  lexicons: string[];
+  /** Lexicons it installed and no longer ships, in use until the operator keeps or removes each. */
+  droppedLexicons: string[];
+  /** Every lexicon it ships, and where each stands here. */
+  shippedLexicons: ShippedLexicon[];
   /** Hooks it declares, each implemented by a `hook:<plugin>/<name>` script. */
   hooks: PluginHook[];
 };
@@ -76,6 +99,7 @@ export type PluginPreview = {
   dependencies: { id: string; version: string }[];
   allowedHosts: string[];
   capabilities: CapabilityReport;
+  lexicons: ShippedLexicon[];
   sha256: string;
   registry?: { did: string; name: string; channel: string | null; version: string; state: LifecycleState };
 };
@@ -103,10 +127,33 @@ export function capabilitiesByRisk(report: CapabilityReport): Capability[] {
   return [...seen.values()].sort((a, b) => (RISK_ORDER[a.risk] ?? 4) - (RISK_ORDER[b.risk] ?? 4) || a.name.localeCompare(b.name));
 }
 
-/** Capabilities in `next` that `previous` didn't ask for: an update needs consent to these. */
+/**
+ * What `next` asks for that `previous` didn't: a capability it lacked, or one
+ * whose script now covers more collections, carrying only those. An update
+ * needs consent to these. New hosts are a host change (`hostChange`).
+ */
 export function newCapabilities(previous: CapabilityReport, next: CapabilityReport): Capability[] {
-  const had = new Set(capabilitiesByRisk(previous).map((c) => c.name));
-  return capabilitiesByRisk(next).filter((c) => !had.has(c.name));
+  const had = new Map(capabilitiesByRisk(previous).map((c) => [c.name, new Set(c.collections ?? [])]));
+  return capabilitiesByRisk(next).flatMap((c) => {
+    const covered = had.get(c.name);
+    if (!covered) return [c];
+    const collections = (c.collections ?? []).filter((x) => !covered.has(x));
+    return collections.length ? [{ ...c, collections }] : [];
+  });
+}
+
+/** Every lexicon removing `plugin` has to say what becomes of: the ones it owns, then the ones it dropped. */
+export const installedLexicons = (plugin: Pick<InstalledPlugin, "lexicons" | "droppedLexicons">): string[] => [...new Set([...plugin.lexicons, ...plugin.droppedLexicons])];
+
+/** An acceptance of everything `report` declares and `lexicons` ships, as the consent showed it. */
+export function acceptance(report: CapabilityReport, lexicons: ShippedLexicon[]): Acceptance {
+  const caps = capabilitiesByRisk(report);
+  return {
+    capabilities: caps.map((c) => c.name),
+    collections: Object.fromEntries(caps.filter((c) => c.collections?.length).map((c) => [c.name, c.collections!])),
+    hosts: caps.flatMap((c) => c.hosts ?? []),
+    lexicons: lexicons.map((l) => l.id),
+  };
 }
 
 /**
@@ -148,7 +195,8 @@ export function manifestUrlProblem(url: string): string | null {
 
 // Wire shapes and their mapping.
 
-type WireCap = { name: string; risk: string; description: string };
+type WireCap = { name: string; risk: string; description: string; collections?: string[]; hosts?: string[] };
+type WireShipped = { id: string; lexicon_type: string | null; status: ShippedLexicon["status"]; indexes: boolean; backfills: boolean };
 type WireReport = { declared?: WireCap[]; required_by_imports?: WireCap[]; undeclared?: string[] };
 type WireRelease = { version: string; published_at: string | null; body: string | null; state: string; reason: string | null; installable: boolean };
 export type WirePlugin = {
@@ -179,6 +227,9 @@ export type WirePlugin = {
   dependencies?: { id: string; version: string }[];
   allowed_hosts?: string[];
   capabilities?: WireReport;
+  lexicons?: string[];
+  dropped_lexicons?: string[];
+  shipped_lexicons?: WireShipped[];
   hooks?: { name: string; description?: string | null }[];
 };
 
@@ -187,6 +238,8 @@ export const toReport = (r: WireReport | undefined): CapabilityReport => ({
   requiredByImports: r?.required_by_imports ?? [],
   undeclared: r?.undeclared ?? [],
 });
+
+const toShipped = (l: WireShipped): ShippedLexicon => ({ id: l.id, type: l.lexicon_type, status: l.status, indexes: l.indexes, backfills: l.backfills });
 
 export const toRelease = (r: WireRelease): PluginRelease => ({
   version: r.version,
@@ -228,6 +281,9 @@ export function toInstalled(p: WirePlugin): InstalledPlugin {
     dependencies: p.dependencies ?? [],
     allowedHosts: p.allowed_hosts ?? [],
     capabilities: toReport(p.capabilities),
+    lexicons: p.lexicons ?? [],
+    droppedLexicons: p.dropped_lexicons ?? [],
+    shippedLexicons: (p.shipped_lexicons ?? []).map(toShipped),
     hooks: (p.hooks ?? []).map((h) => ({ name: h.name, description: h.description ?? null })),
   };
 }
@@ -271,6 +327,7 @@ export type WirePreview = {
   dependencies?: { id: string; version: string }[];
   allowed_hosts?: string[];
   capabilities?: WireReport;
+  lexicons?: WireShipped[];
   sha256: string;
   registry?: { did: string; name: string; channel: string | null; version: string; state: string };
 };
@@ -286,8 +343,17 @@ export const toPreview = (p: WirePreview): PluginPreview => ({
   dependencies: p.dependencies ?? [],
   allowedHosts: p.allowed_hosts ?? [],
   capabilities: toReport(p.capabilities),
+  lexicons: (p.lexicons ?? []).map(toShipped),
   sha256: p.sha256,
   registry: p.registry,
+});
+
+/** The consent an install or reload sends. */
+export const acceptanceBody = (a: Acceptance) => ({
+  accepted_capabilities: a.capabilities,
+  accepted_collections: a.collections,
+  accepted_hosts: a.hosts,
+  accepted_lexicons: a.lexicons,
 });
 
 /** The body an install or reload sends for an origin. */

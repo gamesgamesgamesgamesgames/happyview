@@ -3,8 +3,8 @@ import { createStore } from "../../core/store";
 import { instance } from "./instance";
 
 /**
- * Whether the instance takes the signed-in account, read once per
- * connection from its setup status. An account it refuses as "not a user"
+ * Whether the instance takes the signed-in account, read from its setup
+ * status once for each adapter the connection gets. An account it refuses as "not a user"
  * gets the gate's refusal, and setup still to finish sends the viewer to
  * /setup. An admin without settings:manage can't read the status, so isn't
  * sent anywhere.
@@ -35,8 +35,7 @@ instance.subscribe(() => {
     admission.set({ status: "checking" });
     return;
   }
-  // The version-gated adapter replaces the first one on the same connection: one check is enough.
-  if (checked) return;
+  if (current.api === checked) return;
   checked = current.api;
   admit(current.api, current.viewerDid ?? null);
 });

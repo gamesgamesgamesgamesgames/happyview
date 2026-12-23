@@ -1,4 +1,4 @@
-import type { CataloguePlugin, InstalledPlugin, PluginOrigin, PluginPreview } from "./plugins";
+import type { Acceptance, CataloguePlugin, InstalledPlugin, LexiconDisposal, PluginOrigin, PluginPreview } from "./plugins";
 import type {
   PermissionTemplate,
   PublishTarget,
@@ -214,16 +214,20 @@ export interface AdminApi {
   listPluginCatalogue(): Promise<CataloguePlugin[]>;
   /** What installing would bring: its version, capabilities and secrets. */
   previewPlugin(origin: PluginOrigin): Promise<PluginPreview>;
-  /** Install, accepting exactly these capabilities. */
-  installPlugin(origin: PluginOrigin, acceptedCapabilities: string[]): Promise<InstalledPlugin>;
+  /** Install, accepting what its preview showed. */
+  installPlugin(origin: PluginOrigin, accepted: Acceptance): Promise<InstalledPlugin>;
   /**
    * Update, switch channel, or reload. `registry` picks another version of a
    * registry plugin; without it, the plugin is reloaded as it is.
    */
-  reloadPlugin(id: string, input?: { registry?: { channel?: string; version?: string; expectedVersion?: string }; acceptedCapabilities?: string[] }): Promise<InstalledPlugin>;
+  reloadPlugin(id: string, input?: { registry?: { channel?: string; version?: string; expectedVersion?: string }; accepted?: Acceptance }): Promise<InstalledPlugin>;
   checkPluginUpdate(id: string): Promise<InstalledPlugin>;
-  /** Remove. Refused (with the plugins that depend on it) unless `force`, which removes those too. */
-  removePlugin(id: string, force?: boolean): Promise<{ removed: string[] }>;
+  /**
+   * Remove. Refused while plugins depend on it (code `HasDependents`) unless
+   * `force`, which removes those too, and until `lexicons` says what becomes of
+   * every lexicon they installed (code `LexiconsUndecided`, one issue each).
+   */
+  removePlugin(id: string, options?: { force?: boolean; lexicons?: Record<string, LexiconDisposal> }): Promise<{ removed: string[] }>;
   /** Secret keys with their values masked as ********. */
   getPluginSecrets(id: string): Promise<Record<string, string>>;
   /** A PUT: ******** keeps a stored value, "" clears it. */

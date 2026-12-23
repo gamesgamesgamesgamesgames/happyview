@@ -1,4 +1,4 @@
-import { attention, releasesByChannel, type Capability, type CataloguePlugin, type HostChange, type InstalledPlugin } from "../../data/plugins";
+import { attention, releasesByChannel, type Acceptance, type Capability, type CataloguePlugin, type HostChange, type InstalledPlugin } from "../../data/plugins";
 
 export type PluginScope = "installed" | "registry";
 
@@ -138,7 +138,7 @@ export function secretsBody(required: { key: string }[], stored: Record<string, 
 /** A stored secret comes back as this. */
 export const MASK = "********";
 
-export type VersionChange = { version: string; added: Capability[]; hosts: HostChange | null; accepted: string[] };
+export type VersionChange = { version: string; added: Capability[]; hosts: HostChange | null; accepted: Acceptance };
 
 export const asksConsent = (change: Pick<VersionChange, "added" | "hosts">): boolean => change.added.length > 0 || change.hosts !== null;
 

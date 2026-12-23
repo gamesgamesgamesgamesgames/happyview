@@ -1,6 +1,6 @@
 import type { Series, SeriesQuery } from "./types";
 import { AdminApiError, HANDOFF_SETTINGS, type AdminApi, type SpaceIdentityActions, type IdentityMode, type ListPage, type ListPageQuery, type PlanLimit } from "./api";
-import type { CataloguePlugin, InstalledPlugin, PluginPreview } from "./plugins";
+import { installedLexicons, type CataloguePlugin, type InstalledPlugin, type PluginPreview } from "./plugins";
 import { handlerSlots, scriptId, splitScriptId } from "./handlers";
 import { nsidAuthority, parseAtUri } from "./nsid";
 import type {
@@ -102,6 +102,7 @@ const relayManifest: PluginPreview = {
     requiredByImports: [],
     undeclared: [],
   },
+  lexicons: [],
   sha256: "ef".repeat(32),
 };
 
@@ -1452,6 +1453,9 @@ export function createFixtureAdapter(options: FixtureOptions = {}): AdminApi {
       dependencies: [],
       allowedHosts: [],
       capabilities: { declared: [{ name: "log", risk: "low", description: "Write to the event log." }], requiredByImports: [], undeclared: [] },
+      lexicons: [],
+      droppedLexicons: [],
+      shippedLexicons: [],
       hooks: [
         { name: "before_send", description: "Change a payload, or drop it, before it goes to the webhook." },
         { name: "on_failure", description: null },
@@ -1478,6 +1482,9 @@ export function createFixtureAdapter(options: FixtureOptions = {}): AdminApi {
       dependencies: [],
       allowedHosts: [],
       capabilities: { declared: [{ name: "log", risk: "low", description: "Write to the event log." }], requiredByImports: [], undeclared: [] },
+      lexicons: [],
+      droppedLexicons: [],
+      shippedLexicons: [],
       hooks: [],
     },
     {
@@ -1508,6 +1515,9 @@ export function createFixtureAdapter(options: FixtureOptions = {}): AdminApi {
         requiredByImports: [],
         undeclared: [],
       },
+      lexicons: ["com.example.steam.game"],
+      droppedLexicons: [],
+      shippedLexicons: [{ id: "com.example.steam.game", type: "record", status: "owned", indexes: true, backfills: false }],
       hooks: [],
     },
   ];
@@ -2688,7 +2698,7 @@ export function createFixtureAdapter(options: FixtureOptions = {}): AdminApi {
         if ("url" in origin) {
           if (!/^https?:\/\//.test(origin.url)) throw new AdminApiError("invalid", "Couldn't read that manifest.", { status: 400 });
           if (origin.url === RELAY_MANIFEST) return structuredClone(relayManifest);
-          return { id: "custom-plugin", name: "Custom plugin", version: "0.1.0", description: "Installed from a manifest URL.", type: "library", namespace: "custom", requiredSecrets: [], dependencies: [], allowedHosts: [], capabilities: { declared: [{ name: "log", risk: "low", description: "Write to the event log." }], requiredByImports: [], undeclared: [] }, sha256: "ab".repeat(32) };
+          return { id: "custom-plugin", name: "Custom plugin", version: "0.1.0", description: "Installed from a manifest URL.", type: "library", namespace: "custom", requiredSecrets: [], dependencies: [], allowedHosts: [], capabilities: { declared: [{ name: "log", risk: "low", description: "Write to the event log." }], requiredByImports: [], undeclared: [] }, lexicons: [], sha256: "ab".repeat(32) };
         }
         const project = catalogue.find((c) => c.publisherDid === origin.registry.did && c.id === origin.registry.name);
         if (!project) throw new AdminApiError("not-found", "The registry doesn't list that plugin.", { status: 404 });
@@ -2707,6 +2717,7 @@ export function createFixtureAdapter(options: FixtureOptions = {}): AdminApi {
           capabilities: project.id === "steam"
             ? { declared: [{ name: "network:request:defined", risk: "medium", description: "Make HTTP requests to the hosts you allow." }, { name: "secrets:read", risk: "high", description: "Read its own secrets." }], requiredByImports: [], undeclared: [] }
             : { declared: [{ name: "log", risk: "low", description: "Write to the event log." }], requiredByImports: [], undeclared: [] },
+          lexicons: [],
           sha256: "cd".repeat(32),
           registry: { did: project.publisherDid ?? "", name: project.id, channel, version, state: project.channels[channel]?.state ?? "active" },
         };
@@ -2736,7 +2747,10 @@ export function createFixtureAdapter(options: FixtureOptions = {}): AdminApi {
           registry: project ? { did: project.publisherDid, name: project.id, channel: "latest", installedState: "active", installedReason: null, channelState: "active", unresolved: false } : null,
           dependencies: [],
           allowedHosts: [],
-          capabilities: { declared: accepted.map((name) => ({ name, risk: name.startsWith("secrets") ? "high" : name.startsWith("network") ? "medium" : "low", description: name })), requiredByImports: [], undeclared: [] },
+          capabilities: { declared: accepted.capabilities.map((name) => ({ name, risk: name.startsWith("secrets") ? "high" : name.startsWith("network") ? "medium" : "low", description: name })), requiredByImports: [], undeclared: [] },
+          lexicons: [],
+          droppedLexicons: [],
+          shippedLexicons: [],
           hooks: [],
         };
         installed.push(plugin);
@@ -2748,7 +2762,7 @@ export function createFixtureAdapter(options: FixtureOptions = {}): AdminApi {
         const plugin = installed.find((p) => p.id === id);
         if (!plugin) throw new AdminApiError("not-found", "No such plugin.", { status: 404 });
         // As HappyView: no accepted capabilities accepts none.
-        const accepted = new Set(input.acceptedCapabilities ?? []);
+        const accepted = new Set(input.accepted?.capabilities ?? []);
         // A URL install reloads its manifest as it is now.
         const declared = plugin.url === RELAY_MANIFEST ? relayManifest.capabilities.declared : plugin.capabilities.declared;
         const missing = declared.filter((c) => !accepted.has(c.name));
@@ -2778,7 +2792,7 @@ export function createFixtureAdapter(options: FixtureOptions = {}): AdminApi {
         return structuredClone(plugin);
       }),
 
-    removePlugin: (id, force = false) =>
+    removePlugin: (id, { force = false, lexicons = {} } = {}) =>
       write(() => {
         const index = installed.findIndex((p) => p.id === id);
         if (index === -1) throw new AdminApiError("not-found", "No such plugin.", { status: 404 });
@@ -2786,10 +2800,19 @@ export function createFixtureAdapter(options: FixtureOptions = {}): AdminApi {
         if (dependents.length && !force) {
           throw new AdminApiError("invalid", `Other plugins depend on it: ${dependents.join(", ")}.`, {
             status: 409,
+            code: "HasDependents",
             issues: dependents.map((d) => ({ path: d, message: "depends on it", severity: "error" as const })),
           });
         }
         const removed = [id, ...(force ? dependents : [])];
+        const undecided = installed.filter((p) => removed.includes(p.id)).flatMap((p) => installedLexicons(p).filter((l) => !lexicons[l]));
+        if (undecided.length) {
+          throw new AdminApiError("invalid", `Choose whether to keep or remove ${undecided.join(", ")}.`, {
+            status: 409,
+            code: "LexiconsUndecided",
+            issues: undecided.map((l) => ({ path: l, message: "needs a choice", severity: "error" as const })),
+          });
+        }
         for (const r of removed) installed.splice(installed.findIndex((p) => p.id === r), 1);
         return { removed };
       }),

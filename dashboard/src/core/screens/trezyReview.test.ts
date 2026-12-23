@@ -1,7 +1,7 @@
 import { describe, expect, test } from "bun:test";
 import { createFixtureAdapter } from "../data/fixtures";
 import { createHappyViewAdapter, type AdminRequest } from "../data/happyview";
-import { attention, capabilitiesByRisk, manifestUrlProblem, newCapabilities, originBody, toInstalled } from "../data/plugins";
+import { acceptance, attention, capabilitiesByRisk, manifestUrlProblem, newCapabilities, originBody, toInstalled } from "../data/plugins";
 import { applyList, passes, type ListState } from "@happyview/design-system/behaviors";
 import { matchesSearch, permissionDiff, togglePermission } from "../ui/permissionRules";
 import { proxyPatternProblem, proxyToSave, splitPatterns } from "./api/rules";
@@ -204,15 +204,61 @@ describe("plugins", () => {
     const { api, calls } = recorder({ "DELETE /admin/plugins/lua": { error: "has dependents", dependents: ["a", "b"] } }, { "DELETE /admin/plugins/lua": 409 });
     await expect(api.removePlugin("lua")).rejects.toMatchObject({ status: 409, issues: [{ path: "a" }, { path: "b" }] });
     const forced = recorder({ "DELETE /admin/plugins/lua": { removed: ["lua", "a", "b"] } });
-    expect(await forced.api.removePlugin("lua", true)).toEqual({ removed: ["lua", "a", "b"] });
+    expect(await forced.api.removePlugin("lua", { force: true })).toEqual({ removed: ["lua", "a", "b"] });
     expect(forced.calls[0]).toMatchObject({ query: "force=true" });
     expect(calls[0]!.query).toBeUndefined();
+  });
+
+  test("install and reload accept every collection, host, and lexicon the plugin declares (parity audit, Dec 23)", async () => {
+    const preview = {
+      id: "relay", name: "Relay", version: "1.0.0", plugin_type: "library", sha256: "ab",
+      capabilities: {
+        declared: [
+          { name: "record_scripts:named", risk: "high", description: "", collections: ["com.example.post"] },
+          { name: "network:request", risk: "medium", description: "", hosts: ["api.example.com"] },
+          { name: "log", risk: "low", description: "" },
+        ],
+      },
+      lexicons: [{ id: "com.example.post", lexicon_type: "record", status: "adds", indexes: true, backfills: false }],
+    };
+    const { api, calls } = recorder({ "POST /admin/plugins/preview": preview, "POST /admin/plugins": { ...preview, lexicons: ["com.example.post"] }, "POST /admin/plugins/relay/reload": preview });
+    const read = await api.previewPlugin({ url: "https://example.com/manifest.json" });
+    await api.installPlugin({ url: "https://example.com/manifest.json" }, acceptance(read.capabilities, read.lexicons));
+    await api.reloadPlugin("relay", { accepted: acceptance(read.capabilities, read.lexicons) });
+    const consent = {
+      accepted_capabilities: ["record_scripts:named", "network:request", "log"],
+      accepted_collections: { "record_scripts:named": ["com.example.post"] },
+      accepted_hosts: ["api.example.com"],
+      accepted_lexicons: ["com.example.post"],
+    };
+    expect(calls[1]!.json).toMatchObject({ url: "https://example.com/manifest.json", ...consent });
+    expect(calls[2]!.json).toEqual(consent);
+  });
+
+  test("a capability whose script covers a new collection asks again, for that collection only", () => {
+    const covering = (...collections: string[]) => ({ declared: [{ name: "record_scripts:named", risk: "high", description: "", collections }], requiredByImports: [], undeclared: [] });
+    expect(newCapabilities(covering("a.b.c"), covering("a.b.c"))).toEqual([]);
+    expect(newCapabilities(covering("a.b.c"), covering("a.b.c", "d.e.f")).map((c) => c.collections)).toEqual([["d.e.f"]]);
+  });
+
+  test("remove says what becomes of each lexicon, and names the ones still undecided (parity audit, Dec 23)", async () => {
+    const refused = recorder({ "DELETE /admin/plugins/steam": { error: "say whether to keep or remove", lexicons: ["com.a.one", "com.a.two"] } }, { "DELETE /admin/plugins/steam": 409 });
+    await expect(refused.api.removePlugin("steam")).rejects.toMatchObject({ code: "LexiconsUndecided", issues: [{ path: "com.a.one" }, { path: "com.a.two" }] });
+    const { api, calls } = recorder();
+    await api.removePlugin("steam", { force: true, lexicons: { "com.a.one": "keep", "com.a.two": "remove", "com.a.three": "keep" } });
+    expect(new URLSearchParams(calls[0]!.query)).toEqual(new URLSearchParams({ force: "true", keep_lexicons: "com.a.one,com.a.three", remove_lexicons: "com.a.two" }));
+  });
+
+  test("fixtures: a plugin that installed a lexicon comes out once each is kept or removed", async () => {
+    const api = fixtures();
+    await expect(api.removePlugin("steam")).rejects.toMatchObject({ code: "LexiconsUndecided", issues: [{ path: "com.example.steam.game" }] });
+    expect(await api.removePlugin("steam", { lexicons: { "com.example.steam.game": "keep" } })).toEqual({ removed: ["steam"] });
   });
 
   test("fixtures: preview, install with accepted capabilities, secrets masked", async () => {
     const api = fixtures();
     const preview = await api.previewPlugin({ registry: { did: "did:plc:mo7vq4jbioxwafy5zkcc3eux", name: "meilisearch" } });
-    const made = await api.installPlugin({ registry: { did: "did:plc:mo7vq4jbioxwafy5zkcc3eux", name: "meilisearch", expectedVersion: preview.version } }, ["log"]);
+    const made = await api.installPlugin({ registry: { did: "did:plc:mo7vq4jbioxwafy5zkcc3eux", name: "meilisearch", expectedVersion: preview.version } }, acceptance(preview.capabilities, preview.lexicons));
     expect(made.id).toBe("meilisearch");
     expect(await api.getPluginSecrets("steam")).toEqual({ STEAM_API_KEY: "" });
     await api.setPluginSecrets("steam", { STEAM_API_KEY: "k" });
@@ -225,7 +271,7 @@ describe("review 4 fixes", () => {
     const api = createFixtureAdapter({ latencyMs: 0 });
     await expect(api.reloadPlugin("steam")).rejects.toMatchObject({ status: 400 });
     const steam = (await api.listPlugins()).plugins.find((p) => p.id === "steam")!;
-    await expect(api.reloadPlugin("steam", { acceptedCapabilities: capabilitiesByRisk(steam.capabilities).map((c) => c.name) })).resolves.toMatchObject({ id: "steam" });
+    await expect(api.reloadPlugin("steam", { accepted: acceptance(steam.capabilities, steam.shippedLexicons) })).resolves.toMatchObject({ id: "steam" });
   });
 
   test("allowed hosts are the instance's list, not the manifest's", async () => {

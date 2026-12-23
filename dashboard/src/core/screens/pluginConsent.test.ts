@@ -1,7 +1,7 @@
 import { describe, expect, test } from "bun:test";
 import { AdminApiError } from "../data/api";
 import { createFixtureAdapter } from "../data/fixtures";
-import { capabilityHosts, hostChange, type InstalledPlugin, type PluginPreview } from "../data/plugins";
+import { capabilityHosts, hostChange, type Acceptance, type InstalledPlugin, type PluginPreview } from "../data/plugins";
 import { isConsentRefusal, reloadInstalled, reloadPreviewed } from "../data/pluginReload";
 import { withDom } from "../testing/dom";
 import { capabilityList } from "./plugins/parts";
@@ -80,7 +80,7 @@ describe("reloading a plugin", () => {
 
   const previewOf = (p: InstalledPlugin, over: Partial<PluginPreview> = {}): PluginPreview => ({
     id: p.id, name: p.name, version: p.version, description: p.description, type: p.type, namespace: p.namespace,
-    requiredSecrets: [], dependencies: [], allowedHosts: p.allowedHosts, capabilities: p.capabilities, sha256: "00", ...over,
+    requiredSecrets: [], dependencies: [], allowedHosts: p.allowedHosts, capabilities: p.capabilities, lexicons: [], sha256: "00", ...over,
   });
 
   test("a registry plugin's refusal is passed on as it came", async () => {
@@ -95,7 +95,7 @@ describe("reloading a plugin", () => {
     const calls: string[] = [];
     const api = {
       previewPlugin: () => (calls.push("preview"), Promise.resolve(previewOf(relay))),
-      reloadPlugin: (_id: string, input: { acceptedCapabilities?: string[] } = {}) => (calls.push(`reload ${input.acceptedCapabilities?.join(",")}`), Promise.resolve(relay)),
+      reloadPlugin: (_id: string, input: { accepted?: Acceptance } = {}) => (calls.push(`reload ${input.accepted?.capabilities.join(",")}`), Promise.resolve(relay)),
     };
     expect((await reloadInstalled(api, relay)).kind).toBe("reloaded");
     expect(calls).toEqual(["preview", "reload log"]);

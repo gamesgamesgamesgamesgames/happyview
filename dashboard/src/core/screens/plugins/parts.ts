@@ -1,6 +1,6 @@
 import type { AdminApi } from "../../data/api";
 import { actorFor } from "../../data/actors";
-import { capabilitiesByRisk, capabilityHosts, releasesByChannel, type Capability, type CapabilityReport, type CataloguePlugin, type HostChange } from "../../data/plugins";
+import { capabilitiesByRisk, capabilityHosts, releasesByChannel, type Capability, type CapabilityReport, type CataloguePlugin, type HostChange, type LexiconDisposal } from "../../data/plugins";
 import { badge, timestamp } from "../../dom/bits";
 import { button, fact, h, type Child } from "../../dom/h";
 import { RISK_TONES } from "./rules";
@@ -124,6 +124,18 @@ export function publisherIdentity(api: AdminApi, did: string, official: boolean,
     () => !signal.aborted && (handle.textContent = "no verified handle"),
   );
   return h("span", { class: "hv-inline" }, handle, h("span", { class: "hv-mono hv-break" }, did), official ? badge("official", "accent") : badge("third party", "danger"));
+}
+
+/** Keep or Remove for each lexicon a removed plugin installed, written into `choices` as they change. */
+export function lexiconChoices(lexicons: string[], choices: Record<string, LexiconDisposal>): HTMLElement {
+  const choice = (lexicon: string, disposal: LexiconDisposal, label: string) =>
+    h("label", null, h("input", { type: "radio", name: `remove-${lexicon}`, checked: choices[lexicon] === disposal, onchange: () => (choices[lexicon] = disposal) }), label);
+  return h(
+    "div",
+    { class: "hv-stack" },
+    h("p", null, "It installed these lexicons. Keep each one as your own, or remove it with the records indexed under it."),
+    lexicons.map((lexicon) => h("fieldset", { class: "hv-fieldset" }, h("legend", { class: "hv-mono" }, lexicon), h("div", { class: "hv-radios" }, choice(lexicon, "keep", "Keep"), choice(lexicon, "remove", "Remove")))),
+  );
 }
 
 /** A consent's checkbox. */

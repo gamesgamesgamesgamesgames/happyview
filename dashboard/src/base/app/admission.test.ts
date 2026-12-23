@@ -42,3 +42,17 @@ test("only the latest check counts", async () => {
   await settled();
   expect(admission.get()).toEqual({ status: "in", setupComplete: true });
 });
+
+test("a new adapter on the connection is checked again (parity audit, Dec 23)", async () => {
+  const { instance } = await import("./instance");
+  instance.set({ api: api(() => Promise.reject(new AdminApiError("unavailable", "not yet"))), viewerDid: "did:plc:alice" });
+  await settled();
+  expect(admission.get()).toEqual({ status: "in", setupComplete: null });
+  const replaced = api(() => Promise.resolve({ complete: false }));
+  instance.set({ api: replaced, viewerDid: "did:plc:alice" });
+  await settled();
+  expect(admission.get()).toEqual({ status: "in", setupComplete: false });
+  instance.set({ api: replaced, viewerDid: "did:plc:alice", spaceInspector: true });
+  expect(admission.get()).toEqual({ status: "in", setupComplete: false });
+  instance.set(undefined);
+});

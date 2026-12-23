@@ -1,7 +1,7 @@
 import { icon, openDialog, selectTab } from "@happyview/design-system/behaviors";
 import { AdminApiError, type AdminApi } from "../../data/api";
 import { reloadInstalled, reloadPreviewed, type ReloadOutcome } from "../../data/pluginReload";
-import { capabilitiesByRisk, hostChange, newCapabilities, type CataloguePlugin, type InstalledPlugin } from "../../data/plugins";
+import { acceptance, hostChange, installedLexicons, newCapabilities, type CataloguePlugin, type InstalledPlugin, type LexiconDisposal } from "../../data/plugins";
 import { timestamp } from "../../dom/bits";
 import { codeView } from "../../dom/code";
 import { confirming } from "../../dom/confirm";
@@ -16,7 +16,7 @@ import { toast } from "../../ui/toasts";
 import { forgetExecutors } from "../jobs/backfill";
 import { focusToolbar } from "../toolbar";
 import { pluginHeader } from "./installPreview";
-import { capabilityList, notice, permissionChange, publisherIdentity, releases } from "./parts";
+import { capabilityList, lexiconChoices, notice, permissionChange, publisherIdentity, releases } from "./parts";
 import { asksConsent, bindingFor, listNames, USAGE_LANGUAGES, type PluginTab, type UsageLanguage, type VersionChange } from "./rules";
 import { pluginSettings } from "./settings";
 
@@ -32,7 +32,7 @@ function changePreview(api: AdminApi, plugin: InstalledPlugin, channel: string, 
           version: p.registry?.version ?? p.version,
           added: newCapabilities(plugin.capabilities, p.capabilities),
           hosts: hostChange(plugin, p),
-          accepted: capabilitiesByRisk(p.capabilities).map((c) => c.name),
+          accepted: acceptance(p.capabilities, p.lexicons),
         },
         allowedHosts: p.allowedHosts,
         secrets: p.requiredSecrets.filter((s) => !plugin.requiredSecrets.some((had) => had.key === s.key)).map((s) => s.name),
@@ -114,6 +114,9 @@ onInstance("[data-screen=plugin]", (root, instance, signal) => {
   let channel = "latest";
   let change: VersionChange | null = null;
   let dependents: string[] | null = null;
+  // What becomes of each lexicon the removal takes, and any the instance named beyond those (a dependent's).
+  let disposals: Record<string, LexiconDisposal> = {};
+  let named: string[] = [];
   let reloadConsent: Extract<ReloadOutcome, { kind: "consent" }> | null = null;
   let previewing = new AbortController();
   let settingsShape = "";
@@ -282,6 +285,9 @@ onInstance("[data-screen=plugin]", (root, instance, signal) => {
     removeDialog.querySelector<HTMLElement>("[data-slot=body]")!.textContent = dependents
       ? `${dependents.join(", ")} depend on it and are removed too.`
       : "Scripts that use it stop working. Its secrets are kept, should it be installed again.";
+    const lexicons = [...new Set([...installedLexicons(data.plugin), ...named])];
+    for (const l of lexicons) disposals[l] ??= "keep";
+    redraw($("#plugin-remove [data-slot=lexicons]"), lexicons.length ? lexiconChoices(lexicons, disposals) : null);
   };
 
   confirming(
@@ -290,7 +296,7 @@ onInstance("[data-screen=plugin]", (root, instance, signal) => {
       const plugin = current()!.plugin;
       if (!change) throw new Error("Still reading the new version. Try again in a moment.");
       if (asksConsent(change) && !consent) throw new Error("Allow its changes to update.");
-      await api.reloadPlugin(plugin.id, { registry: { expectedVersion: change.version }, acceptedCapabilities: change.accepted });
+      await api.reloadPlugin(plugin.id, { registry: { expectedVersion: change.version }, accepted: change.accepted });
       done(`Updated ${plugin.name} to ${change.version}.`);
     },
     {},
@@ -303,7 +309,7 @@ onInstance("[data-screen=plugin]", (root, instance, signal) => {
       if (!project?.channels[channel]?.installable) throw new Error(`The ${channel} channel points at a version that can't be installed.`);
       if (!change) throw new Error("Still reading that channel. Try again in a moment.");
       if (asksConsent(change) && !consent) throw new Error("Allow its changes to switch.");
-      await api.reloadPlugin(plugin.id, { registry: { channel, expectedVersion: change.version }, acceptedCapabilities: change.accepted });
+      await api.reloadPlugin(plugin.id, { registry: { channel, expectedVersion: change.version }, accepted: change.accepted });
       done(`${plugin.name} now follows ${channel} at ${change.version}.`);
     },
     {},
@@ -323,12 +329,17 @@ onInstance("[data-screen=plugin]", (root, instance, signal) => {
     removeDialog,
     async () => {
       try {
-        await api.removePlugin(id, Boolean(dependents));
+        await api.removePlugin(id, { force: Boolean(dependents), lexicons: disposals });
         forgetExecutors(api);
         host().navigate(`${basePath}${corePaths.plugins()}`);
       } catch (cause) {
-        if (cause instanceof AdminApiError && cause.status === 409 && cause.issues?.length) {
+        if (cause instanceof AdminApiError && cause.code === "HasDependents") {
           dependents = cause.issues.map((i) => i.path);
+          drawRemove();
+          throw new Error(cause.message);
+        }
+        if (cause instanceof AdminApiError && cause.code === "LexiconsUndecided") {
+          named = [...new Set([...named, ...cause.issues.map((i) => i.path)])];
           drawRemove();
           throw new Error(cause.message);
         }
@@ -419,6 +430,8 @@ onInstance("[data-screen=plugin]", (root, instance, signal) => {
                 "data-keep": "plugin-remove",
                 onclick: (event: Event) => {
                   dependents = null;
+                  disposals = {};
+                  named = [];
                   drawRemove();
                   openDialog(removeDialog, event.currentTarget as Element);
                 },
