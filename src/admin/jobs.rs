@@ -175,9 +175,10 @@ fn backfill_row(
         let fold = |text: &str| jobs::db::fold_like_the_database(text, backend);
         let q = fold(q);
         let hit = [
-            Some(&backfill.id),
-            Some(&backfill.job_type),
-            backfill.error.as_ref(),
+            Some(backfill.id.as_str()),
+            Some(backfill.job_type.as_str()),
+            backfill.error.as_deref(),
+            backfill.input.get("collection").and_then(|c| c.as_str()),
         ]
         .into_iter()
         .flatten()

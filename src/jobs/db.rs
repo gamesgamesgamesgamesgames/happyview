@@ -439,7 +439,8 @@ async fn list_jobs(
 pub struct JobListFilter<'a> {
     pub status: Option<&'a str>,
     pub job_type: Option<&'a str>,
-    /// Matched, ignoring case, against the id, the job type and the error.
+    /// Matched, ignoring case, against the id, the job type, the error, and
+    /// a merged backfill's collection.
     pub q: Option<&'a str>,
     /// Oldest first, instead of newest.
     pub oldest_first: bool,

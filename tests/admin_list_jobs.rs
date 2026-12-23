@@ -262,6 +262,11 @@ async fn text_and_type_filters_apply_to_backfills() {
     let by_id = app.get_json("/admin/jobs?include=backfills&q=BF-4").await;
     assert_eq!(ids(&by_id), ["bf-4"]);
 
+    let by_collection = app
+        .get_json("/admin/jobs?include=backfills&q=example.post")
+        .await;
+    assert_eq!(ids(&by_collection), ["bf-4", "bf-2"]);
+
     let other_type = app
         .get_json("/admin/jobs?include=backfills&type=com.example.sync")
         .await;
