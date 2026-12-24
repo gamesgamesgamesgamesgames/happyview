@@ -65,7 +65,10 @@ export function confirming(
     () => {
       error.hidden = true;
       error.replaceChildren();
-      for (const field of dialog.querySelectorAll<HTMLInputElement>("input")) field.value = "";
+      for (const field of dialog.querySelectorAll<HTMLInputElement>("input")) {
+        if (field.type === "checkbox" || field.type === "radio") field.checked = false;
+        else if (!["hidden", "button", "submit"].includes(field.type)) field.value = "";
+      }
       sync();
     },
     { signal },

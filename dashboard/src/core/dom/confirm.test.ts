@@ -76,4 +76,15 @@ describe("confirming", () => {
     expect(error.textContent).toBe("");
     root.remove();
   });
+
+  test("closing unticks a checkbox and keeps its value", () => {
+    const { root } = dialog();
+    const box = h("input", { type: "checkbox", value: "purge" });
+    root.append(box);
+    confirming(root, async () => {}, {}, new AbortController().signal);
+    box.checked = true;
+    root.dispatchEvent(new CustomEvent("hv-dialog-close"));
+    expect([box.checked, box.value]).toEqual([false, "purge"]);
+    root.remove();
+  });
 });
