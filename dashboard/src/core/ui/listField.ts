@@ -51,7 +51,7 @@ export function listField({
 
   const row = (i: number) => {
     const inputId = `${id}-${i}`;
-    const input = h("input", { id: inputId, class: "hv-input", autocomplete: "off", spellcheck: "false", autocapitalize: "off" });
+    const input = h("input", { id: inputId, class: "hv-input hv-mono", autocomplete: "off", spellcheck: "false", autocapitalize: "off" });
     input.value = rows[i]!;
     input.addEventListener("input", () => {
       const at = [...list.children].indexOf(item);

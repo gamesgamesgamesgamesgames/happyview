@@ -142,7 +142,7 @@ export function scriptListPanel(panel: HTMLElement, root: HTMLElement, { api, ba
               h(
                 "a",
                 { class: "hv-row-link", href: `${basePath}${corePaths.script(script.id)}` },
-                event ?? [h("span", { class: "hv-muted" }, `${script.trigger} // `), script.nsid],
+                event ?? h("span", { class: "hv-mono" }, h("span", { class: "hv-muted" }, `${script.trigger} // `), script.nsid),
               ),
             ),
             h(

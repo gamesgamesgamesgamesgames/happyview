@@ -2,20 +2,12 @@
  * Tokens, the base and the shared components are in
  * @happyview/design-system/happyui.css. */
 
-/* DECISION (HAP-802, review m4): the design system's 12px floor for labels,
- * helper text, and placeholders, in place of Figma's 10px. */
-.hv-root,
-.hv-theme-dark {
-  --hv-text-2xs: 12px;
-}
-
 /* ---- Search ----------------------------------------------------------- */
 
 /* A search form's text field matches the search field (Figma 23:13683). */
 .hv-search-form .hv-input {
   width: 215px;
   max-width: 100%;
-  font-size: var(--hv-text-2xs);
 }
 .hv-search-form {
   display: flex;
@@ -194,57 +186,11 @@ a.hv-handler:hover {
   overflow-wrap: anywhere;
 }
 .hv-section-title {
-  font-size: var(--hv-text-2xs);
-  font-weight: 400;
-  line-height: 12px;
-  color: var(--hv-muted);
-  text-transform: lowercase;
-}
-/*
- * A setting row (Trezy, Dec 2): label and value anchor to the top, so a tall
- * value never pulls its label down. Its text starts 8px in, which centres a
- * one-line label on a 30px control (8px below it too, so a text row is 30px
- * as well); a switch is 30px and an input is pulled
- * to 30px with negative margins, so every row's label sits at the same height.
- */
-.hv-setting {
-  display: flex;
-  align-items: flex-start;
-  justify-content: space-between;
-  gap: var(--hv-space-5);
-  min-height: 30px;
-  padding-left: var(--hv-space-2-5);
-  border-left: 2px solid var(--hv-divider);
-}
-.hv-setting > .hv-setting-text,
-.hv-setting > .hv-setting-label,
-.hv-setting > .hv-setting-value {
-  padding-block: 8px;
-}
-.hv-setting > .hv-input,
-.hv-setting > .hv-field,
-.hv-setting > .hv-select {
-  margin-block: -4px;
-}
-.hv-setting-text {
-  display: flex;
-  flex-direction: column;
-  min-width: 0;
-  font-family: var(--hv-font-mono);
-}
-.hv-setting-label {
-  font-size: var(--hv-text-xs);
-  line-height: 14px;
+  font-size: var(--hv-text-sm);
+  font-weight: var(--hv-weight-semibold);
+  line-height: var(--hv-leading-snug);
   color: var(--hv-fg);
-}
-.hv-setting-value {
-  display: flex;
-  flex-direction: column;
-  align-items: flex-end;
-  text-align: right;
-  font-family: var(--hv-font-mono);
-  font-size: var(--hv-text-xs);
-  line-height: 14px;
+  text-transform: lowercase;
 }
 
 /* ---- Menu and dialog (extension) --------------------------------------- */
@@ -361,15 +307,6 @@ a.hv-handler:hover {
   flex: 1;
   overflow-y: auto;
   padding: var(--hv-space-5);
-}
-.hv-dialog-title {
-  margin: 0;
-  padding-top: 6px;
-  font-family: var(--hv-font-mono);
-  font-size: var(--hv-text-md);
-  font-weight: 400;
-  line-height: 20px;
-  overflow-wrap: anywhere;
 }
 .hv-dialog-body {
   color: var(--hv-muted);
@@ -541,12 +478,6 @@ a.hv-handler:hover {
   justify-content: flex-end;
   gap: var(--hv-space-3);
 }
-.hv-pager-status {
-  font-family: var(--hv-font-mono);
-  font-size: var(--hv-text-xs);
-  color: var(--hv-muted);
-  font-variant-numeric: tabular-nums;
-}
 
 /* Figma 5:3458: handler bars run the column's width. */
 .hv-fact dd > .hv-handlers {
@@ -558,11 +489,6 @@ a.hv-handler:hover {
   flex-direction: column;
   gap: 2px;
   min-width: 0;
-}
-.hv-menu-detail {
-  font-family: var(--hv-font-mono);
-  font-size: var(--hv-text-2xs);
-  color: var(--hv-muted);
 }
 .hv-menu-item--muted {
   color: var(--hv-muted);
@@ -608,8 +534,8 @@ a.hv-handler:hover {
   display: flex;
   align-items: baseline;
   gap: var(--hv-space-2);
-  font-family: var(--hv-font-mono);
   font-size: var(--hv-text-xs);
+  font-variant-numeric: tabular-nums;
 }
 
 /* Fields inside a dialog (extension). */
@@ -633,9 +559,9 @@ a.hv-handler:hover {
   display: grid;
   grid-template-columns: repeat(2, minmax(0, 1fr));
   gap: var(--hv-space-1) var(--hv-space-3);
-  font-family: var(--hv-font-mono);
   font-size: var(--hv-text-xs);
   color: var(--hv-fg);
+  font-variant-numeric: tabular-nums;
 }
 .hv-checks label {
   display: flex;
@@ -679,8 +605,8 @@ a.hv-handler:hover {
   display: flex;
   flex-wrap: wrap;
   gap: var(--hv-space-1) var(--hv-space-4);
-  font-family: var(--hv-font-mono);
   font-size: var(--hv-text-xs);
+  font-variant-numeric: tabular-nums;
 }
 .hv-radios label,
 .hv-checks label {
@@ -692,9 +618,9 @@ a.hv-handler:hover {
   margin-bottom: var(--hv-space-3);
   padding-left: var(--hv-space-2-5);
   border-left: 2px solid var(--hv-warning);
-  font-family: var(--hv-font-mono);
   font-size: var(--hv-text-xs);
   color: var(--hv-fg);
+  font-variant-numeric: tabular-nums;
 }
 .hv-link-button {
   padding: 0;
@@ -722,35 +648,6 @@ a.hv-handler:hover {
   margin-top: var(--hv-space-2);
 }
 
-.hv-segmented {
-  display: inline-flex;
-  padding: 2px;
-  gap: 2px;
-  border-radius: var(--hv-radius-button);
-  background: var(--hv-well);
-}
-.hv-segmented button {
-  padding: var(--hv-space-1) var(--hv-space-2-5);
-  border: 0;
-  border-radius: calc(var(--hv-radius-button) - 2px);
-  background: transparent;
-  color: var(--hv-muted);
-  font-family: var(--hv-font-mono);
-  font-size: var(--hv-text-xs);
-  line-height: 16px;
-  cursor: pointer;
-}
-.hv-segmented button[aria-pressed="true"] {
-  background: var(--hv-raised);
-  color: var(--hv-fg);
-}
-.hv-segmented button:hover:not([aria-pressed="true"]) {
-  color: var(--hv-fg);
-}
-.hv-segmented button:focus-visible {
-  outline: 2px solid var(--hv-focus);
-  outline-offset: 1px;
-}
 
 /* Touch screens get no sticky hover: a tap leaves :hover set until the next one. */
 @media (hover: none) {
@@ -764,13 +661,6 @@ a.hv-handler:hover {
 .hv-menu--fill,
 .hv-menu--fill > .hv-button {
   width: 100%;
-}
-/* It shows a value, so the value reads as text, not as a muted button label. */
-.hv-menu--fill > .hv-button {
-  border-color: var(--hv-input-border);
-  background: var(--hv-bg);
-  color: var(--hv-fg) !important;
-  font-family: var(--hv-font-mono);
 }
 .hv-menu--fill > .hv-button > .hv-button-body {
   flex: 1;
@@ -1007,8 +897,8 @@ a.hv-handler:hover {
 }
 .hv-perm-head > .hv-perm-check {
   flex-basis: 100%;
-  font-family: var(--hv-font-mono);
   font-size: var(--hv-text-xs);
+  font-variant-numeric: tabular-nums;
 }
 .hv-perm-check input {
   width: 16px;
@@ -1249,9 +1139,9 @@ fieldset.hv-section > legend + .hv-search {
 }
 .hv-setup-title {
   margin: 0;
-  font-family: var(--hv-font-mono);
   font-size: var(--hv-text-md);
   font-weight: 400;
+  font-variant-numeric: tabular-nums;
 }
 .hv-setup-step {
   display: flex;
@@ -1274,9 +1164,9 @@ fieldset.hv-section > legend + .hv-search {
 }
 .hv-raw > summary {
   cursor: pointer;
-  font-family: var(--hv-font-mono);
   font-size: var(--hv-text-xs);
   color: var(--hv-muted);
+  font-variant-numeric: tabular-nums;
 }
 
 /* A paged list's "Load more" (HAP-623). */
@@ -1491,7 +1381,6 @@ fieldset.hv-section > legend + .hv-search {
   color: var(--hv-fg);
 }
 .hv-live-chart-now {
-  font-family: var(--hv-font-mono);
   font-size: var(--hv-text-md);
   font-variant-numeric: tabular-nums;
   color: var(--hv-fg);
@@ -1502,10 +1391,10 @@ fieldset.hv-section > legend + .hv-search {
 }
 .hv-live-chart-top,
 .hv-live-chart-axis {
-  font-family: var(--hv-font-mono);
   font-size: var(--hv-text-2xs);
   line-height: 12px;
   color: var(--hv-muted);
+  font-variant-numeric: tabular-nums;
 }
 .hv-live-chart-top {
   position: absolute;
@@ -1629,9 +1518,9 @@ fieldset.hv-section > legend + .hv-search {
   margin: 0;
   padding: 0;
   list-style: none;
-  font-family: var(--hv-font-mono);
   font-size: var(--hv-text-2xs);
   color: var(--hv-fg);
+  font-variant-numeric: tabular-nums;
 }
 .hv-bars-legend li {
   display: inline-flex;
@@ -1652,10 +1541,10 @@ fieldset.hv-section > legend + .hv-search {
 }
 .hv-bars-top,
 .hv-bars-axis {
-  font-family: var(--hv-font-mono);
   font-size: var(--hv-text-2xs);
   line-height: 12px;
   color: var(--hv-muted);
+  font-variant-numeric: tabular-nums;
 }
 .hv-bars-top {
   position: absolute;
@@ -1725,9 +1614,9 @@ fieldset.hv-section > legend + .hv-search {
 }
 .hv-top-note {
   display: block;
-  font-family: var(--hv-font-mono);
   font-size: var(--hv-text-2xs);
   color: var(--hv-muted);
+  font-variant-numeric: tabular-nums;
 }
 .hv-top-bar {
   display: block;
@@ -1742,7 +1631,6 @@ fieldset.hv-section > legend + .hv-search {
   background: var(--hv-accent);
 }
 .hv-top-value {
-  font-family: var(--hv-font-mono);
   font-variant-numeric: tabular-nums;
   text-align: right;
   color: var(--hv-fg);

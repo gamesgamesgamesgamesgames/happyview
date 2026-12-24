@@ -47,7 +47,7 @@ const head = (lexicon: LexiconSummary, { basePath, handle, signal }: RowContext)
   h(
     "div",
     { class: "hv-row-head" },
-    h("h2", { class: "hv-row-title" }, h("a", { class: "hv-row-link", href: `${basePath}${corePaths.lexicon(lexicon.nsid)}` }, lexicon.nsid)),
+    h("h2", { class: "hv-row-title" }, h("a", { class: "hv-row-link hv-mono", href: `${basePath}${corePaths.lexicon(lexicon.nsid)}` }, lexicon.nsid)),
     h("span", { class: "hv-inline" }, editedBadge(lexicon.editedSinceDeploy, handle, signal), typeBadge(lexicon.type)),
   );
 

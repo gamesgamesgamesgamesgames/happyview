@@ -169,7 +169,7 @@ export function performancePanel(panel: HTMLElement, root: HTMLElement, { api, b
       h(
         "th",
         { scope: "row", class: "hv-mono" },
-        h("button", { type: "button", class: "hv-link-button", "data-keep": `metrics-${script.trigger}`, onclick: (event) => show(script.trigger, event.currentTarget as HTMLElement) }, script.trigger),
+        h("button", { type: "button", class: "hv-link-button hv-break", "data-keep": `metrics-${script.trigger}`, onclick: (event) => show(script.trigger, event.currentTarget as HTMLElement) }, script.trigger),
       ),
       h("td", null, kindLabel(script.kind)),
       h("td", null, script.layer === "project" ? "Project file" : "Dashboard"),

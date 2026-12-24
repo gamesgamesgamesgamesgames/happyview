@@ -36,7 +36,7 @@ export function settingRow(label: string, value: (string | Node)[], sub?: (strin
   const row = document.createElement("div");
   row.className = "hv-setting";
   const name = document.createElement("span");
-  name.className = "hv-setting-label hv-mono";
+  name.className = "hv-setting-label";
   name.textContent = label;
   const values = document.createElement("span");
   values.className = "hv-setting-value";

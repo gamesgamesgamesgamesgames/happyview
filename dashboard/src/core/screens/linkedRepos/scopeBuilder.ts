@@ -45,7 +45,7 @@ export function scopeBuilder(slot: HTMLElement, onChange: () => void): { scopes:
     const hint = SCOPE_PREFIXES.find((p) => p.value === row.prefix)?.hint ?? "value";
     const value = h("input", {
       id: `scope-${i}-value`,
-      class: "hv-input",
+      class: "hv-input hv-mono",
       placeholder: hint,
       autocomplete: "off",
       autocapitalize: "none",
@@ -139,7 +139,7 @@ export function scopeBuilder(slot: HTMLElement, onChange: () => void): { scopes:
         applied ? "Lexicon publishing added" : "Add lexicon publishing",
       ),
     );
-    redraw(list, [h("li", { class: "hv-scope-row" }, h("input", { class: "hv-input hv-scope-base", value: BASE_SCOPE, readonly: true, "aria-label": "Always included" })), rows.map(rowElement)]);
+    redraw(list, [h("li", { class: "hv-scope-row" }, h("input", { class: "hv-input hv-scope-base hv-mono", value: BASE_SCOPE, readonly: true, "aria-label": "Always included" })), rows.map(rowElement)]);
     refresh();
   }
 
