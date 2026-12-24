@@ -11,7 +11,7 @@ use crate::db::{adapt_sql, now_rfc3339};
 use crate::error::AppError;
 use crate::event_log::{EventLog, Severity, log_event};
 use crate::plugin::capabilities;
-use crate::plugin::consent::{Accepted, Grants};
+use crate::plugin::consent::{Accepted, Grants, PreviewDigest};
 use crate::plugin::encryption::encrypt;
 use crate::plugin::graph::GraphError;
 use crate::plugin::lexicons as plugin_lexicons;
@@ -898,6 +898,8 @@ pub(super) async fn preview(
     let cap_fields = capability_fields(&plugin, &held);
     let pres = presentation_fields(&plugin);
     let sha256 = hex::encode(Sha256::digest(&plugin.wasm_bytes));
+    let preview_digest =
+        PreviewDigest::of(&preview.manifest_url, &preview.wasm_url, &plugin, &held);
     let lexicons = shipped_lexicons(&state, &plugin, &held, auth.has(Permission::BackfillCreate));
 
     Ok(Json(PluginPreviewResponse {
@@ -927,6 +929,7 @@ pub(super) async fn preview(
         capabilities: cap_fields.capabilities,
         lexicons,
         sha256,
+        preview_digest,
         registry,
     }))
 }
@@ -957,6 +960,28 @@ fn check_consent(
 
 /// How a refusal for missing consent begins.
 const CONSENT_MISSING: &str = "capability consent missing";
+
+/// Refuses a plugin that differs from what its preview showed, when the
+/// request names that preview.
+fn check_previewed(
+    expected: Option<&PreviewDigest>,
+    preview: &loader::PluginPreview,
+    plugin: &LoadedPlugin,
+    held: &HeldElsewhere,
+) -> Result<(), AppError> {
+    let Some(expected) = expected else {
+        return Ok(());
+    };
+    let actual = PreviewDigest::of(&preview.manifest_url, &preview.wasm_url, plugin, held);
+    if *expected != actual {
+        return Err(AppError::Conflict(PREVIEW_CHANGED.into()));
+    }
+    Ok(())
+}
+
+/// How a refusal for a plugin changed since its preview reads.
+const PREVIEW_CHANGED: &str =
+    "the plugin changed since it was previewed; preview it again and review what it asks for";
 
 /// A record script for a lexicon another source here holds is a named one,
 /// so it needs `record_scripts:named` whatever the manifest ships.
@@ -1041,6 +1066,7 @@ pub(super) async fn add(
         Install {
             origin: origin(&body.url, &body.registry)?,
             sha256: body.sha256.as_deref(),
+            preview_digest: body.preview_digest.as_ref(),
             consent: Consent::Accepted(&body.accepted),
             actor_did: Some(&auth.did),
             if_absent: false,
@@ -1073,6 +1099,8 @@ pub(super) enum Consent<'a> {
 pub(super) struct Install<'a> {
     pub(super) origin: Origin<'a>,
     pub(super) sha256: Option<&'a str>,
+    /// The preview the install was made from, which it must still match.
+    pub(super) preview_digest: Option<&'a PreviewDigest>,
     pub(super) consent: Consent<'a>,
     /// Who the event log names; `None` for the instance itself.
     pub(super) actor_did: Option<&'a str>,
@@ -1095,6 +1123,7 @@ pub(super) async fn install(state: &AppState, req: Install<'_>) -> Result<Instal
     let Install {
         origin,
         sha256,
+        preview_digest,
         consent,
         actor_did,
         if_absent,
@@ -1107,7 +1136,7 @@ pub(super) async fn install(state: &AppState, req: Install<'_>) -> Result<Instal
                 .into(),
         ));
     }
-    let (plugin, mut detail) = match origin {
+    let (preview, plugin, mut detail) = match origin {
         Origin::Url(url) => {
             let preview = loader::fetch_manifest(&state.http, url)
                 .await
@@ -1115,7 +1144,7 @@ pub(super) async fn install(state: &AppState, req: Install<'_>) -> Result<Instal
             let plugin = loader::load_from_manifest(&state.http, &preview, sha256)
                 .await
                 .map_err(|e| AppError::BadRequest(format!("Failed to load plugin: {}", e)))?;
-            (plugin, serde_json::json!({ "url": url }))
+            (preview, plugin, serde_json::json!({ "url": url }))
         }
         Origin::Registry(project) => {
             let resolved =
@@ -1127,7 +1156,7 @@ pub(super) async fn install(state: &AppState, req: Install<'_>) -> Result<Instal
                 Some(install) => serde_json::json!({ "registry": registry_detail(install) }),
                 None => serde_json::json!({}),
             };
-            (plugin, detail)
+            (resolved.preview, plugin, detail)
         }
     };
 
@@ -1139,6 +1168,7 @@ pub(super) async fn install(state: &AppState, req: Install<'_>) -> Result<Instal
     // Everything the plugin would be granted here must be accepted. The
     // operator's consent is to everything the manifest declares and ships.
     let held = held_elsewhere(state, &plugin);
+    check_previewed(preview_digest, &preview, &plugin, &held)?;
     check_record_scripts_here(&plugin, &held)?;
     let grants = match consent {
         Consent::Accepted(accepted) => check_consent(&plugin, &held, accepted)?,
@@ -1610,6 +1640,7 @@ pub(super) async fn reload(
         .as_ref()
         .map(|b| b.accepted.clone())
         .unwrap_or_default();
+    let preview_digest = body.as_ref().and_then(|b| b.preview_digest.clone());
     let selector = body.as_ref().and_then(|b| b.registry.clone());
     let new_url = body.as_ref().and_then(|b| b.url.clone());
     let row = installed_row(&state, &plugin_id).await?;
@@ -1733,6 +1764,7 @@ pub(super) async fn reload(
         )));
     }
     let held = held_elsewhere(&state, &plugin);
+    check_previewed(preview_digest.as_ref(), preview, &plugin, &held)?;
     check_record_scripts_here(&plugin, &held)?;
     let grants = check_consent(&plugin, &held, &accepted)?;
     refuse_a_bad_surface(&state, &plugin).await?;

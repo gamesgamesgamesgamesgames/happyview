@@ -71,6 +71,7 @@ pub async fn apply(state: &AppState) {
                 Install {
                     origin: Origin::Url(source),
                     sha256: None,
+                    preview_digest: None,
                     consent: Consent::Operator,
                     actor_did: None,
                     if_absent: true,

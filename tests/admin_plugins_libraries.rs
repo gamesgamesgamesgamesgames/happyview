@@ -909,3 +909,203 @@ async fn settings_round_trip_and_fill_in_defaults() {
         "{body}"
     );
 }
+
+/// Serves `manifest` at `/<id>/manifest.json`, ahead of any mounted with a
+/// larger `priority`, standing in for a source changed between two reads.
+async fn serve_changed_manifest(app: &TestApp, id: &str, manifest: Value, priority: u8) {
+    Mock::given(method("GET"))
+        .and(path(format!("/{id}/manifest.json")))
+        .respond_with(ResponseTemplate::new(200).set_body_json(manifest))
+        .with_priority(priority)
+        .mount(&app.mock_server)
+        .await;
+}
+
+fn kv_manifest(id: &str, extra: Value) -> Value {
+    let mut manifest = json!({
+        "id": id, "name": id, "version": "1.0.0", "api_version": "2",
+        "plugin_type": "library", "capabilities": ["kv:read"], "wasm_file": "plugin.wasm",
+    });
+    for (k, v) in extra.as_object().unwrap() {
+        manifest[k] = v.clone();
+    }
+    manifest
+}
+
+/// Previews the plugin at `url`, returning the install body that accepts
+/// exactly what the preview showed.
+async fn previewed_install(app: &TestApp, url: &str) -> Value {
+    let (status, preview) = app
+        .post_json_status("/admin/plugins/preview", json!({ "url": url }))
+        .await;
+    assert_eq!(status, 200, "{preview}");
+    let digest = preview["preview_digest"]
+        .as_str()
+        .expect("a preview digest");
+    json!({
+        "url": preview["manifest_url"],
+        "preview_digest": digest,
+        "accepted_capabilities": ["kv:read"],
+    })
+}
+
+#[tokio::test]
+#[serial]
+async fn installs_a_plugin_unchanged_since_its_preview() {
+    common::require_db!();
+    let app = TestApp::new().await;
+    serve_plugin(&app, "steady", &["kv:read"], &["host_kv_get"]).await;
+    let url = format!("{}/steady/manifest.json", app.mock_server.uri());
+
+    let body = previewed_install(&app, &url).await;
+    let (status, body) = app.post_json_status("/admin/plugins", body).await;
+    assert_eq!(status, 200, "{body}");
+}
+
+#[tokio::test]
+#[serial]
+async fn refuses_an_install_whose_manifest_changed_since_preview() {
+    common::require_db!();
+    let app = TestApp::new().await;
+    serve_plugin(&app, "shifty", &["kv:read"], &["host_kv_get"]).await;
+    let url = format!("{}/shifty/manifest.json", app.mock_server.uri());
+    let body = previewed_install(&app, &url).await;
+
+    serve_changed_manifest(
+        &app,
+        "shifty",
+        kv_manifest(
+            "shifty",
+            json!({"required_secrets": [{"key": "PLUGIN_SHIFTY_TOKEN", "name": "Token"}]}),
+        ),
+        1,
+    )
+    .await;
+
+    let (status, refusal) = app.post_json_status("/admin/plugins", body.clone()).await;
+    assert_eq!(status, 409, "{refusal}");
+    assert!(
+        refusal["error"]
+            .as_str()
+            .unwrap()
+            .contains("changed since it was previewed"),
+        "{refusal}"
+    );
+    assert!(app.state.plugin_registry.get("shifty").await.is_none());
+
+    let body = previewed_install(&app, &url).await;
+    let (status, body) = app.post_json_status("/admin/plugins", body).await;
+    assert_eq!(status, 200, "{body}");
+}
+
+#[tokio::test]
+#[serial]
+async fn refuses_an_install_whose_module_changed_since_preview() {
+    common::require_db!();
+    let app = TestApp::new().await;
+    serve_plugin(&app, "swapped", &["kv:read"], &["host_kv_get"]).await;
+    let url = format!("{}/swapped/manifest.json", app.mock_server.uri());
+    let body = previewed_install(&app, &url).await;
+
+    let other = wat::parse_str(
+        "(module (import \"env\" \"host_kv_get\" (func)) (memory (export \"memory\") 2) \
+         (func (export \"alloc\") (param i32) (result i32) i32.const 16) \
+         (func (export \"dealloc\") (param i32 i32)))",
+    )
+    .unwrap();
+    Mock::given(method("GET"))
+        .and(path("/swapped/plugin.wasm"))
+        .respond_with(ResponseTemplate::new(200).set_body_raw(other, "application/wasm"))
+        .with_priority(1)
+        .mount(&app.mock_server)
+        .await;
+
+    let (status, refusal) = app.post_json_status("/admin/plugins", body).await;
+    assert_eq!(status, 409, "{refusal}");
+}
+
+#[tokio::test]
+#[serial]
+async fn an_install_naming_no_preview_is_checked_against_consent_alone() {
+    common::require_db!();
+    let app = TestApp::new().await;
+    serve_plugin(&app, "unpinned", &["kv:read"], &["host_kv_get"]).await;
+    let url = format!("{}/unpinned/manifest.json", app.mock_server.uri());
+    serve_changed_manifest(
+        &app,
+        "unpinned",
+        kv_manifest(
+            "unpinned",
+            json!({"required_secrets": [{"key": "PLUGIN_UNPINNED_TOKEN", "name": "Token"}]}),
+        ),
+        1,
+    )
+    .await;
+
+    let (status, body) = app
+        .post_json_status(
+            "/admin/plugins",
+            json!({"url": url, "accepted_capabilities": ["kv:read"]}),
+        )
+        .await;
+    assert_eq!(status, 200, "{body}");
+}
+
+#[tokio::test]
+#[serial]
+async fn refuses_a_reload_whose_manifest_changed_since_preview() {
+    common::require_db!();
+    let app = TestApp::new().await;
+    serve_plugin(&app, "drifty", &["kv:read"], &["host_kv_get"]).await;
+    let url = format!("{}/drifty/manifest.json", app.mock_server.uri());
+    let (status, body) = app
+        .post_json_status(
+            "/admin/plugins",
+            json!({"url": url, "accepted_capabilities": ["kv:read"]}),
+        )
+        .await;
+    assert_eq!(status, 200, "{body}");
+
+    serve_changed_manifest(
+        &app,
+        "drifty",
+        kv_manifest("drifty", json!({"version": "1.1.0"})),
+        2,
+    )
+    .await;
+    let previewed = previewed_install(&app, &url).await;
+    let reload = json!({
+        "preview_digest": previewed["preview_digest"],
+        "accepted_capabilities": ["kv:read"],
+    });
+
+    serve_changed_manifest(
+        &app,
+        "drifty",
+        kv_manifest(
+            "drifty",
+            json!({"version": "1.2.0", "description": "Not what was shown."}),
+        ),
+        1,
+    )
+    .await;
+    let (status, refusal) = app
+        .post_json_status("/admin/plugins/drifty/reload", reload)
+        .await;
+    assert_eq!(status, 409, "{refusal}");
+    let installed = app.state.plugin_registry.get("drifty").await.unwrap();
+    assert_eq!(installed.info.version, "1.0.0");
+
+    let previewed = previewed_install(&app, &url).await;
+    let (status, body) = app
+        .post_json_status(
+            "/admin/plugins/drifty/reload",
+            json!({
+                "preview_digest": previewed["preview_digest"],
+                "accepted_capabilities": ["kv:read"],
+            }),
+        )
+        .await;
+    assert_eq!(status, 200, "{body}");
+    assert_eq!(body["version"], "1.2.0");
+}
