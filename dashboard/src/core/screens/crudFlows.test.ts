@@ -2,7 +2,7 @@ import { describe, expect, test } from "bun:test";
 import { createFixtureAdapter } from "../data/fixtures";
 import { createHappyViewAdapter, type AdminRequest } from "../data/happyview";
 import { corePaths, resolveCoreRoute } from "../routes";
-import { clientProblem, formFrom, rateLimitLine, rateLimitOf, rateModeOf } from "./apiClients/clientRules";
+import { asksGeneric, clientProblem, formFrom, rateLimitLine, rateLimitOf, rateModeOf, withAtproto } from "./apiClients/clientRules";
 import { splitList } from "./splitList";
 import { parseAccounts } from "./jobs/backfill";
 import { lexiconsFor, saveScriptEdit, scriptPatch, scriptProblem } from "./scripts/rules";
@@ -181,14 +181,22 @@ describe("scripts through the adapter", () => {
 describe("API clients", () => {
   const form = { name: "Game", type: "confidential" as const, clientIdUrl: "https://g.example/meta.json", clientUri: "https://g.example", redirects: "https://g.example/cb", origins: "", scopes: "", spaceConsent: null, rateMode: "default" as const, capacity: "", refill: "" };
 
-  test("the form wants a name, a redirect, and web addresses", () => {
+  test("the form wants a name and web addresses; redirects are optional", () => {
     expect(clientProblem(form)).toBeNull();
     expect(clientProblem({ ...form, name: " " })).toBe("Name the client.");
-    expect(clientProblem({ ...form, redirects: "" })).toBe("Add at least one redirect URI.");
+    expect(clientProblem({ ...form, redirects: "" })).toBeNull();
     expect(clientProblem({ ...form, clientUri: "g.example" })).toContain("g.example");
     expect(clientProblem({ ...form, clientUri: "http://g.example" }, { httpsOnly: true })).toContain("http://g.example");
     expect(clientProblem({ ...form, type: "public" as never, redirects: "com.example.app:/cb\nhttp://127.0.0.1/cb" })).toBeNull();
     expect(splitList("https://a/cb\nhttps://b/cb")).toEqual(["https://a/cb", "https://b/cb"]);
+  });
+
+  test("atproto is always a scope, and transition:generic is flagged", () => {
+    expect(withAtproto("")).toBe("atproto");
+    expect(withAtproto("  transition:generic  atproto ")).toBe("atproto transition:generic");
+    expect(withAtproto("repo:com.example.post")).toBe("atproto repo:com.example.post");
+    expect(asksGeneric("atproto transition:generic")).toBe(true);
+    expect(asksGeneric("atproto transition:generics")).toBe(false);
   });
 
   test("a confidential client's secret comes back once; a public one has none", async () => {

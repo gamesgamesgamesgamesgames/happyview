@@ -12,7 +12,7 @@ describe("the fixtures adapter", () => {
     expect(new Set(list.map((l) => l.source))).toEqual(new Set(["manual", "project", "network"]));
     const game = list.find((l) => l.nsid === `${NS}.game`)!;
     expect(game.recordCount).toBeGreaterThan(1_000_000_000);
-    expect(game.handlers).toEqual({ set: 3, total: 5 });
+    expect(game.handlers).toEqual({ set: 4, total: 5 });
   });
 
   test("a lexicon's detail carries its handler slots and settings", async () => {

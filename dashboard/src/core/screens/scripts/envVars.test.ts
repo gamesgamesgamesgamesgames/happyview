@@ -41,6 +41,7 @@ describe("script variables", () => {
     expect(out).toContain("encrypted");
     expect(out).not.toContain("can't be read");
     expect(out).not.toContain("Set again");
+    expect(out).toContain(`aria-label="Replace MEILISEARCH_KEY's value"`);
   });
 
   test("an unreadable variable says so and offers to set it again", () => {

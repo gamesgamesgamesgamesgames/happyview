@@ -45,6 +45,9 @@ const tabs = Object.keys(SERVICE_IDENTITY_TAB_LABELS) as ServiceIdentityTab[];
               </button>
             </div>
           </div>
+          <div data-slot="services-search" hidden>
+            <SearchField label="Search services" hideLabel placeholder="Search services" />
+          </div>
           <div class="hv-slot" data-slot="services"></div>
         </section>
         <section class="hv-section" aria-labelledby="methods-heading">
@@ -129,6 +132,14 @@ const tabs = Object.keys(SERVICE_IDENTITY_TAB_LABELS) as ServiceIdentityTab[];
     <Fragment slot="actions">
       <Button data-hv-close="cancel" autofocus>Cancel</Button>
       <Button variant="danger" data-confirm>Remove service</Button>
+    </Fragment>
+  </Dialog>
+  <Dialog id="si-remove-services" title="Remove these services?">
+    <p data-slot="text"></p>
+    <p class="hv-field-error" role="alert" data-slot="error" hidden></p>
+    <Fragment slot="actions">
+      <Button data-hv-close="cancel" autofocus>Cancel</Button>
+      <Button variant="danger" data-confirm>Remove services</Button>
     </Fragment>
   </Dialog>
   <Dialog id="si-access" description="none" title="XRPC access for this service" size="wide">

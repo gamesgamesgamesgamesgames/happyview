@@ -34,8 +34,8 @@ export function diskShares(disk: NonNullable<DatabaseStatus["disk"]>, wal: boole
   return { db: disk.dbBytes / total, wal: w / total, free: disk.dbFree / total };
 }
 
-/** Whether a vacuum is armed, and why it can't run if it can't. */
-export function vacuumState(status: DatabaseStatus): { armed: boolean; blocked: string | null } {
+/** Whether a vacuum is armed, why it can't run if it can't, and whether one has already run. */
+export function vacuumState(status: DatabaseStatus): { armed: boolean; blocked: string | null; done: boolean } {
   const armed = Boolean(status.vacuum?.requestedAt);
   const f = status.feasibility;
   const blocked =
@@ -43,8 +43,10 @@ export function vacuumState(status: DatabaseStatus): { armed: boolean; blocked: 
       ? `It needs ${formatBytes(f.needed)} free on ${f.path}; ${formatBytes(f.available)} is.`
       : f?.status === "unknown"
         ? `Free space on ${f.path} couldn't be measured, so it won't run.`
-        : null;
-  return { armed, blocked };
+        : f?.status === "ok"
+          ? null
+          : "This instance didn't say how much free space there is, so a vacuum can't be scheduled.";
+  return { armed, blocked, done: Boolean(status.vacuum?.completedAt) };
 }
 
 /** A worker that has held one event this long is probably retrying it. */

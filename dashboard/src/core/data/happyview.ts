@@ -4,6 +4,8 @@ import { handlerSlots, scriptId, splitScriptId } from "./handlers";
 import { nsidAuthority } from "./nsid";
 import { acceptanceBody, disposalQuery, originBody, toCatalogue, toInstalled, toPreview, toSettings, type WireCatalogue, type WirePlugin, type WirePreview, type WireSetting } from "./plugins";
 import type {
+  CodemodResult,
+  MetricsStep,
   EventPurgeFilter,
   CallerBudgets,
   DeclarationFile,
@@ -157,6 +159,10 @@ type WireScript = {
   runnable?: boolean;
   locked?: boolean;
   edited_since_deploy?: { at: string; by: string } | null;
+  needs_migration?: string[];
+  module?: { module: string; path: string; handler: string; hash: string } | null;
+  recreatable?: boolean;
+  shadows_stored?: boolean;
 };
 
 type WireMetricRow = {
@@ -693,6 +699,7 @@ export function createHappyViewAdapter(options: HappyViewAdapterOptions): AdminA
         error?: string;
         message?: string;
         issues?: ValidationIssue[];
+        removed_globals?: unknown;
         limit?: unknown;
         max?: unknown;
         current?: unknown;
@@ -735,6 +742,7 @@ export function createHappyViewAdapter(options: HappyViewAdapterOptions): AdminA
         issues: wire.issues,
         // With a message beside it, `error` is a code.
         code: wire.message ? wire.error : undefined,
+        removedGlobals: Array.isArray(wire.removed_globals) ? wire.removed_globals.filter((g): g is string => typeof g === "string") : undefined,
       });
     }
     return payload as T;
@@ -862,6 +870,10 @@ export function createHappyViewAdapter(options: HappyViewAdapterOptions): AdminA
       locked: wire.locked,
       editedSinceDeploy: wire.edited_since_deploy ?? null,
       stats,
+      needsMigration: wire.needs_migration ?? [],
+      module: wire.module ?? null,
+      recreatable: wire.recreatable ?? true,
+      shadowsStored: wire.shadows_stored ?? false,
     };
   }
 
@@ -1192,6 +1204,7 @@ export function createHappyViewAdapter(options: HappyViewAdapterOptions): AdminA
       // The same release gate: PUT and PATCH arrive with HappyView's CORS fix.
       patchRequests: options.ruleEdits ?? false,
       domainWrites: !options.platformManaged,
+      ownerTransfer: !options.platformManaged,
       spaceConsent: options.spaceConsent ?? false,
       rateLimitOff: options.rateLimitOff ?? false,
       // The setup steps aren't open to a management ticket yet: HappyView's own /setup does it.
@@ -1669,6 +1682,10 @@ export function createHappyViewAdapter(options: HappyViewAdapterOptions): AdminA
       await request("DELETE", `/admin/users/${enc(id)}`);
     },
 
+    async transferOwnership(id) {
+      await request("POST", "/admin/users/transfer-super", { target_user_id: id });
+    },
+
     async listApiKeys() {
       return (await pageRows<WireApiKey, AdminApiKey>("/admin/api-keys", "api_keys", {}, toApiKey)).items;
     },
@@ -1737,7 +1754,7 @@ export function createHappyViewAdapter(options: HappyViewAdapterOptions): AdminA
     async listScriptMetrics(window) {
       const response = await request<{
         enabled?: boolean;
-        scripts: (WireMetricRow & { kind: string; layer: string; wall_ms: { p50: number | null; p95: number | null; max: number | null; mean: number | null } })[];
+        scripts: (WireMetricRow & { kind: string; layer: string; wall_ms: { p50: number | null; p95: number | null; max: number | null; mean: number | null }; guest_ms?: { mean: number | null }; host_ms_mean?: number | null })[];
       }>("GET", `/admin/metrics/scripts?window=${window}`);
       const scripts = response.scripts.map((row) => ({
         trigger: row.trigger,
@@ -1749,8 +1766,62 @@ export function createHappyViewAdapter(options: HappyViewAdapterOptions): AdminA
         p95Ms: row.wall_ms.p95,
         maxMs: row.wall_ms.max,
         peakMemoryBytes: row.memory_peak_bytes.max,
+        outcomes: row.outcomes,
+        guestMeanMs: row.guest_ms?.mean ?? null,
+        hostMeanMs: row.host_ms_mean ?? null,
       }));
       return { enabled: response.enabled !== false, scripts };
+    },
+
+    async getScriptSeries(trigger, window, step) {
+      type Wire = WireMetricRow & {
+        kind: string;
+        layers?: string[];
+        step: MetricsStep;
+        retention_days?: number;
+        wall_ms: { p50: number | null; p95: number | null; max: number | null; mean: number | null };
+        guest_ms?: { mean: number | null };
+        memory_peak_bytes: { max: number | null; mean?: number | null };
+        prepare_ms_mean?: number | null;
+        link_ms_mean?: number | null;
+        allocate_ms_mean?: number | null;
+        host_ms_mean?: number | null;
+        settle_ms_mean?: number | null;
+        teardown_ms_mean?: number | null;
+        host_imports?: { name: string; calls: number; ms_mean: number }[];
+        instructions_mean?: number | null;
+        points?: { start: string; runs: number; outcomes: Record<string, number>; wall_ms: { p50: number | null; p95: number | null; max: number | null } }[];
+      };
+      let wire: Wire;
+      try {
+        wire = await request<Wire>("GET", `/admin/metrics/scripts/${enc(trigger)}?window=${window}&step=${step}`);
+      } catch (cause) {
+        if (cause instanceof AdminApiError && cause.kind === "not-found") return null;
+        throw cause;
+      }
+      return {
+        trigger: wire.trigger,
+        kind: wire.kind,
+        layers: wire.layers ?? [],
+        step: wire.step ?? step,
+        retentionDays: wire.retention_days,
+        runs: wire.runs,
+        outcomes: wire.outcomes,
+        wallMs: wire.wall_ms,
+        stages: {
+          prepare: wire.prepare_ms_mean ?? null,
+          link: wire.link_ms_mean ?? null,
+          allocate: wire.allocate_ms_mean ?? null,
+          guest: wire.guest_ms?.mean ?? null,
+          host: wire.host_ms_mean ?? null,
+          settle: wire.settle_ms_mean ?? null,
+          teardown: wire.teardown_ms_mean ?? null,
+        },
+        hostImports: (wire.host_imports ?? []).map((i) => ({ name: i.name, calls: i.calls, meanMs: i.ms_mean })),
+        memoryPeak: { max: wire.memory_peak_bytes.max, mean: wire.memory_peak_bytes.mean ?? null },
+        instructionsMean: wire.instructions_mean ?? null,
+        points: (wire.points ?? []).map((p) => ({ start: p.start, runs: p.runs, outcomes: p.outcomes, p50Ms: p.wall_ms.p50, p95Ms: p.wall_ms.p95, maxMs: p.wall_ms.max })),
+      };
     },
 
     async listTeam() {
@@ -1958,7 +2029,7 @@ export function createHappyViewAdapter(options: HappyViewAdapterOptions): AdminA
 
     async listPublishTargets() {
       const overview = await request<{
-        targets: { kind: string; linked_repo_id: string | null; did: string | null; handle: string | null; available: boolean; unavailable_reason: string | null }[];
+        targets: { kind: string; linked_repo_id: string | null; did: string | null; handle: string | null; available: boolean; unavailable_reason: string | null; can_unpublish?: boolean }[];
       }>("GET", "/admin/lexicon-publishing");
       return overview.targets.map((t) => ({
         kind: t.kind,
@@ -1967,7 +2038,17 @@ export function createHappyViewAdapter(options: HappyViewAdapterOptions): AdminA
         handle: t.handle,
         available: t.available,
         reason: t.unavailable_reason,
+        canUnpublish: t.can_unpublish ?? true,
       }));
+    },
+
+    async listOrphanedPublications() {
+      const overview = await request<{ orphans?: { nsid: string; did: string | null }[] }>("GET", "/admin/lexicon-publishing");
+      return (overview.orphans ?? []).flatMap((o) => (o.did ? [{ nsid: o.nsid, did: o.did }] : []));
+    },
+
+    async unpublishLexicon(nsid) {
+      await request("POST", "/admin/lexicon-publishing/unpublish", { nsid });
     },
 
     async createPublishingRule(input) {
@@ -2583,6 +2664,19 @@ export function createHappyViewAdapter(options: HappyViewAdapterOptions): AdminA
     async getScript(id) {
       const [script, stats] = await Promise.all([request<WireScript>("GET", `/admin/scripts/${enc(id)}`), metrics()]);
       return { ...toScript(script, statsFor(id, stats)), body: script.body ?? "" };
+    },
+
+    async listDerelictHooks() {
+      const rows = await optional(request<{ trigger_id: string; plugin_id: string; hook: string; reason: string; path?: string | null }[]>("GET", "/admin/scripts/derelict-hooks"));
+      return (rows ?? []).map((r) => ({ triggerId: r.trigger_id, pluginId: r.plugin_id, hook: r.hook, reason: r.reason, path: r.path ?? undefined }));
+    },
+
+    async migrateScript(id, { source, apply, allowMarkers } = {}) {
+      return request<CodemodResult>("POST", `/admin/scripts/${enc(id)}/codemod`, {
+        ...(source !== undefined ? { source } : {}),
+        ...(apply ? { apply: true } : {}),
+        ...(allowMarkers ? { allow_markers: true } : {}),
+      });
     },
   };
 }

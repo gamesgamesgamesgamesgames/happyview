@@ -46,6 +46,10 @@ export function identityPanel(panel: HTMLElement, root: HTMLElement, instance: C
   const identitySection = panel.querySelector<HTMLElement>("[data-slot=identity-section]")!;
   const identitySlot = panel.querySelector<HTMLElement>("[data-slot=identity]")!;
   const servicesSlot = panel.querySelector<HTMLElement>("[data-slot=services]")!;
+  const servicesSearch = panel.querySelector<HTMLElement>("[data-slot=services-search]")!;
+  const serviceSearch = servicesSearch.querySelector<HTMLInputElement>("input")!;
+  let serviceQuery = "";
+  const chosen = new Set<string>();
   const methodsSlot = panel.querySelector<HTMLElement>("[data-slot=methods]")!;
   const changeMode = panel.querySelector<HTMLButtonElement>("[data-action=change-mode]")!;
   const syncButton = panel.querySelector<HTMLButtonElement>("[data-action=sync]")!;
@@ -168,7 +172,32 @@ export function identityPanel(panel: HTMLElement, root: HTMLElement, instance: C
   );
 
   const removingService = $<HTMLDialogElement>("#si-remove-service");
+  const removingServices = $<HTMLDialogElement>("#si-remove-services");
   let serviceFor: ServiceEntry | null = null;
+  serviceSearch.addEventListener(
+    "input",
+    () => {
+      serviceQuery = serviceSearch.value;
+      draw();
+    },
+    { signal },
+  );
+  confirming(
+    removingServices,
+    async () => {
+      const ids = [...chosen];
+      const results = await Promise.allSettled(ids.map((id) => api.deleteServiceEntry(id)));
+      const gone = ids.filter((_, i) => results[i]!.status === "fulfilled");
+      for (const id of gone) chosen.delete(id);
+      if (gone.length) markServicesChanged(basePath);
+      services.reload();
+      const refused = results.find((r): r is PromiseRejectedResult => r.status === "rejected");
+      if (refused) throw new Error(`Removed ${gone.length} of ${ids.length}. ${refused.reason instanceof Error ? refused.reason.message : "The rest weren't removed."}`);
+      toast(`Removed ${gone.length} ${gone.length === 1 ? "service" : "services"}.`);
+    },
+    {},
+    signal,
+  );
   confirming(
     removingService,
     async () => {
@@ -198,6 +227,17 @@ export function identityPanel(panel: HTMLElement, root: HTMLElement, instance: C
         plcMode || canSync ? " The DID document keeps it until it's next synced to the PLC directory." : ""
       }`;
     openDialog(removingKey);
+  };
+  const askRemoveServices = () => {
+    const one = chosen.size === 1;
+    removingServices.querySelector(".hv-dialog-title")!.textContent = `Remove ${chosen.size} ${one ? "service" : "services"}?`;
+    removingServices.querySelector("[data-confirm] .hv-button-body")!.textContent = one ? "Remove service" : "Remove services";
+    removingServices.querySelector("[data-slot=text]")!.textContent = facts().plcMode
+      ? `HappyView stops routing ${one ? "its lexicons through it" : "their lexicons through them"}. The DID document keeps ${one ? "it" : "them"} until the service entries are next synced to the PLC directory.`
+      : one
+        ? "It leaves the DID document, and the lexicons it served stop being routed through it."
+        : "They leave the DID document, and the lexicons they served stop being routed through them.";
+    openDialog(removingServices);
   };
   const askRemoveService = (entry: ServiceEntry) => {
     serviceFor = entry;
@@ -323,6 +363,8 @@ export function identityPanel(panel: HTMLElement, root: HTMLElement, instance: C
     setupFor(current, manage);
 
     const entries = ready(services);
+    if (entries) for (const id of [...chosen]) if (!entries.some((e) => e.id === id)) chosen.delete(id);
+    servicesSearch.hidden = !entries?.length;
     syncButton.hidden = !canSync;
     const needsSync = canSync && servicesNeedSync(basePath);
     syncButton.toggleAttribute("data-active", needsSync);
@@ -359,7 +401,35 @@ export function identityPanel(panel: HTMLElement, root: HTMLElement, instance: C
                   ),
               )
             : h("p", { class: "hv-editor-readonly" }, "No services in the DID document.")
-          : h(
+          : serviceTable(list, manage),
+      ),
+    );
+
+    addKey.hidden = !(ready(methods) && manage);
+    drawMethods(manage);
+  }
+
+  function serviceTable(all: ServiceEntry[], manage: boolean) {
+    const q = serviceQuery.trim().toLowerCase();
+    const list = q ? all.filter((e) => e.fragment.toLowerCase().includes(q) || e.type.toLowerCase().includes(q)) : all;
+    const every = list.length > 0 && list.every((e) => chosen.has(e.id));
+    const pick = (ids: string[], on: boolean) => {
+      for (const id of ids) on ? chosen.add(id) : chosen.delete(id);
+      draw();
+    };
+    return [
+      manage &&
+        chosen.size > 0 &&
+        h(
+          "div",
+          { class: "hv-selection-bar", role: "region", "aria-label": "Selected services" },
+          h("span", null, `${chosen.size} selected`),
+          button({ variant: "danger", size: "sm", "data-keep": "remove-chosen", onclick: askRemoveServices }, "Remove selected"),
+          button({ variant: "ghost", size: "sm", "data-keep": "clear-chosen", onclick: () => pick([...chosen], false) }, "Clear"),
+        ),
+      list.length === 0
+        ? h("p", { class: "hv-editor-readonly" }, "No services match.")
+        : h(
               "div",
               { class: "hv-table-wrap" },
               stackedTable(h(
@@ -371,6 +441,21 @@ export function identityPanel(panel: HTMLElement, root: HTMLElement, instance: C
                   h(
                     "tr",
                     null,
+                    manage &&
+                      h(
+                        "th",
+                        { scope: "col", class: "hv-check-cell" },
+                        Object.assign(
+                          h("input", {
+                            type: "checkbox",
+                            "aria-label": "Select every service shown",
+                            "data-keep": "choose-all",
+                            checked: every,
+                            onchange: () => pick(list.map((e) => e.id), !every),
+                          }),
+                          { indeterminate: !every && list.some((e) => chosen.has(e.id)) },
+                        ),
+                      ),
                     h("th", { scope: "col" }, "fragment id"),
                     h("th", { scope: "col" }, "type"),
                     h("th", { scope: "col" }, "xrpc access"),
@@ -384,6 +469,18 @@ export function identityPanel(panel: HTMLElement, root: HTMLElement, instance: C
                     h(
                       "tr",
                       null,
+                      manage &&
+                        h(
+                          "td",
+                          { class: "hv-check-cell" },
+                          h("input", {
+                            type: "checkbox",
+                            "aria-label": `Select ${entry.fragment}`,
+                            "data-keep": `choose ${entry.id}`,
+                            checked: chosen.has(entry.id),
+                            onchange: () => pick([entry.id], !chosen.has(entry.id)),
+                          }),
+                        ),
                       h("th", { scope: "row", class: "hv-mono" }, entry.fragment),
                       h("td", null, entry.type),
                       h("td", null, badge(entry.access === "all" ? "All" : entry.access === "specific" ? "Specific" : "Unknown")),
@@ -410,10 +507,10 @@ export function identityPanel(panel: HTMLElement, root: HTMLElement, instance: C
                 ),
               )),
             ),
-      ),
-    );
+    ];
+  }
 
-    addKey.hidden = !(ready(methods) && manage);
+  function drawMethods(manage: boolean) {
     redraw(
       methodsSlot,
       view(methods.get(), "verification methods", "Loading keys…", 1, methods.reload, (list: VerificationMethod[]) =>

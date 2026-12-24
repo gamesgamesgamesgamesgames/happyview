@@ -43,6 +43,14 @@ import PageHeader from "@happyview/design-system/astro/PageHeader.astro";
       <Button variant="primary" data-confirm>Save</Button>
     </Fragment>
   </Dialog>
+  <Dialog id="publish-unpublish" title="Unpublish this record?">
+    <p>The lexicon's record is deleted from the account's repo.</p>
+    <p class="hv-field-error" role="alert" data-slot="error" hidden></p>
+    <Fragment slot="actions">
+      <Button data-hv-close="cancel" autofocus>Cancel</Button>
+      <Button variant="danger" data-confirm>Unpublish</Button>
+    </Fragment>
+  </Dialog>
   <Dialog id="rule-delete" title="Delete the rule?">
     <p>Lexicons it covers follow the next matching rule, or stop being published. Published records aren't removed.</p>
     <p class="hv-field-error" role="alert" data-slot="error" hidden></p>

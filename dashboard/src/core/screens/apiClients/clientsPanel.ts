@@ -34,6 +34,8 @@ import {
   rateLimitLine,
   rateLimitOf,
   redirectRows,
+  asksGeneric,
+  withAtproto,
   sameLimit,
   type ClientForm,
   type ClientView,
@@ -518,6 +520,7 @@ export function clientsPanel(panel: HTMLElement, root: HTMLElement, { api, baseP
     const client = editingClient();
     origins.element.hidden = !(client ? editsOrigins(client) : form.type === "public");
     editing.querySelector<HTMLElement>("[data-slot=bucket]")!.hidden = form.rateMode !== "custom";
+    editing.querySelector<HTMLElement>("#client-scopes-generic")!.hidden = !asksGeneric(form.scopes);
   };
   editing.addEventListener(
     "input",
@@ -568,7 +571,7 @@ export function clientsPanel(panel: HTMLElement, root: HTMLElement, { api, baseP
     async () => {
       read();
       const client = editingClient();
-      const problem = clientProblem(form, { editing: client ? { redirects: client.redirectUris !== undefined } : undefined, httpsOnly: policy().httpsOnly });
+      const problem = clientProblem(form, { editing: client !== null, httpsOnly: policy().httpsOnly });
       if (problem) throw new Error(problem);
       const rateLimit = rateLimitOf(form) as RateLimit;
       if (client) {
@@ -576,7 +579,7 @@ export function clientsPanel(panel: HTMLElement, root: HTMLElement, { api, baseP
           name: form.name.trim(),
           clientUri: form.clientUri.trim(),
           ...(client.redirectUris !== undefined ? { redirectUris: splitList(form.redirects) } : {}),
-          ...(form.scopes.trim() ? { scopes: form.scopes.trim() } : {}),
+          ...(form.scopes.trim() ? { scopes: withAtproto(form.scopes) } : {}),
           ...(editsOrigins(client) ? { allowedOrigins: splitList(form.origins) } : {}),
           // Only a changed limit is sent, so saving a name never rewrites it.
           ...(sameLimit(rateLimit, rateLimitOf(formFrom(client, "edit")) as RateLimit) ? {} : { rateLimit }),
@@ -593,7 +596,7 @@ export function clientsPanel(panel: HTMLElement, root: HTMLElement, { api, baseP
         clientUri: form.clientUri.trim(),
         redirectUris: splitList(form.redirects),
         ...(form.type === "public" ? { allowedOrigins: splitList(form.origins) } : {}),
-        scopes: form.scopes.trim() || undefined,
+        scopes: withAtproto(form.scopes),
         // Always sent where the release has it: the API's own default is false.
         ...(api.capabilities.spaceConsent ? { requireSpaceConsent: form.spaceConsent ?? false } : {}),
         rateLimit,

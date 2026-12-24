@@ -75,7 +75,12 @@ export type ScriptTarget =
   | { kind: "event"; trigger: RepoEventTrigger; label: string }
   | { kind: "job"; type: string }
   | { kind: "hook"; hook: string }
+  /** Labels on accounts rather than records: `labeler.apply:_actor`. */
+  | { kind: "actor" }
   | { kind: "other" };
+
+/** The suffix a labeler.apply script takes for labels on accounts. */
+export const ACTOR_SUFFIX = "_actor";
 
 export function scriptTarget(id: string): ScriptTarget {
   const event = REPO_EVENTS.find((e) => e.trigger === id);
@@ -84,6 +89,7 @@ export function scriptTarget(id: string): ScriptTarget {
   if (!nsid) return { kind: "other" };
   if (trigger === "job.run") return { kind: "job", type: nsid };
   if (trigger === "hook") return { kind: "hook", hook: nsid };
+  if (trigger === "labeler.apply" && nsid === ACTOR_SUFFIX) return { kind: "actor" };
   return isHandlerTrigger(trigger) ? { kind: "lexicon", trigger, nsid } : { kind: "other" };
 }
 

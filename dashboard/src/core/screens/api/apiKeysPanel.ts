@@ -1,3 +1,4 @@
+import { formatCount } from "../../format";
 import { openDialog } from "@happyview/design-system/behaviors";
 import type { AdminApiKey, Permission } from "../../data/types";
 import { badge, stacked, stackedTable, timestamp } from "../../dom/bits";
@@ -130,7 +131,7 @@ export function apiKeysPanel(panel: HTMLElement, root: HTMLElement, { api, baseP
           h(
             "tr",
             null,
-            ["name", "status", "key", "last used", "created"].map((column) => h("th", { scope: "col" }, column)),
+            ["name", "status", "key", "permissions", "last used", "created"].map((column) => h("th", { scope: "col" }, column)),
           ),
         ),
         h(
@@ -147,6 +148,7 @@ export function apiKeysPanel(panel: HTMLElement, root: HTMLElement, { api, baseP
               ),
               h("td", null, status(key)),
               h("td", { class: "hv-mono" }, `${key.prefix}…`),
+              h("td", null, formatCount(key.permissions.length)),
               h("td", null, key.lastUsedAt ? timestamp(key.lastUsedAt) : muted("never")),
               h("td", null, timestamp(key.createdAt)),
             ),
@@ -184,6 +186,7 @@ export function apiKeysPanel(panel: HTMLElement, root: HTMLElement, { api, baseP
                 "dl",
                 { class: "hv-facts" },
                 fact("key", `${key.prefix}…`),
+                fact("permissions", formatCount(key.permissions.length)),
                 fact("last used", key.lastUsedAt ? stacked(key.lastUsedAt) : muted("never")),
                 fact("created at", stacked(key.createdAt)),
               ),

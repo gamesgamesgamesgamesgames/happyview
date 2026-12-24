@@ -6,15 +6,18 @@ import { confirming } from "../../dom/confirm";
 import { button, fact, h, loading, redraw } from "../../dom/h";
 import { pending, resource } from "../../dom/resource";
 import { onInstance } from "../../shell/instanceFrame";
+import { memberNames } from "../../ui/memberName";
 import { actorTypeahead } from "../../ui/typeahead";
 import { focusToolbar } from "../toolbar";
 
 /**
  * Integrations › Labelers: the labelers this instance takes labels from,
- * with add, pause or resume, and remove. Pausing is a PATCH, so it shows
+ * by handle where the instance resolves one, with add, pause or resume, and
+ * remove. Pausing is a PATCH, so it shows
  * only where the instance's release allows it.
  */
 onInstance("[data-screen=labelers]", (root, { api }, signal) => {
+  const nameOf = memberNames(api, signal);
   const $ = <E extends Element>(selector: string) => root.querySelector<E>(selector)!;
   const add = $<HTMLButtonElement>("[data-action=add]");
   const failure = $<HTMLElement>("[data-slot=failure]");
@@ -89,7 +92,7 @@ onInstance("[data-screen=labelers]", (root, { api }, signal) => {
           h(
             "div",
             { class: "hv-row-head" },
-            h("h2", { class: "hv-row-title" }, name),
+            h("h2", { class: "hv-row-title" }, labeler.handle ? `@${labeler.handle}` : nameOf(labeler.did)),
             h("span", { class: "hv-inline" }, badge(labeler.status, paused ? "warning" : "success"), labeler.declared && badge("happyview.toml")),
           ),
           h(

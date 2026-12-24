@@ -7,13 +7,14 @@ import { pending, resource } from "../../dom/resource";
 import type { CoreInstance } from "../../shell/instance";
 import { focusToolbar } from "../toolbar";
 
-/** A variable's row: encrypted, or unreadable with this instance's key and offered to set again. */
+/** A variable's row: encrypted, or unreadable with this instance's key, and offered to set again either way. */
 export function envVarRow(
   variable: ScriptVariable,
   trash: HTMLTemplateElement,
   onSetAgain: (event: Event) => void,
   onDelete: (event: Event) => void,
 ): HTMLElement {
+  const [again, againLabel] = variable.unreadable ? ["Set again", `Set ${variable.key} again`] : ["Replace value", `Replace ${variable.key}'s value`];
   const label = `Delete ${variable.key}`;
   return h(
     "div",
@@ -28,8 +29,10 @@ export function envVarRow(
         variable.unreadable ? badge("can't be read with this instance's key", "danger") : h("span", { class: "hv-muted" }, "encrypted"),
         variable.updatedAt && h("span", { class: "hv-sub" }, "set ", timestamp(variable.updatedAt, true)),
       ),
-      variable.unreadable &&
-        button({ "aria-label": `Set ${variable.key} again`, "data-keep": `env-again-${variable.key}`, "data-needs": "script-variables:create", onclick: onSetAgain }, "Set again"),
+      button(
+        { "aria-label": againLabel, "data-keep": `env-again-${variable.key}`, "data-needs": "script-variables:create", onclick: onSetAgain },
+        again,
+      ),
       h(
         "button",
         {
@@ -63,7 +66,7 @@ export function envPanel(panel: HTMLElement, root: HTMLElement, { api }: CoreIns
   const deleting = root.querySelector<HTMLDialogElement>("#script-env-delete")!;
   const trash = root.querySelector<HTMLTemplateElement>("template[data-icon=trash]")!;
   const key = setting.querySelector<HTMLInputElement>("#script-env-key")!;
-  const value = setting.querySelector<HTMLInputElement>("#script-env-value")!;
+  const value = setting.querySelector<HTMLTextAreaElement>("#script-env-value")!;
   const note = setting.querySelector<HTMLElement>("[data-slot=replacing]")!;
   const title = setting.querySelector<HTMLElement>(".hv-dialog-title")!;
   const confirm = setting.querySelector<HTMLButtonElement>("[data-confirm]")!;
@@ -86,10 +89,12 @@ export function envPanel(panel: HTMLElement, root: HTMLElement, { api }: CoreIns
   };
   const openSet = (existing: string, opener: HTMLElement) => {
     key.value = existing;
+    key.readOnly = existing !== "";
     value.value = "";
     tone();
-    cancel.autofocus = replacing();
-    key.autofocus = !replacing();
+    cancel.autofocus = false;
+    key.autofocus = !existing;
+    value.autofocus = Boolean(existing);
     openDialog(setting, opener);
   };
 

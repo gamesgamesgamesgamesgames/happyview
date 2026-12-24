@@ -1,7 +1,8 @@
-import { composeScriptId, isHandlerTrigger, isRepoEvent, isScriptTrigger, scriptTarget, suffixProblem } from "../../data/handlers";
+import { ACTOR_SUFFIX, composeScriptId, isHandlerTrigger, isRepoEvent, isScriptTrigger, scriptTarget, suffixProblem } from "../../data/handlers";
 import { isLocked, type LexiconSummary, type ScriptDetail, type ScriptTrigger } from "../../data/types";
 import { copyButton } from "../../dom/copy";
-import { fact, h, redraw } from "../../dom/h";
+import { AdminApiError } from "../../data/api";
+import { button, fact, h, redraw } from "../../dom/h";
 import { host } from "../../dom/host";
 import { choiceMenu } from "../../dom/menu";
 import { headerPart, setPageTitle } from "../../dom/pageHeader";
@@ -12,6 +13,10 @@ import type { CoreInstance } from "../../shell/instance";
 import { onInstance, relativePath } from "../../shell/instanceFrame";
 import { codeEditor, editorLanguage } from "../../ui/code/editor";
 import { followDeclarations } from "./editorDeclarations";
+import { noteAddedScript, returnLexicon } from "./added";
+import { migrateDialog } from "./migrate";
+import { STARTER_FILES } from "./starterFiles";
+import { isStarter, starterFor, startersFrom } from "./starters";
 import { DESCRIPTION_MAX, hookChoices, lexiconsFor, SCRIPT_TRIGGERS, saveScriptEdit, scriptProblem, TRIGGER_OPTIONS, type HookChoice } from "./rules";
 
 type Loaded = { lexicons: LexiconSummary[]; scripts: { id: string }[]; languages: string[]; script: ScriptDetail | null; hooks: HookChoice[] };
@@ -108,20 +113,32 @@ function form(
   const back = $<HTMLAnchorElement>("[data-slot=back]");
   const start = scriptTarget(script?.id ?? prefill ?? "");
   const project = script?.source === "project";
+  const starters = startersFrom(STARTER_FILES);
+  const fromLexicon = returnLexicon();
 
+  const trigger: ScriptTrigger =
+    start.kind === "lexicon" || start.kind === "event" ? start.trigger : start.kind === "actor" ? "labeler.apply" : start.kind === "job" ? "job.run" : start.kind === "hook" ? "hook" : "record.index";
+  const startLanguage = script?.language ?? (languages.length === 0 || languages.includes("lua") ? "lua" : languages[0]!);
   const initial: Fields = {
-    trigger:
-      start.kind === "lexicon" || start.kind === "event" ? start.trigger : start.kind === "job" ? "job.run" : start.kind === "hook" ? "hook" : "record.index",
-    nsid: start.kind === "lexicon" ? start.nsid : "",
+    trigger,
+    nsid: start.kind === "lexicon" ? start.nsid : start.kind === "actor" ? ACTOR_SUFFIX : "",
     jobType: start.kind === "job" ? start.type : "",
     hook: start.kind === "hook" ? start.hook : "",
-    language: script?.language ?? (languages.includes("lua") ? "lua" : (languages[0] ?? "lua")),
+    language: startLanguage,
     description: script?.description ?? "",
-    body: script?.body ?? "",
+    body: script ? script.body : starterFor(starters, trigger, startLanguage),
+  };
+  /** A new script's starter follows its trigger and language until it's edited. */
+  const restart = () => {
+    if (editing || !isStarter(starters, fields.body)) return;
+    fields.body = starterFor(starters, fields.trigger, fields.language);
+    editor.set(fields.body);
   };
   let fields: Fields = { ...initial };
   let busy = false;
   let failure: string | null = null;
+  let refused: string[] | null = null;
+  const refusedSlot = $<HTMLElement>("[data-slot=refused]");
   let stopDeclarations = () => {};
   signal.addEventListener("abort", () => stopDeclarations());
 
@@ -138,12 +155,13 @@ function form(
     signal,
   );
   $("[data-slot=editor]").append(editor.element);
-  back.href = `${basePath}${editing ? corePaths.script(editing) : corePaths.scripts()}`;
-  back.textContent = editing ? "Back to the script" : "Back to scripts";
+  back.href = `${basePath}${fromLexicon ? corePaths.lexicon(fromLexicon, "scripts") : editing ? corePaths.script(editing) : corePaths.scripts()}`;
+  back.textContent = fromLexicon ? "Back to the lexicon" : editing ? "Back to the script" : "Back to scripts";
 
   const derived = () => {
     const choices = lexiconsFor(fields.trigger, lexicons);
-    const chosen = choices.some((l) => l.nsid === fields.nsid) ? fields.nsid : "";
+    const actor = fields.trigger === "labeler.apply" && fields.nsid === ACTOR_SUFFIX;
+    const chosen = actor || choices.some((l) => l.nsid === fields.nsid) ? fields.nsid : "";
     const suffix = fields.trigger === "job.run" ? fields.jobType : fields.trigger === "hook" ? fields.hook : isRepoEvent(fields.trigger) ? "" : chosen;
     // A saved script keeps its id, even one the grammar refuses today.
     const missing = editing ? null : suffixProblem(fields.trigger, suffix);
@@ -189,12 +207,12 @@ function form(
       redraw(
         $("[data-slot=facts]"),
         script &&
-          start.kind === "lexicon" &&
+          (start.kind === "lexicon" || start.kind === "actor") &&
           h(
             "dl",
             { class: "hv-facts" },
             fact("Trigger", h("span", { class: "hv-mono" }, script.trigger)),
-            fact("Lexicon", h("span", { class: "hv-mono" }, script.nsid)),
+            start.kind === "actor" ? fact("Labels on", "Accounts") : fact("Lexicon", h("span", { class: "hv-mono" }, script.nsid)),
           ),
       );
       sync();
@@ -210,6 +228,7 @@ function form(
         onSelect: (value) => {
           if (!isScriptTrigger(value)) return;
           fields.trigger = value;
+          restart();
           target();
         },
       }),
@@ -253,7 +272,11 @@ function form(
           labelledby: "script-lexicon-label",
           describedby: lexiconWords ? "script-lexicon-helper" : undefined,
           value: chosen,
-          options: [{ value: "", label: "Choose a lexicon" }, ...choices.map((l) => ({ value: l.nsid, label: l.nsid }))],
+          options: [
+            { value: "", label: "Choose a lexicon" },
+            ...(fields.trigger === "labeler.apply" ? [{ value: ACTOR_SUFFIX, label: "Accounts (labels on accounts)" }, { separator: true as const }] : []),
+            ...choices.map((l) => ({ value: l.nsid, label: l.nsid })),
+          ],
           onSelect: (value) => {
             fields.nsid = value;
             target();
@@ -280,6 +303,7 @@ function form(
         options,
         onSelect: (value) => {
           fields.language = value;
+          restart();
           language();
           sync();
         },
@@ -338,17 +362,70 @@ function form(
       saving.then(
         () => {
           if (signal.aborted) return;
-          host().navigate(`${basePath}${corePaths.script(id)}`, { force: true });
+          if (!editing) noteAddedScript(id);
+          host().navigate(`${basePath}${fromLexicon ? corePaths.lexicon(fromLexicon, "scripts") : corePaths.script(id)}`, { force: true });
         },
         (cause: unknown) => {
           if (signal.aborted) return;
           failure = cause instanceof Error ? cause.message : "The script wasn't saved. Try again.";
+          refused = cause instanceof AdminApiError && cause.removedGlobals && fields.language === "lua" ? cause.removedGlobals : null;
           busy = false;
+          drawRefused();
           sync();
         },
       );
     },
     { signal },
+  );
+
+  const migrate = migrateDialog(root, api, signal);
+  function drawRefused() {
+    redraw(
+      refusedSlot,
+      refused &&
+        h(
+          "div",
+          { class: "hv-notice hv-stack", role: "note" },
+          h("p", null, `This script still reads removed v2 globals: ${refused.join(", ")}.`),
+          h(
+            "div",
+            { class: "hv-section-actions" },
+            button(
+              {
+                "data-keep": "migrate",
+                onclick: (event) =>
+                  migrate(
+                    derived().id,
+                    {
+                      body: fields.body,
+                      draft: (source) => {
+                        fields.body = source;
+                        editor.set(source);
+                        refused = null;
+                        failure = null;
+                        drawRefused();
+                        sync();
+                      },
+                    },
+                    event.currentTarget as HTMLElement,
+                  ),
+              },
+              "Migrate this script",
+            ),
+          ),
+        ),
+    );
+  }
+
+  root.addEventListener(
+    "keydown",
+    (event) => {
+      if (event.key !== "Enter" || !(event.metaKey || event.ctrlKey)) return;
+      event.preventDefault();
+      event.stopPropagation();
+      element.requestSubmit();
+    },
+    { signal, capture: true },
   );
 
   jobType.value = fields.jobType;

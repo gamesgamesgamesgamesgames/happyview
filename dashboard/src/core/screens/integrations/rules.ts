@@ -27,6 +27,32 @@ export function covers(pattern: string, nsid: string): boolean {
   return p === "*" || p === nsid || (p.endsWith(".*") && nsid.startsWith(p.slice(0, -1)));
 }
 
+/** How specific a pattern is, as HappyView ranks them: `*`, then prefixes by length, then exact NSIDs. */
+function specificity(pattern: string): [number, number] {
+  const p = pattern.trim();
+  if (p === "*") return [0, 0];
+  return p.endsWith(".*") ? [1, p.slice(0, -2).split(".").length] : [2, p.split(".").length];
+}
+
+const moreSpecific = (a: string, b: string) => {
+  const [x, y] = [specificity(a), specificity(b)];
+  return x[0] > y[0] || (x[0] === y[0] && x[1] > y[1]);
+};
+
+/** The lexicons a new pattern matches, and how many of those a more specific rule already takes. */
+export function coverageOf(pattern: string, others: string[], nsids: string[]): { matched: number; claimed: number } {
+  const matched = nsids.filter((nsid) => covers(pattern, nsid));
+  const claimed = matched.filter((nsid) => others.some((o) => covers(o, nsid) && moreSpecific(o, pattern)));
+  return { matched: matched.length, claimed: claimed.length };
+}
+
+export function coverageText({ matched, claimed }: { matched: number; claimed: number }): string {
+  if (matched === 0) return "Matches no lexicons.";
+  const head = `Matches ${matched} ${matched === 1 ? "lexicon" : "lexicons"}.`;
+  if (claimed === 0) return head;
+  return `${head} ${claimed === 1 ? "1 of them follows" : `${claimed} of them follow`} a more specific rule.`;
+}
+
 /** A target's name: its handle or DID, or what kind of account it is. */
 export function targetName(t: Pick<PublishTarget, "kind" | "did" | "handle">): string {
   if (t.handle) return `@${t.handle}`;

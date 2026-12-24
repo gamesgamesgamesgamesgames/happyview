@@ -39,9 +39,40 @@ export const SCRIPT_SORTS: SortField<ScriptSummary>[] = [
   { id: "runtime", label: "Average runtime", get: (s) => s.stats?.meanMs ?? undefined },
 ];
 
+export const FAMILY_LABELS = {
+  record: "Record events",
+  xrpc: "XRPC handlers",
+  labeler: "Label arrivals",
+  job: "Job runners",
+  account: "Identity and account events",
+  hook: "Plugin hooks",
+} as const;
+export type ScriptFamily = keyof typeof FAMILY_LABELS;
+
+/** Which kind of trigger a script answers; undefined for an id HappyView can't parse. */
+export function familyOf(id: string): ScriptFamily | undefined {
+  const target = scriptTarget(id);
+  if (target.kind === "event") return "account";
+  if (target.kind === "job") return "job";
+  if (target.kind === "hook") return "hook";
+  if (target.kind === "actor") return "labeler";
+  if (target.kind !== "lexicon") return undefined;
+  return target.trigger === "labeler.apply" ? "labeler" : target.trigger.startsWith("xrpc.") ? "xrpc" : "record";
+}
+
+/** What a script's migration badge says on hover. */
+export const migrationHint = (names: string[]) => (names[0] === "unparseable" ? "This script doesn't parse as Lua." : `Still reads ${names.join(", ")}.`);
+
 export function scriptFilters(list: ScriptSummary[]): FilterDef<ScriptSummary>[] {
   const distinct = (pick: (s: ScriptSummary) => string) => [...new Set(list.map(pick))].sort().map((v) => ({ value: v, label: v }));
   return [
+    {
+      kind: "choice",
+      id: "family",
+      label: "Family",
+      options: (Object.keys(FAMILY_LABELS) as ScriptFamily[]).map((value) => ({ value, label: FAMILY_LABELS[value] })),
+      get: (s) => familyOf(s.id) ?? "",
+    },
     { kind: "choice", id: "trigger", label: "Trigger", options: distinct((s) => s.trigger), get: (s) => s.trigger },
     { kind: "choice", id: "language", label: "Language", options: distinct((s) => s.language), get: (s) => s.language },
     {
@@ -142,9 +173,18 @@ export function scriptTitle(id: string, target: ScriptTarget): string {
       return `Job: ${target.type}`;
     case "hook":
       return `Plugin hook: ${target.hook}`;
+    case "actor":
+      return `Accounts: ${handlerLabel("labeler.apply")}`;
     case "other":
       return id;
   }
+}
+
+/** How an action's record script falls back to record.index, and the other way round. */
+export function kindNote(target: ScriptTarget): string | null {
+  if (target.kind !== "lexicon" || !target.trigger.startsWith("record.")) return null;
+  if (target.trigger === "record.index") return "Runs for any action on these records that has no script of its own.";
+  return `Runs only when a record is ${target.trigger.slice("record.".length)}d. Without it, record.index:${target.nsid} runs, if there is one.`;
 }
 
 export function deleteEffect(target: ScriptTarget): string {
@@ -158,6 +198,7 @@ export function deleteEffect(target: ScriptTarget): string {
     case "hook":
       return "The plugin acts as if nobody implements the hook.";
     case "event":
+    case "actor":
     case "other":
       return "Events stop running through it.";
   }

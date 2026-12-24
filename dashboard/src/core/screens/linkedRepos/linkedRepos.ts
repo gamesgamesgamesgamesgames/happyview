@@ -14,6 +14,7 @@ import { listing } from "../../ui/listing";
 import { applyList } from "@happyview/design-system/behaviors";
 import { actorTypeahead } from "../../ui/typeahead";
 import { focusToolbar } from "../toolbar";
+import { scopeBuilder } from "./scopeBuilder";
 import { grantName, INVITE_LIFETIMES, matchesRepo, REPO_FILTERS, REPO_SORTS, repoQuery, safeAuthorizeUrl, STATUS_LABELS, STATUS_TONES } from "./grants";
 
 /**
@@ -41,13 +42,17 @@ onInstance("[data-screen=linked-repos]", (root, { api, basePath }, signal) => {
   const copy = $<HTMLTemplateElement>("template[data-copy]");
   const search = $<HTMLInputElement>("[data-hv-search] input");
   const reason = $<HTMLInputElement>("#repo-reason");
-  const scopes = $<HTMLTextAreaElement>("#repo-scopes");
+  const authorizeNow = adding.querySelector<HTMLButtonElement>("[data-action=authorize-now]")!;
+  const scopes = scopeBuilder(adding.querySelector("[data-slot=scopes]")!, () => adding.dispatchEvent(new Event("input")));
 
   let query = "";
   let busy: string | null = null;
   let showingId: string | null = null;
   let inviteFor: LinkedRepo | null = null;
   let deleteFor: LinkedRepo | null = null;
+  /** The grant this add dialog already made, so a failed sign-in or invite is retried without making another. */
+  let made: LinkedRepo | null = null;
+  let signingIn = false;
   let lifetime = INVITE_LIFETIMES[1]!.value;
   /** Bumped per grant when an invite is minted, so its open invites list reads again. */
   const generations = new Map<string, number>();
@@ -81,20 +86,27 @@ onInstance("[data-screen=linked-repos]", (root, { api, basePath }, signal) => {
     failure.hidden = !message;
   };
 
-  const authorize = async (repo: LinkedRepo) => {
-    busy = repo.id;
-    say(null);
-    draw();
-    // Opened before the request, so the browser treats it as the click's own window.
-    const tab = window.open("", "_blank");
+  /** Sends a tab opened during the click (so it counts as the click's own) to the account's sign-in. */
+  const signIn = async (id: string, tab: Window | null) => {
     try {
-      const url = safeAuthorizeUrl(await api.authorizeLinkedRepo(repo.id));
+      const url = safeAuthorizeUrl(await api.authorizeLinkedRepo(id));
       if (tab) {
         tab.opener = null;
         tab.location.href = url;
       } else window.location.assign(url);
     } catch (cause) {
       tab?.close();
+      throw cause;
+    }
+  };
+
+  const authorize = async (repo: LinkedRepo) => {
+    busy = repo.id;
+    say(null);
+    draw();
+    try {
+      await signIn(repo.id, window.open("", "_blank"));
+    } catch (cause) {
       say(cause instanceof Error ? cause.message : "Authorization didn't start. Try again.");
     } finally {
       busy = null;
@@ -183,7 +195,9 @@ onInstance("[data-screen=linked-repos]", (root, { api, basePath }, signal) => {
           h(
             "dl",
             { class: "hv-facts" },
+            repo.reason && fact("reason", repo.reason, true),
             fact("scopes", h("span", { class: "hv-mono" }, repo.scopes), true),
+            fact("last refreshed", repo.lastRefreshedAt ? timestamp(repo.lastRefreshedAt) : h("span", { class: "hv-muted" }, "never")),
             repo.lastError && fact("last error", h("span", null, repo.lastError), true),
           ),
           h("div", { class: "hv-row-foot" }, actions(repo, "row")),
@@ -364,41 +378,91 @@ onInstance("[data-screen=linked-repos]", (root, { api, basePath }, signal) => {
   const typeahead = actorTypeahead(adding.querySelector("[data-typeahead]")!, { onInput: (value) => check.check(value) }, signal);
   const settled = () => check.state().state === "empty" || check.state().state === "confirmed";
 
-  add.addEventListener("click", () => openDialog(adding, add), { signal });
+  const syncAdding = () => {
+    authorizeNow.hidden = made ? !made.did && !made.handle : check.state().state !== "confirmed";
+  };
+  adding.addEventListener("input", syncAdding, { signal });
+  add.addEventListener(
+    "click",
+    () => {
+      scopes.reset();
+      syncAdding();
+      openDialog(adding, add);
+    },
+    { signal },
+  );
   adding.addEventListener(
     "hv-dialog-close",
     () => {
       typeahead.set("");
       check.check("");
-      scopes.value = "";
+      if (made) paging.reload();
+      made = null;
+      signingIn = false;
+    },
+    { signal },
+  );
+  const grant = async () => {
+    if (made) return made;
+    const problem = scopes.problem();
+    if (problem) throw new Error(problem);
+    const found = check.state();
+    if (found.state !== "empty" && found.state !== "confirmed") throw new Error("Wait for the account to be checked.");
+    made = await api.createLinkedRepo({ handle: found.state === "confirmed" ? found.did : undefined, reason: reason.value.trim() || undefined, scopes: scopes.scopes() });
+    return made;
+  };
+  const confirmAdd = adding.querySelector<HTMLButtonElement>("[data-confirm]")!;
+  authorizeNow.addEventListener(
+    "click",
+    () => {
+      signingIn = true;
+      confirmAdd.click();
     },
     { signal },
   );
   confirming(
     adding,
     async () => {
-      if (!scopes.value.trim()) throw new Error("Give the grant its scopes.");
-      const found = check.state();
-      if (found.state !== "empty" && found.state !== "confirmed") throw new Error("Wait for the account to be checked.");
-      await api.createLinkedRepo({ handle: found.state === "confirmed" ? found.did : undefined, reason: reason.value.trim() || undefined, scopes: scopes.value.trim() });
-      paging.reload();
+      const now = signingIn;
+      signingIn = false;
+      const tab = now ? window.open("", "_blank") : null;
+      loading(authorizeNow, now);
+      try {
+        const repo = await grant();
+        if (now) {
+          await signIn(repo.id, tab);
+          return;
+        }
+        const invite = await api.mintLinkedRepoInvite(repo.id, Number(INVITE_LIFETIMES[1]!.value));
+        showInvite(repo, invite);
+      } catch (cause) {
+        tab?.close();
+        syncAdding();
+        throw made ? new Error(`The grant was made, but ${cause instanceof Error ? cause.message : "the next step failed."} Try again to finish.`) : cause;
+      } finally {
+        loading(authorizeNow, false);
+      }
     },
     { ready: settled },
     signal,
   );
 
+  /** The minted link, shown once the dialog that asked for it has closed. */
+  function showInvite(repo: LinkedRepo, invite: { url: string; expiresAt: string }, from: HTMLDialogElement = adding) {
+    generations.set(repo.id, (generations.get(repo.id) ?? 0) + 1);
+    minted.querySelector(".hv-dialog-title")!.textContent = `The invite for ${grantName(repo)}`;
+    redraw(
+      minted.querySelector("[data-slot=invite]")!,
+      frag(h("p", { class: "hv-secret" }, h("span", null, invite.url), copyButton(copy, invite.url, "Copy the invite link")), h("p", { class: "hv-sub" }, "Expires ", timestamp(invite.expiresAt))),
+    );
+    from.addEventListener("hv-dialog-close", () => openDialog(minted), { once: true, signal });
+  }
+
   confirming(
     inviting,
     async () => {
       if (!inviteFor) return;
-      const made = await api.mintLinkedRepoInvite(inviteFor.id, Number(lifetime));
-      generations.set(inviteFor.id, (generations.get(inviteFor.id) ?? 0) + 1);
-      minted.querySelector(".hv-dialog-title")!.textContent = `The invite for ${grantName(inviteFor)}`;
-      redraw(
-        minted.querySelector("[data-slot=invite]")!,
-        frag(h("p", { class: "hv-secret" }, h("span", null, made.url), copyButton(copy, made.url, "Copy the invite link")), h("p", { class: "hv-sub" }, "Expires ", timestamp(made.expiresAt))),
-      );
-      inviting.addEventListener("hv-dialog-close", () => openDialog(minted), { once: true, signal });
+      showInvite(inviteFor, await api.mintLinkedRepoInvite(inviteFor.id, Number(lifetime)), inviting);
     },
     {},
     signal,

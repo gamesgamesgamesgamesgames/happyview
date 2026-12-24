@@ -20,7 +20,8 @@ import { resolveViewer, teamActions } from "./viewer";
  * or remove them. The owner's permissions are everything and don't change;
  * nobody changes their own. Each action shows only to a viewer who holds its
  * users:* permission. With no template HappyView grants Viewer, so the
- * menu's first choice says so. Transferring ownership isn't offered.
+ * menu's first choice says so. The owner can hand ownership to another
+ * member, except where a hosting platform's account is the owner.
  */
 onInstance("[data-screen=team]", (root, { api, viewerDid, extensions }, signal) => {
   const $ = <E extends Element>(selector: string) => root.querySelector<E>(selector)!;
@@ -30,6 +31,7 @@ onInstance("[data-screen=team]", (root, { api, viewerDid, extensions }, signal) 
   const adding = $<HTMLDialogElement>("#team-add");
   const editingDialog = $<HTMLDialogElement>("#team-permissions");
   const removing = $<HTMLDialogElement>("#team-remove");
+  const owning = $<HTMLDialogElement>("#team-owner");
   const editable = api.capabilities.patchRequests;
   let template = "";
   let editing: TeamMember | null = null;
@@ -102,6 +104,21 @@ onInstance("[data-screen=team]", (root, { api, viewerDid, extensions }, signal) 
                   },
                 },
                 "Permissions",
+              ),
+            !member.isSuper &&
+              me.all &&
+              api.capabilities.ownerTransfer &&
+              button(
+                {
+                  "aria-label": `Make ${name} the owner`,
+                  "data-keep": `owner-${member.id}`,
+                  onclick: (event) => {
+                    target = member;
+                    owning.querySelector(".hv-dialog-title")!.textContent = `Make ${name} the owner?`;
+                    openDialog(owning, event.currentTarget as HTMLElement);
+                  },
+                },
+                "Make owner",
               ),
             !member.isSuper &&
               !self &&
@@ -201,6 +218,16 @@ onInstance("[data-screen=team]", (root, { api, viewerDid, extensions }, signal) 
       team.reload();
     },
     {},
+    signal,
+  );
+  confirming(
+    owning,
+    async () => {
+      if (!target) return;
+      await api.transferOwnership(target.id);
+      team.reload();
+    },
+    { after: focusToolbar },
     signal,
   );
   confirming(

@@ -1,8 +1,8 @@
 import { AdminApiError } from "../../data/api";
-import { diffLines, diffStats, withContext, type DiffLine } from "../../data/diff";
+import { diffLines, diffStats, withContext } from "../../data/diff";
 import type { ValidationIssue } from "../../data/types";
 import { lineForPath, parseJson } from "../../data/validate";
-import { codeView } from "../../dom/code";
+import { codeView, diffView } from "../../dom/code";
 import { button, h, loading, redraw } from "../../dom/h";
 import { codeEditor } from "../../ui/code/editor";
 import { LEXICON_PATH } from "../../ui/code/paths";
@@ -248,41 +248,6 @@ function issueList(issues: IssueAt[], id: string, goToLine: (line: number) => vo
           h("span", { class: "hv-issue-severity" }, issue.severity === "error" ? "Error" : "Warning"),
           issue.path && h("span", { class: "hv-mono hv-muted" }, issue.path),
           h("span", null, issue.message),
-        ),
-      ),
-    ),
-  );
-}
-
-function diffView(lines: (DiffLine | null)[]): HTMLElement {
-  if (lines.length === 0) return h("p", { class: "hv-muted" }, "No changes.");
-  return h(
-    "figure",
-    { class: "hv-code hv-diff" },
-    h("figcaption", { class: "hv-code-head" }, "Changes"),
-    h(
-      "pre",
-      { tabindex: "0" },
-      h(
-        "code",
-        null,
-        lines.map((line) =>
-          line === null
-            ? h("span", { class: "hv-diff-gap" }, "⋯\n")
-            : h(
-                "span",
-                { class: "hv-code-line", "data-diff": line.kind },
-                h("span", { class: "hv-code-gutter", "aria-hidden": "true" }, line.kind === "added" ? "" : String(line.oldLine ?? "")),
-                h("span", { class: "hv-code-gutter", "aria-hidden": "true" }, line.kind === "removed" ? "" : String(line.newLine ?? "")),
-                h(
-                  "span",
-                  { class: "hv-diff-sign" },
-                  line.kind === "added" ? "+" : line.kind === "removed" ? "−" : " ",
-                  h("span", { class: "hv-visually-hidden" }, line.kind === "added" ? " added: " : line.kind === "removed" ? " removed: " : ""),
-                ),
-                line.text || " ",
-                "\n",
-              ),
         ),
       ),
     ),

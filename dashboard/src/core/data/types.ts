@@ -252,9 +252,26 @@ export type ScriptSummary = {
   locked?: boolean;
   editedSinceDeploy?: { at: string; by: string } | null;
   stats?: ScriptStats;
+  /** Removed v2 globals the body still reads; `["unparseable"]` when it isn't Lua at all. Empty once on the v3 contract. */
+  needsMigration?: string[];
+  /** A compiled module's handler answers this trigger: it has no body and changes when the module is rebuilt. */
+  module?: ScriptModule | null;
+  /** False when its id breaks today's NSID rules: it still runs, but once deleted it can't be made again. */
+  recreatable?: boolean;
+  /** A script saved here sits under this project file, and runs again if the file goes. */
+  shadowsStored?: boolean;
 };
 
+/** A compiled module's handler: its `[modules.<name>]` key, its crate's path, its Rust function, and the build's sha256. */
+export type ScriptModule = { module: string; path: string; handler: string; hash: string };
+
 export type ScriptDetail = ScriptSummary & { body: string };
+
+/** A script on a plugin hook that never runs: the plugin isn't installed, or doesn't declare the hook. */
+export type DerelictHook = { triggerId: string; pluginId: string; hook: string; reason: "plugin_not_installed" | "hook_not_declared" | (string & {}); path?: string };
+
+/** The v3 codemod's rewrite: the new source, what it left marked `-- codemod:` (lines in the original), and whether it differs. */
+export type CodemodResult = { source: string; notes: { line: number; message: string }[]; changed: boolean };
 
 export type ValidationIssue = {
   /** Dotted path into the document; empty for the document as a whole. */
@@ -537,8 +554,34 @@ export type ScriptMetric = {
   p95Ms: number | null;
   maxMs: number | null;
   peakMemoryBytes: number | null;
+  /** Runs by how they ended: `ok`, `timeout`, and each kind of error. */
+  outcomes: Record<string, number>;
+  /** Mean time in the script's own code, and in the host calls it made. */
+  guestMeanMs: number | null;
+  hostMeanMs: number | null;
 };
 export type MetricsWindow = "1h" | "24h" | "7d" | "30d";
+export type MetricsStep = "1m" | "30m" | "1h" | "1d";
+
+/** One script's runs over a window (GET /admin/metrics/scripts/{trigger}), with a point per step. */
+export type ScriptSeries = {
+  trigger: string;
+  kind: string;
+  layers: string[];
+  step: MetricsStep;
+  /** How long stored windows (7d, 30d) are kept; 0 for forever. */
+  retentionDays?: number;
+  runs: number;
+  outcomes: Record<string, number>;
+  wallMs: { p50: number | null; p95: number | null; max: number | null; mean: number | null };
+  /** Mean time in each stage of a run; null where it wasn't measured. */
+  stages: { prepare: number | null; link: number | null; allocate: number | null; guest: number | null; host: number | null; settle: number | null; teardown: number | null };
+  hostImports: { name: string; calls: number; meanMs: number }[];
+  memoryPeak: { max: number | null; mean: number | null };
+  /** Compiled modules only; null when the interpreter doesn't count them. */
+  instructionsMean: number | null;
+  points: { start: string; runs: number; outcomes: Record<string, number>; p50Ms: number | null; p95Ms: number | null; maxMs: number | null }[];
+};
 
 /** An admin API key (GET /admin/api-keys): the signed-in admin's own. */
 export type AdminApiKey = {
@@ -611,7 +654,12 @@ export type PublishTarget = {
   handle: string | null;
   available: boolean;
   reason: string | null;
+  /** Whether its grant can delete a published record. */
+  canUnpublish: boolean;
 };
+
+/** A lexicon record still in a repo after its lexicon was deleted. */
+export type OrphanedPublication = { nsid: string; did: string };
 
 export type RuleInput = { targetKind: "instance" | "linked_repo"; linkedRepoId?: string | null; autoPublish?: boolean };
 

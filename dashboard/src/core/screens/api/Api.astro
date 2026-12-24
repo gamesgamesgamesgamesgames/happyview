@@ -11,7 +11,7 @@ import ListFilters from "@happyview/design-system/astro/ListFilters.astro";
 import PermissionPicker from "../../ui/PermissionPicker.astro";
 import SearchField from "@happyview/design-system/astro/SearchField.astro";
 import UnsavedDialog from "../../ui/UnsavedDialog.astro";
-import { CLIENT_FILTERS, CLIENT_SORTS, POLYFILL_CONSENT_DOCS } from "../apiClients/clientRules";
+import { CLIENT_FILTERS, CLIENT_SORTS, PERMISSION_SETS_DOCS, POLYFILL_CONSENT_DOCS } from "../apiClients/clientRules";
 import PageHeader from "@happyview/design-system/astro/PageHeader.astro";
 import { KEY_SORTS, keyFilters, PROXY_MODES, ROUTING } from "./rules";
 
@@ -140,7 +140,10 @@ const tabs = Object.keys(API_TAB_LABELS) as ApiTab[];
       <div class="hv-field">
         <label for="client-scopes" class="hv-field-label">Scopes</label>
         <input id="client-scopes" class="hv-input" autocomplete="off" spellcheck="false" aria-describedby="client-scopes-helper" />
-        <p id="client-scopes-helper" class="hv-field-helper">Space-separated. Default: atproto</p>
+        <p id="client-scopes-helper" class="hv-field-helper">Space-separated. atproto is always one of them.</p>
+        <p id="client-scopes-generic" class="hv-notice hv-notice--danger" role="note" hidden>
+          transition:generic lets the client write to any collection. Specific scopes or <a href={PERMISSION_SETS_DOCS} target="_blank" rel="noopener noreferrer">permission sets</a> grant less.
+        </p>
       </div>
       <fieldset class="hv-fieldset">
         <legend class="hv-setting-label">Rate limit</legend>

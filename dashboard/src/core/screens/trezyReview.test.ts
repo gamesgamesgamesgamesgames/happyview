@@ -5,7 +5,7 @@ import { acceptance, attention, capabilitiesByRisk, manifestUrlProblem, newCapab
 import { applyList, passes, type ListState } from "@happyview/design-system/behaviors";
 import { matchesSearch, permissionDiff, togglePermission } from "../ui/permissionRules";
 import { proxyPatternProblem, proxyToSave, splitPatterns } from "./api/rules";
-import { covers, patternProblem } from "./integrations/rules";
+import { coverageOf, coverageText, covers, patternProblem } from "./integrations/rules";
 
 const fixtures = () => createFixtureAdapter({ latencyMs: 0 });
 
@@ -68,6 +68,32 @@ describe("publishing rules", () => {
     expect(patternProblem("com.example")).toContain("three segments");
     expect(covers("com.example.*", "com.example.post")).toBe(true);
     expect(covers("com.example.*", "com.examples.post")).toBe(false);
+  });
+
+  test("a new pattern says what it matches, and what a more specific rule already takes", () => {
+    const nsids = ["com.example.post", "com.example.like", "com.example.feed.item", "org.other.thing"];
+    expect(coverageText(coverageOf("*", ["com.example.*"], nsids))).toBe("Matches 4 lexicons. 3 of them follow a more specific rule.");
+    expect(coverageText(coverageOf("com.example.*", ["*", "com.example.feed.*"], nsids))).toBe("Matches 3 lexicons. 1 of them follows a more specific rule.");
+    expect(coverageText(coverageOf("com.example.post", ["com.example.*"], nsids))).toBe("Matches 1 lexicon.");
+    expect(coverageText(coverageOf("net.none.*", [], nsids))).toBe("Matches no lexicons.");
+  });
+
+  test("records left by deleted lexicons are listed and unpublished", async () => {
+    const { api, calls } = recorder({
+      "GET /admin/lexicon-publishing": {
+        targets: [{ kind: "instance", linked_repo_id: null, did: "did:plc:a", handle: null, available: true, unavailable_reason: null, can_unpublish: false }],
+        rules: [],
+        orphans: [{ nsid: "a.b.gone", did: "did:plc:a" }, { nsid: "a.b.never", did: null }],
+      },
+    });
+    expect((await api.listPublishTargets())[0]!.canUnpublish).toBe(false);
+    expect(await api.listOrphanedPublications()).toEqual([{ nsid: "a.b.gone", did: "did:plc:a" }]);
+    await api.unpublishLexicon("a.b.gone");
+    expect(calls.at(-1)).toEqual({ method: "POST", path: "/admin/lexicon-publishing/unpublish", json: { nsid: "a.b.gone" } });
+    const f = fixtures();
+    const [first] = await f.listOrphanedPublications();
+    await f.unpublishLexicon(first!.nsid);
+    expect(await f.listOrphanedPublications()).toEqual([]);
   });
 
   test("the adapter's bodies: auto-publish defaults off; edit is a PATCH; delete", async () => {

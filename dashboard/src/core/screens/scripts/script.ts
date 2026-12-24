@@ -5,17 +5,20 @@ import { badge, timestamp } from "../../dom/bits";
 import { codeView } from "../../dom/code";
 import { confirming } from "../../dom/confirm";
 import { copyButton } from "../../dom/copy";
-import { fact, h, redraw, stat } from "../../dom/h";
+import { button, fact, h, redraw, stat } from "../../dom/h";
 import { host } from "../../dom/host";
 import { headerPart } from "../../dom/pageHeader";
 import { resource, staleNotice, viewState } from "../../dom/resource";
 import { formatBytes, formatCount, formatMs } from "../../format";
 import { corePaths, resolveCoreRoute } from "../../routes";
 import { onInstance, relativePath } from "../../shell/instanceFrame";
+import { viewing } from "../../shell/viewer";
 import { editorLanguage } from "../../ui/code/editor";
 import { editedBadge, handles } from "../../ui/memberName";
 import { mainRegion } from "../toolbar";
-import { deleteEffect, scriptTitle } from "./rules";
+import { backfillHint, takeAddedScript } from "./added";
+import { migrateDialog } from "./migrate";
+import { deleteEffect, kindNote, scriptTitle } from "./rules";
 
 const lexiconFact = (target: ScriptTarget, basePath: string) =>
   target.kind === "lexicon" && fact("Lexicon", h("a", { class: "hv-mono", href: `${basePath}${corePaths.lexicon(target.nsid, "scripts")}` }, target.nsid));
@@ -39,6 +42,8 @@ onInstance("[data-screen=script]", (root, instance, signal) => {
   const meta = $<HTMLElement>("[data-slot=meta]");
   const actions = headerPart($("[data-slot=actions]"), "actions");
   const deleting = $<HTMLDialogElement>("#script-delete");
+  const migrate = migrateDialog(root, api, signal);
+  const added = takeAddedScript();
   const handle = handles(api);
   const detail = resource(() => api.getScript(id), draw, signal);
   $<HTMLAnchorElement>("[data-slot=edit]").href = `${basePath}${corePaths.editScript(id)}`;
@@ -75,22 +80,35 @@ onInstance("[data-screen=script]", (root, instance, signal) => {
     synced.hidden = !(script.source === "project" && !isLocked(script) && script.editedSinceDeploy);
     $("[data-slot=effect]").textContent = deleteEffect(target);
     deleting.querySelector(".hv-dialog-title")!.textContent = `Delete ${script.id}?`;
+    $<HTMLElement>("[data-slot=final]").hidden = script.recreatable !== false;
+    deleting.querySelector("[data-confirm] .hv-button-body")!.textContent = script.recreatable === false ? "Delete anyway" : "Delete script";
+    redraw($("[data-slot=notices]"), notices(script, target));
+    $<HTMLElement>("[data-slot=source-section]").hidden = Boolean(script.module);
     redraw(
       $("[data-slot=facts]"),
       h(
         "dl",
         { class: "hv-facts" },
         lexiconFact(target, basePath),
-        fact("Language", [h("span", { class: "hv-mono" }, script.language), !script.runnable && badge("No interpreter installed", "danger")]),
-        fact("Source", script.source === "project" ? h("span", { class: "hv-mono" }, script.path ?? "") : "Saved on this instance"),
+        target.kind === "actor" && fact("Labels on", "Accounts"),
+        script.module
+          ? [
+              fact("Module", h("span", { class: "hv-mono" }, script.module.module)),
+              fact("Crate", h("span", { class: "hv-mono" }, script.module.path)),
+              script.module.handler && fact("Handler", h("span", { class: "hv-mono" }, script.module.handler)),
+              fact("Build", h("span", { class: "hv-mono hv-break" }, script.module.hash)),
+            ]
+          : [
+              fact("Language", [h("span", { class: "hv-mono" }, script.language), !script.runnable && badge("No interpreter installed", "danger")]),
+              fact("Source", script.source === "project" ? h("span", { class: "hv-mono" }, script.path ?? "") : "Saved on this instance"),
+            ],
         script.updatedAt && fact("Updated", timestamp(script.updatedAt)),
         script.description && fact("Description", script.description, true),
       ),
     );
     const stats = script.stats;
     $<HTMLElement>("[data-slot=stats]").hidden = !stats;
-    redraw(
-      $("[data-slot=figures]"),
+    redraw($("[data-slot=figures]"), [
       stats &&
         h(
           "dl",
@@ -100,8 +118,50 @@ onInstance("[data-screen=script]", (root, instance, signal) => {
           stat("Avg runtime", stats.meanMs === null ? "—" : formatMs(stats.meanMs)),
           stat("Peak memory", stats.peakMemoryBytes === null ? "—" : formatBytes(stats.peakMemoryBytes)),
         ),
-    );
-    redraw($("[data-slot=source]"), codeView(script.body, "Script source", { language: editorLanguage(script.language) }));
+      stats &&
+        viewing(instance).holds("metrics:read") &&
+        h("p", null, h("a", { href: `${instance.basePath}${corePaths.scriptsTab("performance")}?trigger=${encodeURIComponent(script.id)}` }, "More on its runs")),
+    ]);
+    redraw($("[data-slot=source]"), !script.module && codeView(script.body, "Script source", { language: editorLanguage(script.language) }));
+  }
+
+  function notices(script: ScriptDetail, target: ScriptTarget) {
+    const pending = script.needsMigration ?? [];
+    return [
+      script.module && h("p", { class: "hv-notice", role: "note" }, "A compiled module answers this trigger. It changes when the module is rebuilt."),
+      !script.module &&
+        !script.runnable &&
+        h(
+          "p",
+          { class: "hv-notice hv-notice--danger", role: "note" },
+          `No interpreter is installed for ${script.language}, so this script doesn't run, and every trigger it's on fails until one is. Install one from `,
+          h("a", { href: `${basePath}${corePaths.plugins()}` }, "Plugins"),
+          ".",
+        ),
+      pending.length > 0 &&
+        h(
+          "div",
+          { class: "hv-notice hv-stack", role: "note" },
+          h("p", null, pending[0] === "unparseable" ? "This script doesn't parse as Lua, so whether it's on the v3 contract can't be read." : `This script still reads removed v2 globals: ${pending.join(", ")}.`),
+          script.language === "lua" &&
+            pending[0] !== "unparseable" &&
+            h(
+              "div",
+              { class: "hv-section-actions" },
+              button(
+                {
+                  "data-keep": "migrate",
+                  onclick: (event) =>
+                    migrate(id, { body: script.body, canApply: !isLocked(script) && viewing(instance).holds("scripts:manage"), applied: () => detail.reload() }, event.currentTarget as HTMLElement),
+                },
+                "Migrate",
+              ),
+            ),
+        ),
+      script.source === "project" && script.shadowsStored && h("p", { class: "hv-notice", role: "note" }, "A version saved on this instance is kept, and runs again if the file is removed."),
+      kindNote(target) && h("p", { class: "hv-sub" }, kindNote(target)),
+      added && target.kind === "lexicon" && added === target.nsid && backfillHint(added, undefined, basePath),
+    ];
   }
   draw();
 });

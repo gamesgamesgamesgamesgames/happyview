@@ -1,7 +1,12 @@
 import type { Acceptance, CataloguePlugin, InstalledPlugin, LexiconDisposal, PluginOrigin, PluginPreview, PluginSettings } from "./plugins";
 import type {
   PermissionTemplate,
+  CodemodResult,
+  DerelictHook,
+  MetricsStep,
+  ScriptSeries,
   PublishTarget,
+  OrphanedPublication,
   RuleInput,
   DatabaseStatus,
   DbInfo,
@@ -137,6 +142,14 @@ export interface AdminApi {
 
   listScripts(): Promise<ScriptSummary[]>;
   getScript(id: string): Promise<ScriptDetail>;
+  /** Scripts on plugin hooks that never run; none on a release without the route. */
+  listDerelictHooks(): Promise<DerelictHook[]>;
+  /**
+   * The v3 codemod on a script: a preview of the stored body, or of `source`
+   * when given (an editor's unsaved text). `apply` stores the rewrite;
+   * `allowMarkers` lets it store one that still has markers.
+   */
+  migrateScript(id: string, options?: { source?: string; apply?: boolean; allowMarkers?: boolean }): Promise<CodemodResult>;
 
   /** HappyView's backfills (GET /admin/backfill/status): all of them, newest first; none where the instance has no backfill routes. */
   listBackfills(): Promise<Job[]>;
@@ -208,6 +221,8 @@ export interface AdminApi {
   /** Grant and revoke permissions (a PATCH). */
   updateTeamPermissions(id: string, change: { grant: string[]; revoke: string[] }): Promise<void>;
   removeTeamMember(id: string): Promise<void>;
+  /** Makes another member the owner; the caller stops being it. Only the owner can. */
+  transferOwnership(id: string): Promise<void>;
   getXrpcProxy(): Promise<XrpcProxy>;
   /** A PUT. The patterns are always sent; HappyView still clears them for the open and disabled modes until happyview#656. */
   setXrpcProxy(proxy: XrpcProxy): Promise<void>;
@@ -228,6 +243,8 @@ export interface AdminApi {
   bulkDeadLetters(action: "retry" | "reindex" | "dismiss", target: DeadLetterTarget): Promise<BulkOutcome>;
   /** `enabled` is false while recording is off; what was held stays readable. */
   listScriptMetrics(window: MetricsWindow): Promise<{ enabled: boolean; scripts: ScriptMetric[] }>;
+  /** One script's runs over a window, a point per step; null when it hasn't run in it. */
+  getScriptSeries(trigger: string, window: MetricsWindow, step: MetricsStep): Promise<ScriptSeries | null>;
 
   listTeam(): Promise<TeamMember[]>;
   /** The signed-in caller and what it may do; null from a release without GET /admin/me. */
@@ -408,6 +425,10 @@ export interface AdminApi {
 
   /** Lexicon Publishing: where rules can publish to. */
   listPublishTargets(): Promise<PublishTarget[]>;
+  /** Records still published for lexicons the instance no longer has. Only unpublishing removes them. */
+  listOrphanedPublications(): Promise<OrphanedPublication[]>;
+  /** Delete a lexicon's published record, and keep it out of auto-publish until it's published by hand. */
+  unpublishLexicon(nsid: string): Promise<void>;
   /** A new rule (POST). Its pattern can't change afterwards; auto-publish defaults off, as the API's does. */
   createPublishingRule(input: RuleInput & { pattern: string }): Promise<void>;
   /** Change a rule's destination or auto-publish (a PATCH). */
@@ -476,6 +497,8 @@ export type AdminCapabilities = {
   patchRequests: boolean;
   /** Domains can be added, removed and made primary here. False where a hosting platform manages them. */
   domainWrites: boolean;
+  /** The owner can hand ownership to another member. False where a hosting platform's account is the owner. */
+  ownerTransfer: boolean;
   /** API clients carry `require_space_consent` (happyview#547). */
   spaceConsent: boolean;
   /** An API client's rate limit can be turned off (`rate_limit_enabled`, happyview#582). */
@@ -600,11 +623,13 @@ export class AdminApiError extends Error {
   readonly code?: string;
   /** Set when a plan limit refused the change. */
   readonly planLimit?: PlanLimit;
+  /** The removed v2 globals a refused script still reads, which the Migrate dialog can rewrite. */
+  readonly removedGlobals?: string[];
 
   constructor(
     kind: AdminErrorKind,
     message: string,
-    options: { issues?: ValidationIssue[]; status?: number; title?: string; code?: string; planLimit?: PlanLimit } = {},
+    options: { issues?: ValidationIssue[]; status?: number; title?: string; code?: string; planLimit?: PlanLimit; removedGlobals?: string[] } = {},
   ) {
     super(message);
     this.name = "AdminApiError";
@@ -614,6 +639,7 @@ export class AdminApiError extends Error {
     this.title = options.title;
     this.code = options.code;
     this.planLimit = options.planLimit;
+    this.removedGlobals = options.removedGlobals;
   }
 }
 

@@ -26,6 +26,7 @@ const tabs = Object.keys(SCRIPTS_TAB_LABELS) as ScriptsTab[];
     <Tabs label="Scripts sections" items={tabs.map((key) => ({ key, label: SCRIPTS_TAB_LABELS[key], href: corePaths.scriptsTab(key) }))} data-tabs />
     <div class="hv-tab-panel">
       <div class="hv-slot" data-panel="list" hidden>
+        <div class="hv-slot" data-slot="derelict"></div>
         <div class="hv-slot" data-slot="state"></div>
         <div class="hv-slot" data-slot="listing" hidden>
           <div class="hv-toolbar">
@@ -74,6 +75,9 @@ const tabs = Object.keys(SCRIPTS_TAB_LABELS) as ScriptsTab[];
     </div>
   </div>
 
+  <Dialog id="script-metrics" variant="sheet" size="wide" title="Script">
+    <div class="hv-stack" data-slot="body"></div>
+  </Dialog>
   <Dialog id="script-env-set" description="none" title="Add a variable">
     <div class="hv-form">
       <p role="status" data-slot="replacing" hidden>The old value is replaced and can't be read back.</p>
@@ -83,17 +87,17 @@ const tabs = Object.keys(SCRIPTS_TAB_LABELS) as ScriptsTab[];
       </div>
       <div class="hv-field hv-field--masked">
         <label for="script-env-value" class="hv-field-label">Value</label>
-        <input
+        <textarea
           id="script-env-value"
-          class="hv-input"
+          class="hv-input hv-textarea"
+          rows="3"
           autocomplete="off"
           spellcheck="false"
           data-1p-ignore=""
           data-lpignore="true"
           data-bwignore=""
           data-form-type="other"
-          aria-describedby="script-env-value-helper"
-        />
+          aria-describedby="script-env-value-helper"></textarea>
         <p id="script-env-value-helper" class="hv-field-helper">Encrypted on the instance. Nobody can read it back, here or in the API.</p>
       </div>
     </div>

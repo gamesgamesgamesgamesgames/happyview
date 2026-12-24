@@ -108,6 +108,20 @@ describe("instance domains", () => {
     expect(recorder({}, false).api.capabilities.domainWrites).toBe(true);
   });
 
+  test("the owner hands ownership on, except where the platform's account is the owner", async () => {
+    expect(recorder({}, true).api.capabilities.ownerTransfer).toBe(false);
+    const { api, calls } = recorder({}, false);
+    expect(api.capabilities.ownerTransfer).toBe(true);
+    await api.transferOwnership("u2");
+    expect(calls).toEqual([{ method: "POST", path: "/admin/users/transfer-super", json: { target_user_id: "u2" } }]);
+    const f = fixtures();
+    const [owner, next] = await f.listTeam().then((team) => [team.find((m) => m.isSuper)!, team.find((m) => !m.isSuper)!]);
+    await f.transferOwnership(next!.id);
+    const after = await f.listTeam();
+    expect(after.filter((m) => m.isSuper).map((m) => m.id)).toEqual([next!.id]);
+    expect(after.find((m) => m.id === owner!.id)!.isSuper).toBe(false);
+  });
+
   test("the adapter maps the wire shape", async () => {
     const { api, calls } = recorder({
       "GET /admin/domains": [{ id: "d1", url: "https://a.example", is_primary: true, created_at: "c", updated_at: "u" }],
@@ -206,6 +220,9 @@ describe("observability", () => {
     const state = vacuumState(db);
     expect(state.armed).toBe(true);
     expect(state.blocked).toContain("/d");
+    expect(state.done).toBe(false);
+    expect(vacuumState({ ...db, feasibility: null }).blocked).toBe("This instance didn't say how much free space there is, so a vacuum can't be scheduled.");
+    expect(vacuumState({ ...db, feasibility: { status: "ok" }, vacuum: { ...db.vacuum!, completedAt: "c" } })).toEqual({ armed: true, blocked: null, done: true });
   });
 
   test("vacuum arms with POST and disarms with DELETE; retrain names its collection", async () => {

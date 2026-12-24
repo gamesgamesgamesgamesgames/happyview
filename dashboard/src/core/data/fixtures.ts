@@ -30,6 +30,7 @@ import type {
   JobPage,
   LogEvent,
   EventPurgeFilter,
+  OrphanedPublication,
   IndexedRecord,
   LexiconDetail,
   LexiconSettings,
@@ -44,6 +45,10 @@ import type {
   ScriptDetail,
   ScriptInput,
   ScriptStats,
+  CodemodResult,
+  MetricsStep,
+  MetricsWindow,
+  ScriptSeries,
   ScriptSummary,
   ServiceEntry,
   ValidationIssue,
@@ -597,7 +602,74 @@ end`),
       5 * DAY,
       stats(1, 840, 6.2),
     ),
+    {
+      ...make(
+        `xrpc.query:${NS}.getReviews`,
+        "lua",
+        "The newest reviews, from before the v3 contract.",
+        lua(V2_REVIEWS),
+        40 * DAY,
+        stats(310, 6.8, 2.1),
+      ),
+      needsMigration: ["db", "now"],
+    },
+    {
+      ...make(`xrpc.query:${NS}.searchGames`, "rust", undefined, "", 3 * DAY, stats(9_204, 0.4, 0.8), "project", "modules/search"),
+      locked: true,
+      module: { module: "search", path: "modules/search", handler: "search_games", hash: "ab".repeat(32) },
+    },
+    {
+      ...make(`record.index:${NS}.Legacy_Item`, "lua", "Indexes items from before the NSID rules tightened.", lua(LEGACY_ITEM), 200 * DAY, stats(12, 1.1, 0.9)),
+      recreatable: false,
+    },
+    {
+      ...make(`record.update:${NS}.game`, "lua", "Keep the search document in step with edits.", lua(GAME_UPDATE), 1 * DAY, stats(6_020, 1.9, 1.5), "project", "scripts/game-update.lua"),
+      shadowsStored: true,
+    },
   ];
+}
+
+const V2_REVIEWS = `
+function handle()
+  local rows = db.query({ collection = "${NS}.review", limit = 10 })
+  return { reviews = rows.records, at = now() }
+end`;
+
+const LEGACY_ITEM = `
+function handle(input, ctx)
+  return input.record
+end`;
+
+const GAME_UPDATE = `
+local search = require("happyview.search")
+
+function handle(input, ctx)
+  search.index("games", { id = input.uri, name = input.record.name })
+  return input.record
+end`;
+
+/** As HappyView refuses a Lua body that still reads removed v2 globals, naming them for the Migrate dialog. */
+function refuseRemovedGlobals(language: string, body: string): void {
+  if (language !== "lua") return;
+  const found = Object.keys(V2_REQUIRES).filter((name) => new RegExp(`(^|[^.\\w])${name}[.(]`).test(body) && !body.includes(`local ${name} =`));
+  if (found.length > 0) throw new AdminApiError("invalid", `This script reads removed v2 globals: ${found.join(", ")}.`, { status: 400, removedGlobals: found });
+}
+
+/** The v2 globals the fixture codemod knows: a require for each, or a marker where there's no one-line rewrite. */
+const V2_REQUIRES: Record<string, string | null> = { db: 'local db = require("happyview.db")', now: null };
+
+/** A stand-in for HappyView's codemod: requires for the globals it can rewrite, a `-- codemod:` marker for the rest. */
+export function fixtureCodemod(source: string): CodemodResult & { remaining: string[] } {
+  const reads = (name: string) => new RegExp(`(^|[^.\\w])${name}[.(]`).test(source) && !source.includes(`local ${name} =`);
+  const found = Object.keys(V2_REQUIRES).filter(reads);
+  if (found.length === 0) return { source, notes: [], changed: false, remaining: [] };
+  const requires = found.map((name) => V2_REQUIRES[name]).filter((line): line is string => line !== null);
+  const marked = found.filter((name) => V2_REQUIRES[name] === null);
+  const lines = source.split("\n");
+  const notes = marked.map((name) => ({ line: Math.max(1, lines.findIndex((line) => line.includes(`${name}(`)) + 1), message: `${name}() was removed. Use require("internal.time").now().` }));
+  const head = [...requires, ...marked.map((name) => `-- codemod: ${name}() was removed`)];
+  const body = source.replace(/function handle\(\)/, "function handle(input, ctx)");
+  return { source: `${head.join("\n")}\n\n${body}`, notes, changed: true, remaining: marked };
 }
 
 function seedServices(): Map<string, ServiceEntry[]> {
@@ -1482,8 +1554,69 @@ function metricsFor(scripts: ScriptDetail[], window: string): ScriptMetric[] {
       p95Ms: s.stats!.meanMs === null ? null : s.stats!.meanMs * 2.6,
       maxMs: s.stats!.meanMs === null ? null : s.stats!.meanMs * 9.1,
       peakMemoryBytes: s.stats!.peakMemoryBytes,
+      outcomes: fixtureOutcomes(Math.max(1, Math.round(s.stats!.runs * scale)), Math.round(s.stats!.failures * scale)),
+      guestMeanMs: s.stats!.meanMs === null ? null : s.stats!.meanMs * 0.55,
+      hostMeanMs: s.stats!.meanMs === null ? null : s.stats!.meanMs * 0.3,
     }))
     .sort((a, b) => b.runs - a.runs);
+}
+
+/** A run count split into ok, errors, and the odd timeout. */
+function fixtureOutcomes(runs: number, failures: number): Record<string, number> {
+  const timeouts = Math.floor(failures / 3);
+  return { ok: runs - failures, ...(failures - timeouts ? { runtime_error: failures - timeouts } : {}), ...(timeouts ? { timeout: timeouts } : {}) };
+}
+
+const STEP_MS: Record<MetricsStep, number> = { "1m": 60_000, "30m": 1_800_000, "1h": 3_600_000, "1d": 86_400_000 };
+const WINDOW_MS: Record<MetricsWindow, number> = { "1h": 3_600_000, "24h": 86_400_000, "7d": 7 * 86_400_000, "30d": 30 * 86_400_000 };
+
+/** A script's series, spread over the window with a daily swell, from its summary row. */
+function seriesFor(row: ScriptMetric, window: MetricsWindow, step: MetricsStep): ScriptSeries {
+  const width = STEP_MS[step];
+  const end = Math.floor(NOW / width) * width;
+  const count = Math.max(1, Math.round(WINDOW_MS[window] / width));
+  const weights = Array.from({ length: count }, (_, i) => 1 + 0.6 * Math.sin((i / count) * Math.PI * 4));
+  const sum = weights.reduce((a, b) => a + b, 0);
+  const points = weights.map((w, i) => {
+    const runs = Math.round((row.runs * w) / sum);
+    const failures = Math.round(((row.runs - (row.outcomes.ok ?? row.runs)) * w) / sum);
+    const scale = 0.8 + 0.4 * w;
+    return {
+      start: new Date(end - (count - 1 - i) * width).toISOString(),
+      runs,
+      outcomes: fixtureOutcomes(runs, Math.min(runs, failures)),
+      p50Ms: runs && row.p50Ms !== null ? row.p50Ms * scale : null,
+      p95Ms: runs && row.p95Ms !== null ? row.p95Ms * scale : null,
+      maxMs: runs && row.maxMs !== null ? row.maxMs * scale : null,
+    };
+  });
+  const mean = row.p50Ms;
+  return {
+    trigger: row.trigger,
+    kind: row.kind,
+    layers: [row.layer],
+    step,
+    retentionDays: window === "7d" || window === "30d" ? 30 : undefined,
+    runs: row.runs,
+    outcomes: row.outcomes,
+    wallMs: { p50: row.p50Ms, p95: row.p95Ms, max: row.maxMs, mean },
+    stages: {
+      prepare: mean === null ? null : mean * 0.04,
+      link: mean === null ? null : mean * 0.03,
+      allocate: mean === null ? null : mean * 0.02,
+      guest: row.guestMeanMs,
+      host: row.hostMeanMs,
+      settle: mean === null ? null : mean * 0.04,
+      teardown: mean === null ? null : mean * 0.02,
+    },
+    hostImports: row.hostMeanMs === null ? [] : [
+      { name: "happyview.db.query", calls: row.runs * 2, meanMs: row.hostMeanMs * 0.35 },
+      { name: "internal.logging.info", calls: row.runs, meanMs: row.hostMeanMs * 0.1 },
+    ],
+    memoryPeak: { max: row.peakMemoryBytes, mean: row.peakMemoryBytes === null ? null : row.peakMemoryBytes * 0.7 },
+    instructionsMean: row.kind === "xrpc_query" ? 18_400 : null,
+    points,
+  };
 }
 
 /** Cursor paging over a fixture list: the cursor is the next index. */
@@ -2017,7 +2150,7 @@ export function createFixtureAdapter(options: FixtureOptions = {}): AdminApi {
     { id: "r2", pattern: "*", targetKind: "instance", linkedRepoId: null, autoPublish: false },
   ];
   const publishTargets = () => [
-    { kind: "instance", linkedRepoId: null, did: null, handle: null, available: false, reason: "The instance has no service identity yet." },
+    { kind: "instance", linkedRepoId: null, did: null, handle: null, available: false, reason: "The instance has no service identity yet.", canUnpublish: false },
     ...linkedRepos.map((r) => ({
       kind: "linked_repo",
       linkedRepoId: r.id,
@@ -2025,8 +2158,10 @@ export function createFixtureAdapter(options: FixtureOptions = {}): AdminApi {
       handle: r.handle,
       available: r.status === "active",
       reason: r.status === "active" ? null : "Not authorized yet.",
+      canUnpublish: r.status === "active" && /action=delete|transition:generic/.test(r.scopes),
     })),
   ];
+  const orphans: OrphanedPublication[] = [{ nsid: `${NS}.retired`, did: "did:plc:partnerabc123" }];
   const targetFor = (kind: string, linkedRepoId: string | null) =>
     publishTargets().find((t) => t.kind === kind && (kind === "instance" || t.linkedRepoId === linkedRepoId)) ?? {
       kind,
@@ -2035,6 +2170,7 @@ export function createFixtureAdapter(options: FixtureOptions = {}): AdminApi {
       handle: null,
       available: false,
       reason: "That linked repo was removed.",
+      canUnpublish: false,
     };
   const ruleCovers = (pattern: string, nsid: string) => pattern === "*" || pattern === nsid || (pattern.endsWith(".*") && nsid.startsWith(pattern.slice(0, -1)));
 
@@ -2209,7 +2345,7 @@ export function createFixtureAdapter(options: FixtureOptions = {}): AdminApi {
   };
 
   return {
-    capabilities: { recordSearch: true, ruleEdits: true, rateLimitToggle: true, patchRequests: true, domainWrites: true, spaceConsent: true, rateLimitOff: true, identityModes: true, spaceIdentity: true },
+    capabilities: { recordSearch: true, ruleEdits: true, rateLimitToggle: true, patchRequests: true, domainWrites: true, ownerTransfer: true, spaceConsent: true, rateLimitOff: true, identityModes: true, spaceIdentity: true },
 
     listLexicons: () => read(() => visible().map(summarize)),
 
@@ -2433,6 +2569,21 @@ export function createFixtureAdapter(options: FixtureOptions = {}): AdminApi {
       }),
 
     listScripts: () => read(() => visibleScripts().map(summarizeScript)),
+
+    listDerelictHooks: () =>
+      read(() => (mode === "empty" ? [] : [{ triggerId: "hook:pluginx/search.beforeIndex", pluginId: "pluginx", hook: "search.beforeIndex", reason: "plugin_not_installed" }])),
+
+    migrateScript: (id, { source, apply, allowMarkers } = {}) => {
+      const script = scripts.find((s) => s.id === id);
+      if (source === undefined && !script) return Promise.reject(new AdminApiError("not-found", `script '${id}' not found`, { status: 404 }));
+      const result = fixtureCodemod(source ?? script!.body);
+      if (!apply) return read(() => ({ source: result.source, notes: result.notes, changed: result.changed }));
+      return write(() => {
+        if (result.changed && result.notes.length > 0 && !allowMarkers) throw new AdminApiError("invalid", "The rewrite still has codemod markers. Apply with them, or finish them by hand.", { status: 409 });
+        if (result.changed) Object.assign(script!, { body: result.source, needsMigration: result.remaining, updatedAt: new Date().toISOString() });
+        return { source: result.source, notes: result.notes, changed: result.changed };
+      });
+    },
 
     // As HappyView: backfills are listed apart from the other jobs.
     backfillFailures: (id) =>
@@ -2675,6 +2826,14 @@ export function createFixtureAdapter(options: FixtureOptions = {}): AdminApi {
         team.splice(index, 1);
       }),
 
+    transferOwnership: (id) =>
+      write(() => {
+        const next = team.find((m) => m.id === id);
+        if (!next) throw new AdminApiError("not-found", `user '${id}' not found`, { status: 404 });
+        for (const member of team) member.isSuper = member === next;
+        next.permissions = ["*"];
+      }),
+
     listPermissions: () => read(() => permissionCatalog()),
 
     listApiKeys: () => read(() => (mode === "empty" ? [] : apiKeys.map((k) => ({ ...k })))),
@@ -2770,7 +2929,11 @@ export function createFixtureAdapter(options: FixtureOptions = {}): AdminApi {
       });
     },
 
-    saveScript: (input) => write(() => putScript(input)),
+    saveScript: (input) =>
+      write(() => {
+        refuseRemovedGlobals(input.language, input.body);
+        putScript(input);
+      }),
 
     updateScript: (id, patch) =>
       write(() => {
@@ -2783,6 +2946,7 @@ export function createFixtureAdapter(options: FixtureOptions = {}): AdminApi {
           throw new AdminApiError("invalid", "patching script_type requires body alongside (so the server can re-validate)", { status: 400 });
         }
         const description = patch.description === undefined ? existing.description : (patch.description ?? undefined);
+        if (patch.body !== undefined) refuseRemovedGlobals(patch.language ?? existing.language, patch.body);
         putScript({ id, language: patch.language ?? existing.language, body: patch.body ?? existing.body, description });
       }),
 
@@ -2833,9 +2997,8 @@ export function createFixtureAdapter(options: FixtureOptions = {}): AdminApi {
       write(() => {
         if (!input.name.trim()) throw new AdminApiError("invalid", "A client needs a name.", { status: 400 });
         for (const url of [input.clientIdUrl, input.clientUri]) {
-          if (!/^https:\/\//.test(url)) throw new AdminApiError("invalid", `${url || "A URL"} isn't an https URL.`, { status: 400 });
+          if (!/^https?:\/\//.test(url)) throw new AdminApiError("invalid", `${url || "A URL"} isn't a web URL.`, { status: 400 });
         }
-        if (input.redirectUris.length === 0) throw new AdminApiError("invalid", "Add at least one redirect URI.", { status: 400 });
         const hex = (n: number) => Array.from({ length: n }, () => "0123456789abcdef"[Math.floor(Math.random() * 16)]).join("");
         const client = {
           id: `01J${hex(8).toUpperCase()}`,
@@ -3262,6 +3425,11 @@ export function createFixtureAdapter(options: FixtureOptions = {}): AdminApi {
       }),
 
     listScriptMetrics: (window) => read(() => ({ enabled: true, scripts: mode === "empty" ? [] : metricsFor(scripts, window) })),
+    getScriptSeries: (trigger, window, step) =>
+      read(() => {
+        const row = mode === "empty" ? undefined : metricsFor(scripts, window).find((r) => r.trigger === trigger);
+        return row ? seriesFor(row, window, step) : null;
+      }),
 
     listProjectEdits: () =>
       read((): ProjectEdit[] | null => {
@@ -3509,6 +3677,17 @@ export function createFixtureAdapter(options: FixtureOptions = {}): AdminApi {
       ),
 
     listPublishTargets: () => read(() => publishTargets().map((t) => ({ ...t }))),
+
+    listOrphanedPublications: () => read(() => (mode === "empty" ? [] : orphans.map((o) => ({ ...o })))),
+
+    unpublishLexicon: (nsid) =>
+      write(() => {
+        const index = orphans.findIndex((o) => o.nsid === nsid);
+        if (index !== -1) return void orphans.splice(index, 1);
+        const lexicon = find(nsid);
+        if (!lexicon.publication?.publishedAt) throw new AdminApiError("invalid", `${nsid} isn't published.`, { status: 400 });
+        lexicon.publication = { ...lexicon.publication, status: "unpublished", publishedAt: undefined };
+      }),
 
     createPublishingRule: (input) =>
       write(() => {

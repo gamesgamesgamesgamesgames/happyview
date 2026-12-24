@@ -85,7 +85,7 @@ export function purgeSection(api: AdminApi, basePath: string, dialog: HTMLDialog
       dialog.querySelector(".hv-dialog-title")!.textContent = `Delete ${shown === 1 ? "1 entry" : `${shown.toLocaleString("en-US")} entries`}?`;
       redraw(dialog.querySelector("[data-slot=purge-body]")!, [
         h("p", null, scope.length > 0 ? "Every event log entry matching all of these is deleted. This can't be undone." : "Every event log entry is deleted. This can't be undone."),
-        scope.length > 0 && h("ul", { class: "hv-value-list" }, scope.map((line) => h("li", { class: "hv-break" }, line))),
+        scope.length > 0 && h("ul", { class: "hv-plain-list" }, scope.map((line) => h("li", { class: "hv-break" }, line))),
         value && reachesLonger(value) && h("p", null, "Longer subjects that contain it go too."),
         h("p", null, "Protected entries, such as space access records, are kept."),
       ]);

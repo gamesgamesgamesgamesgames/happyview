@@ -2,6 +2,7 @@
 import PageHeader from "@happyview/design-system/astro/PageHeader.astro";
 import CopyButton from "@happyview/design-system/astro/CopyButton.astro";
 import UnsavedDialog from "../../ui/UnsavedDialog.astro";
+import MigrateDialog from "./MigrateDialog.astro";
 import { DESCRIPTION_MAX } from "./rules";
 
 /**
@@ -60,6 +61,7 @@ import { DESCRIPTION_MAX } from "./rules";
         <p id="script-description-helper" class="hv-field-helper">0 of {DESCRIPTION_MAX}</p>
       </div>
     </div>
+    <div class="hv-slot" data-slot="refused"></div>
     <div class="hv-slot" data-slot="editor"></div>
     <p class="hv-field-error" role="alert" data-slot="taken" hidden>A script already handles this. <a data-slot="taken-link">Edit that one</a></p>
     <p class="hv-sub"><a data-slot="back"></a></p>
@@ -67,6 +69,7 @@ import { DESCRIPTION_MAX } from "./rules";
   <div class="hv-slot" data-slot="save-bar"></div>
 
   <UnsavedDialog id="script-unsaved" />
+  <MigrateDialog />
   <template data-copy><CopyButton label="Copy" /></template>
 </div>
 

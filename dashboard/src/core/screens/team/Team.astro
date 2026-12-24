@@ -47,6 +47,14 @@ import PageHeader from "@happyview/design-system/astro/PageHeader.astro";
       <Button variant="primary" data-confirm>Save</Button>
     </Fragment>
   </Dialog>
+  <Dialog id="team-owner" title="Make this member the owner?">
+    <p>They get every permission and you stop being the owner. Only they can make you the owner again.</p>
+    <p class="hv-field-error" role="alert" data-slot="error" hidden></p>
+    <Fragment slot="actions">
+      <Button data-hv-close="cancel" autofocus>Cancel</Button>
+      <Button variant="danger" data-confirm>Make owner</Button>
+    </Fragment>
+  </Dialog>
   <Dialog id="team-remove" title="Remove this member?">
     <p>Their permissions go with them. Adding them back starts from a template.</p>
     <p class="hv-field-error" role="alert" data-slot="error" hidden></p>

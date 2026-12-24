@@ -23,6 +23,7 @@ import { jsonPanel, type SaveLexicon } from "./lexiconEditor";
 import { recordSheet } from "./recordSheet";
 import { recordsTab } from "./recordsTab";
 import { deleteLexiconEffect, lexiconTabs, readOnlyReason } from "./rules";
+import { takeAddedScript } from "../scripts/added";
 import { scriptsTab } from "./scriptsTab";
 import { settingsTab } from "./settingsTab";
 
@@ -71,6 +72,7 @@ onInstance("[data-screen=lexicon]", (root, instance, signal) => {
   tabNav($("[data-tabs]"), basePath, corePaths.lexicon(nsid, tab));
   for (const panel of root.querySelectorAll<HTMLElement>("[data-panel]")) panel.hidden = panel.dataset.panel !== tab;
   const panel = $<HTMLElement>(`[data-panel="${tab}"]`);
+  const added = tab === "scripts" && takeAddedScript() === nsid;
 
   const bar = saveBar(
     $("[data-slot=save-bar]"),
@@ -262,7 +264,7 @@ onInstance("[data-screen=lexicon]", (root, instance, signal) => {
     LEXICON_TABS.forEach((key, i) => (links[i]!.closest("li")!.hidden = !tabs.includes(key)));
     deleteWords();
     if (tab === "details") redraw(panel, detailsTab(lexicon, instance));
-    else if (tab === "scripts") redraw(panel, scriptsTab(lexicon, basePath));
+    else if (tab === "scripts") redraw(panel, scriptsTab(lexicon, basePath, added));
     if (!started) {
       started = true;
       start(lexicon);

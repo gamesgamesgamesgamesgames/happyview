@@ -2,7 +2,7 @@ import { describe, expect, test } from "bun:test";
 import { pipelineProblems } from "./problems";
 
 const ingest = (collection: string, failed: number, timeouts = 0) => ({ collection, action: "create", records: 1000, perSecond: 1, p50Ms: 1, p95Ms: 2, scriptShare: null, failed, timeouts, deadLettered: 0 });
-const script = (trigger: string, failures: number) => ({ trigger, kind: "record", layer: "x", runs: 50, failures, p50Ms: 1, p95Ms: 2, maxMs: 3, peakMemoryBytes: null });
+const script = (trigger: string, failures: number) => ({ trigger, kind: "record", layer: "x", runs: 50, failures, p50Ms: 1, p95Ms: 2, maxMs: 3, peakMemoryBytes: null, outcomes: {}, guestMeanMs: null, hostMeanMs: null });
 
 describe("Observability › Pipeline (Trezy, Dec 3)", () => {
   test("failed, timed out and dead-lettered are flags on the same records: never added up (review, Dec 3)", () => {

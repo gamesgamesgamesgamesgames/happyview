@@ -5,13 +5,18 @@ import { formatCompact, formatCount } from "../format";
 /** One kind in a stacked chart: its key in the series, its name, and which of the design system's chart colours it takes. */
 export type StackKey = { key: string; label: string; colour: 1 | 2 | 3 | 4 | 5 | 6 };
 
+/** A chart's step: a bar per minute, half hour, hour, or day. */
+export type ChartStep = "1m" | "30m" | "1h" | "1d";
+const STEP_MS: Record<ChartStep, number> = { "1m": 60_000, "30m": 1_800_000, "1h": 3_600_000, "1d": 86_400_000 };
+const STEP_NOUN: Record<ChartStep, string> = { "1m": "minute", "30m": "half hour", "1h": "hour", "1d": "day" };
+
 const W_SLOT = 10;
 const H = 140;
 let made = 0;
 
 /** Every step from `from` up to `to`, so a step with nothing in it is an empty slot rather than a gap closed up. */
-export function steps(from: string, to: string, step: "1h" | "1d"): string[] {
-  const width = step === "1h" ? 3_600_000 : 86_400_000;
+export function steps(from: string, to: string, step: ChartStep): string[] {
+  const width = STEP_MS[step];
   const out: string[] = [];
   const start = Math.floor(Date.parse(from) / width) * width;
   for (let t = start; t < Date.parse(to); t += width) out.push(new Date(t).toISOString());
@@ -49,7 +54,7 @@ export function stackedBars({
   keys: StackKey[];
   from: string;
   to: string;
-  step: "1h" | "1d";
+  step: ChartStep;
   partialLast?: boolean;
 }): HTMLElement {
   const id = `hv-bars-${++made}`;
@@ -59,12 +64,12 @@ export function stackedBars({
   const shown = keys.filter((k) => (totals[k.key] ?? 0) > 0);
   const top = Math.max(1, ...points.map((p) => shown.reduce((n, k) => n + (p.by[k.key] ?? 0), 0)));
   const y = (v: number) => (H - 2) * (v / top);
-  const label = (iso: string) => (step === "1h" ? HOUR_LABEL.format(new Date(iso)) : DAY_LABEL.format(new Date(iso)));
+  const label = (iso: string) => (step === "1d" ? DAY_LABEL.format(new Date(iso)) : HOUR_LABEL.format(new Date(iso)));
   const busiest = points.reduce<SeriesPoint | undefined>((a, b) => (!a || b.total > a.total ? b : a), undefined);
   const summary =
     points.length === 0
       ? `${title}: none in this range`
-      : `${title}: ${shown.map((k) => `${k.label} ${formatCount(totals[k.key]!)}`).join(", ")}; busiest ${step === "1h" ? "hour" : "day"} ${label(busiest!.start)} with ${formatCount(busiest!.total)}`;
+      : `${title}: ${shown.map((k) => `${k.label} ${formatCount(totals[k.key]!)}`).join(", ")}; busiest ${STEP_NOUN[step]} ${label(busiest!.start)} with ${formatCount(busiest!.total)}`;
   const marks = all.length ? [all[0]!, all[Math.floor((all.length - 1) / 2)]!, all[all.length - 1]!] : [];
   const width = W_SLOT * all.length;
   return h(

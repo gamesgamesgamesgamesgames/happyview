@@ -9,7 +9,7 @@ import type { CoreInstance } from "../../shell/instance";
 import { listing } from "../../ui/listing";
 import { applyList } from "@happyview/design-system/behaviors";
 import { editedBadge, handles } from "../../ui/memberName";
-import { eventLabel, filterScripts, SCRIPT_SORTS, scriptFilters } from "./rules";
+import { eventLabel, familyOf, filterScripts, migrationHint, SCRIPT_SORTS, scriptFilters } from "./rules";
 
 type View = "compact" | "cards";
 const VIEW_KEY = "hv-script-view";
@@ -43,6 +43,7 @@ export function runStats(stats: ScriptStats | undefined): HTMLElement | null {
 export function scriptListPanel(panel: HTMLElement, root: HTMLElement, { api, basePath }: CoreInstance, signal: AbortSignal): void {
   const within = <E extends Element>(selector: string) => panel.querySelector<E>(selector)!;
   const state = within<HTMLElement>("[data-slot=state]");
+  const derelictSlot = within<HTMLElement>("[data-slot=derelict]");
   const listed = within<HTMLElement>("[data-slot=listing]");
   const search = within<HTMLInputElement>("[data-hv-search] input");
   const viewSlot = within<HTMLElement>("[data-slot=view]");
@@ -61,6 +62,7 @@ export function scriptListPanel(panel: HTMLElement, root: HTMLElement, { api, ba
 
   const controls = listing(panel, "script", { sort: "name", descending: false, filters: {} }, () => draw(), signal);
   const scripts = resource(() => api.listScripts(), draw, signal, { basePath, key: "scripts" });
+  const derelict = resource(() => api.listDerelictHooks().catch(() => []), draw, signal);
   search.addEventListener(
     "input",
     () => {
@@ -147,8 +149,11 @@ export function scriptListPanel(panel: HTMLElement, root: HTMLElement, { api, ba
               "span",
               { class: "hv-inline" },
               editedBadge(script.editedSinceDeploy, handle, signal),
-              !script.runnable && badge("no interpreter", "danger"),
-              badge(script.language),
+              !familyOf(script.id) && badge("malformed", "danger"),
+              script.needsMigration?.length ? h("span", { title: migrationHint(script.needsMigration) }, badge("needs migration", "warning")) : null,
+              script.module ? h("span", { title: `Built from ${script.module.path}` }, badge("module")) : !script.runnable && badge("no interpreter", "danger"),
+              script.source === "project" && !script.module && badge("project file"),
+              !script.module && badge(script.language),
             ),
           ),
           view === "cards" &&
@@ -165,11 +170,37 @@ export function scriptListPanel(panel: HTMLElement, root: HTMLElement, { api, ba
     );
   };
 
+  const derelictNotice = () => {
+    const state = derelict.get();
+    const hooks = state.status === "ready" ? state.data : [];
+    return (
+      hooks.length > 0 &&
+      h(
+        "div",
+        { class: "hv-notice hv-stack", role: "status" },
+        h("p", null, hooks.length === 1 ? "1 script on a plugin hook never runs:" : `${hooks.length} scripts on plugin hooks never run:`),
+        h(
+          "ul",
+          { class: "hv-plain-list" },
+          hooks.map((hook) =>
+            h(
+              "li",
+              null,
+              h("a", { class: "hv-mono", href: `${basePath}${corePaths.script(hook.triggerId)}` }, hook.path ?? hook.triggerId),
+              ` (${hook.reason === "plugin_not_installed" ? `${hook.pluginId} isn't installed` : `${hook.pluginId} doesn't declare ${hook.hook}`})`,
+            ),
+          ),
+        ),
+      )
+    );
+  };
+
   function draw(): void {
+    redraw(derelictSlot, derelictNotice());
     const loaded = scripts.get();
     const list = loaded.status === "ready" ? loaded.data : [];
     const filters = scriptFilters(list);
-    for (const def of filters) if (def.kind === "choice" && def.id !== "source") choices(def.id, def.options);
+    for (const def of filters) if (def.kind === "choice" && def.id !== "source" && def.id !== "family") choices(def.id, def.options);
     const failed = loaded.status === "error";
     const empty = loaded.status === "ready" && list.length === 0;
     listed.hidden = failed || empty;

@@ -4,6 +4,7 @@ import { badge, stacked } from "../../dom/bits";
 import { fact, h } from "../../dom/h";
 import { formatBytes, formatCount, formatMs } from "../../format";
 import { corePaths } from "../../routes";
+import { backfillHint } from "../scripts/added";
 import { muted } from "./parts";
 
 /**
@@ -12,9 +13,10 @@ import { muted } from "./parts";
  * and last day's runs, and links to its script; an unset one is muted and
  * links to the script form with its trigger and lexicon filled in.
  */
-export function scriptsTab(lexicon: LexiconDetail, basePath: string): HTMLElement {
+export function scriptsTab(lexicon: LexiconDetail, basePath: string, added = false): HTMLElement {
   const labels = new Map(handlerSlots(lexicon.type).map((slot) => [slot.trigger, slot.label]));
-  return h(
+  const back = `?lexicon=${encodeURIComponent(lexicon.nsid)}`;
+  const list = h(
     "ul",
     { class: "hv-rows", "aria-label": "Handlers" },
     lexicon.handlerSlots.map((slot) => {
@@ -35,7 +37,7 @@ export function scriptsTab(lexicon: LexiconDetail, basePath: string): HTMLElemen
               h(
                 "h3",
                 { class: "hv-row-title" },
-                h("a", { class: "hv-row-link", href: `${basePath}${script ? corePaths.script(slot.scriptId) : corePaths.newScript(slot.scriptId)}` }, labels.get(slot.trigger)),
+                h("a", { class: "hv-row-link", href: `${basePath}${script ? corePaths.script(slot.scriptId) : corePaths.newScript(slot.scriptId)}${script ? "" : back}` }, labels.get(slot.trigger)),
               ),
               script && !script.runnable && badge("no interpreter", "danger"),
             ),
@@ -65,4 +67,6 @@ export function scriptsTab(lexicon: LexiconDetail, basePath: string): HTMLElemen
       );
     }),
   );
+  const hint = added ? backfillHint(lexicon.nsid, lexicon.recordCount, basePath) : null;
+  return hint ? h("div", { class: "hv-stack" }, hint, list) : list;
 }

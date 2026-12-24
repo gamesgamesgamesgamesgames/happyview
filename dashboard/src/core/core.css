@@ -1355,6 +1355,59 @@ fieldset.hv-section > legend + .hv-search {
   align-self: flex-start;
 }
 
+.hv-selection-bar {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: var(--hv-space-3);
+  margin-bottom: var(--hv-space-3);
+  padding: var(--hv-space-2) var(--hv-space-3);
+  border: 1px solid var(--hv-border);
+  font-size: var(--hv-text-sm);
+}
+.hv-check-cell {
+  width: 2.5rem;
+}
+
+.hv-scope-rows {
+  display: grid;
+  gap: var(--hv-space-3);
+  margin: 0;
+  padding: 0;
+  list-style: none;
+}
+.hv-scope-row {
+  display: grid;
+  grid-template-columns: 9.5rem minmax(0, 1fr) 5.5rem;
+  gap: var(--hv-space-2);
+  align-items: start;
+}
+.hv-scope-row > .hv-scope-base {
+  grid-column: 1 / 3;
+}
+.hv-scope-under {
+  display: grid;
+  grid-column: 2 / -1;
+  gap: var(--hv-space-1);
+  min-width: 0;
+}
+.hv-scope-under:empty,
+.hv-scope-under:has(> .hv-field-error[hidden]:only-child) {
+  display: none;
+}
+@media (max-width: 40rem) {
+  .hv-scope-row {
+    grid-template-columns: minmax(0, 1fr) 5.5rem;
+  }
+  .hv-scope-row > .hv-menu {
+    grid-column: 1 / -1;
+  }
+  .hv-scope-row > .hv-scope-base,
+  .hv-scope-under {
+    grid-column: 1 / 2;
+  }
+}
+
 /* A setting's Reset, as a link under its input (Trezy, Dec 3). */
 .hv-reset-link {
   margin-top: var(--hv-space-1);
@@ -1708,4 +1761,26 @@ fieldset.hv-section > legend + .hv-search {
 /* A place a script draws into: it takes no box, so the layout spaces what's drawn in it. */
 .hv-slot {
   display: contents;
+}
+
+.hv-share-bar {
+  display: flex;
+  gap: 2px;
+  height: 0.75rem;
+}
+.hv-share-seg {
+  flex-basis: 0;
+  min-width: 2px;
+}
+.hv-share-seg--script {
+  background: var(--hv-chart-1);
+}
+.hv-share-seg--platform {
+  background: var(--hv-chart-6);
+}
+.hv-share-key {
+  display: inline-block;
+  width: 0.625rem;
+  height: 0.625rem;
+  margin-inline-end: var(--hv-space-2);
 }

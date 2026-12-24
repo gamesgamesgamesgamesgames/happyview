@@ -2,7 +2,6 @@ import type { ListPageQuery } from "../../data/api";
 import type { ApiClient, ApiClientInput, OAuthKey, RateLimit } from "../../data/types";
 import { formatCount, plural } from "../../format";
 import type { FilterDef, ListState, SortField } from "@happyview/design-system/behaviors";
-import { splitList } from "../splitList";
 
 export const BLANK_CLIENT = {
   name: "",
@@ -71,15 +70,26 @@ export const POLYFILL_CONSENT_DOCS = "https://happyview.dev/docs/guides/spaces/p
 
 export const CONSENT_LABEL = "Require user consent for HappyView-held spaces";
 
+/** HappyView's guide to permission sets, which grant less than transition:generic. */
+export const PERMISSION_SETS_DOCS = "https://happyview.dev/docs/guides/api-clients#permission-sets";
+
+const scopeList = (scopes: string) => scopes.split(/\s+/).filter(Boolean);
+
+/** The scopes as sent: `atproto` is always one of them, first. */
+export const withAtproto = (scopes: string): string => ["atproto", ...scopeList(scopes).filter((s) => s !== "atproto")].join(" ");
+
+/** Whether the scopes ask for transition:generic, which writes to any collection. */
+export const asksGeneric = (scopes: string): boolean => scopeList(scopes).includes("transition:generic");
+
 /**
  * What's wrong with a new client's form, or null. The metadata and home
  * URLs must be web addresses, https only where the host says so.
  * Redirects are left to the instance: a native app redirects to its own
- * scheme or a loopback address.
+ * scheme or a loopback address, and a client that never signs anyone in
+ * has none.
  */
-export function clientProblem(form: ClientForm, { editing, httpsOnly = false }: { editing?: { redirects: boolean }; httpsOnly?: boolean } = {}): string | null {
+export function clientProblem(form: ClientForm, { editing = false, httpsOnly = false }: { editing?: boolean; httpsOnly?: boolean } = {}): string | null {
   if (!form.name.trim()) return "Name the client.";
-  if ((!editing || editing.redirects) && splitList(form.redirects).length === 0) return "Add at least one redirect URI.";
   const web = httpsOnly ? /^https:\/\/\S+$/ : /^https?:\/\/\S+$/;
   const bad = (editing ? [form.clientUri] : [form.clientIdUrl, form.clientUri]).find((url) => !web.test(url.trim()));
   if (bad !== undefined) return `${bad.trim() || "Each URL"} needs to be ${httpsOnly ? "an https" : "an https or http"} URL.`;

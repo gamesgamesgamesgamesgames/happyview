@@ -70,7 +70,7 @@ export function databasePanel(panel: HTMLElement, { api }: CoreInstance, signal:
     if (state.status === "loading") return redraw(slot, skeleton("Loading the database…", 4));
     if (state.status === "error") return redraw(slot, failed("the database", state, status.reload));
     const db = state.data;
-    const { armed, blocked } = vacuumState(db);
+    const { armed, blocked, done } = vacuumState(db);
     const sqlite = db.backend === "sqlite";
     const p = pools.get();
     let action: HTMLButtonElement;
@@ -146,6 +146,7 @@ export function databasePanel(panel: HTMLElement, { api }: CoreInstance, signal:
                 [timestamp(db.vacuum.lastResult.at)],
                 [db.vacuum.lastResult.error ? h("span", null, db.vacuum.lastResult.error) : `${formatBytes(db.vacuum.lastResult.reclaimed)} reclaimed`],
               ),
+            done && !armed && h("p", { class: "hv-sub" }, "This database has been vacuumed, so it gives space back on its own. Another vacuum wouldn't reclaim more."),
             blocked && h("p", { id: "vacuum-blocked", class: "hv-notice hv-notice--danger", role: "note" }, blocked),
             failure && h("p", { class: "hv-field-error", role: "alert" }, failure),
             h("div", { class: "hv-section-actions" }, action),

@@ -152,7 +152,7 @@ fn corpus() -> Vec<(String, String)> {
     // the outputs are v3 scripts.
     for (dir, suffix) in [
         ("tests/codemod/cases", ".expected.lua"),
-        ("web/src/lib/lua-templates", ".lua"),
+        ("dashboard/src/core/screens/scripts/starters/lua", ".lua"),
     ] {
         let dir = root.join(dir);
         let mut paths: Vec<_> = std::fs::read_dir(&dir)
