@@ -122,6 +122,8 @@ export type PluginPreview = {
   capabilities: CapabilityReport;
   lexicons: ShippedLexicon[];
   sha256: string;
+  /** Sent back with the install or reload made from this preview; null from a HappyView that doesn't answer one. */
+  previewDigest: string | null;
   registry?: { did: string; name: string; channel: string | null; version: string; state: LifecycleState };
 };
 
@@ -370,6 +372,7 @@ export type WirePreview = {
   capabilities?: WireReport;
   lexicons?: WireShipped[];
   sha256: string;
+  preview_digest?: string;
   registry?: { did: string; name: string; channel: string | null; version: string; state: string };
 };
 
@@ -386,6 +389,7 @@ export const toPreview = (p: WirePreview): PluginPreview => ({
   capabilities: toReport(p.capabilities),
   lexicons: (p.lexicons ?? []).map(toShipped),
   sha256: p.sha256,
+  previewDigest: p.preview_digest ?? null,
   registry: p.registry,
 });
 
@@ -396,6 +400,9 @@ export const acceptanceBody = (a: Acceptance) => ({
   accepted_hosts: a.hosts,
   accepted_lexicons: a.lexicons,
 });
+
+/** The preview an install or reload names, which HappyView refuses it for if the plugin changed since. */
+export const previewedBody = (digest: string | null | undefined) => (digest ? { preview_digest: digest } : {});
 
 /** The body an install or reload sends for an origin. */
 /** `keep_lexicons` and `remove_lexicons`, each a comma-separated list. */

@@ -35,6 +35,7 @@ function changePreview(api: AdminApi, plugin: InstalledPlugin, channel: string, 
           hosts: hostChange(plugin, p),
           lexicons: newLexicons(plugin.shippedLexicons, p.lexicons),
           accepted: acceptance(p.capabilities, p.lexicons),
+          previewDigest: p.previewDigest,
         },
         allowedHosts: p.allowedHosts,
         secrets: p.requiredSecrets.filter((s) => !plugin.requiredSecrets.some((had) => had.key === s.key)).map((s) => s.name),
@@ -324,7 +325,7 @@ onInstance("[data-screen=plugin]", (root, instance, signal) => {
       const plugin = current()!.plugin;
       if (!change) throw new Error("Still reading the new version. Try again in a moment.");
       if (asksConsent(change) && !consent) throw new Error("Allow its changes to update.");
-      await api.reloadPlugin(plugin.id, { registry: { expectedVersion: change.version }, accepted: change.accepted });
+      await api.reloadPlugin(plugin.id, { registry: { expectedVersion: change.version }, accepted: change.accepted, previewDigest: change.previewDigest });
       done(`Updated ${plugin.name} to ${change.version}.`);
     },
     {},
@@ -337,7 +338,7 @@ onInstance("[data-screen=plugin]", (root, instance, signal) => {
       if (!project?.channels[channel]?.installable) throw new Error(`The ${channel} channel points at a version that can't be installed.`);
       if (!change) throw new Error("Still reading that channel. Try again in a moment.");
       if (asksConsent(change) && !consent) throw new Error("Allow its changes to switch.");
-      await api.reloadPlugin(plugin.id, { registry: { channel, expectedVersion: change.version }, accepted: change.accepted });
+      await api.reloadPlugin(plugin.id, { registry: { channel, expectedVersion: change.version }, accepted: change.accepted, previewDigest: change.previewDigest });
       done(`${plugin.name} now follows ${channel} at ${change.version}.`);
     },
     {},

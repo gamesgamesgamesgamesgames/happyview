@@ -291,13 +291,13 @@ export interface AdminApi {
   listPluginCatalogue(): Promise<CataloguePlugin[]>;
   /** What installing would bring: its version, capabilities and secrets. */
   previewPlugin(origin: PluginOrigin): Promise<PluginPreview>;
-  /** Install, accepting what its preview showed. */
-  installPlugin(origin: PluginOrigin, accepted: Acceptance): Promise<InstalledPlugin>;
+  /** Install, accepting what its preview showed, and refused if the plugin changed since `previewDigest` was read. */
+  installPlugin(origin: PluginOrigin, accepted: Acceptance, previewDigest?: string | null): Promise<InstalledPlugin>;
   /**
    * Update, switch channel, or reload. `registry` picks another version of a
    * registry plugin; without it, the plugin is reloaded as it is.
    */
-  reloadPlugin(id: string, input?: { registry?: { channel?: string; version?: string; expectedVersion?: string }; accepted?: Acceptance }): Promise<InstalledPlugin>;
+  reloadPlugin(id: string, input?: { registry?: { channel?: string; version?: string; expectedVersion?: string }; accepted?: Acceptance; previewDigest?: string | null }): Promise<InstalledPlugin>;
   checkPluginUpdate(id: string): Promise<InstalledPlugin>;
   /**
    * Remove. Refused while plugins depend on it (code `HasDependents`) unless

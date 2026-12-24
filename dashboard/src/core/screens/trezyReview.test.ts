@@ -272,6 +272,23 @@ describe("plugins", () => {
     expect(calls[2]!.json).toEqual(consent);
   });
 
+  test("install and reload name the preview they were made from, when HappyView answers one", async () => {
+    const preview = { id: "relay", name: "Relay", version: "1.0.0", plugin_type: "library", sha256: "ab", preview_digest: "d1" };
+    const { api, calls } = recorder({ "POST /admin/plugins/preview": preview, "POST /admin/plugins": preview, "POST /admin/plugins/relay/reload": preview });
+    const read = await api.previewPlugin({ url: "https://example.com/manifest.json" });
+    expect(read.previewDigest).toBe("d1");
+    await api.installPlugin({ url: "https://example.com/manifest.json" }, acceptance(read.capabilities, read.lexicons), read.previewDigest);
+    await api.reloadPlugin("relay", { accepted: acceptance(read.capabilities, read.lexicons), previewDigest: read.previewDigest });
+    expect(calls[1]!.json).toMatchObject({ preview_digest: "d1" });
+    expect(calls[2]!.json).toMatchObject({ preview_digest: "d1" });
+
+    const older = recorder({ "POST /admin/plugins/preview": { ...preview, preview_digest: undefined }, "POST /admin/plugins": preview });
+    const unpinned = await older.api.previewPlugin({ url: "https://example.com/manifest.json" });
+    expect(unpinned.previewDigest).toBeNull();
+    await older.api.installPlugin({ url: "https://example.com/manifest.json" }, acceptance(unpinned.capabilities, unpinned.lexicons), unpinned.previewDigest);
+    expect(older.calls[1]!.json).not.toHaveProperty("preview_digest");
+  });
+
   test("a capability whose script covers a new collection asks again, for that collection only", () => {
     const covering = (...collections: string[]) => ({ declared: [{ name: "record_scripts:named", risk: "high", description: "", collections }], requiredByImports: [], undeclared: [] });
     expect(newCapabilities(covering("a.b.c"), covering("a.b.c"))).toEqual([]);

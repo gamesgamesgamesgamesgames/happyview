@@ -1,6 +1,7 @@
 import { openDialog } from "@happyview/design-system/behaviors";
 import type { AdminApi } from "../../data/api";
 import { acceptance, capabilitiesByRisk, type CataloguePlugin, type PluginOrigin, type PluginPreview } from "../../data/plugins";
+import { isPreviewChanged } from "../../data/pluginReload";
 import { badge } from "../../dom/bits";
 import { confirming } from "../../dom/confirm";
 import { copyButton } from "../../dom/copy";
@@ -102,12 +103,21 @@ export function installPreview(slot: HTMLElement, ctx: InstallContext, signal: A
   const install = async () => {
     const p = previewed!;
     const current = plan();
-    const installed = await api.installPlugin(
-      manifest
-        ? { url: manifest, sha256: p.sha256 }
-        : { registry: current.pinned ? { did, name, version: current.version! } : { did, name, channel: current.channel, expectedVersion: p.registry?.version ?? p.version } },
-      acceptance(p.capabilities, p.lexicons),
-    );
+    const installed = await api
+      .installPlugin(
+        manifest
+          ? { url: manifest, sha256: p.sha256 }
+          : { registry: current.pinned ? { did, name, version: current.version! } : { did, name, channel: current.channel, expectedVersion: p.registry?.version ?? p.version } },
+        acceptance(p.capabilities, p.lexicons),
+        p.previewDigest,
+      )
+      .catch((cause: unknown) => {
+        if (!isPreviewChanged(cause)) throw cause;
+        consent = false;
+        preview = read();
+        draw();
+        throw new Error("It changed since it was read. Review it again, then install.");
+      });
     forgetExecutors(api);
     toast(`Installed ${installed.name} ${installed.version}.`);
     host().navigate(`${basePath}${corePaths.plugin(installed.id)}`);

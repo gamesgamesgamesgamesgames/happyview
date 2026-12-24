@@ -80,7 +80,7 @@ describe("reloading a plugin", () => {
 
   const previewOf = (p: InstalledPlugin, over: Partial<PluginPreview> = {}): PluginPreview => ({
     id: p.id, name: p.name, version: p.version, description: p.description, type: p.type, namespace: p.namespace,
-    requiredSecrets: [], dependencies: [], allowedHosts: p.allowedHosts, capabilities: p.capabilities, lexicons: [], sha256: "00", ...over,
+    requiredSecrets: [], dependencies: [], allowedHosts: p.allowedHosts, capabilities: p.capabilities, lexicons: [], sha256: "00", previewDigest: null, ...over,
   });
 
   test("a registry plugin's refusal is passed on as it came", async () => {

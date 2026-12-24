@@ -2,7 +2,7 @@ import { AdminApiError, kindForStatus, lexiconQueryString, listQueryString, SPAC
 import { safeUrl } from "../safeUrl";
 import { handlerSlots, scriptId, splitScriptId } from "./handlers";
 import { nsidAuthority } from "./nsid";
-import { acceptanceBody, disposalQuery, originBody, toCatalogue, toInstalled, toPreview, toSettings, type WireCatalogue, type WirePlugin, type WirePreview, type WireSetting } from "./plugins";
+import { acceptanceBody, disposalQuery, originBody, previewedBody, toCatalogue, toInstalled, toPreview, toSettings, type WireCatalogue, type WirePlugin, type WirePreview, type WireSetting } from "./plugins";
 import type {
   AccessGrant,
   GrantScope,
@@ -2014,8 +2014,8 @@ export function createHappyViewAdapter(options: HappyViewAdapterOptions): AdminA
       return toPreview(await request<WirePreview>("POST", "/admin/plugins/preview", originBody(origin)));
     },
 
-    async installPlugin(origin, accepted) {
-      return toInstalled(await request<WirePlugin>("POST", "/admin/plugins", { ...originBody(origin), ...acceptanceBody(accepted) }));
+    async installPlugin(origin, accepted, previewDigest) {
+      return toInstalled(await request<WirePlugin>("POST", "/admin/plugins", { ...originBody(origin), ...acceptanceBody(accepted), ...previewedBody(previewDigest) }));
     },
 
     async reloadPlugin(id, input = {}) {
@@ -2031,6 +2031,7 @@ export function createHappyViewAdapter(options: HappyViewAdapterOptions): AdminA
             }
           : {}),
         ...(input.accepted ? acceptanceBody(input.accepted) : {}),
+        ...previewedBody(input.previewDigest),
       };
       return toInstalled(await request<WirePlugin>("POST", `/admin/plugins/${enc(id)}/reload`, Object.keys(body).length ? body : undefined));
     },

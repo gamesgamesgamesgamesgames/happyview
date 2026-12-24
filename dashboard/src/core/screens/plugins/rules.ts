@@ -152,7 +152,7 @@ export function secretsBody(required: { key: string }[], stored: Record<string, 
 /** A stored secret comes back as this. */
 export const MASK = "********";
 
-export type VersionChange = { version: string; added: Capability[]; hosts: HostChange | null; lexicons: ShippedLexicon[]; accepted: Acceptance };
+export type VersionChange = { version: string; added: Capability[]; hosts: HostChange | null; lexicons: ShippedLexicon[]; accepted: Acceptance; previewDigest: string | null };
 
 export const asksConsent = (change: Pick<VersionChange, "added" | "hosts" | "lexicons">): boolean => change.added.length > 0 || change.hosts !== null || change.lexicons.length > 0;
 

@@ -121,6 +121,7 @@ const relayManifest: PluginPreview = {
   },
   lexicons: [],
   sha256: "ef".repeat(32),
+  previewDigest: null,
 };
 
 /** A URL plugin with a lexicon it no longer ships, and declared settings. */
@@ -148,6 +149,7 @@ const modqManifest: PluginPreview = {
   },
   lexicons: [{ id: "com.example.modq.decision", type: "record", status: "adds", indexes: true, backfills: false }],
   sha256: "78".repeat(32),
+  previewDigest: null,
 };
 const manifests = new Map<string, PluginPreview>([
   [RELAY_MANIFEST, relayManifest],
@@ -3780,7 +3782,7 @@ export function createFixtureAdapter(options: FixtureOptions = {}): AdminApi {
           if (!/^https?:\/\//.test(origin.url)) throw new AdminApiError("invalid", "Couldn't read that manifest.", { status: 400 });
           const known = manifests.get(origin.url);
           if (known) return structuredClone(known);
-          return { id: "custom-plugin", name: "Custom plugin", version: "0.1.0", description: "Installed from a manifest URL.", type: "library", namespace: "custom", requiredSecrets: [], dependencies: [], allowedHosts: [], capabilities: { declared: [{ name: "log", risk: "low", description: "Write to the event log." }], requiredByImports: [], undeclared: [] }, lexicons: [], sha256: "ab".repeat(32) };
+          return { id: "custom-plugin", name: "Custom plugin", version: "0.1.0", description: "Installed from a manifest URL.", type: "library", namespace: "custom", requiredSecrets: [], dependencies: [], allowedHosts: [], capabilities: { declared: [{ name: "log", risk: "low", description: "Write to the event log." }], requiredByImports: [], undeclared: [] }, lexicons: [], sha256: "ab".repeat(32), previewDigest: null };
         }
         const project = catalogue.find((c) => c.publisherDid === origin.registry.did && c.id === origin.registry.name);
         if (!project) throw new AdminApiError("not-found", "The registry doesn't list that plugin.", { status: 404 });
@@ -3801,6 +3803,7 @@ export function createFixtureAdapter(options: FixtureOptions = {}): AdminApi {
             : { declared: [{ name: "log", risk: "low", description: "Write to the event log." }], requiredByImports: [], undeclared: [] },
           lexicons: [],
           sha256: "cd".repeat(32),
+          previewDigest: null,
           registry: { did: project.publisherDid ?? "", name: project.id, channel, version, state: project.channels[channel]?.state ?? "active" },
         };
       }),
