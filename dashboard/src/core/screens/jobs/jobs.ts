@@ -8,6 +8,7 @@ import { failed, resource, type Resource } from "../../dom/resource";
 import { corePaths, resolveCoreRoute } from "../../routes";
 import type { CoreInstance } from "../../shell/instance";
 import { onInstance, relativePath } from "../../shell/instanceFrame";
+import { listMemory } from "../../shell/listMemory";
 import { viewing } from "../../shell/viewer";
 import { listing } from "../../ui/listing";
 import { memberNames } from "../../ui/memberName";
@@ -39,7 +40,7 @@ onInstance("[data-screen=jobs]", (root, instance, signal) => {
   for (const panel of root.querySelectorAll<HTMLElement>("[data-panel]")) panel.hidden = panel.dataset.panel !== tab;
   const panel = root.querySelector<HTMLElement>(`[data-panel=${tab}]`)!;
   if (tab === "schedules") return schedulesPanel(panel, root, instance, route.screen === "schedule" ? route.id : null, signal);
-  jobsPanel(panel, root, instance, signal);
+  jobsPanel(panel, root, instance, route.screen !== "job", signal);
   if (route.screen === "job") jobSheet(root, instance, route.id, signal);
 });
 
@@ -49,7 +50,7 @@ onInstance("[data-screen=jobs]", (root, instance, signal) => {
  * other sorts and the date filters apply to the page shown. Read again
  * while any job shown moves.
  */
-function jobsPanel(root: HTMLElement, screen: HTMLElement, instance: CoreInstance, signal: AbortSignal): void {
+function jobsPanel(root: HTMLElement, screen: HTMLElement, instance: CoreInstance, atList: boolean, signal: AbortSignal): void {
   const $ = <E extends Element>(selector: string) => root.querySelector<E>(selector)!;
   const { api, basePath } = instance;
   const name = memberNames(api, signal);
@@ -57,9 +58,15 @@ function jobsPanel(root: HTMLElement, screen: HTMLElement, instance: CoreInstanc
   const search = $<HTMLInputElement>("[data-hv-search] input");
   const start = $<HTMLButtonElement>("[data-action=start]");
   const clearAll = $<HTMLButtonElement>("[data-action=clear-all]");
-  let status: string | undefined;
-  let typed = "";
-  let paging: Paging = firstPage();
+  const memory = listMemory(
+    "[data-screen=jobs]",
+    `jobs ${basePath}`,
+    (): { status?: string; typed: string; paging: Paging; list: ListState } => ({ typed: "", paging: firstPage(), list: { sort: "created", descending: true, filters: {} } }),
+    { atList, signal },
+  );
+  const kept = memory.state;
+  let { status, typed, paging } = kept;
+  search.value = typed;
   let page: Resource<JobPage>;
   let types = "";
 
@@ -71,17 +78,21 @@ function jobsPanel(root: HTMLElement, screen: HTMLElement, instance: CoreInstanc
   const controls = listing(
     root,
     "job",
-    { sort: "created", descending: true, filters: {} },
+    kept.list,
     (next) => {
       if (typeOf(next) !== shownType || dirOf(next) !== shownDir) {
         paging = firstPage();
         load();
-      } else draw();
+      } else {
+        kept.list = next;
+        draw();
+      }
     },
     signal,
   );
 
   const load = () => {
+    Object.assign(kept, { status, typed, paging, list: controls.get() });
     const cursor = currentCursor(paging);
     const state = controls.get();
     shownType = typeOf(state);
@@ -227,6 +238,7 @@ function jobsPanel(root: HTMLElement, screen: HTMLElement, instance: CoreInstanc
       ];
     }
     redraw(slot, [within, others$, main]);
+    if (state.status !== "loading") memory.drawn();
     clearAll.hidden = start.hidden;
     root.dispatchEvent(new Event("hv-jobs-drawn"));
   }

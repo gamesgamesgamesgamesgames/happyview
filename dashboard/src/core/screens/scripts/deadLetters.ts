@@ -12,6 +12,7 @@ import { currentCursor, firstPage, nextPage, pageIndex, pager, previousPage, typ
 import { pending, resource, staleNotice, viewState, type Resource } from "../../dom/resource";
 import { corePaths } from "../../routes";
 import type { CoreInstance } from "../../shell/instance";
+import { listMemory } from "../../shell/listMemory";
 import { memberNames } from "../../ui/memberName";
 import { toast } from "../../ui/toasts";
 import { focusToolbar } from "../toolbar";
@@ -61,9 +62,13 @@ export function deadLettersPanel(panel: HTMLElement, root: HTMLElement, instance
   const sheet = root.querySelector<HTMLDialogElement>("#script-dead-sheet")!;
   const icon = (name: string) => cloneFrom(root.querySelector<HTMLTemplateElement>(`template[data-icon=${name}]`)!);
   const name = memberNames(api, signal);
-  let status: DeadLetterStatus = "unresolved";
-  let collection = "";
-  let paging: Paging = firstPage();
+  const memory = listMemory(
+    "[data-screen=scripts]",
+    `dead-letters ${basePath}`,
+    (): { status: DeadLetterStatus; collection: string; paging: Paging } => ({ status: "unresolved", collection: "", paging: firstPage() }),
+    { atList: open === null, signal },
+  );
+  let { status, collection, paging } = memory.state;
   let selected = new Set<string>();
   let busy: { id: string; action: DeadLetterAction } | null = null;
   let bulkBusy: DeadLetterAction | null = null;
@@ -104,6 +109,7 @@ export function deadLettersPanel(panel: HTMLElement, root: HTMLElement, instance
     status = next.status ?? status;
     collection = next.collection ?? collection;
     paging = next.paging;
+    Object.assign(memory.state, { status, collection, paging });
     load();
   };
 
@@ -364,6 +370,7 @@ export function deadLettersPanel(panel: HTMLElement, root: HTMLElement, instance
               : data && h("ul", { class: "hv-rows", "aria-label": "Dead letters" }, data.deadLetters.map(card)))),
     );
     drawSelection();
+    if (loaded.status !== "loading") memory.drawn();
     redraw(
       pagerSlot,
       data &&

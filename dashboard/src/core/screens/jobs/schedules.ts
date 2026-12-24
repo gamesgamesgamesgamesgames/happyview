@@ -10,6 +10,7 @@ import { failed, resource, staleNotice, viewState } from "../../dom/resource";
 import { formatDuration } from "../../format";
 import { corePaths } from "../../routes";
 import type { CoreInstance } from "../../shell/instance";
+import { listMemory } from "../../shell/listMemory";
 import { memberNames } from "../../ui/memberName";
 import { toast } from "../../ui/toasts";
 import { cadence, SCHEDULE_SOURCES } from "./backfillRules";
@@ -24,11 +25,13 @@ const enabledBadge = (s: JobSchedule) => (s.enabled ? badge("active", "success")
 export function schedulesPanel(panel: HTMLElement, root: HTMLElement, instance: CoreInstance, open: string | null, signal: AbortSignal): void {
   const { api, basePath } = instance;
   const slot = panel.querySelector<HTMLElement>("[data-slot=list]")!;
+  const memory = listMemory("[data-screen=jobs]", `schedules ${basePath}`, () => ({}), { atList: open === null, signal });
   const list = resource(() => api.listJobSchedules(), draw, signal);
 
   function draw(): void {
     const state = list.get();
     if (state.status === "loading") return redraw(slot, skeleton("Loading schedules…"));
+    queueMicrotask(memory.drawn);
     if (state.status === "error") return redraw(slot, failed("schedules", state, list.reload));
     if (state.data.length === 0) return redraw(slot, emptyState("No schedules", h("p", null, "Schedules come from happyview.toml, warm XRPC caches, and the admin API.")));
     redraw(slot, [
