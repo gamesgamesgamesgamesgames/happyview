@@ -16,6 +16,13 @@ body {
   color: var(--hv-fg);
 }
 
+.hv-brand-logo {
+  display: block;
+  max-width: 10rem;
+  max-height: 2rem;
+  object-fit: contain;
+}
+
 .hv-link-part {
   display: grid;
   gap: var(--hv-space-2);

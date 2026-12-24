@@ -1,5 +1,6 @@
 import { createStore } from "../../core/store";
 import { loadConfig } from "../config";
+import { reachInstance } from "../reach";
 import { keepAcrossSwaps } from "../swaps";
 import { routerHost } from "../router";
 import { setHost } from "../../core/dom/host";
@@ -15,7 +16,7 @@ export const setup = createStore<{ ready: boolean; problem?: string }>({ ready: 
 
 let booted = false;
 
-/** Loads the config, restores the session, and connects to the instance once signed in. Safe to call more than once. */
+/** Loads the config, waits for the instance to answer, restores the session, and connects once signed in. Safe to call more than once. */
 export function boot(): void {
   if (booted) return;
   booted = true;
@@ -39,8 +40,10 @@ export function boot(): void {
       setup.set({ ready: true, problem: loaded });
       return;
     }
-    configure(loaded);
-    session.start();
-    setup.set({ ready: true });
+    reachInstance(loaded.instanceUrl, () => {
+      configure(loaded);
+      session.start();
+      setup.set({ ready: true });
+    });
   });
 }

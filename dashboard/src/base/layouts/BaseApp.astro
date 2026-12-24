@@ -12,7 +12,7 @@ import BaseGate from "../gate/BaseGate.astro";
 <Dashboard title="HappyView">
   <BaseGate />
   <AdminFrame>
-    <span slot="brand" class="hv-wordmark">HappyView</span>
+    <span slot="brand" class="hv-wordmark" data-brand>HappyView</span>
     <div class="hv-banner-slot" data-banners transition:persist="hv-base-banners"></div>
     <slot />
   </AdminFrame>

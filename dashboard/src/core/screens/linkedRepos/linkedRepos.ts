@@ -13,6 +13,7 @@ import { accountChecker } from "../../ui/accountCheck";
 import { listing } from "../../ui/listing";
 import { applyList } from "@happyview/design-system/behaviors";
 import { actorTypeahead } from "../../ui/typeahead";
+import { formatCount } from "../../format";
 import { focusToolbar } from "../toolbar";
 import { scopeBuilder } from "./scopeBuilder";
 import { grantName, INVITE_LIFETIMES, matchesRepo, REPO_FILTERS, REPO_SORTS, repoQuery, safeAuthorizeUrl, STATUS_LABELS, STATUS_TONES } from "./grants";
@@ -22,8 +23,8 @@ import { grantName, INVITE_LIFETIMES, matchesRepo, REPO_FILTERS, REPO_SORTS, rep
  * other people's repos, which scripts use. A grant names an account (then
  * Authorize signs it in) or is open (then an invite assigns it). An invite's
  * link is shown once: only its hash is kept. A card opens its grant, with
- * its invites, in a sheet. Scopes can't change after a grant is made, so
- * there's no edit.
+ * its invites, in a sheet, and each card counts its open invite links.
+ * Scopes can't change after a grant is made, so there's no edit.
  */
 onInstance("[data-screen=linked-repos]", (root, { api, basePath }, signal) => {
   const $ = <E extends Element>(selector: string) => root.querySelector<E>(selector)!;
@@ -58,6 +59,23 @@ onInstance("[data-screen=linked-repos]", (root, { api, basePath }, signal) => {
   const generations = new Map<string, number>();
   let invites: { id: string; generation: number; run: AbortController; list: ReturnType<typeof resource<Awaited<ReturnType<typeof api.listLinkedRepoInvites>>>> } | null = null;
   let revokeId: string | null = null;
+  /** Each grant's open invite links, read once per card it's shown on; null while it's read. */
+  const inviteCounts = new Map<string, number | null>();
+
+  const countInvites = (repos: LinkedRepo[]) => {
+    for (const repo of repos) {
+      if (inviteCounts.has(repo.id)) continue;
+      inviteCounts.set(repo.id, null);
+      api.listLinkedRepoInvites(repo.id).then(
+        (list) => {
+          if (signal.aborted) return;
+          inviteCounts.set(repo.id, list.length);
+          draw();
+        },
+        () => !signal.aborted && inviteCounts.delete(repo.id),
+      );
+    }
+  };
 
   const controls = listing(
     root,
@@ -199,6 +217,7 @@ onInstance("[data-screen=linked-repos]", (root, { api, basePath }, signal) => {
             fact("scopes", h("span", { class: "hv-mono" }, repo.scopes), true),
             fact("last refreshed", repo.lastRefreshedAt ? timestamp(repo.lastRefreshedAt) : h("span", { class: "hv-muted" }, "never")),
             repo.lastError && fact("last error", h("span", null, repo.lastError), true),
+            Boolean(inviteCounts.get(repo.id)) && fact("open invite links", h("span", { class: "hv-num" }, formatCount(inviteCounts.get(repo.id)!))),
           ),
           h("div", { class: "hv-row-foot" }, actions(repo, "row")),
         ),
@@ -252,6 +271,7 @@ onInstance("[data-screen=linked-repos]", (root, { api, basePath }, signal) => {
                 : h("ul", { class: "hv-rows", "data-wide": "grid", "aria-label": "Linked repos" }, shown.map(row)))),
     );
     redraw(moreSlot, loadMore(paging, "repo-more"));
+    if (state.status === "ready") countInvites(shown);
     if (sheet.open) drawSheet();
   }
 
@@ -315,6 +335,10 @@ onInstance("[data-screen=linked-repos]", (root, { api, basePath }, signal) => {
     }
     const state = invites.list.get();
     const target = details.querySelector<HTMLElement>("[data-slot=invites]")!;
+    if (state.status === "ready" && inviteCounts.get(repo.id) !== state.data.length) {
+      inviteCounts.set(repo.id, state.data.length);
+      draw();
+    }
     if (state.status === "loading") return redraw(target, skeleton("Loading invites…", 1));
     if (state.status === "error") return redraw(target, failed("invites", state, invites.list.reload));
     redraw(
@@ -450,6 +474,8 @@ onInstance("[data-screen=linked-repos]", (root, { api, basePath }, signal) => {
   /** The minted link, shown once the dialog that asked for it has closed. */
   function showInvite(repo: LinkedRepo, invite: { url: string; expiresAt: string }, from: HTMLDialogElement = adding) {
     generations.set(repo.id, (generations.get(repo.id) ?? 0) + 1);
+    inviteCounts.delete(repo.id);
+    draw();
     minted.querySelector(".hv-dialog-title")!.textContent = `The invite for ${grantName(repo)}`;
     redraw(
       minted.querySelector("[data-slot=invite]")!,

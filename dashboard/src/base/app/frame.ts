@@ -3,7 +3,9 @@ import { drawCrumbs, drawNav } from "../../core/shell/draw";
 import { coreNav } from "../../core/shell/nav";
 import { coreTrail, documentTitle, type Crumb } from "../../core/shell/trail";
 import { at, ROOT, within } from "../root";
+import { branding } from "../reach";
 import { drawAccountMenu } from "./accountMenu";
+import { drawBrand, productName } from "./brand";
 import { session } from "./auth";
 import { disconnect, instance } from "./instance";
 import { navBadges } from "./notices";
@@ -28,8 +30,10 @@ const signOut = () => {
 
 /** The HappyView dashboard's parts of the shell (BaseApp.astro): the nav, the breadcrumb and tab title, and the account menu, drawn once the instance is connected and again after each page swap. */
 function draw() {
+  drawBrand();
   const current = instance.get();
   if (!current) {
+    document.title = productName();
     for (const el of document.querySelectorAll<HTMLElement>("[data-shell]")) {
       el.replaceChildren();
       delete el.dataset.shape;
@@ -43,12 +47,13 @@ function draw() {
   const trail = baseTrail(within(path));
   const crumbs = part("crumbs");
   if (crumbs) drawCrumbs(crumbs, trail);
-  document.title = documentTitle(trail, "HappyView");
+  document.title = documentTitle(trail, productName());
   const account = part("account");
   if (account) drawAccountMenu(account, { label: "Account", onSignOut: current.viewerDid ? signOut : undefined });
 }
 
 instance.subscribe(draw);
+branding.subscribe(draw);
 navBadges.subscribe(draw);
 document.addEventListener("astro:after-swap", draw);
 document.addEventListener("astro:page-load", draw);

@@ -1,4 +1,4 @@
-import { openDialog } from "@happyview/design-system/behaviors";
+import { icon, openDialog } from "@happyview/design-system/behaviors";
 import { badge, stackedTable } from "../../dom/bits";
 import type { MetricsWindow, ScriptMetric, ScriptSeries } from "../../data/types";
 import { emptyState, h, redraw, skeleton, stat } from "../../dom/h";
@@ -8,7 +8,24 @@ import { formatBytes, formatCount, formatMs } from "../../format";
 import { corePaths } from "../../routes";
 import type { CoreInstance } from "../../shell/instance";
 import { stackedBars, type StackKey } from "../../ui/bars";
-import { errorCount, failureBreakdown, kindLabel, retentionNote, runBreakdown, shareText, STEP_FOR, timeoutCount, WINDOW_TEXT, WINDOWS } from "./metrics";
+import { runTimeChart } from "../../ui/runTime";
+import {
+  DEFAULT_METRIC_SORT,
+  errorCount,
+  failureBreakdown,
+  kindLabel,
+  METRIC_COLUMNS,
+  nextMetricSort,
+  retentionNote,
+  runBreakdown,
+  shareText,
+  sortMetrics,
+  STEP_FOR,
+  timeoutCount,
+  WINDOW_TEXT,
+  WINDOWS,
+  type MetricSort,
+} from "./metrics";
 
 const ms = (value: number | null) => (value === null ? "—" : formatMs(value));
 const bytes = (value: number | null) => (value === null ? "—" : formatBytes(value));
@@ -22,13 +39,14 @@ function failures(n: number, title?: string): HTMLTableCellElement {
   return h("td", { class: n ? "hv-num hv-danger-text" : "hv-num", title }, formatCount(n));
 }
 
-/** Every script's runs over a window (GET /admin/metrics/scripts), busiest first; a row opens its series. */
+/** Every script's runs over a window (GET /admin/metrics/scripts), busiest first and sorted by any column; a row opens its series. */
 export function performancePanel(panel: HTMLElement, root: HTMLElement, { api, basePath }: CoreInstance, signal: AbortSignal): void {
   const windowSlot = panel.querySelector<HTMLElement>("[data-slot=window]")!;
   const slot = panel.querySelector<HTMLElement>("[data-slot=list]")!;
   const sheet = root.querySelector<HTMLDialogElement>("#script-metrics")!;
   const sheetBody = sheet.querySelector<HTMLElement>("[data-slot=body]")!;
   let range: MetricsWindow = "24h";
+  let sort: MetricSort = DEFAULT_METRIC_SORT;
   let metrics: Resource<Awaited<ReturnType<typeof api.listScriptMetrics>>>;
   let run: AbortController | null = null;
   let detail: { trigger: string; series: Resource<ScriptSeries | null>; run: AbortController } | null = null;
@@ -155,6 +173,7 @@ export function performancePanel(panel: HTMLElement, root: HTMLElement, { api, b
             ),
         ),
       from && last && stackedBars({ title: "Runs", points, keys: RUN_KEYS, from, to: new Date(Date.parse(last) + 1).toISOString(), step: series.step }),
+      from && last && runTimeChart({ points: series.points.filter((p) => p.runs > 0), from, to: new Date(Date.parse(last) + 1).toISOString(), step: series.step }),
     ];
   }
 
@@ -227,10 +246,31 @@ export function performancePanel(panel: HTMLElement, root: HTMLElement, { api, b
                     h(
                       "tr",
                       null,
-                      ["script", "kind", "source", "runs", "p50", "p95", "max", "errors", "timeouts", "memory peak", "code · host"].map((column) => h("th", { scope: "col" }, column)),
+                      METRIC_COLUMNS.map((column) => {
+                        const active = sort.key === column.key;
+                        return h(
+                          "th",
+                          { scope: "col", class: column.numeric ? "hv-num" : undefined, "aria-sort": active ? (sort.desc ? "descending" : "ascending") : undefined },
+                          h(
+                            "button",
+                            {
+                              type: "button",
+                              class: "hv-sort-button",
+                              "data-keep": `metrics-sort-${column.key}`,
+                              title: column.key === "code" ? "Sorts by the time in the script's own code" : undefined,
+                              onclick: () => {
+                                sort = nextMetricSort(sort, column.key);
+                                draw();
+                              },
+                            },
+                            column.label,
+                            icon({ grid: 24, name: !active ? "sort" : sort.desc ? "sort-down" : "sort-up" }),
+                          ),
+                        );
+                      }),
                     ),
                   ),
-                  h("tbody", null, scripts.map(row)),
+                  h("tbody", null, sortMetrics(scripts, sort).map(row)),
                 ),
               ),
             ),

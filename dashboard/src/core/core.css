@@ -1514,6 +1514,68 @@ fieldset.hv-section > legend + .hv-search {
 .hv-bars-partial {
   opacity: 0.55;
 }
+.hv-sort-button {
+  display: inline-flex;
+  align-items: center;
+  gap: var(--hv-space-1);
+  margin: 0;
+  padding: 0;
+  border: 0;
+  background: none;
+  color: inherit;
+  font: inherit;
+  text-transform: inherit;
+  letter-spacing: inherit;
+  cursor: pointer;
+}
+.hv-num > .hv-sort-button {
+  flex-direction: row-reverse;
+}
+.hv-sort-button > .hv-icon {
+  width: 14px;
+  height: 14px;
+  color: var(--hv-muted);
+}
+[aria-sort] > .hv-sort-button > .hv-icon {
+  color: var(--hv-fg);
+}
+.hv-sort-button:focus-visible {
+  outline: 2px solid var(--hv-focus);
+  outline-offset: 2px;
+}
+.hv-run-time-line {
+  fill: none;
+  stroke-width: 1.5;
+  stroke-linejoin: round;
+  vector-effect: non-scaling-stroke;
+}
+.hv-run-time-line--p50Ms {
+  stroke: var(--hv-chart-1);
+}
+.hv-run-time-line--p95Ms {
+  stroke: var(--hv-chart-2);
+}
+.hv-run-time-line--maxMs {
+  stroke: var(--hv-muted);
+  stroke-width: 1;
+  stroke-dasharray: 3 2;
+}
+.hv-run-time-key {
+  width: 12px;
+  border-top: 2px solid var(--hv-chart-1);
+}
+.hv-run-time-key--p95Ms {
+  border-top-color: var(--hv-chart-2);
+}
+.hv-run-time-key--maxMs {
+  border-top: 2px dashed var(--hv-muted);
+}
+.hv-run-time-slot {
+  fill: transparent;
+}
+.hv-run-time-slot:hover {
+  fill: color-mix(in srgb, var(--hv-fg) 6%, transparent);
+}
 .hv-bars-axis {
   display: flex;
   justify-content: space-between;
