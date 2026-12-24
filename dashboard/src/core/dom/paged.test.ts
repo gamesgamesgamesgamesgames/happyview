@@ -52,4 +52,25 @@ describe("pagedList", () => {
     await wait();
     expect(list.empty()).toBe(true);
   });
+
+  test("a Load more still out when the list reloads adds nothing to it", async () => {
+    let release: (page: { items: string[]; cursor: string | null }) => void = () => {};
+    const list = pagedList(
+      (q): Promise<{ items: string[]; cursor: string | null }> => (q.cursor ? new Promise((done) => (release = done)) : Promise.resolve({ items: ["a", "b"], cursor: "next" })),
+      {},
+      () => {},
+      new AbortController().signal,
+      undefined,
+      2,
+    );
+    await wait();
+    await wait();
+    const loading = list.loadMore();
+    list.reload();
+    await wait();
+    release({ items: ["stale"], cursor: null });
+    await loading;
+    expect(list.get()).toMatchObject({ data: ["a", "b"] });
+    expect(list.cursor()).toBe("next");
+  });
 });

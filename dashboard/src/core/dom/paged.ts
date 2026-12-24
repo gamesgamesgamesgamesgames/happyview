@@ -39,6 +39,8 @@ export function pagedList<T, Q extends PageQuery = ListPageQuery>(
   let server: Resource<ListPage<T>> | undefined;
   let serverRun: AbortController | undefined;
   let more: { items: T[]; cursor: string | null; loading?: boolean; error?: string } | undefined;
+  /** Moves on each reload and new query, so a Load more asked before one is dropped. */
+  let generation = 0;
   signal.addEventListener("abort", () => clearTimeout(timer));
 
   const isPaged = () => {
@@ -51,6 +53,7 @@ export function pagedList<T, Q extends PageQuery = ListPageQuery>(
     const mine = serverRun.signal;
     signal.addEventListener("abort", () => serverRun?.abort(), { signal: mine });
     more = undefined;
+    generation += 1;
     const now = asked;
     server = resource(() => load({ ...now, limit: size }), changed, mine);
   };
@@ -81,6 +84,7 @@ export function pagedList<T, Q extends PageQuery = ListPageQuery>(
     },
     reload() {
       more = undefined;
+      generation += 1;
       first.reload();
       server?.reload();
     },
@@ -109,15 +113,15 @@ export function pagedList<T, Q extends PageQuery = ListPageQuery>(
       const from = cursor();
       if (!from || more?.loading) return;
       const sofar = more?.items ?? [];
-      const mine = server;
+      const mine = generation;
       more = { items: sofar, cursor: from, loading: true };
       changed();
       try {
         const page = await load({ ...asked, limit: size, cursor: from });
-        if (signal.aborted || mine !== server) return;
+        if (signal.aborted || mine !== generation) return;
         more = { items: [...sofar, ...page.items], cursor: page.cursor };
       } catch (cause) {
-        if (signal.aborted || mine !== server) return;
+        if (signal.aborted || mine !== generation) return;
         more = { items: sofar, cursor: from, error: cause instanceof Error ? cause.message : "Couldn't load more." };
       }
       changed();
