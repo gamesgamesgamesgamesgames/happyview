@@ -88,7 +88,8 @@ export async function adminAsCookie(context: BrowserContext, did: string): Promi
     const { authorization: _a, dpop: _d, "x-client-key": _k, ...headers } = route.request().headers();
     // The browser adds fetch metadata after the route sees the request; a request from the dashboard's own pages is same-origin.
     const site: Record<string, string> = new URL(route.request().frame().url()).origin === new URL(BASE_URL).origin ? { "sec-fetch-site": "same-origin" } : {};
-    await route.fulfill({ response: await route.fetch({ headers: { ...headers, ...site, cookie } }) });
+    // A spec can close its context while a request is still in flight.
+    await route.fetch({ headers: { ...headers, ...site, cookie } }).then((response) => route.fulfill({ response }), () => undefined);
   });
 }
 

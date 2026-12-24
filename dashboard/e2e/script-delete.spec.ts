@@ -22,7 +22,7 @@ test.describe("Deleting a script", () => {
     await api.delete(`/admin/lexicons/${NSID}`);
   });
 
-  test("asks first, says what stops, and leaves the list without it", async ({ page }) => {
+  test("asks first, says what stops, and leaves the list without it", async ({ page, api }) => {
     await page.goto("/dashboard/scripts");
     await page.getByRole("searchbox", { name: "Search" }).fill(NSID);
     const row = page.getByRole("list", { name: "Scripts" }).getByRole("listitem").filter({ hasText: NSID });
@@ -39,7 +39,8 @@ test.describe("Deleting a script", () => {
     await remove.click();
     await dialog.getByRole("button", { name: "Delete script" }).click();
     await expect(page).toHaveURL(/\/dashboard\/scripts\/?$/);
-    await page.getByRole("searchbox", { name: "Search" }).fill(NSID);
+    await expect(page.getByRole("list", { name: "Scripts" }).or(page.getByRole("heading", { name: /^No scripts/ }))).toBeVisible();
     await expect(page.getByRole("list", { name: "Scripts" }).getByRole("listitem").filter({ hasText: NSID })).toHaveCount(0);
+    expect((await api.get(`/admin/scripts/${encodeURIComponent(ID)}`)).status()).toBe(404);
   });
 });
