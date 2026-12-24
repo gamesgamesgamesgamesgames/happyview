@@ -7,12 +7,12 @@ import { formatCount } from "../../format";
 import { corePaths, resolveCoreRoute, type SpaceTab } from "../../routes";
 import { onInstance, relativePath } from "../../shell/instanceFrame";
 import { viewing } from "../../shell/viewer";
-import { host } from "../../dom/host";
+import { host, policy } from "../../dom/host";
 import { memberNames } from "../../ui/memberName";
 import { gateTabs, tabNav } from "../../ui/tabNav";
 import { hostingPanel } from "./hostingPanel";
 import { identityPanel } from "./identityPanel";
-import { appAccessLabel, ruleLabel } from "./inspector";
+import { appAccessLabel, readsUnderGrants, ruleLabel } from "./inspector";
 import { recordsPanel } from "./recordsPanel";
 import { SPACE_TAB_LABELS } from "./spaceIdentity";
 
@@ -43,7 +43,8 @@ onInstance("[data-screen=space]", (root, instance, signal) => {
 
   TABS.forEach((key, i) => (root.querySelectorAll<HTMLAnchorElement>("[data-tabs] a.hv-tab")[i]!.dataset.path = corePaths.space(id, key)));
   tabNav($("[data-tabs]"), basePath, corePaths.space(id, tab));
-  const allowed = gateTabs($("[data-tabs]"), { [corePaths.space(id, "records")]: "spaces:inspect" }, viewing(instance).holds);
+  const reads = readsUnderGrants(viewing(instance).holds, policy());
+  const allowed = gateTabs($("[data-tabs]"), { [corePaths.space(id, "records")]: "spaces:inspect" }, () => reads);
   if (allowed) return host().navigate(`${basePath}${allowed}`, { replace: true });
   for (const panel of root.querySelectorAll<HTMLElement>("[data-panel]")) panel.hidden = panel.dataset.panel !== tab;
   const panel = $<HTMLElement>(`[data-panel="${tab}"]`);

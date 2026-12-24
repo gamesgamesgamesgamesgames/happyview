@@ -1,4 +1,5 @@
 import type { AccessGrant, RetiredSpace, SpaceAppAccess, SpaceConversion, SpaceRule } from "../../data/types";
+import type { CorePolicy } from "../../dom/host";
 
 const DURATIONS = [5, 15, 30, 60, 120, 240, 480];
 const DAY = 24 * 60;
@@ -99,3 +100,6 @@ export function conversionBody(space: Pick<RetiredSpace, "allowedApps">, to: Spa
   const dropped = to === "managedspace" && allowed > 0 ? ` Its app allow list (${allowed} ${allowed === 1 ? "app" : "apps"}) is dropped too, because a managedspace has none.` : "";
   return `${CONVERSIONS[to].body}${dropped}`;
 }
+
+/** Whether the viewer reads records under access grants here: they hold the permission, and the host lets the dashboard take grants. */
+export const readsUnderGrants = (holds: (permission: string) => boolean, policy: CorePolicy): boolean => !policy.noAccessGrants && holds("spaces:inspect");

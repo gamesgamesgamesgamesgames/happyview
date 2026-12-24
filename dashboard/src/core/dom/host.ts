@@ -10,9 +10,11 @@ export type CorePolicy = {
   plans: boolean;
   /** A backfill of collections another source already backfills whole is refused, as it would fetch nothing. */
   refuseCoveredBackfills: boolean;
+  /** The dashboard can't take space access grants on the instance, so it leaves out reading a space's or an account's records. */
+  noAccessGrants: boolean;
 };
 
-export const NO_POLICY: CorePolicy = { httpsOnly: false, settingBounds: {}, plans: false, refuseCoveredBackfills: false };
+export const NO_POLICY: CorePolicy = { httpsOnly: false, settingBounds: {}, plans: false, refuseCoveredBackfills: false, noAccessGrants: false };
 
 /** What the dashboard hosting core's screens gives them: its navigation, its own links in plain words, and its policy. */
 export type CoreHost = {

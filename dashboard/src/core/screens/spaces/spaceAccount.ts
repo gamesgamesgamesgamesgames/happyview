@@ -1,6 +1,7 @@
 import type { AccessGrant, AccountSpace, AccountSpaceRecord, SpaceRecordPage } from "../../data/types";
 import { stacked } from "../../dom/bits";
 import { copyButton } from "../../dom/copy";
+import { policy } from "../../dom/host";
 import { emptyState, fact, h, redraw, skeleton } from "../../dom/h";
 import { currentCursor, firstPage, nextPage, pageIndex, pager, previousPage, type Paging } from "../../dom/pager";
 import { failed, pending, resource, type Resource } from "../../dom/resource";
@@ -10,6 +11,7 @@ import { onInstance, relativePath } from "../../shell/instanceFrame";
 import { viewing } from "../../shell/viewer";
 import { handles, memberNames } from "../../ui/memberName";
 import { accessDialog, grantNotice, grantRequired, grantWatch, recordSheet, showTimeLeft, type GrantWatch } from "./access";
+import { readsUnderGrants } from "./inspector";
 import { accessNeeded, grantFailed, inspectorOff, recordRow } from "./recordsPanel";
 
 const RECORD_PAGE = 20;
@@ -34,7 +36,8 @@ onInstance("[data-screen=space-account]", (root, instance, signal) => {
   redraw($("[data-slot=copy]"), copyButton(copy, did, "Copy DID"));
   const spacesSlot = $<HTMLElement>("[data-slot=spaces]");
   const recordsSlot = $<HTMLElement>("[data-slot=records]");
-  const inspects = viewing(instance).holds("spaces:inspect");
+  const inspects = readsUnderGrants(viewing(instance).holds, policy());
+  recordsSlot.closest("section")!.hidden = !inspects;
   const ask = accessDialog($<HTMLDialogElement>("#account-access"), api, signal);
   const open = recordSheet($<HTMLDialogElement>("#account-record"), { api, basePath, name, copy }, signal);
 
