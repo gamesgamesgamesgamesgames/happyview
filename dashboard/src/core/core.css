@@ -252,76 +252,6 @@ a.hv-handler:hover {
   cursor: not-allowed;
 }
 
-/* Dialogs open as sheets from the screen's right edge (Trezy, Dec 2). */
-.hv-dialog {
-  position: fixed;
-  inset: 0 0 0 auto;
-  width: min(32rem, 100vw);
-  height: 100dvh;
-  max-width: 100vw;
-  max-height: 100dvh;
-  margin: 0;
-  padding: 0;
-  border: 0;
-  border-left: 1px solid var(--hv-border);
-  border-radius: 0;
-  background: var(--hv-surface);
-  color: var(--hv-fg);
-  font-family: var(--hv-font-sans);
-  font-size: var(--hv-text-sm);
-  box-shadow: var(--hv-shadow-pop);
-  /* The theme's own scheme, so native controls and scrollbars in a light sheet are light (#88 review). */
-  color-scheme: inherit;
-}
-.hv-dialog[open] {
-  display: flex;
-  flex-direction: column;
-  animation: hv-sheet-in var(--hv-duration) ease-out;
-}
-@keyframes hv-sheet-in {
-  from {
-    transform: translateX(24px);
-    opacity: 0;
-  }
-}
-@media (prefers-reduced-motion: reduce) {
-  .hv-dialog[open] {
-    animation: none;
-  }
-}
-.hv-dialog::backdrop {
-  background: rgb(0 0 0 / 0.6);
-}
-.hv-sheet-head {
-  display: flex;
-  align-items: flex-start;
-  justify-content: space-between;
-  gap: var(--hv-space-3);
-  padding: var(--hv-space-5) var(--hv-space-5) var(--hv-space-3);
-  border-bottom: 1px solid var(--hv-divider);
-}
-.hv-sheet-titles {
-  min-width: 0;
-}
-.hv-sheet-body {
-  flex: 1;
-  overflow-y: auto;
-  padding: var(--hv-space-5);
-}
-.hv-dialog-body {
-  color: var(--hv-muted);
-}
-.hv-dialog-body p {
-  margin: 0 0 var(--hv-space-3);
-}
-.hv-dialog-actions {
-  display: flex;
-  justify-content: flex-end;
-  gap: var(--hv-space-2-5);
-  padding: var(--hv-space-3) var(--hv-space-5);
-  border-top: 1px solid var(--hv-divider);
-}
-
 /* ---- Code, editor, diff (Figma 34:14134) ------------------------------- */
 
 .hv-code-line[data-diff="removed"] {
@@ -937,9 +867,6 @@ a.hv-handler:hover {
 .hv-perm-dot--removed {
   background: var(--hv-danger);
 }
-.hv-dialog--wide {
-  width: min(52rem, 100vw);
-}
 .hv-cap-list {
   display: flex;
   flex-direction: column;
@@ -1327,17 +1254,6 @@ fieldset.hv-section > legend + .hv-search {
   min-width: 0;
 }
 
-/* In a sheet, facts take one column: a sheet is too narrow for several (Trezy, Dec 3). */
-.hv-dialog .hv-facts {
-  grid-template-columns: minmax(0, 1fr);
-}
-.hv-dialog .hv-fact--two {
-  grid-column: auto;
-}
-/* A sheet's footer slot shows only when something's been put in it. */
-.hv-dialog-actions--slot:empty {
-  display: none;
-}
 
 /* A footer's consent on the left and the action it unlocks on the right (Trezy, Dec 3). */
 .hv-footer-split {
