@@ -65,18 +65,23 @@ onInstance("[data-screen=telemetry]", (root, { api }, signal) => {
       )
       .finally(() => {
         busy = null;
-        if (!signal.aborted) draw();
+        if (signal.aborted) return;
+        draw();
+        if (contactWaiting) commitContact();
       });
   };
 
   const current = () => latest;
 
-  const commitContact = () => {
+  // A contact changed while another change saves goes once that one is done.
+  let contactWaiting = false;
+  function commitContact() {
+    contactWaiting = busy !== null;
     const now = current();
     const value = contact.value.trim();
-    if (!now || value === (now.contact ?? "")) return;
+    if (contactWaiting || !now || value === (now.contact ?? "")) return;
     patch("contact", { contact: value });
-  };
+  }
   contact.addEventListener("change", commitContact, { signal });
   contact.addEventListener("keydown", (event) => event.key === "Enter" && contact.blur(), { signal });
 
