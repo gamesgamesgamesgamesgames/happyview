@@ -5,6 +5,17 @@ import type { CorePolicy } from "../../dom/host";
 /** The inspector is off, which closes every space's page, not just its records. */
 export const inspectorClosed = (cause: unknown) => cause instanceof AdminApiError && cause.code === "SpaceInspectorDisabled";
 
+const PREVIEWABLE = new Set(["image/png", "image/jpeg", "image/gif", "image/webp", "image/avif"]);
+
+/** The raster image type a blob previews as, or null: anything else is only saved. */
+export function previewType(type: string): string | null {
+  const bare = type.split(";")[0]!.trim().toLowerCase();
+  return PREVIEWABLE.has(bare) ? bare : null;
+}
+
+/** A blob's saved copy, typed so the browser downloads it rather than opening it. */
+export const asDownload = (blob: Blob): Blob => new Blob([blob], { type: "application/octet-stream" });
+
 const DURATIONS = [5, 15, 30, 60, 120, 240, 480];
 const DAY = 24 * 60;
 

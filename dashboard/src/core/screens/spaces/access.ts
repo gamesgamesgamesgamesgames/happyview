@@ -11,7 +11,7 @@ import { choiceMenu } from "../../dom/menu";
 import { formatBytes } from "../../format";
 import { corePaths } from "../../routes";
 import { toast } from "../../ui/toasts";
-import { blobCids, durationLabel, grantDurations, timeLeft } from "./inspector";
+import { asDownload, blobCids, durationLabel, grantDurations, previewType, timeLeft } from "./inspector";
 
 export type GrantState = { status: "loading" } | { status: "ready"; grant: AccessGrant | null } | { status: "error"; error: unknown };
 
@@ -199,11 +199,16 @@ export function recordSheet(dialog: HTMLDialogElement, { api, basePath, name, co
           loading(open, true);
           try {
             const blob = await api.spaceBlob(spaceId, cid);
-            const url = URL.createObjectURL(blob);
+            const url = URL.createObjectURL(asDownload(blob));
             urls.push(url);
             const save = h("a", { href: url, download: cid }, "Save");
             redraw(result, [h("span", { class: "hv-sub" }, `${blob.type || "unknown type"} · ${formatBytes(blob.size)}`), " ", save]);
-            if (blob.type.startsWith("image/")) row.after(h("img", { class: "hv-blob-preview", src: url, alt: `Blob ${cid}` }));
+            const preview = previewType(blob.type);
+            if (preview) {
+              const shown = URL.createObjectURL(new Blob([blob], { type: preview }));
+              urls.push(shown);
+              row.after(h("img", { class: "hv-blob-preview", src: shown, alt: `Blob ${cid}` }));
+            }
           } catch (cause) {
             loading(open, false);
             redraw(result, [h("span", { class: "hv-danger-text" }, errorWords(cause)), " ", open]);

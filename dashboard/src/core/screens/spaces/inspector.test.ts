@@ -2,7 +2,7 @@ import { describe, expect, test } from "bun:test";
 import { AdminApiError } from "../../data/api";
 import { createFixtureAdapter } from "../../data/fixtures";
 import { createHappyViewAdapter, type AdminRequest } from "../../data/happyview";
-import { appAccessLabel, authorChoices, blobCids, conversionBody, durationLabel, grantDurations, inspectorClosed, namedApps, ruleLabel, timeLeft } from "./inspector";
+import { appAccessLabel, asDownload, authorChoices, blobCids, conversionBody, durationLabel, grantDurations, inspectorClosed, namedApps, previewType, ruleLabel, timeLeft } from "./inspector";
 
 const app = (id: string) => ({ kind: "app" as const, app: id });
 
@@ -140,5 +140,20 @@ describe("a space's page with the inspector off", () => {
     expect(inspectorClosed(new AdminApiError("forbidden", "Space inspector is disabled on this instance", { status: 403, code: "SpaceInspectorDisabled" }))).toBe(true);
     expect(inspectorClosed(new AdminApiError("forbidden", "Missing permission", { status: 403 }))).toBe(false);
     expect(inspectorClosed(new Error("Space inspector is disabled on this instance"))).toBe(false);
+  });
+});
+
+describe("a space's blobs", () => {
+  test("only raster images preview, whatever the case or parameters", () => {
+    expect(previewType("image/png")).toBe("image/png");
+    expect(previewType("IMAGE/JPEG; charset=binary")).toBe("image/jpeg");
+    for (const type of ["image/gif", "image/webp", "image/avif"]) expect(previewType(type)).toBe(type);
+    for (const type of ["image/svg+xml", "text/html", "application/xhtml+xml", "application/pdf", ""]) expect(previewType(type)).toBeNull();
+  });
+
+  test("a saved blob keeps its bytes and is typed as a download", async () => {
+    const saved = asDownload(new Blob(["<svg/>"], { type: "image/svg+xml" }));
+    expect(saved.type).toBe("application/octet-stream");
+    expect(await saved.text()).toBe("<svg/>");
   });
 });
