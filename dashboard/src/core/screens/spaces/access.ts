@@ -37,6 +37,7 @@ export function grantWatch(load: () => Promise<AccessGrant | null>, { changed, t
   let generation = 0;
   let timer: ReturnType<typeof setInterval> | undefined;
   const show = (next: GrantState) => {
+    if (signal.aborted) return;
     state = next;
     clearInterval(timer);
     timer = undefined;
@@ -49,7 +50,7 @@ export function grantWatch(load: () => Promise<AccessGrant | null>, { changed, t
         show({ status: "ready", grant: null });
       }, 1000);
     }
-    if (!signal.aborted) changed();
+    changed();
   };
   const reload = () => {
     const mine = (generation += 1);
