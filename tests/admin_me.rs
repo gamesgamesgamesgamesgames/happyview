@@ -80,13 +80,11 @@ impl App {
         self.exec("DELETE FROM happyview_users WHERE id = ?", &[id])
             .await;
         self.exec(
-            "INSERT INTO happyview_users (id, did, is_super, created_at) VALUES (?, ?, ?, ?)",
-            &[
-                id,
-                did,
-                if is_super { "1" } else { "0" },
-                "2026-01-01T00:00:00+00:00",
-            ],
+            &format!(
+                "INSERT INTO happyview_users (id, did, is_super, created_at) VALUES (?, ?, {}, ?)",
+                i32::from(is_super)
+            ),
+            &[id, did, "2026-01-01T00:00:00+00:00"],
         )
         .await;
         for permission in permissions {
