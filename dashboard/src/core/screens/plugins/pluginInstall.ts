@@ -7,7 +7,7 @@ import { corePaths, resolveCoreRoute } from "../../routes";
 import { onInstance, relativePath } from "../../shell/instanceFrame";
 import { installPreview, pluginHeader } from "./installPreview";
 import { capabilityList, publisherIdentity, releases, thirdPartyWarning } from "./parts";
-import { defaultChannel } from "./rules";
+import { defaultChannel, requestedVersion } from "./rules";
 
 /**
  * Installing a plugin: a registry project the catalogue lists (on a
@@ -115,9 +115,12 @@ onInstance("[data-screen=plugin-install]", (root, instance, signal) => {
     const list = plugins.get();
     const installed = list.status === "ready" ? list.data.plugins.find((p) => p.id === name && p.registry?.did === did) : undefined;
     const listLoading = list.status === "loading";
+    // An install link can name a version; the preview still shows it in full before anything installs.
+    const asked = requestedVersion(window.location.search, found);
+    const chosen = asked && "version" in asked ? asked.version : undefined;
     const press = button(
-      { variant: "primary", "data-needs": "plugins:create", onclick: (event: Event) => !listLoading && install(found, undefined, event.currentTarget as Element) },
-      "Install",
+      { variant: "primary", "data-needs": "plugins:create", onclick: (event: Event) => !listLoading && install(found, chosen, event.currentTarget as Element) },
+      chosen ? `Install ${chosen}` : "Install",
     );
     loading(press, listLoading);
     redraw(
@@ -132,7 +135,12 @@ onInstance("[data-screen=plugin-install]", (root, instance, signal) => {
           : press,
       }),
     );
-    redraw($("[data-slot=warning]"), !found.official && thirdPartyWarning());
+    redraw($("[data-slot=warning]"), [
+      !found.official && thirdPartyWarning(),
+      asked &&
+        "unknown" in asked &&
+        h("p", { class: "hv-notice", role: "note" }, "The registry doesn't list ", h("span", { class: "hv-mono" }, asked.unknown), ` as an installable version of ${found.name}. Install offers the ${defaultChannel(found)} version.`),
+    ]);
     const channels = Object.entries(found.channels);
     const about = (key: string, title: string, text: string | null | undefined) =>
       text && h("section", { class: "hv-section", "aria-labelledby": `plugin-${key}` }, h("h2", { id: `plugin-${key}`, class: "hv-section-title" }, title), h("p", { class: "hv-prose" }, text));

@@ -119,6 +119,19 @@ export function installPlan(project: CataloguePlugin | undefined, defaultChannel
   };
 }
 
+const SEMVER = /^\d+\.\d+\.\d+(?:-[0-9A-Za-z.-]+)?(?:\+[0-9A-Za-z.-]+)?$/;
+
+/**
+ * The version an install link asks for (`?version=`): one the registry
+ * lists as installable, or `unknown` with what was asked, or null.
+ */
+export function requestedVersion(search: string, project: CataloguePlugin): { version: string } | { unknown: string } | null {
+  const asked = new URLSearchParams(search).get("version")?.trim();
+  if (!asked) return null;
+  if (!SEMVER.test(asked)) return { unknown: asked.slice(0, 40) };
+  return project.releases.some((r) => r.version === asked && r.installable) ? { version: asked } : { unknown: asked };
+}
+
 /** Why an install can't go ahead, if it can't. */
 export function installBlocked(project: CataloguePlugin | undefined, channel: string, chosen: { installable: boolean } | undefined): string | null {
   if (project?.lifecycleState === "retired") return "This plugin is retired by its publisher.";
