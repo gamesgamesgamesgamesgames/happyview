@@ -202,3 +202,11 @@ export function valuesFromDraft(definitions: readonly PluginSettingDefinition[],
     }),
   );
 }
+
+/** Why a followed channel offers nothing: HappyView offers no update while its version can't be installed. */
+export function stuckChannel(plugin: Pick<InstalledPlugin, "latestInstallable" | "registry">): string | null {
+  const channel = plugin.registry?.channel;
+  if (!channel || plugin.latestInstallable) return null;
+  const version = plugin.registry?.channelState === "retired" ? "that's retired" : "that isn't available";
+  return `The ${channel} channel points to a version ${version}. Nothing is offered until it moves to one that can be installed.`;
+}

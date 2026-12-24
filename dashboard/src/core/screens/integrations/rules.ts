@@ -21,10 +21,10 @@ export function patternProblem(pattern: string): string | null {
   return null;
 }
 
-/** Whether a pattern covers an NSID, as HappyView matches them. */
+/** Whether a pattern covers an NSID, as HappyView matches them: a prefix's authority in any case. */
 export function covers(pattern: string, nsid: string): boolean {
   const p = pattern.trim();
-  return p === "*" || p === nsid || (p.endsWith(".*") && nsid.startsWith(p.slice(0, -1)));
+  return p === "*" || p === nsid || (p.endsWith(".*") && nsid.toLowerCase().startsWith(p.slice(0, -1).toLowerCase()));
 }
 
 /** How specific a pattern is, as HappyView ranks them: `*`, then prefixes by length, then exact NSIDs. */
@@ -52,6 +52,10 @@ export function coverageText({ matched, claimed }: { matched: number; claimed: n
   if (claimed === 0) return head;
   return `${head} ${claimed === 1 ? "1 of them follows" : `${claimed} of them follow`} a more specific rule.`;
 }
+
+/** Why a rule can't be changed here: the viewer lacks the permission, or HappyView can't take the PATCH. */
+export const ruleLocked = ({ patchRequests }: { patchRequests: boolean }): string =>
+  patchRequests ? "Changing a rule needs the lexicons:publish permission." : "Changing a rule needs a newer HappyView release.";
 
 /** A target's name: its handle or DID, or what kind of account it is. */
 export function targetName(t: Pick<PublishTarget, "kind" | "did" | "handle">): string {

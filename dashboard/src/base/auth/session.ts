@@ -36,8 +36,11 @@ export function createSession<Gated>(provider: AuthProvider<Gated>, home: string
   async function restore(): Promise<void> {
     // Before init(), which clears the callback's query from the URL.
     const fresh = isSignInCallback(window.location.search);
+    const entry: unknown = window.history.state;
     try {
       const result = await provider.client().init();
+      // Clearing the callback's query empties the entry, and ClientRouter can't navigate from an entry without its index.
+      if (window.history.state === null && entry !== null) window.history.replaceState(entry, "");
       provider.restored?.(Boolean(result));
       if (!result) {
         state.set({ status: "signed-out" });

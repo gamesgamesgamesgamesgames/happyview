@@ -90,14 +90,14 @@ function spaceProblem(rest: string): string | null {
   if (authority !== null && authority !== "self" && authority !== "*" && !isDid(authority)) return `${authority} isn't an authority. Use a DID, self, or *.`;
   const skey = params.get("skey");
   if (skey !== null && skey !== "*" && !isRecordKey(skey)) return `${skey} isn't a space key.`;
-  const lists: [string, (v: string) => boolean][] = [
-    ["collection", nsidOrAny],
-    ["action", (v) => SPACE_ACTIONS.includes(v)],
-    ["manage", (v) => MANAGE_OPS.includes(v)],
+  const lists: [string, string, (v: string) => boolean][] = [
+    ["collection", "a collection", nsidOrAny],
+    ["action", "an action", (v) => SPACE_ACTIONS.includes(v)],
+    ["manage", "a manage operation", (v) => MANAGE_OPS.includes(v)],
   ];
-  for (const [key, valid] of lists) {
+  for (const [key, noun, valid] of lists) {
     const bad = params.getAll(key).find((v) => !valid(v));
-    if (bad !== undefined) return bad.includes(",") ? commaFix(key, bad) : `${bad || "An empty value"} isn't a ${key}.`;
+    if (bad !== undefined) return bad.includes(",") ? commaFix(key, bad) : `${bad || "An empty value"} isn't ${noun}.`;
   }
   return null;
 }
@@ -116,11 +116,11 @@ export function scopeProblem(scope: string): string | null {
   return `${prefix} isn't a scope prefix.`;
 }
 
-/** A row as its scope; empty for a blank row. A repo row writes its actions as repeated parameters. */
+/** A row as its scope; empty for a blank row. A repo row writes its actions as repeated parameters, unless its value has a query of its own. */
 export function rowScope({ prefix, rest, actions }: ScopeRow): string {
   const value = rest.trim();
   if (!value) return "";
-  if (prefix !== "repo") return `${prefix}:${value}`;
+  if (prefix !== "repo" || value.includes("?")) return `${prefix}:${value}`;
   const picked = orderActions(actions);
   return picked.length ? `repo:${value}?${picked.map((a) => `action=${a}`).join("&")}` : `repo:${value}`;
 }

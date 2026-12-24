@@ -2,7 +2,7 @@ import { describe, expect, test } from "bun:test";
 import { AdminApiError } from "../../data/api";
 import { createFixtureAdapter } from "../../data/fixtures";
 import { createHappyViewAdapter, type AdminRequest } from "../../data/happyview";
-import { appAccessLabel, authorChoices, blobCids, conversionBody, durationLabel, grantDurations, namedApps, ruleLabel, timeLeft } from "./inspector";
+import { appAccessLabel, authorChoices, blobCids, conversionBody, durationLabel, grantDurations, inspectorClosed, namedApps, ruleLabel, timeLeft } from "./inspector";
 
 const app = (id: string) => ({ kind: "app" as const, app: id });
 
@@ -132,5 +132,13 @@ describe("reading space contents", () => {
     expect(blob.type).toBe("image/png");
     expect(calls).toContain("GET /admin/spaces/s1/blob?cid=bafy");
     expect(await api.listAccountSpaceRecords("did:b").catch((cause: AdminApiError) => cause.code)).toBe("SpaceAccessGrantRequired");
+  });
+});
+
+describe("a space's page with the inspector off", () => {
+  test("is told apart from a refusal of this viewer", () => {
+    expect(inspectorClosed(new AdminApiError("forbidden", "Space inspector is disabled on this instance", { status: 403, code: "SpaceInspectorDisabled" }))).toBe(true);
+    expect(inspectorClosed(new AdminApiError("forbidden", "Missing permission", { status: 403 }))).toBe(false);
+    expect(inspectorClosed(new Error("Space inspector is disabled on this instance"))).toBe(false);
   });
 });

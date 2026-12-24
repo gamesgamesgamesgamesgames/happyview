@@ -4,7 +4,7 @@ import type { LinkedRepo } from "../../data/types";
 import { badge, stacked, timestamp } from "../../dom/bits";
 import { confirming } from "../../dom/confirm";
 import { copyButton } from "../../dom/copy";
-import { button, emptyState, fact, frag, h, loading, redraw, skeleton } from "../../dom/h";
+import { ariaDisabled, button, emptyState, fact, frag, h, loading, redraw, skeleton } from "../../dom/h";
 import { choiceMenu } from "../../dom/menu";
 import { loadMore, pagedList } from "../../dom/paged";
 import { failed, pending, resource } from "../../dom/resource";
@@ -401,9 +401,11 @@ onInstance("[data-screen=linked-repos]", (root, { api, basePath }, signal) => {
   const check = accountChecker(api, adding.querySelector("[data-slot=check]")!, () => adding.dispatchEvent(new Event("input")), signal);
   const typeahead = actorTypeahead(adding.querySelector("[data-typeahead]")!, { onInput: (value) => check.check(value) }, signal);
   const settled = () => check.state().state === "empty" || check.state().state === "confirmed";
+  const ready = () => settled() && (made !== null || scopes.problem() === null);
 
   const syncAdding = () => {
     authorizeNow.hidden = made ? !made.did && !made.handle : check.state().state !== "confirmed";
+    ariaDisabled(authorizeNow, !ready());
   };
   adding.addEventListener("input", syncAdding, { signal });
   add.addEventListener(
@@ -467,7 +469,7 @@ onInstance("[data-screen=linked-repos]", (root, { api, basePath }, signal) => {
         loading(authorizeNow, false);
       }
     },
-    { ready: settled },
+    { ready },
     signal,
   );
 

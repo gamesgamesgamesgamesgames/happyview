@@ -12,8 +12,8 @@ import { memberNames } from "../../ui/memberName";
 import { gateTabs, tabNav } from "../../ui/tabNav";
 import { hostingPanel } from "./hostingPanel";
 import { identityPanel } from "./identityPanel";
-import { appAccessLabel, readsUnderGrants, ruleLabel } from "./inspector";
-import { recordsPanel } from "./recordsPanel";
+import { appAccessLabel, inspectorClosed, readsUnderGrants, ruleLabel } from "./inspector";
+import { inspectorOff, recordsPanel } from "./recordsPanel";
 import { SPACE_TAB_LABELS } from "./spaceIdentity";
 
 const TABS = Object.keys(SPACE_TAB_LABELS) as SpaceTab[];
@@ -38,7 +38,15 @@ onInstance("[data-screen=space]", (root, instance, signal) => {
   const { id, tab } = route;
   const { api, basePath } = instance;
   const name = memberNames(api, signal);
-  const detail = resource(() => api.getSpace(id), draw, signal);
+  const detail = resource(
+    () =>
+      api.getSpace(id).catch((cause: unknown) => {
+        if (inspectorClosed(cause)) return null;
+        throw cause;
+      }),
+    draw,
+    signal,
+  );
   let started = false;
 
   TABS.forEach((key, i) => (root.querySelectorAll<HTMLAnchorElement>("[data-tabs] a.hv-tab")[i]!.dataset.path = corePaths.space(id, key)));
@@ -51,10 +59,11 @@ onInstance("[data-screen=space]", (root, instance, signal) => {
 
   function draw(): void {
     const loaded = detail.get();
-    const waiting = viewState(loaded, "this space", detail.reload);
+    const closed = loaded.status === "ready" && loaded.data === null;
+    const waiting = closed ? inspectorOff(instance) : viewState(loaded, "this space", detail.reload);
     header.hidden = body.hidden = waiting !== null;
     redraw(state, waiting ?? staleNotice(loaded, detail.reload));
-    if (loaded.status !== "ready") return;
+    if (loaded.status !== "ready" || loaded.data === null) return;
     const { space } = loaded.data;
     $("[data-slot=title]").textContent = space.name ?? space.key;
     $("[data-slot=uri]").textContent = space.uri;

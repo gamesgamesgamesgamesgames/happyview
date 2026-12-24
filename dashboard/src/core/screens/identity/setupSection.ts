@@ -319,8 +319,8 @@ function plcSetup(slot: HTMLElement, ctx: Context, identity: ServiceIdentity, si
   return {};
 }
 
-/** The address to come back to from the sign-in. */
-const here = () => `${window.location.pathname}${window.location.search}`;
+/** The address to come back to from the sign-in. The instance checks its origin, so it's absolute. */
+export const here = () => `${window.location.origin}${window.location.pathname}${window.location.search}`;
 
 /**
  * Leave for the sign-in. Only an address on this dashboard's own origin

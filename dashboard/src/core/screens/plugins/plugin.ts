@@ -18,7 +18,7 @@ import { forgetExecutors } from "../jobs/backfill";
 import { focusToolbar } from "../toolbar";
 import { pluginHeader } from "./installPreview";
 import { capabilityList, firstDisposal, lexiconChoices, lexiconList, notice, permissionChange, publisherIdentity, releases } from "./parts";
-import { asksConsent, bindingFor, listNames, USAGE_LANGUAGES, type PluginTab, type UsageLanguage, type VersionChange } from "./rules";
+import { asksConsent, bindingFor, listNames, stuckChannel, USAGE_LANGUAGES, type PluginTab, type UsageLanguage, type VersionChange } from "./rules";
 import { pluginSettings } from "./settings";
 
 type Change = { change: VersionChange; allowedHosts: string[]; secrets: string[] };
@@ -402,6 +402,7 @@ onInstance("[data-screen=plugin]", (root, instance, signal) => {
     const beyond = plugin.beyondConsent;
     const reviewReload = (label: string) => changes && link(label, (event) => void reload(plugin, event.currentTarget as Element));
     const dropped = plugin.droppedLexicons;
+    const stuck = stuckChannel(plugin);
     const notices: Child[] = [
       !plugin.loaded &&
         notice(
@@ -445,7 +446,7 @@ onInstance("[data-screen=plugin]", (root, instance, signal) => {
         !plugin.secretsConfigured &&
         notice([`Needs configuration: ${listNames(plugin.requiredSecrets)}. `, tab !== "settings" && link("Open Settings", () => openTab("settings"))], true),
       plugin.registry?.unresolved && notice("Installed from a URL the registry doesn't know, so it isn't offered updates."),
-      plugin.updateAvailable && !plugin.latestInstallable && notice(`Its channel moved to ${plugin.latestVersion}, which can't be installed.`),
+      stuck && notice(stuck),
     ];
     redraw($("[data-slot=notices]"), notices);
   }

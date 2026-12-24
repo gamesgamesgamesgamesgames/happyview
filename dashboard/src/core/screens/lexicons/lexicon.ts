@@ -22,7 +22,7 @@ import { draftsFor, forget, reloaded, type LexiconDrafts } from "./drafts";
 import { jsonPanel, type SaveLexicon } from "./lexiconEditor";
 import { recordSheet } from "./recordSheet";
 import { recordsTab } from "./recordsTab";
-import { canPublishNow, deleteLexiconEffect, lexiconTabs, publishLabel, readOnlyReason, unpublishEffect } from "./rules";
+import { canPublishNow, deleteLexiconEffect, lexiconTabs, offersPublish, publishLabel, readOnlyReason, unpublishEffect } from "./rules";
 import { takeAddedScript } from "../scripts/added";
 import { scriptsTab } from "./scriptsTab";
 import { settingsTab } from "./settingsTab";
@@ -147,7 +147,7 @@ onInstance("[data-screen=lexicon]", (root, instance, signal) => {
   const actions = (lexicon: LexiconDetail) => {
     const items: ActionEntry[] = [];
     const publication = lexicon.publication;
-    if (publication && lexicon.source !== "network" && viewer.holds("lexicons:publish")) {
+    if (publication && offersPublish(publication) && lexicon.source !== "network" && viewer.holds("lexicons:publish")) {
       items.push({
         label: publishLabel(publication),
         disabled: !canPublishNow(publication),

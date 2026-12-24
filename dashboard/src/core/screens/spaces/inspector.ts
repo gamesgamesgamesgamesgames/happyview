@@ -1,5 +1,9 @@
+import { AdminApiError } from "../../data/api";
 import type { AccessGrant, RetiredSpace, SpaceAppAccess, SpaceConversion, SpaceRule } from "../../data/types";
 import type { CorePolicy } from "../../dom/host";
+
+/** The inspector is off, which closes every space's page, not just its records. */
+export const inspectorClosed = (cause: unknown) => cause instanceof AdminApiError && cause.code === "SpaceInspectorDisabled";
 
 const DURATIONS = [5, 15, 30, 60, 120, 240, 480];
 const DAY = 24 * 60;

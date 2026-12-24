@@ -5,7 +5,7 @@ import { acceptance, attention, capabilitiesByRisk, manifestUrlProblem, newCapab
 import { applyList, passes, type ListState } from "@happyview/design-system/behaviors";
 import { matchesSearch, permissionDiff, togglePermission } from "../ui/permissionRules";
 import { proxyPatternProblem, proxyToSave, splitPatterns } from "./api/rules";
-import { coverageOf, coverageText, covers, patternProblem } from "./integrations/rules";
+import { coverageOf, coverageText, covers, patternProblem, ruleLocked } from "./integrations/rules";
 
 const fixtures = () => createFixtureAdapter({ latencyMs: 0 });
 
@@ -68,6 +68,17 @@ describe("publishing rules", () => {
     expect(patternProblem("com.example")).toContain("three segments");
     expect(covers("com.example.*", "com.example.post")).toBe(true);
     expect(covers("com.example.*", "com.examples.post")).toBe(false);
+  });
+
+  test("a prefix matches whatever the authority's case, and an exact pattern only its own case, as HappyView matches them", () => {
+    expect(covers("COM.Example.*", "com.example.post")).toBe(true);
+    expect(covers("com.example.*", "COM.EXAMPLE.post")).toBe(true);
+    expect(covers("com.example.Post", "com.example.post")).toBe(false);
+  });
+
+  test("a rule that can't be changed says why: the permission, or the release", () => {
+    expect(ruleLocked({ patchRequests: true })).toBe("Changing a rule needs the lexicons:publish permission.");
+    expect(ruleLocked({ patchRequests: false })).toBe("Changing a rule needs a newer HappyView release.");
   });
 
   test("a new pattern says what it matches, and what a more specific rule already takes", () => {

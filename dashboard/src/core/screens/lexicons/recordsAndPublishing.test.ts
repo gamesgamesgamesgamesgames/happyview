@@ -2,7 +2,7 @@ import { describe, expect, test } from "bun:test";
 import { createFixtureAdapter } from "../../data/fixtures";
 import { createHappyViewAdapter, type AdminRequest } from "../../data/happyview";
 import type { Publication } from "../../data/types";
-import { canPublishNow, lexiconTabs, publishLabel, readOnlyReason, unpublishEffect } from "./rules";
+import { canPublishNow, lexiconTabs, offersPublish, publishLabel, readOnlyReason, unpublishEffect } from "./rules";
 
 const NS = "games.gamesgamesgamesgames";
 const published = (status: Publication["status"], extra: Partial<Publication> = {}): Publication => ({ status, autoPublish: true, destination: { did: "did:plc:dest", handle: "dest.example" }, ...extra });
@@ -15,6 +15,8 @@ describe("records, plugin lexicons, and publishing", () => {
     expect(canPublishNow(published("target_unavailable"))).toBe(false);
     expect(publishLabel(published("unpublished"))).toBe("Publish now");
     expect(publishLabel(published("moved"))).toBe("Republish");
+    expect(offersPublish(published("no_rule"))).toBe(false);
+    expect(offersPublish(published("target_unavailable"))).toBe(true);
     expect(unpublishEffect(published("current"))).toBe(
       "This deletes its schema record from dest.example, so other apps can't resolve this lexicon any more. Automatic publishing skips it until it's published by hand.",
     );

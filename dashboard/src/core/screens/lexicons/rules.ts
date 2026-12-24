@@ -221,6 +221,9 @@ type PublicationState = Pick<Publication, "status" | "lastError" | "publishedTo"
 export const canPublishNow = (publication: PublicationState) =>
   ["unpublished", "withdrawn", "outdated", "moved"].includes(publication.status) || (publication.status === "current" && publication.lastError !== undefined);
 
+/** Whether publishing is offered at all: with no rule, there's nowhere to publish to. */
+export const offersPublish = (publication: PublicationState) => publication.status !== "no_rule";
+
 export const publishLabel = (publication: PublicationState) => (publication.status === "unpublished" || publication.status === "withdrawn" ? "Publish now" : "Republish");
 
 /** What unpublishing does, for its dialog. */

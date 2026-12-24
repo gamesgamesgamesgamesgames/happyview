@@ -10,7 +10,7 @@ import { onInstance } from "../../shell/instanceFrame";
 import { viewing } from "../../shell/viewer";
 import { memberNames } from "../../ui/memberName";
 import { focusToolbar } from "../toolbar";
-import { coverageOf, coverageText, patternProblem, targetKey, targetName } from "./rules";
+import { coverageOf, coverageText, patternProblem, ruleLocked, targetKey, targetName } from "./rules";
 
 /**
  * Integrations › Lexicon Publishing: the rules that decide which account
@@ -167,7 +167,7 @@ onInstance("[data-screen=publishing]", (root, instance, signal) => {
                 "p",
                 { class: "hv-sub" },
                 badge(rule.autoPublish ? "automatic" : "by hand", rule.autoPublish ? "success" : "neutral"),
-                " Changing a rule needs a newer HappyView release.",
+                ` ${ruleLocked(api.capabilities)}`,
               ),
         ),
       ),

@@ -25,6 +25,7 @@ import EditorWorker from "monaco-editor/editor/editor.worker?worker";
 import JsonWorker from "monaco-editor/language/json/json.worker?worker";
 import { LEXICON_SCHEMA_URI, lexiconJsonSchema } from "./lexiconSchema";
 import { LEXICON_PATH } from "./paths";
+import { sixDigitHex } from "./themeColor";
 
 declare global {
   interface Window {
@@ -49,9 +50,9 @@ jsonDefaults.setDiagnosticsOptions({
 /** The theme for the page's current scheme, with the surface token as the editor's ground. */
 export function themeFor(element: Element): "hv-dark" | "hv-light" {
   const style = getComputedStyle(element);
-  const surface = style.getPropertyValue("--hv-surface").trim() || "#0d0d0d";
-  const fg = style.getPropertyValue("--hv-fg").trim() || "#f5f5f5";
-  const muted = style.getPropertyValue("--hv-muted").trim() || "#a4a4a4";
+  const surface = sixDigitHex(style.getPropertyValue("--hv-surface").trim(), "#0d0d0d");
+  const fg = sixDigitHex(style.getPropertyValue("--hv-fg").trim(), "#f5f5f5");
+  const muted = sixDigitHex(style.getPropertyValue("--hv-muted").trim(), "#a4a4a4");
   const dark = isDark(surface);
   const name = dark ? "hv-dark" : "hv-light";
   monaco.editor.defineTheme(name, {

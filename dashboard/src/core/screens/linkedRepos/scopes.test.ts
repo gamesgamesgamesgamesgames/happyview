@@ -17,6 +17,8 @@ describe("linked repo scopes", () => {
     expect(scopeProblem("space:com.example.forum?authority=*&action=read")).toBeNull();
     expect(scopeProblem("space:com.example.forum?authority=bob")).toContain("isn't an authority");
     expect(scopeProblem("space:?action=read")).toBe("Name a space type, or *.");
+    expect(scopeProblem("space:com.example.forum?action=write")).toBe("write isn't an action.");
+    expect(scopeProblem("space:com.example.forum?collection=nope")).toBe("nope isn't a collection.");
     expect(scopeProblem("rpc:")).toBe("Give the rpc scope a value.");
     expect(scopeProblem("transition:generic")).toBeNull();
     expect(scopeProblem("chat:bsky")).toBe("chat isn't a scope prefix.");
@@ -28,6 +30,12 @@ describe("linked repo scopes", () => {
     expect(builtScopes([{ prefix: "repo", rest: "com.example.note", actions: ["update", "create"] }, { prefix: "blob", rest: "image/*", actions: [] }])).toBe(
       "atproto repo:com.example.note?action=create&action=update blob:image/*",
     );
+  });
+
+  test("a repo value with its own query is sent as typed, not with the boxes' actions after it", () => {
+    const row = { prefix: "repo", rest: "com.example.note?action=frobnicate", actions: ["create" as const, "update" as const] };
+    expect(builtScopes([row])).toBe("atproto repo:com.example.note?action=frobnicate");
+    expect(rowProblem(row)).toBe("frobnicate isn't an action. Use create, update, or delete.");
   });
 
   test("a pasted list becomes rows, and atproto isn't one", () => {
