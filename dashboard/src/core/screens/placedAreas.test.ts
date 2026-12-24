@@ -359,6 +359,10 @@ describe("server-supplied URLs", () => {
     expect(safeUrl("javascript:alert(1)", { allowLoopbackHttp: true })).toBeNull();
     expect(safeUrl("data:text/html,x")).toBeNull();
     expect(safeUrl("/relative")).toBeNull();
+    expect(safeUrl("/auth/reauth?x=1", { sameOrigin: "http://127.0.0.1:3000" })).toBe("http://127.0.0.1:3000/auth/reauth?x=1");
+    expect(safeUrl("https://pds.example/authorize", { sameOrigin: "http://127.0.0.1:3000" })).toBe("https://pds.example/authorize");
+    expect(safeUrl("http://evil.example/x", { sameOrigin: "http://127.0.0.1:3000" })).toBeNull();
+    expect(safeUrl("javascript:alert(1)", { sameOrigin: "https://a.example" })).toBeNull();
   });
 
   test("authorization refuses loopback http unless allowed", async () => {

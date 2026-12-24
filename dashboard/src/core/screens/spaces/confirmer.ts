@@ -1,4 +1,5 @@
 import type { AdminApi } from "../../data/api";
+import { devLoopback, safeUrl } from "../../safeUrl";
 import { keepDraft, needsReauth, reauthAction, type SpaceIdentityDraft } from "./spaceIdentity";
 
 /**
@@ -13,7 +14,12 @@ export function confirmer(api: AdminApi, scope: string) {
     } catch (cause) {
       if (!needsReauth(cause)) throw cause;
       keepDraft(scope, kept);
-      window.location.assign(await api.spaceIdentity.reauthSignIn(reauthAction(kept.kind, target), window.location.href));
+      const signIn = safeUrl(await api.spaceIdentity.reauthSignIn(reauthAction(kept.kind, target), window.location.href), {
+        sameOrigin: window.location.origin,
+        allowLoopbackHttp: devLoopback(),
+      });
+      if (!signIn) throw new Error("The instance sent a sign-in address the dashboard can't open.");
+      window.location.assign(signIn);
       return new Promise<never>(() => {});
     }
   };
