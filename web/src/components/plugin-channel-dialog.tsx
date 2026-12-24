@@ -147,6 +147,7 @@ export function PluginChannelDialog({
         // Everything the version declares and ships, so the server refuses
         // one that would be granted more than this dialog showed.
         ...acceptance(preview.capabilities, preview.lexicons),
+        preview_digest: preview.preview_digest,
       });
       onSwitched(updated);
       close(false);

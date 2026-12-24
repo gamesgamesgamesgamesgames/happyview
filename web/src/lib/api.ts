@@ -1654,7 +1654,15 @@ export interface Acceptance {
   accepted_hosts: string[];
 }
 
-export function addPlugin(body: PluginOrigin & Partial<Acceptance>) {
+/** The preview a request was made from, which the server refuses it for if
+ * anything the preview showed has changed since. */
+export interface Previewed {
+  preview_digest?: string;
+}
+
+export function addPlugin(
+  body: PluginOrigin & Partial<Acceptance> & Previewed,
+) {
   return apiFetch<PluginSummary>("/admin/plugins", {
     method: "POST",
     body: JSON.stringify(body),
@@ -1698,8 +1706,8 @@ export function releaseDroppedLexicons(
 export function reloadPlugin(
   id: string,
   body?:
-    | ({ url?: string } & Partial<Acceptance>)
-    | ({ registry: RegistrySelector } & Partial<Acceptance>),
+    | ({ url?: string } & Partial<Acceptance> & Previewed)
+    | ({ registry: RegistrySelector } & Partial<Acceptance> & Previewed),
 ) {
   return apiFetch<PluginSummary>(
     `/admin/plugins/${encodeURIComponent(id)}/reload`,
@@ -1827,6 +1835,8 @@ export interface PluginPreview {
   /** Every lexicon the plugin ships, and what installing it would do here. */
   lexicons: ShippedLexicon[];
   sha256: string;
+  /** Sent back with the install or reload made from this preview. */
+  preview_digest: string;
   /** The registry version a registry preview resolved to. */
   registry?: PreviewRegistry;
 }

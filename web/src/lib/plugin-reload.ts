@@ -83,5 +83,8 @@ export function reloadPreviewed(
   id: string,
   preview: PluginPreview,
 ): Promise<PluginSummary> {
-  return reloadPlugin(id, acceptance(preview.capabilities, preview.lexicons));
+  return reloadPlugin(id, {
+    ...acceptance(preview.capabilities, preview.lexicons),
+    preview_digest: preview.preview_digest,
+  });
 }

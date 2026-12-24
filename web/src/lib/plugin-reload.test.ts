@@ -69,6 +69,7 @@ function manifest(
     capabilities,
     lexicons,
     allowed_hosts: [],
+    preview_digest: "previewed",
   } as unknown as PluginPreview;
 }
 
@@ -132,7 +133,10 @@ describe("reloadInstalledPlugin", () => {
       kind: "reloaded",
       plugin: reloaded,
     });
-    expect(reload).toHaveBeenLastCalledWith("steam", accepting(["kv:read"]));
+    expect(reload).toHaveBeenLastCalledWith("steam", {
+      ...accepting(["kv:read"]),
+      preview_digest: "previewed",
+    });
   });
 
   it("asks again when a capability it holds reaches a new collection", async () => {
@@ -219,7 +223,7 @@ describe("reloadInstalledPlugin", () => {
 });
 
 describe("reloadPreviewed", () => {
-  it("names everything the previewed manifest declares", async () => {
+  it("names everything the previewed manifest declares, and the preview", async () => {
     reload.mockResolvedValue(installed(report()));
 
     await reloadPreviewed(
@@ -227,9 +231,9 @@ describe("reloadPreviewed", () => {
       manifest(report("kv:read", "database:write"), [lexicon("com.x.a")]),
     );
 
-    expect(reload).toHaveBeenCalledWith(
-      "steam",
-      accepting(["kv:read", "database:write"], ["com.x.a"]),
-    );
+    expect(reload).toHaveBeenCalledWith("steam", {
+      ...accepting(["kv:read", "database:write"], ["com.x.a"]),
+      preview_digest: "previewed",
+    });
   });
 });

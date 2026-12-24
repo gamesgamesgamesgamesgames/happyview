@@ -150,6 +150,7 @@ export function PluginUpdateDialog({
       const updated = await reloadPlugin(plugin.id, {
         registry: { expected_version: previewedVersion(newManifestPreview) },
         ...accepted,
+        preview_digest: newManifestPreview.preview_digest,
       });
       if (plugin.latest_version) {
         try {

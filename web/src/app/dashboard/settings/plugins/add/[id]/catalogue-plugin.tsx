@@ -6,6 +6,7 @@ import { usePathname, useRouter, useSearchParams } from "next/navigation";
 
 import { useOfficialPlugins } from "@/hooks/use-official-plugins";
 import {
+  ApiError,
   addPlugin,
   getPlugins,
   previewPlugin,
@@ -58,6 +59,7 @@ export default function CataloguePlugin() {
   const [installing, setInstalling] = useState(false);
   const [installed, setInstalled] = useState(false);
   const [installError, setInstallError] = useState<string | null>(null);
+  const [previewRun, setPreviewRun] = useState(0);
 
   const entry = id === URL_PLUGIN_ID ? undefined : byId.get(id);
   const pastedUrl = search.get("manifest");
@@ -110,7 +112,7 @@ export default function CataloguePlugin() {
         });
       });
     return () => controller.abort();
-  }, [originKey]);
+  }, [originKey, previewRun]);
 
   const current = reading && reading.key === originKey ? reading : null;
   const preview = current?.preview ?? null;
@@ -184,16 +186,25 @@ export default function CataloguePlugin() {
                 expected_version: previewedVersion(preview),
               },
               ...accepted,
+              preview_digest: preview.preview_digest,
             }
           : {
               url: preview.manifest_url,
               sha256: preview.sha256,
               ...accepted,
+              preview_digest: preview.preview_digest,
             },
       );
       router.push(installedPluginHref(preview.id));
     } catch (e) {
-      setInstallError(e instanceof Error ? e.message : String(e));
+      if (e instanceof ApiError && e.status === 409) {
+        setInstallError(
+          "The plugin changed since this page loaded. Review the updated details, then install again.",
+        );
+        setPreviewRun((n) => n + 1);
+      } else {
+        setInstallError(e instanceof Error ? e.message : String(e));
+      }
       setInstalling(false);
     }
   }, [preview, originKey, router]);
