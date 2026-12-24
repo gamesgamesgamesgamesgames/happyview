@@ -30,7 +30,7 @@ const happyview: AuthProvider<Gated> = {
   },
 };
 
-export const session = createSession(happyview, ROOT || "/");
+export const session = createSession(happyview, ROOT || "/", ROOT);
 
 /** The admin API, called as the signed-in account. */
 export function sessionSend(current: HappyViewSession): (request: AdminRequest) => Promise<Response> {

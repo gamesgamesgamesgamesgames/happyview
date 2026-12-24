@@ -1,5 +1,6 @@
 import type { HappyViewBrowserClient } from "@happyview/oauth-client-browser";
 import { resolveHandle, type Resolution } from "../auth/resolveHandle";
+import { keepReturn } from "../auth/returnTo";
 
 const RESOLVE_DEBOUNCE_MS = 450;
 
@@ -93,6 +94,7 @@ export function bindSignIn(form: HTMLFormElement, client: () => HappyViewBrowser
     render();
     try {
       // A full-page redirect, not a popup: this happens once per session and a popup only adds a blocker failure mode.
+      keepReturn(`${window.location.pathname}${window.location.search}${window.location.hash}`);
       await client().signInRedirect(value);
     } catch (cause) {
       redirecting = false;
