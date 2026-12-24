@@ -310,6 +310,8 @@ describe("back from the attach sign-in", () => {
     expect(attachReturn(new URLSearchParams("attach_state=s2"), "did:plc:acct", pending, 2_000)).toEqual({ failure: "That sign-in has expired. Sign in again." });
     expect(attachReturn(new URLSearchParams("attach_state=s1"), "did:plc:acct", pending, 1_000 + 11 * 60_000)).toEqual({ failure: "That sign-in has expired. Sign in again." });
     expect(attachReturn(new URLSearchParams("attach_state=s1&attach=error&message=denied"), "did:plc:acct", pending, 2_000)).toEqual({ failure: "The sign-in didn't finish: denied. Sign in again." });
+    expect(attachReturn(new URLSearchParams("attach_state=s2&attach=error&message=denied"), "did:plc:acct", pending, 2_000)).toEqual({ failure: "The sign-in didn't finish. Sign in again." });
+    expect(attachReturn(new URLSearchParams("attach_state=s1&attach=error&message=denied"), "did:plc:acct", null, 2_000)).toEqual({ failure: "The sign-in didn't finish. Sign in again." });
   });
 
   test("the state leaves the address, and the rest stays", () => {

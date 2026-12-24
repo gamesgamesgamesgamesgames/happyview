@@ -197,7 +197,7 @@ export function writePending(value: AttachPending | null): void {
   }
 }
 
-/** A return from the attach sign-in: the error it brought, or the state this tab's own sign-in was handed, once and in time. */
+/** A return from the attach sign-in: the error it brought (its words only for this tab's own sign-in), or the state that sign-in was handed, once and in time. */
 export function attachReturn(
   query: URLSearchParams,
   account: string,
@@ -206,14 +206,14 @@ export function attachReturn(
 ): { failure: string } | { state: string } | null {
   const returned = query.get("attach_state");
   if (!returned) return null;
+  const ours = pending !== null && pending.did === account && pending.state === returned && now - pending.at <= ATTACH_MS;
   if (query.get("attach") === "error") {
-    const message = query.get("message");
+    const message = ours ? query.get("message") : null;
     return {
       failure: `The sign-in didn't finish${message ? `: ${message.slice(0, 200)}` : ""}. Sign in again.`,
     };
   }
-  if (!pending || pending.did !== account || pending.state !== returned || now - pending.at > ATTACH_MS)
-    return { failure: "That sign-in has expired. Sign in again." };
+  if (!ours) return { failure: "That sign-in has expired. Sign in again." };
   return { state: returned };
 }
 
