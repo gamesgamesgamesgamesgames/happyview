@@ -109,9 +109,9 @@ pub enum Source {
 
 /// `STATIC_DIR` always wins, so the Docker image and a customised dashboard
 /// keep working. Unset, a build with the dashboard serves its own copy, and a
-/// headless build serves none.
+/// headless build, or one compiled before `dashboard/` was built, serves none.
 pub fn source(static_dir: Option<&str>) -> Source {
-    source_with(static_dir, cfg!(feature = "embedded-dashboard"))
+    source_with(static_dir, embedded::holds_dashboard())
 }
 
 fn source_with(static_dir: Option<&str>, embedded: bool) -> Source {
@@ -475,6 +475,10 @@ mod embedded {
     pub(super) fn assets() -> Arc<dyn Assets> {
         Arc::new(RustEmbedAssets)
     }
+
+    pub(super) fn holds_dashboard() -> bool {
+        Build::get("index.html").is_some()
+    }
 }
 
 #[cfg(not(feature = "embedded-dashboard"))]
@@ -485,6 +489,10 @@ mod embedded {
 
     pub(super) fn assets() -> Arc<dyn Assets> {
         unreachable!("`source` answers Embedded only when the feature is on")
+    }
+
+    pub(super) fn holds_dashboard() -> bool {
+        false
     }
 }
 
@@ -806,5 +814,6 @@ mod tests {
         );
         assert!(RustEmbedAssets.get("index.html").is_some());
         assert!(RustEmbedAssets.get("lexicons/_/index.html").is_some());
+        assert!(matches!(source(None), Source::Embedded));
     }
 }
