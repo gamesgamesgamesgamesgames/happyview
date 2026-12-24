@@ -97,7 +97,9 @@ export function recordsTab(panel: HTMLElement, root: HTMLElement, instance: Core
   };
   const narrowed = () => filtersRecords({ ...view.filters, dir: undefined });
 
+  let submitted = 0;
   const submit = async () => {
+    const mine = ++submitted;
     problem = null;
     const next = recordQuery(view.draft, view.filters.dir);
     if (typeof next === "string") {
@@ -110,21 +112,28 @@ export function recordsTab(panel: HTMLElement, root: HTMLElement, instance: Core
       // A handle is resolved by the instance and checked both ways first.
       applying = true;
       controls();
+      let did: string;
       try {
-        next.did = await confirmAccount(api, account);
+        did = await confirmAccount(api, account);
       } catch (cause) {
-        problem = cause instanceof Error ? cause.message : "That handle didn't resolve.";
+        if (mine === submitted && !signal.aborted) problem = cause instanceof Error ? cause.message : "That handle didn't resolve.";
         return;
       } finally {
-        applying = false;
-        controls();
+        if (mine === submitted && !signal.aborted) {
+          applying = false;
+          controls();
+        }
       }
+      if (mine !== submitted || signal.aborted) return;
+      next.did = did;
     }
     view.paging = firstPage();
     view.filters = next;
     load();
   };
   const clearAll = () => {
+    submitted += 1;
+    applying = false;
     view.draft = NO_RECORD_FILTERS;
     problem = null;
     view.paging = firstPage();

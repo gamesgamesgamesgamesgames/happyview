@@ -136,6 +136,7 @@ onInstance("[data-screen=spaces]", (root, instance, signal) => {
   const typed = form.querySelector<HTMLInputElement>("input")!;
   const error = $<HTMLElement>("[data-slot=account-error]");
   const go = form.querySelector<HTMLButtonElement>("button[type=submit]")!;
+  let submitted = 0;
   form.addEventListener(
     "submit",
     async (event) => {
@@ -144,15 +145,18 @@ onInstance("[data-screen=spaces]", (root, instance, signal) => {
       if (!value) return;
       error.hidden = true;
       if (value.startsWith("did:")) return host().navigate(`${basePath}${corePaths.spaceAccount(value)}`);
+      const mine = ++submitted;
+      const current = () => mine === submitted && !signal.aborted;
       loading(go, true);
       try {
         const did = await confirmAccount(api, value);
-        host().navigate(`${basePath}${corePaths.spaceAccount(did)}`);
+        if (current()) host().navigate(`${basePath}${corePaths.spaceAccount(did)}`);
       } catch (cause) {
+        if (!current()) return;
         error.textContent = cause instanceof Error ? cause.message : "That handle didn't resolve.";
         error.hidden = false;
       } finally {
-        loading(go, false);
+        if (current()) loading(go, false);
       }
     },
     { signal },
