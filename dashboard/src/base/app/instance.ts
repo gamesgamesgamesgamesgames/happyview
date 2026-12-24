@@ -1,5 +1,5 @@
 import type { HappyViewSession } from "@happyview/oauth-client-browser";
-import type { AdminApi } from "../../core/data/api";
+import { FEATURES_CHANGED, type AdminApi } from "../../core/data/api";
 import { createHappyViewAdapter, type AdminRequest } from "../../core/data/happyview";
 import { hosted } from "../../core/shell/instance";
 import { createStore } from "../../core/store";
@@ -31,6 +31,18 @@ instance.subscribe(() => {
   hostedApi = current.api;
   hosted.set({ status: "ready", instance: { key: String(++generation), api: current.api, basePath: ROOT, viewerDid: current.viewerDid } });
 });
+
+/** A flag turned on or off: what the sidebar hides follows it. */
+export function followFeatures(): void {
+  const current = instance.get();
+  if (!current) return;
+  void current.api.getFeatures({ fresh: true }).then((features) => {
+    const now = instance.get();
+    if (now?.api !== current.api) return;
+    instance.set({ ...now, spaceInspector: features.spaceInspector });
+  });
+}
+if (typeof window !== "undefined") window.addEventListener(FEATURES_CHANGED, followFeatures);
 
 type ConfigCache = { read: Promise<unknown> | null };
 
