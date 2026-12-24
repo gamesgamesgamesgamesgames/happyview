@@ -1,5 +1,14 @@
-import { test, expect } from "@playwright/test";
-import { loginAsTestAdmin } from "./auth-helper";
+import { test as signedIn, expect, type Page } from "./fixtures";
+import { BASE_URL } from "./session";
+
+/** A page with no session, as a stranger following a link out of a message. */
+const test = signedIn.extend<{ page: Page }>({
+  page: async ({ browser }, use) => {
+    const context = await browser.newContext({ baseURL: BASE_URL, ignoreHTTPSErrors: true });
+    await use(await context.newPage());
+    await context.close();
+  },
+});
 
 const TEST_NSID = "test.e2e.linkinvite.item";
 const TEST_LEXICON = {
@@ -24,11 +33,8 @@ test.describe("Linked Repos — invitee-facing pages", () => {
   let inviteToken: string;
   let grantId: string;
 
-  test.beforeAll(async ({ browser }) => {
-    const page = await browser.newPage();
-    await loginAsTestAdmin(page);
-
-    const lex = await page.request.post("/admin/lexicons", {
+  test.beforeAll(async ({ api }) => {
+    const lex = await api.post("/admin/lexicons", {
       data: {
         lexicon_json: TEST_LEXICON,
         backfill: false,
@@ -38,7 +44,7 @@ test.describe("Linked Repos — invitee-facing pages", () => {
       throw new Error(`lexicon seed failed: ${lex.status()}`);
     }
 
-    const created = await page.request.post("/admin/linked-repos", {
+    const created = await api.post("/admin/linked-repos", {
       data: {
         reason: "Mirror published notes",
         scopes: `atproto repo:${TEST_NSID}?action=create&action=update`,
@@ -47,7 +53,7 @@ test.describe("Linked Repos — invitee-facing pages", () => {
     expect(created.ok()).toBeTruthy();
     const grant = await created.json();
 
-    const invited = await page.request.post(
+    const invited = await api.post(
       `/admin/linked-repos/${grant.id}/invite`,
       { data: {} },
     );
@@ -57,15 +63,11 @@ test.describe("Linked Repos — invitee-facing pages", () => {
     expect(inviteToken).toBeTruthy();
 
     grantId = grant.id;
-    await page.close();
   });
 
-  test.afterAll(async ({ browser }) => {
+  test.afterAll(async ({ api }) => {
     if (!grantId) return;
-    const page = await browser.newPage();
-    await loginAsTestAdmin(page);
-    await page.request.delete(`/admin/linked-repos/${grantId}`);
-    await page.close();
+    await api.delete(`/admin/linked-repos/${grantId}`);
   });
 
   test("the invite link lands on a page explaining who is asking and for what", async ({

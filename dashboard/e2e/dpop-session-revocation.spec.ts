@@ -1,15 +1,14 @@
 import { execSync } from "child_process";
 import { createHash, randomBytes } from "crypto";
-import { test, expect } from "@playwright/test";
+import { test, expect } from "./fixtures";
 import {
   countDpopRows,
   dpopKeyIdForProvision,
   insertDpopSession,
-  loginAsTestAdmin,
   makeDpopProof,
 } from "./auth-helper";
 
-const HAPPYVIEW_CONTAINER = "happyview-e2e-happyview-1";
+const HAPPYVIEW_CONTAINER = process.env.E2E_HAPPYVIEW_CONTAINER ?? "happyview-e2e-happyview-1";
 const PDS_ISSUER = "https://pds.localhost";
 const USER_DID = "did:plc:e2e-revocation-subject";
 const CLIENT_NAME = "e2e-revocation";
@@ -24,26 +23,22 @@ test.describe("DPoP session revocation against a real PDS", () => {
   test.describe.configure({ timeout: 120_000 });
 
   let clientKey: string;
-  let clientSecret: string;
   let apiClientId: string;
   let dpopKey: Record<string, unknown>;
   let dpopKeyId: string;
   const accessToken = "e2e-revocation-access-token";
 
-  test.beforeAll(async ({ browser }) => {
-    const page = await browser.newPage();
-    await loginAsTestAdmin(page);
-
-    const existing = await page.request.get("/admin/api-clients");
+  test.beforeAll(async ({ api, playwright }) => {
+    const existing = await api.get("/admin/api-clients");
     if (existing.ok()) {
       for (const c of await existing.json()) {
         if (c.name === CLIENT_NAME) {
-          await page.request.delete(`/admin/api-clients/${c.id}`);
+          await api.delete(`/admin/api-clients/${c.id}`);
         }
       }
     }
 
-    const created = await page.request.post("/admin/api-clients", {
+    const created = await api.post("/admin/api-clients", {
       data: {
         name: CLIENT_NAME,
         client_id_url: "http://localhost",
@@ -59,14 +54,14 @@ test.describe("DPoP session revocation against a real PDS", () => {
     ).toBeTruthy();
     const client = await created.json();
     clientKey = client.client_key;
-    clientSecret = client.client_secret ?? "";
     apiClientId = client.id;
 
     // A public client must prove possession of a PKCE verifier to provision.
     const verifier = randomBytes(32).toString("hex");
     const challenge = createHash("sha256").update(verifier).digest("base64url");
 
-    const provisioned = await page.request.post("/oauth/dpop-keys", {
+    const anyone = await playwright.request.newContext({ baseURL: process.env.PLAYWRIGHT_BASE_URL || "https://happyview.127-0-0-1.sslip.io", ignoreHTTPSErrors: true });
+    const provisioned = await anyone.post("/oauth/dpop-keys", {
       data: { pkce_challenge: challenge },
       headers: { "x-client-key": clientKey },
     });
@@ -74,6 +69,7 @@ test.describe("DPoP session revocation against a real PDS", () => {
     const body = await provisioned.json();
     dpopKey = body.dpop_key;
     dpopKeyId = await dpopKeyIdForProvision(body.provision_id);
+    await anyone.dispose();
 
     await insertDpopSession({
       id: "e2e-revocation-session",
@@ -85,20 +81,14 @@ test.describe("DPoP session revocation against a real PDS", () => {
       issuer: PDS_ISSUER,
       pdsUrl: PDS_ISSUER,
     });
-
-    await page.close();
   });
 
-  test.afterAll(async ({ browser }) => {
-    if (!apiClientId) return;
-    const page = await browser.newPage();
-    await loginAsTestAdmin(page);
-    await page.request.delete(`/admin/api-clients/${apiClientId}`);
-    await page.close();
+  test.afterAll(async ({ api }) => {
+    if (apiClientId) await api.delete(`/admin/api-clients/${apiClientId}`);
   });
 
   test("logging out revokes at the PDS and is accepted as an authenticated client", async ({
-    page,
+    request,
   }) => {
     const before = await countDpopRows(USER_DID);
     expect(before.sessions).toBe(1);
@@ -108,7 +98,7 @@ test.describe("DPoP session revocation against a real PDS", () => {
     const url = `https://happyview.127-0-0-1.sslip.io/oauth/sessions/${USER_DID}`;
     const proof = await makeDpopProof(dpopKey, "DELETE", url, accessToken);
 
-    const deleted = await page.request.delete(`/oauth/sessions/${USER_DID}`, {
+    const deleted = await request.delete(`/oauth/sessions/${USER_DID}`, {
       headers: {
         "x-client-key": clientKey,
         authorization: `DPoP ${accessToken}`,

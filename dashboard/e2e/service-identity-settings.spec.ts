@@ -1,188 +1,108 @@
-import { test, expect } from "@playwright/test";
-import { loginAsTestAdmin, setServiceIdentityMode } from "./auth-helper";
+import { test, expect, type APIRequestContext, type Page } from "./fixtures";
+import { setServiceIdentityMode } from "./auth-helper";
+import { toastWith } from "./screen";
 
-test.describe("Service Identity Settings", () => {
-  test.beforeEach(async ({ page }) => {
-    await loginAsTestAdmin(page);
-    await page.goto("/dashboard/settings/service-identity");
+const QUERY = "test.e2e.sientry.getThing";
+
+const serviceRow = (page: Page, fragment: string) => page.getByRole("row").filter({ has: page.getByRole("rowheader", { name: fragment, exact: true }) });
+
+async function addService(page: Page, fragment: string, type: string) {
+  await page.getByRole("button", { name: "Add service" }).click();
+  const dialog = page.getByRole("dialog", { name: "Add a service" });
+  await dialog.getByLabel("Fragment ID").fill(fragment);
+  await dialog.getByLabel("Type").fill(type);
+  await dialog.getByRole("button", { name: "Add service" }).click();
+  await expect(toastWith(page, `Added ${fragment}.`)).toBeVisible();
+  await expect(serviceRow(page, fragment)).toBeVisible();
+}
+
+async function removeService(page: Page, fragment: string) {
+  await page.getByRole("button", { name: `Remove ${fragment}` }).click();
+  const dialog = page.getByRole("dialog", { name: `Remove ${fragment}?` });
+  await dialog.getByRole("button", { name: "Remove service" }).click();
+  await expect(serviceRow(page, fragment)).toHaveCount(0);
+}
+
+/** The entries these tests add, should a failed run have left them. */
+async function removeServices(api: APIRequestContext) {
+  const entries: { id: number; fragment_id: string }[] = await (await api.get("/admin/service-entries")).json();
+  for (const entry of entries.filter((e) => ["#e2esheet", "#testentry"].includes(e.fragment_id))) await api.delete(`/admin/service-entries/${entry.id}`);
+}
+
+test.describe("Service identity", () => {
+  test.beforeAll(async ({ api }) => {
+    const resp = await api.post("/admin/lexicons", {
+      data: { lexicon_json: { lexicon: 1, id: QUERY, defs: { main: { type: "query", output: { encoding: "application/json" } } } }, backfill: false },
+    });
+    if (!resp.ok() && !(await resp.text()).includes("already exists")) throw new Error(`Failed to seed lexicon: ${resp.status()}`);
   });
 
-  test("manage service entry access mode and xrpcs", async ({ page }) => {
-    // Open the add sheet
-    const addEntryButton = page
-      .getByRole("button", { name: "Add Service Entry" })
-      .first();
-    await expect(addEntryButton).toBeVisible({ timeout: 5000 });
-    await addEntryButton.click();
-
-    // Create an entry to work with
-    const addSheet = page.locator("[data-slot='sheet-content']");
-    await expect(addSheet).toBeVisible({ timeout: 3000 });
-    const fragmentInput = addSheet.getByRole("textbox", { name: /fragment/i });
-    const typeInput = addSheet.getByRole("textbox", { name: /service type/i });
-    await expect(fragmentInput).toBeVisible({ timeout: 5000 });
-
-    await fragmentInput.fill("#e2esheet");
-    await typeInput.fill("TestView");
-
-    const mainAddButton = addSheet.getByRole("button", { name: "Add" });
-    await expect(mainAddButton).toBeEnabled({ timeout: 3000 });
-    await mainAddButton.click();
-
-    // Wait for the entry to appear in the table
-    await expect(page.getByText("#e2esheet")).toBeVisible({ timeout: 5000 });
-
-    // Click the fragment ID link to open the sheet
-    await page.getByText("#e2esheet").click();
-
-    // Verify the sheet opens with the correct title
-    const sheet = page.locator("[data-slot='sheet-content']");
-    await expect(sheet).toBeVisible({ timeout: 5000 });
-    await expect(sheet.getByText("#e2esheet")).toBeVisible();
-
-    // Click "Specific XRPCs" to change access mode
-    const specificButton = sheet.getByRole("button", {
-      name: "Specific XRPCs",
-    });
-    await specificButton.click();
-
-    // Fill the XRPC input (placeholder "games.birb.chess.getGame")
-    const xrpcInput = sheet.getByPlaceholder("games.birb.chess.getGame");
-    await expect(xrpcInput).toBeVisible({ timeout: 3000 });
-    await xrpcInput.fill("com.example.test.query");
-
-    // Click the "Add" button inside the sheet
-    const sheetAddButton = sheet.getByRole("button", { name: "Add" });
-    await sheetAddButton.click();
-
-    // Verify the XRPC appears in the sheet's table
-    await expect(sheet.getByText("com.example.test.query")).toBeVisible({
-      timeout: 5000,
-    });
-
-    // Click Save
-    const saveButton = sheet.getByRole("button", { name: "Save" });
-    await saveButton.click();
-
-    // Wait for the sheet to close
-    await expect(sheet).not.toBeVisible({ timeout: 5000 });
-
-    // Reload and reopen to verify persistence
-    await page.reload();
-    await expect(page.getByText("#e2esheet")).toBeVisible({ timeout: 5000 });
-    await page.getByText("#e2esheet").click();
-
-    const sheetAfterReload = page.locator("[data-slot='sheet-content']");
-    await expect(sheetAfterReload).toBeVisible({ timeout: 5000 });
-    await expect(
-      sheetAfterReload.getByText("com.example.test.query"),
-    ).toBeVisible({ timeout: 5000 });
-
-    // Clean up: delete the entry using the button in the sheet footer
-    const deleteButton = sheetAfterReload.getByRole("button", {
-      name: /delete service/i,
-    });
-    await deleteButton.click();
-
-    const deleteDialog = page.getByRole("alertdialog");
-    await expect(deleteDialog).toBeVisible({ timeout: 3000 });
-    await deleteDialog.getByRole("button", { name: "Delete" }).click();
-
-    // Wait for sheet to close, then verify entry is removed from the table
-    await expect(sheetAfterReload).not.toBeVisible({ timeout: 5000 });
-    await expect(
-      page.getByRole("button", { name: /delete #e2esheet/i }),
-    ).not.toBeVisible({ timeout: 5000 });
+  test.beforeEach(async ({ page, api }) => {
+    await setServiceIdentityMode("did_web", { did: "did:web:localhost" });
+    await removeServices(api);
+    await page.goto("/dashboard/service-identity");
   });
 
-  test("add and remove a service entry", async ({ page }) => {
-    // Open the add sheet
-    const addEntryButton = page
-      .getByRole("button", { name: "Add Service Entry" })
-      .first();
-    await expect(addEntryButton).toBeVisible({ timeout: 5000 });
-    await addEntryButton.click();
-
-    const addSheet = page.locator("[data-slot='sheet-content']");
-    await expect(addSheet).toBeVisible({ timeout: 3000 });
-    const fragmentInput = addSheet.getByRole("textbox", { name: /fragment/i });
-    const typeInput = addSheet.getByRole("textbox", { name: /service type/i });
-    await expect(fragmentInput).toBeVisible({ timeout: 5000 });
-
-    await fragmentInput.fill("#testentry");
-    await typeInput.fill("TestAppView");
-
-    const addButton = addSheet.getByRole("button", { name: "Add" });
-    await expect(addButton).toBeEnabled({ timeout: 3000 });
-    await addButton.click();
-
-    await expect(page.getByText("#testentry")).toBeVisible({ timeout: 5000 });
-
-    const deleteButton = page.getByRole("button", {
-      name: /delete #testentry/i,
-    });
-    await expect(deleteButton).toBeVisible({ timeout: 3000 });
-    await deleteButton.click();
-
-    const dialog = page.getByRole("alertdialog");
-    await expect(dialog).toBeVisible({ timeout: 3000 });
-    await dialog.getByRole("button", { name: "Delete" }).click();
-
-    await expect(page.getByText("#testentry", { exact: true })).not.toBeVisible(
-      { timeout: 5000 },
-    );
+  // Every spec after this one expects the instance set up.
+  test.afterAll(async ({ api }) => {
+    await setServiceIdentityMode("did_web", { did: "did:web:localhost" });
+    await removeServices(api);
+    await api.delete(`/admin/lexicons/${QUERY}`);
   });
 
-  test("re-authenticate button visible in attach_account mode", async ({
-    page,
-  }) => {
-    await setServiceIdentityMode("attach_account", {
-      did: "did:plc:e2e-reauth-test",
-      attachedAccountDid: "did:plc:e2e-attached-account",
-    });
+  test("a service's XRPC access can be narrowed to chosen lexicons, and is kept", async ({ page }) => {
+    await addService(page, "#e2esheet", "TestView");
+    await expect(serviceRow(page, "#e2esheet")).toContainText("All");
+
+    const openAccess = async () => {
+      await page.getByRole("button", { name: "XRPC access for #e2esheet" }).click();
+      const dialog = page.getByRole("dialog", { name: "XRPC access for #e2esheet" });
+      await expect(dialog).toBeVisible();
+      return dialog;
+    };
+    let dialog = await openAccess();
+    await dialog.getByLabel("Only these XRPCs").check();
+    await dialog.getByRole("searchbox", { name: "Search lexicons" }).fill("test.e2e.sientry");
+    await dialog.getByRole("checkbox", { name: QUERY }).check();
+    await dialog.getByRole("button", { name: "Save" }).click();
+    await expect(dialog).toBeHidden();
+    await expect(serviceRow(page, "#e2esheet")).toContainText("Specific");
 
     await page.reload();
-    await expect(
-      page.getByRole("button", { name: /re-authenticate/i }),
-    ).toBeVisible({ timeout: 5000 });
+    dialog = await openAccess();
+    await expect(dialog.getByLabel("Only these XRPCs")).toBeChecked();
+    await expect(dialog.getByRole("checkbox", { name: QUERY })).toBeChecked();
+    await dialog.getByRole("button", { name: "Cancel" }).click();
 
-    // Restore to did_web mode for subsequent tests
-    await setServiceIdentityMode("did_web", { did: "did:web:localhost" });
+    await removeService(page, "#e2esheet");
   });
 
-  test("re-authenticate button hidden in did_web mode", async ({ page }) => {
-    await expect(
-      page.getByRole("button", { name: /re-authenticate/i }),
-    ).not.toBeVisible({ timeout: 3000 });
+  test("a service is added and removed", async ({ page }) => {
+    await addService(page, "#testentry", "TestAppView");
+    await removeService(page, "#testentry");
   });
 
-  // Changing the mode deliberately un-completes setup — that redirect is the
-  // behaviour under test, so this cannot restore the instance inline without
-  // undoing its own assertion. The afterAll below is what puts it back.
-  test("change mode redirects to setup", async ({ page }) => {
-    const changeModeButton = page.getByRole("button", { name: /change mode/i });
-    await expect(changeModeButton).toBeVisible({ timeout: 5000 });
-    await changeModeButton.click();
-
-    const confirmButton = page.getByRole("button", {
-      name: /confirm|yes|continue/i,
-    });
-    await expect(confirmButton).toBeVisible();
-    await confirmButton.click();
-
-    await expect(page).toHaveURL(/\/setup/, { timeout: 10000 });
+  test("an attached account can be signed in again", async ({ page }) => {
+    await setServiceIdentityMode("attach_account", { did: "did:plc:e2e-reauth-test", attachedAccountDid: "did:plc:e2e-attached-account" });
+    await page.reload();
+    await expect(page.getByRole("region", { name: "account sign-in" }).getByRole("button", { name: "Sign in again" })).toBeVisible();
   });
 
-  // This file is the only one that can leave the instance needing setup, and a
-  // half-configured instance is not a state any later spec asks for: every
-  // dashboard page redirects to the wizard, so the next spec to run fails on a
-  // page it never navigated to. That reads as a broken environment rather than
-  // as state this file leaked, which is expensive to diagnose — `spaces.spec.ts`
-  // only escapes it by driving the API instead of the UI.
-  //
-  // afterAll rather than an inline restore so a test that fails partway through
-  // still hands the instance back set up.
-  test.afterAll(async () => {
-    await setServiceIdentityMode("did_web", { did: "did:web:localhost" });
+  test("a did:web identity has no account to sign in again", async ({ page }) => {
+    await expect(page.getByRole("heading", { name: "Service Identity", level: 1 })).toBeVisible();
+    await expect(page.getByRole("button", { name: "Sign in again" })).toHaveCount(0);
+  });
+
+  test("changing the mode starts the new mode's setup here", async ({ page }) => {
+    await page.getByRole("button", { name: "Change mode" }).click();
+    const sheet = page.getByRole("dialog", { name: "Change the identity mode" });
+    await expect(sheet).toContainText("The identity starts over, and setup runs again for the mode you choose.");
+    await sheet.getByRole("textbox", { name: "Type did:web:localhost to continue" }).fill("did:web:localhost");
+    await sheet.getByRole("button", { name: "Continue" }).click();
+    await sheet.getByRole("radio", { name: "Create a new network identity" }).check();
+    await sheet.getByRole("button", { name: "Change mode" }).click();
+    await expect(sheet).toBeHidden();
+    await expect(page).toHaveURL(/\/dashboard\/service-identity$/);
+    await expect(page.getByRole("button", { name: "Register the DID" })).toBeVisible();
   });
 });

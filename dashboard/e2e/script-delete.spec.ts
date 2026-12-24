@@ -1,97 +1,45 @@
-import { test, expect } from "@playwright/test";
-import { loginAsTestAdmin } from "./auth-helper";
+import { test, expect, type APIRequestContext } from "./fixtures";
 
-const TEST_LEXICON = {
-  lexicon: 1,
-  id: "test.e2e.scriptdelete.item",
-  defs: {
-    main: {
-      type: "record",
-      key: "tid",
-      record: {
-        type: "object",
-        properties: {
-          title: { type: "string" },
-        },
-      },
-    },
-  },
-};
+const NSID = "test.e2e.scriptdelete.item";
+const ID = `record.create:${NSID}`;
 
-const TEST_SCRIPT_SUFFIX = "test.e2e.scriptdelete.item";
-const TEST_SCRIPT_ID = `record.create:${TEST_SCRIPT_SUFFIX}`;
-
-async function seedScript(
-  request: import("@playwright/test").APIRequestContext,
-) {
-  const lexResp = await request.post("/admin/lexicons", {
-    data: { lexicon_json: TEST_LEXICON, backfill: false },
+async function seedScript(api: APIRequestContext) {
+  const lexicon = await api.post("/admin/lexicons", {
+    data: { lexicon_json: { lexicon: 1, id: NSID, defs: { main: { type: "record", key: "tid", record: { type: "object", properties: { title: { type: "string" } } } } } }, backfill: false },
   });
-  if (!lexResp.ok()) {
-    const text = await lexResp.text();
-    if (!text.includes("already exists")) {
-      throw new Error(`Failed to seed lexicon: ${lexResp.status()} ${text}`);
-    }
-  }
-
-  const resp = await request.post("/admin/scripts", {
-    data: {
-      id: TEST_SCRIPT_ID,
-      body: "function handle(record)\n  return record\nend",
-    },
-  });
-  if (!resp.ok()) {
-    const text = await resp.text();
-    if (!text.includes("already exists")) {
-      throw new Error(`Failed to seed script: ${resp.status()} ${text}`);
-    }
-  }
+  if (!lexicon.ok() && !(await lexicon.text()).includes("already exists")) throw new Error(`Failed to seed lexicon: ${lexicon.status()}`);
+  const script = await api.post("/admin/scripts", { data: { id: ID, body: "function handle(record)\n  return record\nend" } });
+  if (!script.ok() && !(await script.text()).includes("already exists")) throw new Error(`Failed to seed script: ${script.status()}`);
 }
 
-async function cleanupScript(
-  request: import("@playwright/test").APIRequestContext,
-) {
-  await request.delete(`/admin/scripts/${encodeURIComponent(TEST_SCRIPT_ID)}`);
-  await request.delete(`/admin/lexicons/${TEST_LEXICON.id}`);
-}
-
-test.describe("Script Delete", () => {
-  test.beforeEach(async ({ page }) => {
-    await loginAsTestAdmin(page);
-    await seedScript(page.request);
+test.describe("Deleting a script", () => {
+  test.beforeEach(async ({ api }) => {
+    await seedScript(api);
   });
 
-  test.afterEach(async ({ page }) => {
-    await cleanupScript(page.request);
+  test.afterEach(async ({ api }) => {
+    await api.delete(`/admin/scripts/${encodeURIComponent(ID)}`);
+    await api.delete(`/admin/lexicons/${NSID}`);
   });
 
-  test("delete shows AlertDialog instead of window.confirm", async ({
-    page,
-  }) => {
-    await page.goto("/dashboard/settings/scripts");
+  test("asks first, says what stops, and leaves the list without it", async ({ page }) => {
+    await page.goto("/dashboard/scripts");
+    await page.getByRole("searchbox", { name: "Search" }).fill(NSID);
+    const row = page.getByRole("list", { name: "Scripts" }).getByRole("listitem").filter({ hasText: NSID });
+    await row.getByRole("link").click();
+    await expect(page).toHaveURL(new RegExp(`/dashboard/scripts/${encodeURIComponent(ID)}$`));
 
-    const row = page.locator("table tbody tr", { hasText: TEST_SCRIPT_SUFFIX });
-    await expect(row).toBeVisible({ timeout: 5000 });
-
-    const deleteButton = row.getByRole("button", { name: /delete script/i });
-    await deleteButton.click();
-
-    const dialog = page.getByRole("alertdialog");
-    await expect(dialog).toBeVisible({ timeout: 3000 });
-    await expect(dialog.getByText("Delete script?")).toBeVisible();
-    await expect(dialog.getByText(/cannot be undone/i)).toBeVisible();
-
+    const remove = page.getByRole("button", { name: "Delete script" });
+    const dialog = page.getByRole("dialog", { name: `Delete ${ID}?` });
+    await remove.click();
+    await expect(dialog).toContainText("Events stop running through it. Records keep indexing as they are.");
     await dialog.getByRole("button", { name: "Cancel" }).click();
-    await expect(dialog).not.toBeVisible();
-    await expect(row).toBeVisible();
+    await expect(dialog).toBeHidden();
 
-    await deleteButton.click();
-    await expect(dialog).toBeVisible();
-    await dialog.getByRole("button", { name: "Delete" }).click();
-
-    await expect(page.getByText("Script deleted")).toBeVisible({
-      timeout: 5000,
-    });
-    await expect(row).not.toBeVisible({ timeout: 5000 });
+    await remove.click();
+    await dialog.getByRole("button", { name: "Delete script" }).click();
+    await expect(page).toHaveURL(/\/dashboard\/scripts\/?$/);
+    await page.getByRole("searchbox", { name: "Search" }).fill(NSID);
+    await expect(page.getByRole("list", { name: "Scripts" }).getByRole("listitem").filter({ hasText: NSID })).toHaveCount(0);
   });
 });

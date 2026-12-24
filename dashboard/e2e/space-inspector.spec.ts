@@ -1,6 +1,8 @@
-import { test, expect, type Page } from "@playwright/test";
 import pg from "pg";
-import { DB_URL, loginAsTestAdmin } from "./auth-helper";
+import { test, expect, type APIRequestContext, type Page } from "./fixtures";
+import { DB_URL } from "./auth-helper";
+import { fact } from "./screen";
+import { adminApi } from "./session";
 
 async function getSetting(key: string): Promise<string | null> {
   const client = new pg.Client(DB_URL);
@@ -53,17 +55,15 @@ async function setSetting(key: string, value: string | null) {
   }
 }
 
-async function createSpace(
-  page: Page,
-): Promise<{ uri: string; id: string; creatorDid: string }> {
-  const resp = await page.request.post("/xrpc/com.atproto.space.createSpace", {
+async function createSpace(xrpc: APIRequestContext): Promise<{ uri: string; id: string; creatorDid: string }> {
+  const resp = await xrpc.post("/xrpc/com.atproto.space.createSpace", {
     data: {
       spaceType: "com.example.inspector",
       skey: `inspector-${Date.now()}`,
       policy: { $type: "com.atproto.memberspace.policy" },
     },
   });
-  expect(resp.ok()).toBe(true);
+  expect(resp.ok(), await resp.text()).toBe(true);
   const { uri } = await resp.json();
   return { uri, ...(await spaceRowFor(uri)) };
 }
@@ -91,153 +91,116 @@ async function spaceRowFor(
   }
 }
 
-test.describe("Space inspector", () => {
-  // `page.request` runs outside the browser and sends no fetch metadata, and
-  // the session cookie counts on XRPC only on a request from the instance's
-  // own pages. The browser's own requests carry it as they would for an
-  // operator.
-  test.use({ extraHTTPHeaders: { "sec-fetch-site": "same-origin" } });
+/** Request access with a reason, from the dialog the page opened. */
+async function grantAccess(page: Page, reason: string) {
+  const dialog = page.getByRole("dialog", { name: "Request access" });
+  const grant = dialog.getByRole("button", { name: "Grant access" });
+  await expect(grant).toBeDisabled();
+  await dialog.getByLabel("Reason").fill(reason);
+  await grant.click();
+  await expect(dialog).toBeHidden();
+}
 
+const banner = (page: Page) => page.getByRole("region", { name: "Access" });
+
+test.describe("Space inspector", () => {
+  let xrpc: APIRequestContext;
   let spaceUri: string | null = null;
   let spacesSetting: string | null = null;
 
-  test.beforeAll(async () => {
+  test.beforeAll(async ({ adminAccount }) => {
     spacesSetting = await getSetting("feature.spaces_enabled");
+    // The session cookie counts on XRPC only on a request from the instance's own pages.
+    xrpc = await adminApi(adminAccount.did, { "sec-fetch-site": "same-origin" });
   });
 
   test.afterAll(async () => {
     await setSetting("feature.spaces_enabled", spacesSetting);
+    await xrpc.dispose();
   });
 
-  test.beforeEach(async ({ page }) => {
+  test.beforeEach(async () => {
     await setSetting("feature.spaces_enabled", "true");
-    await loginAsTestAdmin(page);
   });
 
-  test.afterEach(async ({ page }) => {
+  test.afterEach(async () => {
     await setSetting("feature.space_inspector_enabled", null);
     await revokeOpenGrants();
     if (spaceUri) {
-      await page.request.post("/xrpc/com.atproto.space.deleteSpace", {
-        data: { space: spaceUri },
-      });
+      await xrpc.post("/xrpc/com.atproto.space.deleteSpace", { data: { space: spaceUri } });
       spaceUri = null;
     }
   });
 
   test("records stay locked while the inspector is off", async ({ page }) => {
-    const { uri, id } = await createSpace(page);
+    const { uri, id } = await createSpace(xrpc);
     spaceUri = uri;
-    await page.goto(`/dashboard/spaces/${encodeURIComponent(id)}/`);
-    await expect(
-      page.getByText("The space inspector is turned off"),
-    ).toBeVisible();
-    await expect(
-      page.getByRole("button", { name: "Request access" }),
-    ).toHaveCount(0);
+    await page.goto(`/dashboard/spaces/${encodeURIComponent(id)}/records`);
+    await expect(page.getByRole("heading", { name: "The space inspector is off" })).toBeVisible();
+    await expect(page.getByRole("button", { name: "Request access" })).toHaveCount(0);
   });
 
-  test("accounts show their handle, and a DID without one says so", async ({
-    page,
-  }) => {
+  test("accounts show their handle, and a DID without one shows the DID", async ({ page }) => {
     await setSetting("feature.space_inspector_enabled", "true");
-    const { uri, id, creatorDid } = await createSpace(page);
+    const { uri, id, creatorDid } = await createSpace(xrpc);
     spaceUri = uri;
-    const authorityDid = uri.replace(/^at:\/\//, "").split("/")[0];
-    // The local PDS's accounts have no handle that resolves inside the stack,
-    // so the resolver's answers are fixed here.
+    const authorityDid = uri.replace(/^at:\/\//, "").split("/")[0]!;
     await page.route("**/admin/identity/resolve?**", (route) => {
       const did = new URL(route.request().url()).searchParams.get("identifier");
-      return route.fulfill({
-        json: { did, handle: did === creatorDid ? "creator.test" : null },
-      });
+      return route.fulfill({ json: { did, handle: did === creatorDid ? "creator.test" : null } });
     });
-
-    await page.goto(`/dashboard/spaces/${encodeURIComponent(id)}/`);
-    const creator = page.getByText("Creator", { exact: true }).locator("..");
-    await expect(creator).toContainText("@creator.test");
-    await expect(creator).toContainText(creatorDid);
-    const authority = page
-      .getByText("Authority", { exact: true })
-      .locator("..");
-    await expect(authority).toContainText("Invalid Handle");
-    await expect(authority).toContainText(authorityDid);
+    await page.goto(`/dashboard/spaces/${encodeURIComponent(id)}`);
+    const main = page.locator("main");
+    await expect(fact(main, "created by")).toHaveText("@creator.test");
+    await expect(fact(main, "created by").locator("[title]")).toHaveAttribute("title", creatorDid);
+    if (authorityDid !== creatorDid) await expect(fact(main, "authority")).toHaveText(authorityDid);
   });
 
-  test("requesting access unlocks records and ending it locks them again", async ({
-    page,
-  }) => {
+  test("requesting access unlocks records and ending it locks them again", async ({ page }) => {
     await setSetting("feature.space_inspector_enabled", "true");
-    const { uri, id } = await createSpace(page);
+    const { uri, id } = await createSpace(xrpc);
     spaceUri = uri;
-    await page.goto(`/dashboard/spaces/${encodeURIComponent(id)}/`);
-
+    await page.goto(`/dashboard/spaces/${encodeURIComponent(id)}/records`);
+    await expect(page.getByRole("heading", { name: "This space is private to its members" })).toBeVisible();
     await page.getByRole("button", { name: "Request access" }).click();
-    const dialog = page.getByRole("dialog");
-    await expect(
-      dialog.getByRole("button", { name: "Grant access" }),
-    ).toBeDisabled();
-    await dialog
-      .getByLabel("Reason")
-      .fill("Report #1: checking a flagged thread");
-    await dialog.getByRole("button", { name: "Grant access" }).click();
+    await grantAccess(page, "Report #1: checking a flagged thread");
 
-    await expect(
-      page.getByText("Report #1: checking a flagged thread"),
-    ).toBeVisible();
-    await expect(page.getByText(/remaining/)).toBeVisible();
-    await expect(page.getByText("No records match.")).toBeVisible();
-
-    await page.getByRole("button", { name: "End access" }).click();
-    await expect(
-      page.getByRole("button", { name: "Request access" }),
-    ).toBeVisible();
+    await expect(banner(page)).toContainText("Access to this space");
+    await expect(banner(page)).toContainText("Report #1: checking a flagged thread");
+    await expect(page.getByRole("heading", { name: "No records yet" })).toBeVisible();
+    await banner(page).getByRole("button", { name: "End access" }).click();
+    await expect(page.getByRole("button", { name: "Request access" })).toBeVisible();
   });
 
-  test("account view lists spaces before access and records after", async ({
-    page,
-  }) => {
+  test("an account's page lists its spaces before access and its records after", async ({ page }) => {
     await setSetting("feature.space_inspector_enabled", "true");
-    const { uri, creatorDid } = await createSpace(page);
+    const { uri, creatorDid } = await createSpace(xrpc);
     spaceUri = uri;
-
-    await page.goto("/dashboard/spaces/");
-    await page.getByLabel("Account DID").fill(creatorDid);
+    await page.goto("/dashboard/spaces");
+    await page.getByPlaceholder("Account handle or DID").fill(creatorDid);
     await page.getByRole("button", { name: "Open account" }).click();
-    await expect(page).toHaveURL(/\/dashboard\/spaces\/account\/\?did=/);
+    await expect(page).toHaveURL((url) => decodeURIComponent(url.pathname).replace(/\/$/, "") === `/dashboard/spaces/accounts/${creatorDid}`);
     await expect(page.getByText(uri)).toBeVisible();
 
     await page.getByRole("button", { name: "Request access" }).click();
-    await page.getByRole("dialog").getByLabel("Reason").fill("Report #2");
-    await page
-      .getByRole("dialog")
-      .getByRole("button", { name: "Grant access" })
-      .click();
-    const banner = page
-      .locator("div")
-      .filter({ hasText: "Access to" })
-      .filter({ has: page.getByRole("button", { name: "End access" }) })
-      .last();
-    await expect(banner).toBeVisible();
-    await expect(banner).toContainText(creatorDid);
+    await grantAccess(page, "Report #2");
+    await expect(banner(page)).toContainText(creatorDid);
+    await expect(banner(page).getByRole("button", { name: "End access" })).toBeVisible();
   });
 
   test("a grant's event lists the reads made under it", async ({ page }) => {
     await setSetting("feature.space_inspector_enabled", "true");
-    const { uri, id } = await createSpace(page);
+    const { uri, id } = await createSpace(xrpc);
     spaceUri = uri;
-    await page.goto(`/dashboard/spaces/${encodeURIComponent(id)}/`);
+    await page.goto(`/dashboard/spaces/${encodeURIComponent(id)}/records`);
     await page.getByRole("button", { name: "Request access" }).click();
-    await page.getByRole("dialog").getByLabel("Reason").fill("Report #3");
-    await page
-      .getByRole("dialog")
-      .getByRole("button", { name: "Grant access" })
-      .click();
-    await expect(page.getByText("No records match.")).toBeVisible();
+    await grantAccess(page, "Report #3");
+    await expect(page.getByRole("heading", { name: "No records yet" })).toBeVisible();
 
-    await page.goto("/dashboard/events/");
-    await page.getByText("space.access_granted").first().click();
-    await expect(page.getByText("Reads under this grant")).toBeVisible();
-    await expect(page.getByText("list_records")).toBeVisible();
+    await page.goto("/dashboard/observability/events");
+    const event = page.getByRole("list", { name: "Events" }).getByRole("listitem").filter({ has: page.getByRole("heading", { name: "space.access_granted" }) }).first();
+    await event.getByText("detail", { exact: true }).click();
+    await expect(event.getByRole("heading", { name: "reads under this grant" })).toBeVisible();
+    await expect(event).toContainText("list_records");
   });
 });

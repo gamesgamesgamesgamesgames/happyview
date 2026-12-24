@@ -1,6 +1,7 @@
-import { test, expect } from "@playwright/test";
-import { loginAsTestAdmin, DB_URL } from "./auth-helper";
 import pg from "pg";
+import { test, expect, type APIRequestContext, type Page } from "./fixtures";
+import { DB_URL } from "./auth-helper";
+import { toastWith } from "./screen";
 
 const COLLECTION = "test.e2e.recorddelete.item";
 
@@ -22,7 +23,7 @@ const TEST_LEXICON = {
 };
 
 async function seedRecords(
-  request: import("@playwright/test").APIRequestContext,
+  request: APIRequestContext,
 ) {
   const lexResp = await request.post("/admin/lexicons", {
     data: { lexicon_json: TEST_LEXICON, backfill: false },
@@ -66,7 +67,7 @@ async function seedRecords(
 }
 
 async function cleanupRecords(
-  request: import("@playwright/test").APIRequestContext,
+  request: APIRequestContext,
 ) {
   const client = new pg.Client(DB_URL);
   await client.connect();
@@ -80,83 +81,51 @@ async function cleanupRecords(
   await request.delete(`/admin/lexicons/${COLLECTION}`);
 }
 
-test.describe("Record Delete", () => {
-  test.beforeEach(async ({ page }) => {
-    await loginAsTestAdmin(page);
-    await seedRecords(page.request);
+async function recordsList(page: Page) {
+  await page.goto(`/dashboard/lexicons/${COLLECTION}/records`);
+  const list = page.getByRole("list", { name: "Records" });
+  await expect(list.getByRole("listitem")).toHaveCount(3);
+  return list;
+}
+
+test.describe("Deleting records", () => {
+  test.beforeEach(async ({ api }) => {
+    await seedRecords(api);
   });
 
-  test.afterEach(async ({ page }) => {
-    await cleanupRecords(page.request);
+  test.afterEach(async ({ api }) => {
+    await cleanupRecords(api);
   });
 
-  test("single record delete shows AlertDialog and toasts on success", async ({
-    page,
-  }) => {
-    await page.goto(
-      `/dashboard/records?collection=${encodeURIComponent(COLLECTION)}`,
-    );
+  test("one record is deleted from its sheet, after a confirmation", async ({ page }) => {
+    const list = await recordsList(page);
+    await list.getByRole("link", { name: "record-1", exact: true }).click();
+    const sheet = page.locator("#record-sheet");
+    await expect(sheet.getByRole("heading", { name: "record-1", level: 3 })).toBeVisible();
 
-    const firstRow = page.locator("table tbody tr").first();
-    await expect(firstRow).toBeVisible({ timeout: 5000 });
-    await firstRow.click();
-
-    const sheet = page.locator("[data-slot='sheet-content']");
-    await expect(sheet).toBeVisible({ timeout: 5000 });
-
-    const deleteRecordButton = sheet.getByRole("button", {
-      name: /delete record/i,
-    });
-    await deleteRecordButton.click();
-
-    const dialog = page.getByRole("alertdialog");
-    await expect(dialog).toBeVisible({ timeout: 3000 });
-    await expect(dialog.getByText("Delete record?")).toBeVisible();
-
+    const remove = sheet.getByRole("button", { name: "Delete record" });
+    const dialog = page.getByRole("dialog", { name: "Delete record-1 from the index?" });
+    await remove.click();
+    await expect(dialog).toContainText("This removes it from this instance only.");
     await dialog.getByRole("button", { name: "Cancel" }).click();
-    await expect(dialog).not.toBeVisible();
+    await expect(dialog).toBeHidden();
 
-    await deleteRecordButton.click();
-    await expect(dialog).toBeVisible();
-    await dialog.getByRole("button", { name: "Delete" }).click();
-
-    await expect(page.getByText("Record deleted")).toBeVisible({
-      timeout: 5000,
-    });
+    await remove.click();
+    await dialog.getByRole("button", { name: "Delete record" }).click();
+    await expect(sheet).toBeHidden();
+    await expect(list.getByRole("listitem")).toHaveCount(2);
+    await expect(list.getByRole("link", { name: "record-1", exact: true })).toHaveCount(0);
   });
 
-  test("bulk delete uses Promise.allSettled with success toast", async ({
-    page,
-  }) => {
-    await page.goto(
-      `/dashboard/records?collection=${encodeURIComponent(COLLECTION)}`,
-    );
-
-    await expect(page.locator("table tbody tr").first()).toBeVisible({
-      timeout: 5000,
-    });
-
-    const selectAll = page
-      .locator("table thead")
-      .getByRole("checkbox", { name: /select all/i });
-    await selectAll.click();
-
-    const actionsButton = page.getByRole("button", { name: "Actions" });
-    await actionsButton.click();
-
-    const deleteMenuItem = page.getByRole("menuitem", { name: /delete/i });
-    await deleteMenuItem.click();
-
-    const dialog = page
-      .locator("[data-slot='dialog-content'], [role='dialog']")
-      .first();
-    await expect(dialog).toBeVisible({ timeout: 3000 });
-
-    const confirmButton = dialog.getByRole("button", { name: /^delete$/i });
-    await confirmButton.click();
-
-    await expect(page.getByText(/deleted 3 records/i)).toBeVisible({
-      timeout: 10000,
-    });
+  test("a page of records is deleted together", async ({ page }) => {
+    const list = await recordsList(page);
+    // The box's label becomes the count once it's checked.
+    await page.getByRole("checkbox", { name: "Select all on this page" }).click();
+    await expect(page.getByRole("checkbox", { name: "3 selected" })).toBeChecked();
+    await page.getByRole("button", { name: "Delete 3" }).click();
+    const dialog = page.getByRole("dialog", { name: "Delete 3 records from the index?" });
+    await dialog.getByRole("button", { name: "Delete records" }).click();
+    await expect(toastWith(page, "Deleted 3 records.")).toBeVisible();
+    await expect(list.getByRole("listitem")).toHaveCount(0);
   });
 });

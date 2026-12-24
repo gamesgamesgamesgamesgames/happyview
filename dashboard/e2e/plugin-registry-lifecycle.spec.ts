@@ -1,5 +1,5 @@
-import { test, expect, type Page } from "@playwright/test";
-import { loginAsTestAdmin } from "./auth-helper";
+import { test, expect, type Page } from "./fixtures";
+import { fact } from "./screen";
 
 const OFFICIAL_DID = "did:plc:mo7vq4jbioxwafy5zkcc3eux";
 
@@ -122,6 +122,20 @@ async function serve(
   );
 }
 
+const PLUGIN = "/dashboard/plugins/lua";
+
+async function moreAction(page: Page, name: string) {
+  await page.getByRole("button", { name: "More" }).click();
+  await page.getByRole("menuitem", { name, exact: true }).click();
+}
+
+async function moreActions(page: Page): Promise<string[]> {
+  await page.getByRole("button", { name: "More" }).click();
+  const items = await page.getByRole("menuitem").allTextContents();
+  await page.keyboard.press("Escape");
+  return items.map((t) => t.trim());
+}
+
 /**
  * A registry install updates along the channel it follows, and the server
  * resolves that version. The listing here holds a stranger's `lua`, as a
@@ -130,9 +144,7 @@ async function serve(
  * agrees to before the update, and the reload names it so the server grants
  * nothing the dialog didn't show.
  */
-test("the update dialog moves a registry install along its channel", async ({
-  page,
-}) => {
+test("the update dialog moves a registry install along its channel", async ({ page }) => {
   const installed = registryInstall();
   await serve(page, installed, [
     {
@@ -162,19 +174,20 @@ test("the update dialog moves a registry install along its channel", async ({
     return route.fulfill({ json: { ...installed, version: "1.1.0" } });
   });
 
-  await loginAsTestAdmin(page);
-  await page.goto("/dashboard/settings/plugins/lua");
-  await page.getByRole("button", { name: "Update", exact: true }).click();
-  const dialog = page.getByRole("dialog");
-  await expect(dialog).toBeVisible();
-  const update = dialog.getByRole("button", { name: "Update to v1.1.0" });
-  await expect(dialog.getByText(UNRESTRICTED.name)).toBeVisible();
-  await expect(update).toBeDisabled();
-  await dialog
-    .getByRole("checkbox", { name: "Allow these permissions" })
-    .check();
-  await update.click();
+  await page.goto(PLUGIN);
+  await expect(page.getByText("1.1.0 is out on the latest channel.")).toBeVisible();
+  await page.getByRole("button", { name: "Update to 1.1.0" }).click();
+  const dialog = page.getByRole("dialog", { name: "Update Lua to 1.1.0?" });
+  await expect(dialog).toContainText("1.0.0 → 1.1.0 on the latest channel.");
+  await expect(dialog.getByRole("region", { name: "New permissions" })).toContainText(UNRESTRICTED.name);
 
+  // Nothing is reloaded until the new permission is allowed.
+  await dialog.getByRole("button", { name: "Update", exact: true }).click();
+  await expect(dialog.locator("[data-slot=error]")).toHaveText("Allow its changes to update.");
+  expect(reloaded).toEqual([]);
+
+  await dialog.getByRole("checkbox", { name: "Allow these permissions" }).check();
+  await dialog.getByRole("button", { name: "Update", exact: true }).click();
   await expect
     .poll(() => reloaded)
     .toEqual([
@@ -187,9 +200,7 @@ test("the update dialog moves a registry install along its channel", async ({
       },
     ]);
   expect(JSON.stringify(previewed)).not.toContain("did:plc:stranger");
-  expect(previewed).toContainEqual({
-    registry: { did: OFFICIAL_DID, name: "lua", channel: "latest" },
-  });
+  expect(previewed).toContainEqual({ registry: { did: OFFICIAL_DID, name: "lua", channel: "latest" } });
 });
 
 /**
@@ -197,32 +208,24 @@ test("the update dialog moves a registry install along its channel", async ({
  * in between, the server refuses with 409 and the dialog says so, leaving
  * the installed version as it was.
  */
-test("an update refused because the channel moved says so", async ({
-  page,
-}) => {
+test("an update refused because the channel moved says so", async ({ page }) => {
   await serve(page, registryInstall(), []);
-  await page.route("**/admin/plugins/preview", (route) =>
-    route.fulfill({ json: previewOf("1.1.0") }),
-  );
+  await page.route("**/admin/plugins/preview", (route) => route.fulfill({ json: previewOf("1.1.0") }));
   const reloaded: unknown[] = [];
   await page.route("**/admin/plugins/lua/reload", (route) => {
     reloaded.push(route.request().postDataJSON());
     return route.fulfill({
       status: 409,
-      json: {
-        error:
-          "lua resolved to 1.2.0 where 1.1.0 was previewed; the channel moved, so preview it again",
-      },
+      json: { error: "lua resolved to 1.2.0 where 1.1.0 was previewed; the channel moved, so preview it again" },
     });
   });
 
-  await loginAsTestAdmin(page);
-  await page.goto("/dashboard/settings/plugins/lua");
-  await page.getByRole("button", { name: "Update", exact: true }).click();
-  const dialog = page.getByRole("dialog");
-  await dialog.getByRole("button", { name: "Update to v1.1.0" }).click();
-
-  await expect(dialog.getByText("the channel moved")).toBeVisible();
+  await page.goto(PLUGIN);
+  await page.getByRole("button", { name: "Update to 1.1.0" }).click();
+  const dialog = page.getByRole("dialog", { name: "Update Lua to 1.1.0?" });
+  await expect(dialog).toContainText("It asks for no new permissions.");
+  await dialog.getByRole("button", { name: "Update", exact: true }).click();
+  await expect(dialog.locator("[data-slot=error]")).toContainText("the channel moved");
   expect(reloaded).toEqual([
     {
       registry: { expected_version: "1.1.0" },
@@ -239,9 +242,7 @@ test("an update refused because the channel moved says so", async ({
  * learns of it. A channel that moved somewhere uninstallable offers nothing,
  * and says so rather than looking current.
  */
-test("a retired install is flagged and its stuck channel explained", async ({
-  page,
-}) => {
+test("a retired install is flagged and its stuck channel explained", async ({ page }) => {
   await serve(
     page,
     registryInstall({
@@ -264,31 +265,15 @@ test("a retired install is flagged and its stuck channel explained", async ({
     [],
   );
 
-  await loginAsTestAdmin(page);
-  await page.goto("/dashboard/settings/plugins/lua");
-  await expect(
-    page.getByText("This version is retired by its publisher"),
-  ).toBeVisible();
-  await expect(page.getByText("Leaks file handles").first()).toBeVisible();
-  await expect(
-    page.getByText(
-      "The latest channel points to a version that isn't available",
-    ),
-  ).toBeVisible();
-  await expect(
-    page.getByRole("button", { name: "Update", exact: true }),
-  ).toHaveCount(0);
+  await page.goto(PLUGIN);
+  await expect(page.getByText("This version is retired by its publisher: Leaks file handles.")).toBeVisible();
+  await expect(page.getByText("The latest channel points to a version that isn't available. Nothing is offered until it moves to one that can be installed.")).toBeVisible();
+  await expect(page.getByRole("button", { name: /^Update to / })).toHaveCount(0);
 });
 
 /** Switching channel names the channel; the server resolves its version. */
-test("switch channel reloads the plugin onto the chosen channel", async ({
-  page,
-}) => {
-  const installed = registryInstall({
-    update_available: false,
-    latest_version: "1.0.0",
-    pending_releases: [],
-  });
+test("switch channel reloads the plugin onto the chosen channel", async ({ page }) => {
+  const installed = registryInstall({ update_available: false, latest_version: "1.0.0", pending_releases: [] });
   await serve(page, installed, [
     {
       id: "lua",
@@ -299,18 +284,8 @@ test("switch channel reloads the plugin onto the chosen channel", async ({
       plugin_type: "interpreter",
       latest_version: "1.0.0",
       channels: {
-        latest: {
-          version: "1.0.0",
-          state: "active",
-          installable: true,
-          availability: "available",
-        },
-        beta: {
-          version: "1.1.0-beta.1",
-          state: "active",
-          installable: true,
-          availability: "available",
-        },
+        latest: { version: "1.0.0", state: "active", installable: true, availability: "available" },
+        beta: { version: "1.1.0-beta.1", state: "active", installable: true, availability: "available" },
       },
       lifecycle_state: "active",
       official: true,
@@ -321,8 +296,9 @@ test("switch channel reloads the plugin onto the chosen channel", async ({
   ]);
   const previewed: unknown[] = [];
   await page.route("**/admin/plugins/preview", (route) => {
-    previewed.push(route.request().postDataJSON());
-    return route.fulfill({ json: previewOf("1.1.0-beta.1") });
+    const body = route.request().postDataJSON();
+    previewed.push(body);
+    return route.fulfill({ json: previewOf(body.registry.channel === "beta" ? "1.1.0-beta.1" : "1.0.0") });
   });
   const reloaded: unknown[] = [];
   await page.route("**/admin/plugins/lua/reload", (route) => {
@@ -330,16 +306,13 @@ test("switch channel reloads the plugin onto the chosen channel", async ({
     return route.fulfill({ json: { ...installed, version: "1.1.0-beta.1" } });
   });
 
-  await loginAsTestAdmin(page);
-  await page.goto("/dashboard/settings/plugins/lua");
-  await page.getByRole("button", { name: "Switch channel" }).click();
-  const dialog = page.getByRole("dialog");
-  await dialog.getByRole("combobox", { name: "Channel" }).click();
-  await page.getByRole("option", { name: /beta/ }).click();
-  await dialog
-    .getByRole("button", { name: "Switch to beta (v1.1.0-beta.1)" })
-    .click();
-
+  await page.goto(PLUGIN);
+  await moreAction(page, "Switch channel");
+  const dialog = page.getByRole("dialog", { name: "Switch Lua's channel" });
+  await dialog.getByRole("button", { name: /^Channel/ }).click();
+  await page.getByRole("menuitemradio", { name: "beta (1.1.0-beta.1)" }).click();
+  await expect(dialog).toContainText("It asks for no new permissions.");
+  await dialog.getByRole("button", { name: "Switch channel" }).click();
   await expect
     .poll(() => reloaded)
     .toEqual([
@@ -351,9 +324,7 @@ test("switch channel reloads the plugin onto the chosen channel", async ({
         accepted_hosts: [],
       },
     ]);
-  expect(previewed).toEqual([
-    { registry: { did: OFFICIAL_DID, name: "lua", channel: "beta" } },
-  ]);
+  expect(previewed).toContainEqual({ registry: { did: OFFICIAL_DID, name: "lua", channel: "beta" } });
 });
 
 function listing(latest: string) {
@@ -385,7 +356,7 @@ function listing(latest: string) {
  * A URL install follows no registry project, so it is offered no update,
  * even while the catalogue lists a newer version under its id and even if
  * the server's answer still said one was available. One no project matched
- * says how to get updates.
+ * says why.
  */
 for (const [label, registry] of [
   ["with no registry project", null],
@@ -404,36 +375,20 @@ for (const [label, registry] of [
   ],
 ] as const) {
   test(`a URL install ${label} is offered no update`, async ({ page }) => {
-    await serve(
-      page,
-      registryInstall({
-        url: "https://example.com/lua/1.0.0/manifest.json",
-        registry,
-      }),
-      [listing("1.1.0")],
-    );
+    await serve(page, registryInstall({ url: "https://example.com/lua/1.0.0/manifest.json", registry }), [listing("1.1.0")]);
     const previewed: unknown[] = [];
     await page.route("**/admin/plugins/preview", (route) => {
       previewed.push(route.request().postDataJSON());
       return route.fulfill({ json: previewOf("1.1.0") });
     });
 
-    await loginAsTestAdmin(page);
-    await page.goto("/dashboard/settings/plugins/lua");
-    await expect(
-      page.getByRole("button", { name: "Reload", exact: true }),
-    ).toBeVisible();
-    await expect(
-      page.getByRole("button", { name: "Update", exact: true }),
-    ).toHaveCount(0);
-    await expect(
-      page.getByRole("button", { name: "Switch channel" }),
-    ).toHaveCount(0);
-    if (registry) {
-      await expect(
-        page.getByText("To get updates now, remove it and add it from the"),
-      ).toBeVisible();
-    }
+    await page.goto(PLUGIN);
+    await expect(page.getByRole("heading", { name: "Lua", level: 1 })).toBeVisible();
+    await expect(page.getByRole("button", { name: /^Update to / })).toHaveCount(0);
+    const items = await moreActions(page);
+    expect(items).toContain("Reload");
+    expect(items).not.toContain("Switch channel");
+    if (registry) await expect(page.getByText("Installed from a URL the registry doesn't know, so it isn't offered updates.")).toBeVisible();
     expect(previewed).toEqual([]);
   });
 }
@@ -443,66 +398,17 @@ for (const [label, registry] of [
  * channel, never from the listing's manifest URL.
  */
 test("the catalogue installs by project and channel", async ({ page }) => {
-  await page.route("**/admin/plugins/official", (route) =>
-    route.fulfill({
-      json: {
-        plugins: [
-          {
-            id: "lua",
-            publisher_did: OFFICIAL_DID,
-            name: "Lua",
-            description: null,
-            icon_url: null,
-            plugin_type: "interpreter",
-            latest_version: "1.0.0",
-            channels: {
-              latest: {
-                version: "1.0.0",
-                state: "active",
-                installable: true,
-                availability: "available",
-              },
-            },
-            lifecycle_state: "active",
-            official: true,
-            banner_url: null,
-            releases: [release("1.0.0")],
-            sections: {},
-          },
-        ],
-        last_refreshed_at: null,
-      },
-    }),
-  );
+  await page.route("**/admin/plugins/official", (route) => route.fulfill({ json: { plugins: [listing("1.0.0")], last_refreshed_at: null } }));
   await page.route("**/admin/plugins/preview", (route) =>
     route.fulfill({
-      json: {
-        id: "lua",
-        name: "Lua",
+      json: previewOf("1.0.0", [], {
+        did: OFFICIAL_DID,
+        name: "lua",
+        channel: "latest",
         version: "1.0.0",
-        description: null,
-        icon_url: null,
-        banner_url: null,
-        auth_type: "none",
-        required_secrets: [],
-        manifest_url: "https://registry.example/manifest",
-        wasm_url: "https://registry.example/wasm",
-        plugin_type: "interpreter",
-        namespace: null,
-        dependencies: [],
-        allowed_hosts: [],
-        capabilities: { declared: [], required_by_imports: [], undeclared: [] },
-        lexicons: [],
-        sha256: "a".repeat(64),
-        registry: {
-          did: OFFICIAL_DID,
-          name: "lua",
-          channel: "latest",
-          version: "1.0.0",
-          version_uri: `at://${OFFICIAL_DID}/software.release.version/1.0.0`,
-          state: "active",
-        },
-      },
+        version_uri: `at://${OFFICIAL_DID}/software.release.version/1.0.0`,
+        state: "active",
+      }),
     }),
   );
   const added: unknown[] = [];
@@ -511,28 +417,20 @@ test("the catalogue installs by project and channel", async ({ page }) => {
       added.push(route.request().postDataJSON());
       return route.fulfill({ json: registryInstall() });
     }
-    return route.fulfill({
-      json: { plugins: [], encryption_configured: true },
-    });
+    return route.fulfill({ json: { plugins: [], encryption_configured: true } });
   });
 
-  await loginAsTestAdmin(page);
-  await page.goto("/dashboard/settings/plugins/add/lua");
-  await expect(page.getByRole("combobox", { name: "Channel" })).toContainText(
-    "latest",
-  );
-  await page.getByRole("button", { name: "Install" }).click();
-
+  await page.goto(`/dashboard/plugins/add/${OFFICIAL_DID}/lua`);
+  await expect(fact(page.locator("main"), "Channels")).toContainText("latest: 1.0.0");
+  await page.getByRole("button", { name: "Install", exact: true }).click();
+  const sheet = page.getByRole("dialog", { name: "Install Lua" });
+  await expect(sheet).toBeVisible();
+  await sheet.getByRole("button", { name: "Install Lua" }).click();
   await expect
     .poll(() => added)
     .toEqual([
       {
-        registry: {
-          did: OFFICIAL_DID,
-          name: "lua",
-          channel: "latest",
-          expected_version: "1.0.0",
-        },
+        registry: { did: OFFICIAL_DID, name: "lua", channel: "latest", expected_version: "1.0.0" },
         accepted_capabilities: [],
         accepted_collections: {},
         accepted_lexicons: [],
@@ -544,14 +442,10 @@ test("the catalogue installs by project and channel", async ({ page }) => {
 /**
  * A plugin that's installed but not loaded is flagged in the list, and its
  * page says why and offers a reload, which accepts what it was last
- * accepted with. Its update and settings controls wait until it loads.
+ * accepted with.
  */
 test("an unloaded plugin says why and reloads", async ({ page }) => {
-  const installed = registryInstall({
-    loaded: false,
-    update_available: false,
-    beyond_consent: ["wasi:random"],
-  });
+  const installed = registryInstall({ loaded: false, update_available: false, beyond_consent: ["wasi:random"] });
   await serve(page, installed, []);
   const reloaded: unknown[] = [];
   await page.route("**/admin/plugins/lua/reload", (route) => {
@@ -559,22 +453,12 @@ test("an unloaded plugin says why and reloads", async ({ page }) => {
     return route.fulfill({ json: { ...installed, loaded: true } });
   });
 
-  await loginAsTestAdmin(page);
-  await page.goto("/dashboard/settings/plugins");
-  await expect(page.getByText("Not loaded")).toBeVisible();
+  await page.goto("/dashboard/plugins");
+  await expect(page.getByText("Not loaded", { exact: true })).toBeVisible();
 
-  await page.goto("/dashboard/settings/plugins/lua");
-  await expect(
-    page.getByText("Not loaded: it needs more than you accepted to start"),
-  ).toBeVisible();
-  await expect(page.getByText("wasi:random")).toBeVisible();
-  await expect(
-    page.getByRole("button", { name: "Switch channel" }),
-  ).toHaveCount(0);
-  await expect(
-    page.getByRole("button", { name: "Check for update" }),
-  ).toHaveCount(0);
-
+  await page.goto(PLUGIN);
+  await expect(page.getByText("Not loaded. It needs wasi:random to start, which you haven't accepted.")).toBeVisible();
+  expect(await moreActions(page)).not.toContain("Switch channel");
   await page.getByRole("button", { name: "Review and reload" }).click();
   await expect
     .poll(() => reloaded)

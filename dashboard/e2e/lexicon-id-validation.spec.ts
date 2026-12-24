@@ -1,71 +1,49 @@
-import { test, expect } from "@playwright/test";
-import { loginAsTestAdmin } from "./auth-helper";
+import { test, expect, type Page } from "./fixtures";
 
-async function replaceLexiconJson(
-  page: import("@playwright/test").Page,
-  text: string,
-) {
+async function replaceLexiconJson(page: Page, text: string) {
   await page.locator(".monaco-editor").first().click();
   await page.keyboard.press("ControlOrMeta+KeyA");
   await page.evaluate((value) => {
     const data = new DataTransfer();
     data.setData("text/plain", value);
-    document.activeElement?.dispatchEvent(
-      new ClipboardEvent("paste", {
-        clipboardData: data,
-        bubbles: true,
-        cancelable: true,
-      }),
-    );
+    document.activeElement?.dispatchEvent(new ClipboardEvent("paste", { clipboardData: data, bubbles: true, cancelable: true }));
   }, text);
 }
 
-function lexiconWithId(id: string) {
-  return JSON.stringify({
+const lexiconWithId = (id: string) =>
+  JSON.stringify({
     lexicon: 1,
     id,
-    defs: {
-      main: {
-        type: "record",
-        key: "tid",
-        record: { type: "object", required: [], properties: {} },
-      },
-    },
+    defs: { main: { type: "record", key: "tid", record: { type: "object", required: [], properties: {} } } },
   });
-}
 
 test.describe("Lexicon ID validation", () => {
   test.beforeEach(async ({ page }) => {
-    await loginAsTestAdmin(page);
     await page.goto("/dashboard/lexicons/new");
+    await expect(page.locator(".monaco-editor").first()).toBeVisible();
   });
 
-  test("the boilerplate carries a valid placeholder NSID", async ({ page }) => {
-    await expect(page.getByRole("button", { name: "Upload" })).toBeEnabled();
+  const save = (page: Page) => page.getByRole("region", { name: "Save the lexicon JSON" }).getByRole("button", { name: "Save" });
+
+  test("the template carries a valid placeholder NSID", async ({ page }) => {
+    await expect(save(page)).toBeEnabled();
   });
 
-  test("Upload is disabled when the lexicon ID is empty", async ({ page }) => {
+  test("Save is unavailable while the ID is empty", async ({ page }) => {
     await replaceLexiconJson(page, lexiconWithId(""));
-
-    await expect(page.getByRole("button", { name: "Upload" })).toBeDisabled();
-    await expect(page.getByText(/valid NSID/i)).toBeVisible();
+    await expect(save(page)).toBeDisabled();
+    await expect(page.getByText("Must be a valid NSID, such as com.example.getThing.")).toBeVisible();
   });
 
-  test("Upload is disabled when the lexicon ID is not an NSID", async ({
-    page,
-  }) => {
+  test("Save is unavailable while the ID is not an NSID", async ({ page }) => {
     await replaceLexiconJson(page, lexiconWithId("not-an-nsid"));
-
-    await expect(page.getByRole("button", { name: "Upload" })).toBeDisabled();
+    await expect(save(page)).toBeDisabled();
   });
 
-  test("Upload is re-enabled once a valid NSID is supplied", async ({
-    page,
-  }) => {
+  test("Save comes back once the ID is an NSID", async ({ page }) => {
     await replaceLexiconJson(page, lexiconWithId(""));
-    await expect(page.getByRole("button", { name: "Upload" })).toBeDisabled();
-
+    await expect(save(page)).toBeDisabled();
     await replaceLexiconJson(page, lexiconWithId("test.e2e.lexiconid.thing"));
-    await expect(page.getByRole("button", { name: "Upload" })).toBeEnabled();
+    await expect(save(page)).toBeEnabled();
   });
 });

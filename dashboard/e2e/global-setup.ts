@@ -11,8 +11,8 @@ process.env.NODE_TLS_REJECT_UNAUTHORIZED = "0";
  * the stack starts, so this reports rather than repairs.
  */
 const INTERPRETER = join(
-  __dirname,
-  "../../../tests/fixtures/lua-plugin/happyview-lua.wasm",
+  import.meta.dirname,
+  "../../tests/fixtures/lua-plugin/happyview-lua.wasm",
 );
 
 async function waitForService(url: string, name: string, timeoutMs = 60000) {

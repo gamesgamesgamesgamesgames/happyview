@@ -1,10 +1,8 @@
-import { test, expect } from "@playwright/test";
-import { loginAsTestAdmin } from "./auth-helper";
+import { test, expect } from "./fixtures";
 
 /**
  * A labeler declared in happyview.toml belongs to the file: the API refuses
- * to delete it, so the page must not offer to, and must say where to change
- * it instead.
+ * to delete it, so the page must not offer to, and must say where it comes from.
  */
 
 const DECLARED = "did:plc:e2edeclaredlabeler";
@@ -17,45 +15,22 @@ test.describe("Labelers declared in happyview.toml", () => {
       if (route.request().method() !== "GET") return route.continue();
       return route.fulfill({
         json: [
-          {
-            did: DECLARED,
-            status: "active",
-            cursor: null,
-            created_at: STAMP,
-            updated_at: STAMP,
-            declared: true,
-          },
-          {
-            did: DASHBOARD,
-            status: "active",
-            cursor: null,
-            created_at: STAMP,
-            updated_at: STAMP,
-            declared: false,
-          },
+          { did: DECLARED, status: "active", cursor: null, created_at: STAMP, updated_at: STAMP, declared: true },
+          { did: DASHBOARD, status: "active", cursor: null, created_at: STAMP, updated_at: STAMP, declared: false },
         ],
       });
     });
-    await loginAsTestAdmin(page);
-    await page.goto("/dashboard/settings/labelers");
+    await page.goto("/dashboard/labelers");
   });
 
-  test("a declared labeler names the file and offers no delete", async ({
-    page,
-  }) => {
-    const declared = page.getByRole("row").filter({ hasText: DECLARED });
+  test("a declared labeler names the file and offers no removal", async ({ page }) => {
+    const declared = page.getByRole("listitem").filter({ hasText: DECLARED });
     await expect(declared.getByText("happyview.toml")).toBeVisible();
-    await expect(
-      declared.getByRole("button", { name: "Delete labeler" }),
-    ).toHaveCount(0);
-    await expect(
-      declared.getByRole("button", { name: "Pause labeler" }),
-    ).toBeVisible();
+    await expect(declared.getByRole("button", { name: /^Remove / })).toHaveCount(0);
+    await expect(declared.getByRole("button", { name: /^Pause / })).toBeVisible();
 
-    const own = page.getByRole("row").filter({ hasText: DASHBOARD });
+    const own = page.getByRole("listitem").filter({ hasText: DASHBOARD });
     await expect(own.getByText("happyview.toml")).toHaveCount(0);
-    await expect(
-      own.getByRole("button", { name: "Delete labeler" }),
-    ).toBeVisible();
+    await expect(own.getByRole("button", { name: /^Remove / })).toBeVisible();
   });
 });

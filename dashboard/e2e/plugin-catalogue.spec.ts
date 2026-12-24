@@ -1,5 +1,4 @@
-import { test, expect } from "@playwright/test";
-import { loginAsTestAdmin } from "./auth-helper";
+import { test, expect } from "./fixtures";
 
 /**
  * The catalogue lists every publisher's plugins. Only the official
@@ -90,19 +89,14 @@ test("the catalogue badges the official plugin only and hides retired ones", asy
   await page.route(/\/admin\/plugins(\?.*)?$/, (route) =>
     route.fulfill({ json: { plugins: [], encryption_configured: true } }),
   );
-  await loginAsTestAdmin(page);
-  await page.goto("/dashboard/settings/plugins");
-  // Two of these lead to the catalogue while nothing is installed: the
-  // header action and the empty state's own call to action.
-  await page.getByRole("link", { name: "Add plugin" }).first().click();
-  await expect(page).toHaveURL(/\/dashboard\/settings\/plugins\/add\/?$/);
-
-  const official = page.getByRole("link", { name: /Lua/ });
-  const other = page.getByRole("link", { name: /Extra/ });
+  await page.goto("/dashboard/plugins/add");
+  const cards = page.getByRole("list", { name: "Registry plugins" }).getByRole("listitem");
+  const official = cards.filter({ has: page.getByRole("link", { name: "Lua", exact: true }) });
+  const other = cards.filter({ has: page.getByRole("link", { name: "Extra", exact: true }) });
   await expect(official).toBeVisible();
   await expect(other).toBeVisible();
-  await expect(official.getByText("Official", { exact: true })).toBeVisible();
-  await expect(other.getByText("Official", { exact: true })).toHaveCount(0);
-  await expect(other.getByText("No latest release")).toBeVisible();
-  await expect(page.getByRole("link", { name: /Gone/ })).toHaveCount(0);
+  await expect(official.getByText("official", { exact: true })).toBeVisible();
+  await expect(other.getByText("official", { exact: true })).toHaveCount(0);
+  await expect(other.getByText("no latest release", { exact: true })).toBeVisible();
+  await expect(page.getByText("Gone", { exact: true })).toHaveCount(0);
 });

@@ -319,6 +319,11 @@ export async function removeTestUser(did: string): Promise<void> {
   }
 }
 
+/** The signed session cookie for `did`, as a Cookie header's pair, for API requests made outside the browser. */
+export function sessionCookie(did: string): string {
+  return `${COOKIE_NAME}=${signCookieValue(deriveSigningKey(SESSION_SECRET), did)}`;
+}
+
 async function setSessionCookie(page: Page, did: string): Promise<void> {
   const signingKey = deriveSigningKey(SESSION_SECRET);
   const signedValue = signCookieValue(signingKey, did);

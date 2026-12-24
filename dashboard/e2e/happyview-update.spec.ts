@@ -1,5 +1,4 @@
-import { test, expect, type Page } from "@playwright/test";
-import { loginAsTestAdmin } from "./auth-helper";
+import { test, expect, type Page } from "./fixtures";
 
 const RELEASE =
   "https://github.com/gamesgamesgamesgamesgames/happyview/releases/tag/v2.17.4";
@@ -37,13 +36,10 @@ async function serve(page: Page, body: unknown) {
  */
 test("a newer HappyView is announced until dismissed", async ({ page }) => {
   await serve(page, status());
-  await loginAsTestAdmin(page);
   await page.goto("/dashboard/about");
 
-  const notice = page.getByTestId("happyview-update-notice");
-  await expect(notice).toContainText(
-    "HappyView 2.17.4 is available. You're on 2.17.3.",
-  );
+  const notice = page.getByRole("region", { name: "HappyView update" });
+  await expect(notice).toContainText("HappyView 2.17.4 is available. You're on 2.17.3.");
   await expect(
     notice.getByRole("link", { name: "Release notes" }),
   ).toHaveAttribute("href", RELEASE);
@@ -51,30 +47,27 @@ test("a newer HappyView is announced until dismissed", async ({ page }) => {
     notice.getByRole("link", { name: "How to upgrade" }),
   ).toHaveAttribute("href", GUIDE);
 
-  await expect(
-    page.getByRole("region", { name: "HappyView update" }),
-  ).toBeVisible();
 
   await notice.getByRole("button", { name: "Dismiss" }).click();
   await expect(notice).toHaveCount(0);
-  // Focus lands on the page heading, not on <body>.
-  await expect(page.getByRole("heading", { level: 1 })).toBeFocused();
+  // Focus lands on the page, not on <body>.
+  await expect(page.locator("#hv-main")).toBeFocused();
   await page.reload();
   await expect(
     page.getByText("2.17.4 is available on the v2 channel."),
   ).toBeVisible();
-  await expect(page.getByTestId("happyview-update-notice")).toHaveCount(0);
+  await expect(page.getByRole("region", { name: "HappyView update" })).toHaveCount(0);
 });
 
 /** A managed instance is upgraded by its host, so no self-hosting guide. */
 test("a managed instance is not pointed at the upgrade guide", async ({
   page,
 }) => {
-  await serve(page, status({ managed: true }));
-  await loginAsTestAdmin(page);
+  // A newer version than the one the first test dismissed, in the same signed-in browser.
+  await serve(page, status({ managed: true, available: { ...status().available, version: "2.17.5" } }));
   await page.goto("/dashboard/about");
 
-  const notice = page.getByTestId("happyview-update-notice");
+  const notice = page.getByRole("region", { name: "HappyView update" });
   await expect(notice).toContainText("Your hosting provider handles upgrades");
   await expect(
     notice.getByRole("link", { name: "How to upgrade" }),
@@ -84,11 +77,10 @@ test("a managed instance is not pointed at the upgrade guide", async ({
 /** Nothing newer, nothing said. */
 test("an up-to-date instance shows no notice", async ({ page }) => {
   await serve(page, status({ state: "current", available: null }));
-  await loginAsTestAdmin(page);
   await page.goto("/dashboard/about");
 
   await expect(page.getByText("Up to date on the v2 channel.")).toBeVisible();
-  await expect(page.getByTestId("happyview-update-notice")).toHaveCount(0);
+  await expect(page.getByRole("region", { name: "HappyView update" })).toHaveCount(0);
 });
 
 /** A check that has never succeeded says so, and why the last one failed. */
@@ -102,7 +94,6 @@ test("a failed check is shown on the About page", async ({ page }) => {
       lastError: "could not resolve the publisher's PDS: HTTP 503",
     }),
   );
-  await loginAsTestAdmin(page);
   await page.goto("/dashboard/about");
 
   await expect(page.getByText("No check has succeeded yet.")).toBeVisible();
@@ -111,7 +102,7 @@ test("a failed check is shown on the About page", async ({ page }) => {
       "The last check failed: could not resolve the publisher's PDS: HTTP 503",
     ),
   ).toBeVisible();
-  await expect(page.getByTestId("happyview-update-notice")).toHaveCount(0);
+  await expect(page.getByRole("region", { name: "HappyView update" })).toHaveCount(0);
 });
 
 /** A newer major is mentioned on the About page, never offered. */
@@ -131,13 +122,12 @@ test("another line is mentioned, not offered", async ({ page }) => {
       },
     }),
   );
-  await loginAsTestAdmin(page);
   await page.goto("/dashboard/about");
 
   await expect(
     page.getByText("HappyView 3.0.0 is out on the latest channel."),
   ).toBeVisible();
-  await expect(page.getByTestId("happyview-update-notice")).toHaveCount(0);
+  await expect(page.getByRole("region", { name: "HappyView update" })).toHaveCount(0);
 });
 
 for (const [state, text] of [
@@ -149,10 +139,9 @@ for (const [state, text] of [
       page,
       status({ state, channel: null, available: null, checkedAt: null }),
     );
-    await loginAsTestAdmin(page);
-    await page.goto("/dashboard/about");
+      await page.goto("/dashboard/about");
 
     await expect(page.getByText(text)).toBeVisible();
-    await expect(page.getByTestId("happyview-update-notice")).toHaveCount(0);
+    await expect(page.getByRole("region", { name: "HappyView update" })).toHaveCount(0);
   });
 }

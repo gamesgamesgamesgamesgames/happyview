@@ -1,7 +1,8 @@
 import { test, expect } from "@playwright/test";
 
-// The dashboard loads `/config` before anything else. These answer it in
-// place of the server to show what each failure looks like.
+// Signed out, the dashboard reads the instance's public `/config` before
+// anything else. These answer it in place of the server to show what each
+// failure looks like.
 
 test.describe("Instance unavailable", () => {
   test("shows a connecting state while /config is in flight", async ({
@@ -14,8 +15,8 @@ test.describe("Instance unavailable", () => {
       await route.continue();
     });
 
-    await page.goto("/login");
-    const connecting = page.getByText("Connecting to HappyView…");
+    await page.goto("/dashboard/");
+    const connecting = page.getByText("Loading…", { exact: true });
     await expect(connecting).toBeVisible();
     release();
     await expect(connecting).toBeHidden();
@@ -34,7 +35,7 @@ test.describe("Instance unavailable", () => {
       await route.continue();
     });
 
-    await page.goto("/login");
+    await page.goto("/dashboard/");
     const unreachable = page.getByText("Can’t reach this HappyView instance");
     await expect(unreachable).toBeVisible();
     await expect(page.getByText("The server answered 503.")).toBeVisible();
@@ -42,6 +43,7 @@ test.describe("Instance unavailable", () => {
     // The first retry comes a second later and fails too; the second, two
     // seconds after that, gets the real config.
     await expect(unreachable).toBeHidden({ timeout: 10_000 });
+    await expect(page.getByRole("heading", { name: "Sign in" })).toBeVisible();
     expect(failures).toBe(0);
   });
 
@@ -60,7 +62,7 @@ test.describe("Instance unavailable", () => {
       await route.continue();
     });
 
-    await page.goto("/login");
+    await page.goto("/dashboard/");
     const unreachable = page.getByText("Can’t reach this HappyView instance");
     await expect(unreachable).toBeVisible();
     await expect.poll(() => requests).toBe(2);
@@ -79,7 +81,7 @@ test.describe("Instance unavailable", () => {
       await route.fulfill({ status: 421, body: "Unknown host" });
     });
 
-    await page.goto("/login");
+    await page.goto("/dashboard/");
     await expect(
       page.getByText("This instance doesn’t answer on"),
     ).toBeVisible();

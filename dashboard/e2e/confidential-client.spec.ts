@@ -1,5 +1,4 @@
-import { test, expect } from "@playwright/test";
-import { loginAsTestAdmin } from "./auth-helper";
+import { test, expect } from "./fixtures";
 
 // A non-loopback host, so `register_api_client` takes the confidential branch
 // rather than `AtprotoLocalhostClientMetadata`. Nothing resolves this host;
@@ -10,25 +9,21 @@ const DOMAIN_HOST = "confidential-client.e2e.invalid";
 test.describe("Confidential OAuth client (domain)", () => {
   let domainId: string | undefined;
 
-  test.beforeEach(async ({ page }) => {
-    await loginAsTestAdmin(page);
-  });
-
-  test.afterEach(async ({ page }) => {
+  test.afterEach(async ({ api }) => {
     if (domainId) {
-      await page.request.delete(`/admin/domains/${domainId}`);
+      await api.delete(`/admin/domains/${domainId}`);
       domainId = undefined;
     }
   });
 
   test("both the primary client and a registered domain publish private_key_jwt metadata", async ({
-    page,
+    api,
     baseURL,
   }) => {
     // Register the domain through the admin API — `register_api_client` runs
     // synchronously inside the request handler, so the client is live
     // immediately, with no restart needed.
-    const created = await page.request.post("/admin/domains", {
+    const created = await api.post("/admin/domains", {
       data: { url: DOMAIN_URL },
     });
     expect(created.status()).toBe(201);
@@ -39,7 +34,7 @@ test.describe("Confidential OAuth client (domain)", () => {
     // The domain client is confidential: HappyView serves its own metadata
     // document, holds the private key, and can sign `private_key_jwt`
     // assertions on its behalf.
-    const domainMetadataResp = await page.request.get(
+    const domainMetadataResp = await api.get(
       "/oauth-client-metadata.json",
       { headers: { "x-forwarded-host": DOMAIN_HOST } },
     );
@@ -55,7 +50,7 @@ test.describe("Confidential OAuth client (domain)", () => {
     expect(domainMetadata.jwks_uri).toBe(
       `${new URL(domainMetadata.client_id).origin}/oauth/clients/instance/jwks.json`,
     );
-    const domainJwksResp = await page.request.get(
+    const domainJwksResp = await api.get(
       new URL(domainMetadata.jwks_uri).pathname,
       { headers: { "x-forwarded-host": DOMAIN_HOST } },
     );
@@ -76,7 +71,7 @@ test.describe("Confidential OAuth client (domain)", () => {
     // live client assertion. This assertion is what stops that regressing — if
     // it flips back to "none", the real-OAuth specs still pass while
     // exercising no client authentication at all.
-    const primaryMetadataResp = await page.request.get(
+    const primaryMetadataResp = await api.get(
       "/oauth-client-metadata.json",
     );
     expect(primaryMetadataResp.ok()).toBeTruthy();
@@ -96,7 +91,7 @@ test.describe("Confidential OAuth client (domain)", () => {
     expect(primaryMetadata.jwks_uri).toBe(
       `${origin}/oauth/clients/instance/jwks.json`,
     );
-    const primaryJwksResp = await page.request.get(primaryMetadata.jwks_uri);
+    const primaryJwksResp = await api.get(primaryMetadata.jwks_uri);
     expect(primaryJwksResp.ok()).toBeTruthy();
     const primaryJwks = await primaryJwksResp.json();
     expect(Array.isArray(primaryJwks.keys)).toBe(true);
@@ -108,7 +103,7 @@ test.describe("Confidential OAuth client (domain)", () => {
 
     // Clean up now rather than only in afterEach, so a second run of this
     // test (or another spec) never trips the "domain already exists" guard.
-    const deleted = await page.request.delete(`/admin/domains/${domainId}`);
+    const deleted = await api.delete(`/admin/domains/${domainId}`);
     expect(deleted.status()).toBe(204);
     domainId = undefined;
   });

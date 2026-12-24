@@ -1,5 +1,5 @@
-import { test, expect } from "@playwright/test";
-import { loginAsTestAdmin } from "./auth-helper";
+import { test, expect, type Page } from "./fixtures";
+import { fact } from "./screen";
 
 /**
  * A compiled module's handler comes from a project build, which this stack
@@ -32,60 +32,33 @@ const ROW = {
   },
 };
 
+async function serve(page: Page, row: typeof ROW) {
+  await page.route(
+    (url) => url.pathname.endsWith(`/admin/scripts/${encodeURIComponent(ID)}`),
+    (route) => (route.request().isNavigationRequest() ? route.continue() : route.fulfill({ json: row })),
+  );
+}
+
 test.describe("A compiled module's handler", () => {
-  test.beforeEach(async ({ page }) => {
-    await loginAsTestAdmin(page);
-    await page.route(
-      (url) =>
-        url.pathname.endsWith(`/admin/scripts/${encodeURIComponent(ID)}`),
-      (route) =>
-        route.request().isNavigationRequest()
-          ? route.continue()
-          : route.fulfill({ json: ROW }),
-    );
-  });
-
-  test("renders read-only with its module, path, function and hash", async ({
-    page,
-  }) => {
-    await page.goto(`/dashboard/settings/scripts/${encodeURIComponent(ID)}`);
-
-    const panel = page.getByRole("region", { name: "Compiled module" });
-    await expect(panel).toBeVisible();
-    await expect(panel.locator("dd")).toHaveText([
-      "registry",
-      "modules/registry",
-      "echo",
-      ROW.module.hash,
-    ]);
-
-    await expect(page.getByRole("button", { name: /^save/i })).toHaveCount(0);
-    await expect(
-      page.getByRole("button", { name: /delete script/i }),
-    ).toHaveCount(0);
+  test("is read-only and says which module, crate, function, and build it is", async ({ page }) => {
+    await serve(page, ROW);
+    await page.goto(`/dashboard/scripts/${encodeURIComponent(ID)}`);
+    const main = page.locator("main");
+    await expect(main.getByRole("note")).toContainText("A compiled module answers this trigger.");
+    await expect(fact(main, "Module")).toHaveText("registry");
+    await expect(fact(main, "Crate")).toHaveText("modules/registry");
+    await expect(fact(main, "Handler")).toHaveText("echo");
+    await expect(fact(main, "Build")).toHaveText(ROW.module.hash);
+    await expect(page.getByRole("link", { name: "Edit script" })).toBeHidden();
+    await expect(page.getByRole("button", { name: "Delete script" })).toBeHidden();
     await expect(page.getByText(/No interpreter is installed/)).toHaveCount(0);
   });
 
-  test("says when the build did not record the handler's function", async ({
-    page,
-  }) => {
-    await page.route(
-      (url) =>
-        url.pathname.endsWith(`/admin/scripts/${encodeURIComponent(ID)}`),
-      (route) =>
-        route.request().isNavigationRequest()
-          ? route.continue()
-          : route.fulfill({
-              json: { ...ROW, module: { ...ROW.module, handler: "" } },
-            }),
-    );
-    await page.goto(`/dashboard/settings/scripts/${encodeURIComponent(ID)}`);
-
-    const handler = page
-      .getByRole("region", { name: "Compiled module" })
-      .locator("dd")
-      .nth(2);
-    await expect(handler).toHaveText("—not recorded");
-    await expect(handler.locator(".sr-only")).toHaveText("not recorded");
+  test("leaves out a function the build didn't record", async ({ page }) => {
+    await serve(page, { ...ROW, module: { ...ROW.module, handler: "" } });
+    await page.goto(`/dashboard/scripts/${encodeURIComponent(ID)}`);
+    const main = page.locator("main");
+    await expect(fact(main, "Module")).toHaveText("registry");
+    await expect(main.getByText("Handler", { exact: true })).toHaveCount(0);
   });
 });

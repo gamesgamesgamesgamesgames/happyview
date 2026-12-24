@@ -1,7 +1,6 @@
 import { readFileSync, readdirSync, statSync } from "node:fs";
 import { join, relative } from "node:path";
-import { test, expect, type Page } from "@playwright/test";
-import { loginAsTestAdmin } from "./auth-helper";
+import { test, expect, type Page } from "./fixtures";
 
 /**
  * The script editor completes from the declarations the interpreter renders.
@@ -11,7 +10,7 @@ import { loginAsTestAdmin } from "./auth-helper";
  * through the stack's real Lua interpreter.
  */
 const ID = "xrpc.query:com.example.feed.getPosts";
-const FIXTURE = join(__dirname, "../../src/lib/luals/fixture");
+const FIXTURE = join(import.meta.dirname, "../src/core/data/declarations/lua");
 
 function files(dir: string): { path: string; contents: string }[] {
   return readdirSync(dir).flatMap((name) => {
@@ -54,8 +53,7 @@ async function completes(page: Page, text: string, expected: string) {
 }
 
 test.describe("Script editor completions", () => {
-  test.beforeEach(async ({ page }) => {
-    await loginAsTestAdmin(page);
+  test.beforeEach(async ({ page, api }) => {
     await page.route(
       (url) => url.pathname.endsWith("/admin/editor/declarations"),
       (route) =>
@@ -63,7 +61,7 @@ test.describe("Script editor completions", () => {
           json: { language_id: "lua", files: files(FIXTURE), notes: [] },
         }),
     );
-    const saved = await page.request.post("/admin/scripts", {
+    const saved = await api.post("/admin/scripts", {
       data: {
         id: ID,
         body: 'local db = require("happyview.db")\n\nfunction handle(input, ctx)\n  return {}\nend\n',
@@ -72,14 +70,14 @@ test.describe("Script editor completions", () => {
     expect(saved.status()).toBe(201);
   });
 
-  test.afterEach(async ({ page }) => {
-    await page.request.delete(`/admin/scripts/${encodeURIComponent(ID)}`);
+  test.afterEach(async ({ api }) => {
+    await api.delete(`/admin/scripts/${encodeURIComponent(ID)}`);
   });
 
   test("a required library, input and ctx complete their members", async ({
     page,
   }) => {
-    await page.goto(`/dashboard/settings/scripts/${encodeURIComponent(ID)}`);
+    await page.goto(`/dashboard/scripts/${encodeURIComponent(ID)}/edit`);
     const suggestions = page.locator(".suggest-widget");
 
     await completes(page, "db.", "records");
@@ -97,7 +95,7 @@ test.describe("Script editor completions", () => {
   // one back before the next arrives. The throttle is what opens that gap on
   // a fast machine; a slow CI runner opens it unaided.
   test("keeps every key typed while the page is busy", async ({ page }) => {
-    await page.goto(`/dashboard/settings/scripts/${encodeURIComponent(ID)}`);
+    await page.goto(`/dashboard/scripts/${encodeURIComponent(ID)}/edit`);
     const cdp = await page.context().newCDPSession(page);
     await cdp.send("Emulation.setCPUThrottlingRate", { rate: 6 });
 

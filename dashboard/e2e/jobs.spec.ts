@@ -1,7 +1,8 @@
-import { test, expect } from "@playwright/test";
 import { randomUUID } from "crypto";
 import pg from "pg";
-import { loginAsTestAdmin, DB_URL } from "./auth-helper";
+import { test, expect, type Page } from "./fixtures";
+import { DB_URL } from "./auth-helper";
+import { fact } from "./screen";
 
 const TEST_DID = "did:plc:e2e-test-admin";
 
@@ -72,203 +73,115 @@ async function cleanupJobs(): Promise<void> {
   }
 }
 
-test.describe("Jobs Dashboard", () => {
-  test.beforeEach(async ({ page }) => {
-    await loginAsTestAdmin(page);
-  });
+/** The Jobs list, searched down to this spec's jobs. */
+async function jobsList(page: Page, search = "test.e2e") {
+  await page.goto("/dashboard/jobs");
+  await page.getByRole("searchbox", { name: "Search" }).fill(search);
+  return page.getByRole("list", { name: "Jobs" });
+}
 
+/** A job's sheet, opened from its row. */
+async function openJob(page: Page, type: string) {
+  const list = await jobsList(page, type);
+  await list.getByRole("link", { name: type, exact: true }).click();
+  const sheet = page.locator("#job-sheet");
+  await expect(sheet.getByRole("heading", { name: type, level: 3 })).toBeVisible();
+  return sheet;
+}
+
+test.describe("Jobs", () => {
   test.afterEach(async () => {
     await cleanupJobs();
   });
 
-  test("shows empty state when no jobs exist", async ({ page }) => {
-    await page.goto("/dashboard/jobs");
-
-    await expect(page.getByText("No background jobs yet")).toBeVisible({
-      timeout: 5000,
-    });
+  test("a search that matches no job says so", async ({ page }) => {
+    await jobsList(page, "test.e2e.none");
+    await expect(page.getByRole("heading", { name: "No jobs match" })).toBeVisible();
+    await expect(page.getByRole("button", { name: "Show all jobs" })).toBeVisible();
   });
 
-  test("lists seeded jobs in the table", async ({ page }) => {
+  test("lists seeded jobs", async ({ page }) => {
     await seedJob("pending", "test.e2e.alpha");
     await seedJob("running", "test.e2e.beta");
-
-    await page.goto("/dashboard/jobs");
-
-    const rows = page.locator("table tbody tr");
-    await expect(rows).toHaveCount(2, { timeout: 5000 });
-
-    await expect(page.getByText("test.e2e.alpha")).toBeVisible();
-    await expect(page.getByText("test.e2e.beta")).toBeVisible();
+    const list = await jobsList(page);
+    await expect(list.getByRole("listitem")).toHaveCount(2);
+    await expect(list.getByRole("link", { name: "test.e2e.alpha", exact: true })).toBeVisible();
+    await expect(list.getByRole("link", { name: "test.e2e.beta", exact: true })).toBeVisible();
   });
 
   test("filters jobs by status", async ({ page }) => {
     await seedJob("pending", "test.e2e.pending-job");
     await seedJob("completed", "test.e2e.completed-job");
-
-    await page.goto("/dashboard/jobs");
-
-    const rows = page.locator("table tbody tr");
-    await expect(rows).toHaveCount(2, { timeout: 5000 });
-
-    await page.getByRole("combobox").click();
-    await page.getByRole("option", { name: "Completed" }).click();
-
-    await expect(rows).toHaveCount(1, { timeout: 5000 });
-    await expect(page.getByText("test.e2e.completed-job")).toBeVisible();
-    await expect(page.getByText("test.e2e.pending-job")).not.toBeVisible();
+    const list = await jobsList(page);
+    await expect(list.getByRole("listitem")).toHaveCount(2);
+    await page.getByRole("button", { name: "Status: any" }).click();
+    await page.getByRole("menuitemradio", { name: "completed", exact: true }).click();
+    await expect(list.getByRole("listitem")).toHaveCount(1);
+    await expect(list.getByRole("link", { name: "test.e2e.completed-job", exact: true })).toBeVisible();
   });
 
-  test("opens detail sheet when clicking a job row", async ({ page }) => {
+  test("a job opens in a sheet", async ({ page }) => {
     // Not "pending": the job worker would claim it and fail it for having
     // no script, and the failure message repeats the job type.
     const id = await seedJob("completed", "test.e2e.detail");
-
-    await page.goto("/dashboard/jobs");
-
-    const row = page.locator("table tbody tr", {
-      hasText: "test.e2e.detail",
-    });
-    await expect(row).toBeVisible({ timeout: 5000 });
-    await row.click();
-
-    const sheet = page.locator("[data-state='open'][role='dialog']");
-    await expect(sheet).toBeVisible({ timeout: 3000 });
-
-    await expect(sheet.getByText("Job Details")).toBeVisible();
-    await expect(sheet.getByText(id)).toBeVisible();
-    await expect(
-      sheet.getByText("test.e2e.detail", { exact: true }),
-    ).toBeVisible();
-    await expect(sheet.getByText("completed", { exact: true })).toBeVisible();
+    const sheet = await openJob(page, "test.e2e.detail");
+    await expect(sheet.getByText(id, { exact: true })).toBeVisible();
+    await expect(fact(sheet, "status")).toHaveText("completed");
   });
 
-  test("shows cancel button for running job and cancels it", async ({
-    page,
-  }) => {
-    const id = await seedJob("running", "test.e2e.cancel");
-
-    await page.goto("/dashboard/jobs");
-
-    const row = page.locator("table tbody tr", {
-      hasText: "test.e2e.cancel",
-    });
-    await expect(row).toBeVisible({ timeout: 5000 });
-    await row.click();
-
-    const sheet = page.locator("[data-state='open'][role='dialog']");
-    await expect(sheet).toBeVisible({ timeout: 3000 });
-
-    const cancelButton = sheet.getByRole("button", { name: "Cancel Job" });
-    await expect(cancelButton).toBeVisible();
-    await cancelButton.click();
-
-    await expect(page.getByText("Job cancelled")).toBeVisible({
-      timeout: 5000,
-    });
+  test("a running job can be cancelled", async ({ page }) => {
+    await seedJob("running", "test.e2e.cancel");
+    const sheet = await openJob(page, "test.e2e.cancel");
+    await sheet.getByRole("button", { name: "Cancel job" }).click();
+    const confirm = page.getByRole("dialog", { name: "Cancel this test.e2e.cancel job?" });
+    await expect(confirm).toContainText("It stops at its next checkpoint. What it has done so far stays done.");
+    await confirm.getByRole("button", { name: "Cancel job" }).click();
+    await expect(confirm).toBeHidden();
+    await expect(fact(sheet, "status")).not.toHaveText("running");
   });
 
-  test("shows pause button for running job", async ({ page }) => {
+  test("a running job can be paused", async ({ page }) => {
     await seedJob("running", "test.e2e.pause");
-
-    await page.goto("/dashboard/jobs");
-
-    const row = page.locator("table tbody tr", {
-      hasText: "test.e2e.pause",
-    });
-    await expect(row).toBeVisible({ timeout: 5000 });
-    await row.click();
-
-    const sheet = page.locator("[data-state='open'][role='dialog']");
-    await expect(sheet).toBeVisible({ timeout: 3000 });
-
-    await expect(
-      sheet.getByRole("button", { name: "Pause Job" }),
-    ).toBeVisible();
+    const sheet = await openJob(page, "test.e2e.pause");
+    await expect(sheet.getByRole("button", { name: "Pause", exact: true })).toBeVisible();
   });
 
-  test("shows resume button for paused job", async ({ page }) => {
+  test("a paused job can be resumed", async ({ page }) => {
     await seedJob("paused", "test.e2e.resume");
-
-    await page.goto("/dashboard/jobs");
-
-    const row = page.locator("table tbody tr", {
-      hasText: "test.e2e.resume",
-    });
-    await expect(row).toBeVisible({ timeout: 5000 });
-    await row.click();
-
-    const sheet = page.locator("[data-state='open'][role='dialog']");
-    await expect(sheet).toBeVisible({ timeout: 3000 });
-
-    await expect(
-      sheet.getByRole("button", { name: "Resume Job" }),
-    ).toBeVisible();
+    const sheet = await openJob(page, "test.e2e.resume");
+    await expect(sheet.getByRole("button", { name: "Resume", exact: true })).toBeVisible();
   });
 
-  test("shows logs section in job detail sheet", async ({ page }) => {
+  test("a job's logs show in its sheet", async ({ page }) => {
     const id = await seedJob("completed", "test.e2e.logs");
     await seedJobLogs(id, [
       { level: "info", message: "starting migration" },
       { level: "warn", message: "rate limited on blob upload" },
       { level: "info", message: "migration complete" },
     ]);
-
-    await page.goto("/dashboard/jobs");
-
-    const row = page.locator("table tbody tr", {
-      hasText: "test.e2e.logs",
-    });
-    await expect(row).toBeVisible({ timeout: 5000 });
-    await row.click();
-
-    const sheet = page.locator("[data-state='open'][role='dialog']");
-    await expect(sheet).toBeVisible({ timeout: 3000 });
-
-    await expect(sheet.getByText("Logs", { exact: true })).toBeVisible({
-      timeout: 5000,
-    });
-    await expect(sheet.getByText("starting migration")).toBeVisible();
-    await expect(sheet.getByText("rate limited on blob upload")).toBeVisible();
-    await expect(sheet.getByText("migration complete")).toBeVisible();
-    await expect(sheet.getByText("WARN")).toBeVisible();
-    await expect(sheet.getByText("INFO").first()).toBeVisible();
+    const sheet = await openJob(page, "test.e2e.logs");
+    const logs = sheet.getByRole("region", { name: "logs" });
+    await expect(logs).toContainText("starting migration");
+    await expect(logs).toContainText("rate limited on blob upload");
+    await expect(logs).toContainText("migration complete");
+    await expect(logs.locator("[data-level=warn]")).toHaveText("WARN");
+    await expect(logs.locator("[data-level=info]")).toHaveCount(2);
   });
 
-  test("shows error section for failed job", async ({ page }) => {
+  test("a failed job shows its error", async ({ page }) => {
     const client = new pg.Client(DB_URL);
     await client.connect();
     try {
-      const id = randomUUID();
       const now = new Date().toISOString();
       await client.query(
         `INSERT INTO happyview_jobs (id, job_type, status, input, progress, error, created_by, created_at, completed_at)
          VALUES ($1, $2, 'failed', $3, $4, $5, $6, $7, $7)`,
-        [
-          id,
-          "test.e2e.failed",
-          JSON.stringify({}),
-          JSON.stringify({}),
-          "something went wrong",
-          TEST_DID,
-          now,
-        ],
+        [randomUUID(), "test.e2e.failed", JSON.stringify({}), JSON.stringify({}), "something went wrong", TEST_DID, now],
       );
     } finally {
       await client.end();
     }
-
-    await page.goto("/dashboard/jobs");
-
-    const row = page.locator("table tbody tr", {
-      hasText: "test.e2e.failed",
-    });
-    await expect(row).toBeVisible({ timeout: 5000 });
-    await row.click();
-
-    const sheet = page.locator("[data-state='open'][role='dialog']");
-    await expect(sheet).toBeVisible({ timeout: 3000 });
-
-    await expect(sheet.getByText("something went wrong")).toBeVisible();
+    const sheet = await openJob(page, "test.e2e.failed");
+    await expect(fact(sheet, "error")).toHaveText("something went wrong");
   });
 });

@@ -1,28 +1,27 @@
 import { test, expect } from "@playwright/test";
-import { loginAsTestAdmin } from "./auth-helper";
+import { createPdsAccount, makeUser, signedInContext, BASE_URL, routeIdentity } from "./session";
 
-test.describe("Setup Gate", () => {
-  test("unauthenticated user is redirected to /login", async ({ page }) => {
-    await page.goto("/dashboard");
-
-    await expect(page).toHaveURL(/\/login/, { timeout: 10000 });
+test.describe("Setup gate", () => {
+  test("a signed-out visitor gets the sign-in screen", async ({ browser }) => {
+    const context = await browser.newContext({ baseURL: BASE_URL, ignoreHTTPSErrors: true });
+    await routeIdentity(context);
+    const page = await context.newPage();
+    await page.goto("/dashboard/lexicons");
+    await expect(page.getByRole("heading", { name: "Sign in" })).toBeVisible({ timeout: 30_000 });
+    await expect(page.locator("#hv-handle")).toBeVisible();
+    await context.close();
   });
 
-  test("authenticated user is redirected to /setup when no identity configured", async ({
-    page,
-  }) => {
-    await loginAsTestAdmin(page);
-    await page.goto("/dashboard");
-
-    await expect(page).toHaveURL(/\/setup/, { timeout: 10000 });
-  });
-
-  test("authenticated user on settings page is redirected to /setup", async ({
-    page,
-  }) => {
-    await loginAsTestAdmin(page);
-    await page.goto("/dashboard/settings/service-identity");
-
-    await expect(page).toHaveURL(/\/setup/, { timeout: 10000 });
+  test("a signed-in admin is sent to setup until the identity is set up, from any page", async ({ browser }) => {
+    const account = await createPdsAccount("gate");
+    await makeUser(account.did);
+    const context = await signedInContext(browser, account);
+    const page = await context.newPage();
+    for (const path of ["/dashboard/", "/dashboard/service-identity"]) {
+      await page.goto(path);
+      await expect(page).toHaveURL(/\/dashboard\/setup$/, { timeout: 30_000 });
+      await expect(page.getByRole("heading", { name: "Welcome to HappyView" })).toBeVisible();
+    }
+    await context.close();
   });
 });

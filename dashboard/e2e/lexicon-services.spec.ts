@@ -1,147 +1,69 @@
-import { test, expect } from "@playwright/test";
-import { loginAsTestAdmin } from "./auth-helper";
+import { test, expect, type APIRequestContext, type Page } from "./fixtures";
+import { setServiceIdentityMode } from "./auth-helper";
 
-const RECORD_LEXICON = {
-  lexicon: 1,
-  id: "test.e2e.lexiconservices.item",
-  defs: {
-    main: {
-      type: "record",
-      key: "tid",
-      record: {
-        type: "object",
-        properties: {
-          title: { type: "string" },
-        },
-      },
-    },
-  },
-};
+const QUERY = "test.e2e.lexiconservices.listItems";
+const FRAGMENT = "#lextest";
 
-const QUERY_LEXICON = {
-  lexicon: 1,
-  id: "test.e2e.lexiconservices.listItems",
-  defs: {
-    main: {
-      type: "query",
-      parameters: {
-        type: "params",
-        properties: {
-          limit: { type: "integer" },
-        },
-      },
-      output: {
-        encoding: "application/json",
-      },
-    },
-  },
-};
-
-async function seedLexicon(
-  request: import("@playwright/test").APIRequestContext,
-  lexiconJson: object,
-) {
-  const resp = await request.post("/admin/lexicons", {
+async function seedQuery(api: APIRequestContext) {
+  const resp = await api.post("/admin/lexicons", {
     data: {
-      lexicon_json: lexiconJson,
+      lexicon_json: { lexicon: 1, id: QUERY, defs: { main: { type: "query", parameters: { type: "params", properties: { limit: { type: "integer" } } }, output: { encoding: "application/json" } } } },
       backfill: false,
     },
   });
-  if (!resp.ok()) {
-    throw new Error(
-      `Failed to seed lexicon: ${resp.status()} ${await resp.text()}`,
-    );
-  }
+  if (!resp.ok() && !(await resp.text()).includes("already exists")) throw new Error(`Failed to seed lexicon: ${resp.status()}`);
 }
 
-async function deleteLexicon(
-  request: import("@playwright/test").APIRequestContext,
-  nsid: string,
-) {
-  await request.delete(`/admin/lexicons/${nsid}`);
+async function removeEntry(api: APIRequestContext) {
+  const entries: { id: number; fragment_id: string }[] = await (await api.get("/admin/service-entries")).json();
+  for (const entry of entries.filter((e) => e.fragment_id === FRAGMENT)) await api.delete(`/admin/service-entries/${entry.id}`);
 }
 
-test.describe("Lexicon Services", () => {
-  test.beforeEach(async ({ page }) => {
-    await loginAsTestAdmin(page);
+/** A service that routes only the query lexicon. */
+async function addEntry(api: APIRequestContext) {
+  expect((await api.post("/admin/service-entries", { data: { fragment_id: FRAGMENT, service_type: "TestView" } })).ok()).toBe(true);
+  const entries: { id: number; fragment_id: string }[] = await (await api.get("/admin/service-entries")).json();
+  const id = entries.find((e) => e.fragment_id === FRAGMENT)!.id;
+  expect((await api.put(`/admin/service-entries/${id}`, { data: { access_mode: "specific" } })).ok()).toBe(true);
+  expect((await api.post(`/admin/service-entries/${id}/xrpcs`, { data: { lexicon_ids: [QUERY] } })).ok()).toBe(true);
+}
 
-    await seedLexicon(page.request, RECORD_LEXICON);
-    await seedLexicon(page.request, QUERY_LEXICON);
+const servicesSection = (page: Page) => page.getByRole("region", { name: "services" });
+
+test.describe("A lexicon's services", () => {
+  test.beforeAll(async ({ api }) => {
+    await setServiceIdentityMode("did_web", { did: "did:web:localhost" });
+    await seedQuery(api);
   });
 
-  test.afterEach(async ({ page }) => {
-    await deleteLexicon(page.request, QUERY_LEXICON.id);
-    await deleteLexicon(page.request, RECORD_LEXICON.id);
+  test.beforeEach(async ({ api }) => {
+    await removeEntry(api);
   });
 
-  test("create service entry and view lexicon services sheet", async ({
-    page,
-  }) => {
-    // Create a service entry via the settings page
-    await page.goto("/dashboard/settings/service-identity");
+  test.afterAll(async ({ api }) => {
+    await removeEntry(api);
+    await api.delete(`/admin/lexicons/${QUERY}`);
+  });
 
-    // Open the add sheet
-    const addEntryButton = page
-      .getByRole("button", { name: "Add Service Entry" })
-      .first();
-    await expect(addEntryButton).toBeVisible({ timeout: 5000 });
-    await addEntryButton.click();
+  test("a query routed through no service says so", async ({ page }) => {
+    await page.goto(`/dashboard/lexicons/${QUERY}/settings`);
+    await expect(servicesSection(page)).toContainText("Not routed through any service in the DID document.");
+  });
 
-    const addSheet = page.locator("[data-slot='sheet-content']");
-    await expect(addSheet).toBeVisible({ timeout: 3000 });
+  test("a service that routes the query is listed, and removing it unbinds only this lexicon", async ({ page, api }) => {
+    await addEntry(api);
+    await page.goto(`/dashboard/lexicons/${QUERY}/settings`);
+    const row = servicesSection(page).getByRole("row").filter({ has: page.getByRole("rowheader", { name: FRAGMENT, exact: true }) });
+    await expect(row).toContainText("TestView");
+    await expect(row).toContainText("Specific");
 
-    const fragmentInput = addSheet.getByRole("textbox", { name: /fragment/i });
-    await expect(fragmentInput).toBeVisible({ timeout: 5000 });
+    await row.getByRole("button", { name: `Remove ${FRAGMENT} from this lexicon` }).click();
+    const dialog = page.getByRole("dialog", { name: `Remove ${FRAGMENT} from this lexicon?` });
+    await expect(dialog).toContainText("The service stays in the DID document for other lexicons.");
+    await dialog.getByRole("button", { name: "Remove service" }).click();
+    await expect(servicesSection(page)).toContainText("Not routed through any service in the DID document.");
 
-    await fragmentInput.fill("#lextest");
-    const typeInput = addSheet.getByRole("textbox", { name: /service type/i });
-    await typeInput.fill("TestView");
-
-    const addButton = addSheet.getByRole("button", { name: "Add" });
-    await expect(addButton).toBeEnabled({ timeout: 3000 });
-    await addButton.click();
-
-    // Exact, because the toast and the delete dialog name the fragment too.
-    const entry = page.getByText("#lextest", { exact: true });
-    await expect(entry).toBeVisible({ timeout: 5000 });
-
-    // Navigate to the query lexicon's detail page
-    await page.goto("/dashboard/lexicons");
-
-    const queryRow = page.locator("table tbody tr", {
-      hasText: QUERY_LEXICON.id,
-    });
-    await expect(queryRow).toBeVisible({ timeout: 5000 });
-    // The row's centre is the Published badge, which opens its own popover
-    // rather than following the row link.
-    await queryRow.getByText(QUERY_LEXICON.id, { exact: true }).click();
-
-    // Query lexicons have a Services button
-    const servicesButton = page.getByRole("button", { name: /services/i });
-    await expect(servicesButton).toBeVisible({ timeout: 5000 });
-    await servicesButton.click();
-
-    // Verify the services sheet opens
-    const sheet = page.locator("[data-slot='sheet-content']");
-    await expect(sheet).toBeVisible({ timeout: 5000 });
-    await expect(
-      sheet.getByRole("heading", { name: "Services" }),
-    ).toBeVisible();
-
-    // Should show either service entries or "No services have access"
-    // (must wait for the loading state to resolve before checking)
-    const serviceRow = sheet.locator("table tbody tr").first();
-    const noServicesMsg = sheet.getByText(/no services have access/i);
-    await expect(serviceRow.or(noServicesMsg)).toBeVisible({ timeout: 5000 });
-
-    // Clean up the service entry
-    await page.goto("/dashboard/settings/service-identity");
-    const deleteButton = page.getByRole("button", { name: /delete #lextest/i });
-    await expect(deleteButton).toBeVisible({ timeout: 5000 });
-    await deleteButton.click();
-    const dialog = page.getByRole("alertdialog");
-    await expect(dialog).toBeVisible({ timeout: 3000 });
-    await dialog.getByRole("button", { name: "Delete" }).click();
-    await expect(entry).toHaveCount(0, { timeout: 5000 });
+    const entries: { fragment_id: string }[] = await (await api.get("/admin/service-entries")).json();
+    expect(entries.some((e) => e.fragment_id === FRAGMENT)).toBe(true);
   });
 });
