@@ -237,10 +237,6 @@ fn legacy<S: Clone + Send + Sync + 'static>(router: Router<S>, to: String) -> Ro
 pub trait Assets: Send + Sync + 'static {
     fn get(&self, path: &str) -> Option<Cow<'static, [u8]>>;
 
-    fn exists(&self, path: &str) -> bool {
-        self.get(path).is_some()
-    }
-
     /// Every file's path, relative to the build.
     fn paths(&self) -> Vec<String>;
 }
@@ -266,10 +262,6 @@ impl Assets for DirAssets {
         std::fs::read(self.0.join(path)).ok().map(Cow::Owned)
     }
 
-    fn exists(&self, path: &str) -> bool {
-        self.0.join(path).is_file()
-    }
-
     fn paths(&self) -> Vec<String> {
         let mut found = Vec::new();
         walk(&self.0, &self.0, &mut found);
@@ -287,6 +279,8 @@ pub struct Dashboard {
     rewritten: Mutex<HashMap<String, Bytes>>,
     loopback: bool,
     scripts: Vec<String>,
+    /// Each page's directory, by segment, `_` where any segment fits.
+    shells: Vec<Vec<String>>,
 }
 
 impl Dashboard {
@@ -298,6 +292,17 @@ impl Dashboard {
             .filter(|path| path.ends_with(".html"))
             .collect();
         pages.sort();
+        let shells = pages
+            .iter()
+            .filter_map(|page| page.strip_suffix("index.html"))
+            .filter(|dir| dir.is_empty() || dir.ends_with('/'))
+            .map(|dir| {
+                dir.split('/')
+                    .filter(|s| !s.is_empty())
+                    .map(str::to_string)
+                    .collect()
+            })
+            .collect();
         for page in pages {
             if let Some(raw) = assets.get(&page)
                 && let Ok(text) = std::str::from_utf8(&raw)
@@ -307,6 +312,7 @@ impl Dashboard {
         }
         Self {
             scripts,
+            shells,
             assets,
             base_path: config.base_path.clone().unwrap_or_default(),
             config: Bytes::from(dashboard_json(config).to_string()),
@@ -350,7 +356,7 @@ impl Dashboard {
         {
             return res;
         }
-        if let Some(shell) = self.shell(&segments, String::new())
+        if let Some(shell) = self.shell(&segments)
             && let Some(res) = self.file(&shell)
         {
             return res;
@@ -364,17 +370,19 @@ impl Dashboard {
     }
 
     /// The page for `segments`: each one as written where a page has it,
-    /// else `_`, left to right.
-    fn shell(&self, segments: &[&str], prefix: String) -> Option<String> {
-        match segments.split_first() {
-            None => {
-                let page = format!("{prefix}index.html");
-                self.assets.exists(&page).then_some(page)
-            }
-            Some((first, rest)) => self
-                .shell(rest, format!("{prefix}{first}/"))
-                .or_else(|| self.shell(rest, format!("{prefix}_/"))),
-        }
+    /// else `_`, left to right. Only the build's own pages are looked at.
+    fn shell(&self, segments: &[&str]) -> Option<String> {
+        self.shells
+            .iter()
+            .filter(|page| {
+                page.len() == segments.len()
+                    && page.iter().zip(segments).all(|(p, s)| p == s || p == "_")
+            })
+            .min_by_key(|page| page.iter().map(|p| p == "_").collect::<Vec<_>>())
+            .map(|page| match page.is_empty() {
+                true => "index.html".to_string(),
+                false => format!("{}/index.html", page.join("/")),
+            })
     }
 
     fn file(&self, rel: &str) -> Option<Response> {
@@ -661,6 +669,9 @@ mod tests {
             "registry plugin"
         );
         assert_eq!(body(d.respond("/scripts/query.example/edit")).await, "edit");
+        assert_eq!(body(d.respond("/lexicons/new")).await, "new");
+        let deep = format!("/lexicons{}", "/x".repeat(200));
+        assert!(body(d.respond(&deep)).await.contains("root"));
     }
 
     #[tokio::test]
