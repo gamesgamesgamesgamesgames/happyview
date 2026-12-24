@@ -1,4 +1,4 @@
-import type { Series, SeriesQuery } from "./types";
+import type { AccessGrant, AccountSpaceRecord, Series, SeriesQuery, Space, SpaceRecord, SpaceRule } from "./types";
 import { AdminApiError, HANDOFF_SETTINGS, type AdminApi, type BackfillCollection, type BackfillFailures, type SpaceIdentityActions, type IdentityMode, type ListPage, type ListPageQuery, type PlanLimit } from "./api";
 import { installedLexicons, type CataloguePlugin, type InstalledPlugin, type PluginPreview, type PluginSettings } from "./plugins";
 import { handlerSlots, scriptId, splitScriptId } from "./handlers";
@@ -884,6 +884,43 @@ const OWNERS = [
   { did: "did:plc:fxerinaaaaaaaaaaaaaaaaaa", handle: "erin.test" },
 ];
 
+const app = (host: string): SpaceRule => ({ kind: "app", app: `did:web:${host}#space_app` });
+/** Spaces 5 and 6 pair a managing app with a member list, or name two apps: the retired shapes. */
+const FIXTURE_SPACE_POLICIES: Pick<Space, "readPolicy" | "writePolicy" | "appAccess">[] = [
+  { readPolicy: { kind: "public" }, writePolicy: { kind: "members" }, appAccess: { kind: "open" } },
+  { readPolicy: { kind: "members" }, writePolicy: { kind: "members" }, appAccess: { kind: "open" } },
+  { readPolicy: { kind: "members" }, writePolicy: { kind: "members" }, appAccess: { kind: "allow-list", allowed: ["https://retro.example/client-metadata.json"] } },
+  { readPolicy: app("indie.example"), writePolicy: app("indie.example"), appAccess: { kind: "open" } },
+  { readPolicy: { kind: "members" }, writePolicy: { kind: "members" }, appAccess: { kind: "open" } },
+  { readPolicy: app("puzzles.example"), writePolicy: { kind: "members" }, appAccess: { kind: "allow-list", allowed: ["https://puzzles.example/client-metadata.json"] } },
+  { readPolicy: app("racing.example"), writePolicy: app("laps.example"), appAccess: { kind: "open" } },
+];
+
+/** A managing app beside a member list or an allow list, or two managing apps: no policy describes these. */
+function retiredShape({ readPolicy, writePolicy, appAccess }: Pick<Space, "readPolicy" | "writePolicy" | "appAccess">): boolean {
+  const apps = new Set([readPolicy, writePolicy].flatMap((rule) => (rule.kind === "app" ? [rule.app] : [])));
+  if (apps.size === 0) return false;
+  return apps.size > 1 || readPolicy.kind === "members" || writePolicy.kind === "members" || appAccess.kind === "allow-list";
+}
+
+const FIXTURE_BLOB_SVG = '<svg xmlns="http://www.w3.org/2000/svg" width="160" height="90" viewBox="0 0 160 90"><rect width="160" height="90" fill="#2b3a55"/><circle cx="52" cy="45" r="22" fill="#e8c547"/><rect x="88" y="26" width="44" height="38" rx="6" fill="#7fb7be"/></svg>';
+
+/** A space's records, newest first: posts by its members and a guest, every fourth with an image. */
+function seedSpaceRecords(space: Space, i: number): SpaceRecord[] {
+  const authors = [...OWNERS.slice(0, 2 + (i % 3)).map((o) => o.did), "did:plc:fxguestaaaaaaaaaaaaaaaaa"];
+  return Array.from({ length: Math.max(6, 26 - 3 * i) }, (_, n) => {
+    const did = authors[n % authors.length]!;
+    const collection = n % 3 === 2 ? `${NS}.reaction` : `${NS}.post`;
+    const rkey = `3l${fakeCid(i * 100 + n).slice(-11)}`;
+    const at = new Date(NOW - (n + 1) * 47 * 60_000 - i * HOUR).toISOString();
+    const value =
+      collection === `${NS}.post`
+        ? { $type: collection, text: ["Anyone up for a run tonight?", "New personal best on the second level.", "Pinned the schedule for the weekend.", "Who has the spare controller?"][n % 4], createdAt: at, ...(n % 4 === 0 ? { image: { $type: "blob", ref: { $link: fakeCid(5000 + i * 100 + n) }, mimeType: "image/svg+xml", size: FIXTURE_BLOB_SVG.length } } : {}) }
+        : { $type: collection, subject: `at://${authors[(n + 1) % authors.length]}/${NS}.post/3l${fakeCid(i * 100 + n - 1).slice(-11)}`, reaction: "gg", createdAt: at };
+    return { uri: `${space.uri}/${did}/${collection}/${rkey}`, did, collection, rkey, cid: fakeCid(3000 + i * 100 + n), indexedAt: at, value };
+  });
+}
+
 /** A stable pseudo-random CID-like string per seed. */
 function fakeCid(seed: number): string {
   const alphabet = "abcdefghijklmnopqrstuvwxyz234567";
@@ -1690,17 +1727,40 @@ export function createFixtureAdapter(options: FixtureOptions = {}): AdminApi {
     ["did:plc:ar7c4by46qjdydhdevvrndac", { handle: "moderation.bsky.app", status: "active", createdAt: new Date(NOW - 20 * DAY).toISOString(), updatedAt: new Date(NOW - HOUR).toISOString(), cursor: 88_120_431, declared: true }],
     ["did:plc:e4elbtctnfqocyfcml6h2lf7", { handle: "labels.gamesgamesgamesgames.games", status: "paused", createdAt: new Date(NOW - 8 * DAY).toISOString(), updatedAt: new Date(NOW - 2 * DAY).toISOString(), cursor: null }],
   ]);
-  const spaces = Array.from({ length: 7 }, (_, i) => ({
+  const spaces: Space[] = Array.from({ length: 7 }, (_, i) => ({
     id: `0b6c1f0e-${String(i).padStart(4, "0")}-4000-8000-00000000000${i}`,
     uri: `at://did:web:cartridge.happyview.dev/space/${i % 2 ? "games.gamesgamesgamesgames.club" : "games.gamesgamesgamesgames.party"}/${["main", "speedrun", "retro", "indie", "co-op", "puzzle", "racing"][i]}`,
+    did: `did:plc:${fakeCid(900 + i).slice(-24)}`,
+    authorityDid: "did:web:cartridge.happyview.dev",
     type: i % 2 ? "games.gamesgamesgamesgames.club" : "games.gamesgamesgamesgames.party",
     key: ["main", "speedrun", "retro", "indie", "co-op", "puzzle", "racing"][i]!,
     name: ["Main hall", "Speedrunners", "Retro corner", "Indie picks", null, "Puzzle club", "Racing league"][i] ?? null,
     description: i === 0 ? "Everyone who plays on Cartridge." : null,
     creatorDid: OWNERS[i % OWNERS.length]!.did,
+    ...FIXTURE_SPACE_POLICIES[i]!,
     createdAt: new Date(NOW - (i + 1) * 2 * DAY).toISOString(),
     updatedAt: new Date(NOW - (i + 1) * HOUR).toISOString(),
   }));
+  const membersCleared = new Set<string>();
+  const membersOf = (space: Space) => (membersCleared.has(space.id) ? [] : OWNERS.slice(0, 2 + (spaces.indexOf(space) % 3)).map((o, j) => ({ did: o.did, read: true, write: j === 0 })));
+  const spaceRecords = new Map(spaces.map((space, i) => [space.id, seedSpaceRecords(space, i)]));
+  const grants: (AccessGrant & { revoked?: boolean })[] = [];
+  const inspector = () => {
+    const max = Number(settings.get("space_inspector_max_grant_minutes")?.value ?? 60) || 60;
+    return { enabled: settings.get("feature.space_inspector_enabled")?.value !== "false", defaultMinutes: Math.min(60, max), maxMinutes: max };
+  };
+  const inspectorOn = () => {
+    if (!inspector().enabled) throw new AdminApiError("forbidden", "The space inspector is turned off on this instance.", { status: 403, code: "SpaceInspectorDisabled" });
+  };
+  const spaceById = (id: string) => {
+    const space = spaces.find((sp) => sp.id === id);
+    if (!space) throw new AdminApiError("not-found", "Space not found", { status: 404 });
+    return space;
+  };
+  const liveGrants = () => grants.filter((g) => !g.revoked && Date.parse(g.expiresAt) > Date.now());
+  const grantRequired = () => new AdminApiError("forbidden", "Request access to this space or account before reading its contents", { status: 403, code: "SpaceAccessGrantRequired" });
+  const spaceAccounts = (space: Space) => new Set([...membersOf(space).map((m) => m.did), ...spaceRecords.get(space.id)!.map((r) => r.did)]);
+  const bareGrant = ({ revoked: _, ...grant }: AccessGrant & { revoked?: boolean }): AccessGrant => grant;
 
   const spaceIdentities = new Map<string, SpaceIdentity>();
   const spaceIdentityOf = (id: string): SpaceIdentity => {
@@ -3144,23 +3204,129 @@ export function createFixtureAdapter(options: FixtureOptions = {}): AdminApi {
 
     listSpaces: (query = {}) =>
       read(() => {
+        if (!inspector().enabled) return { spaces: [], unavailable: "The space inspector is turned off on this instance." };
         const page = pageOf(mode === "empty" ? [] : spaces, query.cursor, query.limit ?? 25);
-        return { spaces: page.items.map((sp) => ({ ...sp })), cursor: page.cursor };
+        return { spaces: page.items.map((sp) => structuredClone(sp)), cursor: page.cursor };
       }),
 
     getSpace: (id) =>
       read(() => {
-        const space = spaces.find((sp) => sp.id === id);
-        if (!space) throw new AdminApiError("not-found", "No space with that id.", { status: 404 });
-        const i = spaces.indexOf(space);
+        inspectorOn();
+        const space = spaceById(id);
+        const counts = new Map<string, number>();
+        for (const r of spaceRecords.get(id)!) counts.set(r.collection, (counts.get(r.collection) ?? 0) + 1);
+        return { space: structuredClone(space), members: membersOf(space), collections: [...counts].map(([collection, count]) => ({ collection, count })) };
+      }),
+
+    listRetiredSpaces: () =>
+      read(() => {
+        const retired = mode === "empty" ? [] : spaces.filter(retiredShape);
         return {
-          space: { ...space },
-          members: OWNERS.slice(0, 2 + (i % 3)).map((o, j) => ({ did: o.did, read: true, write: j === 0 })),
-          collections: [
-            { collection: `${NS}.post`, count: 1200 - i * 90 },
-            { collection: `${NS}.reaction`, count: 4800 - i * 300 },
-          ],
+          count: retired.length,
+          spaces: inspector().enabled
+            ? retired.map((sp) => ({ id: sp.id, uri: sp.uri, type: sp.type, key: sp.key, creatorDid: sp.creatorDid, readPolicy: sp.readPolicy, writePolicy: sp.writePolicy, allowedApps: sp.appAccess.kind === "allow-list" ? [...sp.appAccess.allowed] : null }))
+            : null,
         };
+      }),
+
+    convertSpace: (id, to, managingApp) =>
+      write(() => {
+        inspectorOn();
+        const space = spaceById(id);
+        if (!retiredShape(space)) throw new AdminApiError("invalid", "This space already has a policy; change it with com.atproto.space.updateSpace", { status: 409 });
+        if (to === "memberspace") {
+          space.readPolicy = space.writePolicy = { kind: "members" };
+          return { droppedAllowedApps: null };
+        }
+        const apps = [...new Set([space.readPolicy, space.writePolicy].flatMap((rule) => (rule.kind === "app" ? [rule.app] : [])))];
+        const app = apps.length > 1 ? managingApp : apps[0];
+        if (!app || !apps.includes(app)) throw new AdminApiError("invalid", "Name the managing app the managedspace keeps.", { status: 400 });
+        const dropped = space.appAccess.kind === "allow-list" ? space.appAccess.allowed : null;
+        space.readPolicy = space.writePolicy = { kind: "app", app };
+        space.appAccess = { kind: "open" };
+        membersCleared.add(space.id);
+        return { droppedAllowedApps: dropped };
+      }),
+
+    getInspector: () => read(() => inspector()),
+
+    getSpaceAccess: (id) =>
+      read(() => {
+        inspectorOn();
+        const space = spaceById(id);
+        const live = liveGrants();
+        const own = live.find((g) => g.scope === "space" && g.target === id);
+        if (own) return bareGrant(own);
+        const present = spaceAccounts(space);
+        const account = live.filter((g) => g.scope === "account" && present.has(g.target)).sort((a, b) => b.expiresAt.localeCompare(a.expiresAt))[0];
+        return account ? bareGrant(account) : null;
+      }),
+
+    getAccountAccess: (did) =>
+      read(() => {
+        inspectorOn();
+        const found = liveGrants().find((g) => g.scope === "account" && g.target === did);
+        return found ? bareGrant(found) : null;
+      }),
+
+    requestAccess: ({ scope, target, reason, minutes }) =>
+      write(() => {
+        inspectorOn();
+        if (!reason.trim()) throw new AdminApiError("invalid", "A reason is required", { status: 400 });
+        if (scope === "space") spaceById(target);
+        const length = Math.min(Math.max(minutes, 5), inspector().maxMinutes);
+        const now = Date.now();
+        const me = options.viewer ?? team.find((m) => m.isSuper)!.did;
+        const grant = { id: `grant-${grants.length + 1}`, userDid: me, scope, target, reason: reason.trim(), createdAt: new Date(now).toISOString(), expiresAt: new Date(now + length * 60_000).toISOString() };
+        grants.push(grant);
+        return { ...grant };
+      }),
+
+    endAccess: (grantId) =>
+      write(() => {
+        const grant = grants.find((g) => g.id === grantId);
+        if (!grant) throw new AdminApiError("not-found", "Access grant not found", { status: 404 });
+        grant.revoked = true;
+      }),
+
+    listSpaceRecords: (id, query = {}) =>
+      read(() => {
+        inspectorOn();
+        spaceById(id);
+        const live = liveGrants();
+        const covered = live.some((g) => g.scope === "space" && g.target === id) || (query.repo !== undefined && live.some((g) => g.scope === "account" && g.target === query.repo));
+        if (!covered) throw grantRequired();
+        const matching = spaceRecords.get(id)!.filter((r) => (!query.collection || r.collection === query.collection) && (!query.repo || r.did === query.repo));
+        const page = pageOf(matching, query.cursor, query.limit ?? 20);
+        return { records: structuredClone(page.items), cursor: page.cursor };
+      }),
+
+    spaceBlob: (id, cid) =>
+      read(() => {
+        inspectorOn();
+        const live = liveGrants();
+        const authors = spaceRecords.get(spaceById(id).id)!.filter((r) => JSON.stringify(r.value).includes(cid)).map((r) => r.did);
+        if (!live.some((g) => g.scope === "space" && g.target === id) && !live.some((g) => g.scope === "account" && authors.includes(g.target))) throw grantRequired();
+        if (authors.length === 0) throw new AdminApiError("not-found", "Blob not found in this space", { status: 404 });
+        return new Blob([FIXTURE_BLOB_SVG], { type: "image/svg+xml" });
+      }),
+
+    listAccountSpaces: (did) =>
+      read(() => {
+        inspectorOn();
+        return spaces
+          .filter((space) => spaceAccounts(space).has(did))
+          .map((space) => ({ space: structuredClone(space), recordCount: spaceRecords.get(space.id)!.filter((r) => r.did === did).length }));
+      }),
+
+    listAccountSpaceRecords: (did, query = {}) =>
+      read(() => {
+        inspectorOn();
+        if (!liveGrants().some((g) => g.scope === "account" && g.target === did)) throw grantRequired();
+        const all: AccountSpaceRecord[] = spaces.flatMap((space) => spaceRecords.get(space.id)!.filter((r) => r.did === did).map((r) => ({ ...r, spaceId: space.id, spaceUri: space.uri })));
+        all.sort((a, b) => b.indexedAt.localeCompare(a.indexedAt));
+        const page = pageOf(all, query.cursor, query.limit ?? 20);
+        return { records: structuredClone(page.items), cursor: page.cursor };
       }),
 
     getSpaceIdentity: (id) => read(() => structuredClone(spaceIdentityOf(id))),

@@ -4,6 +4,12 @@ import { handlerSlots, scriptId, splitScriptId } from "./handlers";
 import { nsidAuthority } from "./nsid";
 import { acceptanceBody, disposalQuery, originBody, toCatalogue, toInstalled, toPreview, toSettings, type WireCatalogue, type WirePlugin, type WirePreview, type WireSetting } from "./plugins";
 import type {
+  AccessGrant,
+  GrantScope,
+  Space,
+  SpaceAppAccess,
+  SpaceRecord,
+  SpaceRule,
   CodemodResult,
   MetricsStep,
   EventPurgeFilter,
@@ -502,29 +508,66 @@ export function rateLimitBody(limit: RateLimit, canTurnOff: boolean): Record<str
   };
 }
 
+type WireRule = { $type?: string; managingApp?: string };
+
 type WireSpace = {
   id: string;
   uri: string;
+  did?: string;
+  authority_did?: string;
   type: string;
   skey: string;
   display_name: string | null;
   description: string | null;
   creator_did: string;
+  read_policy?: WireRule;
+  write_policy?: WireRule;
+  app_access?: { $type?: string; allowed?: string[] };
   created_at: string;
   updated_at: string;
 };
 
-const toSpace = (sp: WireSpace) => ({
+const SIMPLESPACE = "com.atproto.simplespace.defs#";
+
+export function toSpaceRule(rule: WireRule | undefined): SpaceRule {
+  const type = rule?.$type ?? "";
+  if (type === `${SIMPLESPACE}publicPolicy`) return { kind: "public" };
+  if (type === `${SIMPLESPACE}memberListPolicy`) return { kind: "members" };
+  if (type === `${SIMPLESPACE}managingAppPolicy` && rule?.managingApp) return { kind: "app", app: rule.managingApp };
+  return { kind: "other", type };
+}
+
+function toAppAccess(access: WireSpace["app_access"]): SpaceAppAccess {
+  const type = access?.$type ?? "";
+  if (type === `${SIMPLESPACE}open`) return { kind: "open" };
+  if (type === `${SIMPLESPACE}allowList`) return { kind: "allow-list", allowed: access?.allowed ?? [] };
+  return { kind: "other", type };
+}
+
+const toSpace = (sp: WireSpace): Space => ({
   id: sp.id,
   uri: sp.uri,
+  did: sp.did ?? "",
+  authorityDid: sp.authority_did ?? "",
   type: sp.type,
   key: sp.skey,
   name: sp.display_name,
   description: sp.description,
   creatorDid: sp.creator_did,
+  readPolicy: toSpaceRule(sp.read_policy),
+  writePolicy: toSpaceRule(sp.write_policy),
+  appAccess: toAppAccess(sp.app_access),
   createdAt: instant(sp.created_at),
   updatedAt: instant(sp.updated_at),
 });
+
+type WireGrant = { id: string; user_did: string; scope: GrantScope; target: string; reason: string; created_at: string; expires_at: string };
+const toGrant = (g: WireGrant): AccessGrant => ({ id: g.id, userDid: g.user_did, scope: g.scope, target: g.target, reason: g.reason, createdAt: instant(g.created_at), expiresAt: instant(g.expires_at) });
+
+type WireSpaceRecord = { uri: string; did: string; collection: string; rkey: string; cid: string; indexed_at: string; record: unknown };
+const toSpaceRecord = (r: WireSpaceRecord): SpaceRecord => ({ uri: r.uri, did: r.did, collection: r.collection, rkey: r.rkey, cid: r.cid, indexedAt: instant(r.indexed_at), value: r.record });
+
+type WireRetiredSpace = { id: string; uri: string; spaceType: string; skey: string; creatorDid: string; readPolicy: WireRule; writePolicy: WireRule; appAccess?: { allowed?: string[] } };
 
 type WireDns = { authority: string; did: string | null; error: string | null };
 
@@ -2097,6 +2140,84 @@ export function createHappyViewAdapter(options: HappyViewAdapterOptions): AdminA
     },
 
     getSpaceIdentity: (id) => request<SpaceIdentity>("GET", `/admin/spaces/${enc(id)}/identity`),
+
+    async listRetiredSpaces() {
+      const w = await request<{ count: number; spaces?: WireRetiredSpace[] }>("GET", "/admin/spaces/retired-policies");
+      return {
+        count: w.count,
+        spaces:
+          w.spaces?.map((sp) => ({
+            id: sp.id,
+            uri: sp.uri,
+            type: sp.spaceType,
+            key: sp.skey,
+            creatorDid: sp.creatorDid,
+            readPolicy: toSpaceRule(sp.readPolicy),
+            writePolicy: toSpaceRule(sp.writePolicy),
+            allowedApps: sp.appAccess?.allowed ?? null,
+          })) ?? null,
+      };
+    },
+
+    async convertSpace(id, to, managingApp) {
+      const w = await request<{ droppedAllowedApps?: string[] }>("POST", `/admin/spaces/${enc(id)}/convert`, { to, ...(managingApp ? { managingApp } : {}) });
+      return { droppedAllowedApps: w.droppedAllowedApps ?? null };
+    },
+
+    async getInspector() {
+      const w = await request<{ enabled: boolean; default_grant_minutes: number; max_grant_minutes: number }>("GET", "/admin/spaces/inspector");
+      return { enabled: w.enabled, defaultMinutes: w.default_grant_minutes, maxMinutes: w.max_grant_minutes };
+    },
+
+    async getSpaceAccess(id) {
+      const w = await request<{ grant: WireGrant | null }>("GET", `/admin/spaces/${enc(id)}/access`);
+      return w.grant ? toGrant(w.grant) : null;
+    },
+
+    async getAccountAccess(did) {
+      const w = await request<{ grant: WireGrant | null }>("GET", `/admin/accounts/${enc(did)}/access`);
+      return w.grant ? toGrant(w.grant) : null;
+    },
+
+    async requestAccess({ scope, target, reason, minutes }) {
+      return toGrant(await request<WireGrant>("POST", "/admin/spaces/access-grants", { scope, target, reason, duration_minutes: minutes }));
+    },
+
+    async endAccess(grantId) {
+      await request("DELETE", `/admin/spaces/access-grants/${enc(grantId)}`);
+    },
+
+    async listSpaceRecords(id, query = {}) {
+      const params = new URLSearchParams({ limit: String(query.limit ?? 20) });
+      if (query.collection) params.set("collection", query.collection);
+      if (query.repo) params.set("repo", query.repo);
+      if (query.cursor) params.set("cursor", query.cursor);
+      const w = await request<{ records: WireSpaceRecord[]; cursor?: string | null }>("GET", `/admin/spaces/${enc(id)}/records?${params}`);
+      return { records: w.records.map(toSpaceRecord), cursor: w.cursor ?? undefined };
+    },
+
+    async spaceBlob(id, cid) {
+      const response = await options.send({ method: "GET", path: `/admin/spaces/${enc(id)}/blob`, query: new URLSearchParams({ cid }) }).catch((cause: unknown) => {
+        throw cause instanceof AdminApiError ? cause : new AdminApiError("network", "The instance didn't answer.");
+      });
+      if (!response.ok) {
+        const wire = (await response.json().catch(() => ({}))) as { error?: string; message?: string };
+        throw new AdminApiError(kindForStatus(response.status), wire.message ?? `The instance answered ${response.status}.`, { status: response.status, code: wire.message ? wire.error : undefined });
+      }
+      return await response.blob();
+    },
+
+    async listAccountSpaces(did) {
+      const w = await request<{ spaces: { space: WireSpace; record_count: number }[] }>("GET", `/admin/accounts/${enc(did)}/spaces`);
+      return w.spaces.map((entry) => ({ space: toSpace(entry.space), recordCount: entry.record_count }));
+    },
+
+    async listAccountSpaceRecords(did, query = {}) {
+      const params = new URLSearchParams({ limit: String(query.limit ?? 20) });
+      if (query.cursor) params.set("cursor", query.cursor);
+      const w = await request<{ records: (WireSpaceRecord & { space_id: string; space_uri: string })[]; cursor?: string | null }>("GET", `/admin/accounts/${enc(did)}/space-records?${params}`);
+      return { records: w.records.map((r) => ({ ...toSpaceRecord(r), spaceId: r.space_id, spaceUri: r.space_uri })), cursor: w.cursor ?? undefined };
+    },
 
     getSpaceHandoff: (id) => request<SpaceHandoffStatus>("GET", `/admin/spaces/${enc(id)}/handoff`),
 

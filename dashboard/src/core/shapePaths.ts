@@ -17,6 +17,7 @@ export const CORE_PATHS: [string, string][] = [
   [corePaths.job("j1"), "/jobs/_"],
   [corePaths.observability("events"), "/observability/_"],
   [corePaths.space("s1", "hosting"), "/spaces/_/_"],
+  [corePaths.spaceAccount("did:plc:x"), "/spaces/_/_"],
   [corePaths.serviceIdentity("domains"), "/service-identity/_"],
   [corePaths.general("feature-flags"), "/general/_"],
   [corePaths.pluginCatalogue(), "/plugins/add"],

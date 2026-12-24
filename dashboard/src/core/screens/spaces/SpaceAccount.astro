@@ -1,0 +1,32 @@
+---
+import PageHeader from "@happyview/design-system/astro/PageHeader.astro";
+import CopyButton from "@happyview/design-system/astro/CopyButton.astro";
+import AccessDialogs from "./AccessDialogs.astro";
+
+/** An account in spaces: the spaces it's in, and its records across them under a grant (spaceAccount.ts). */
+---
+
+<div class="hv-page hv-page--detail" data-screen="space-account" hidden>
+  <PageHeader variant="detail" title="" titleProps={{ "data-slot": "title" }}>
+    <span slot="subtitle" class="hv-mono" data-slot="did"></span><span slot="subtitle" class="hv-slot" data-slot="copy"></span>
+  </PageHeader>
+  <div class="hv-stack">
+    <section class="hv-section" aria-labelledby="space-account-spaces">
+      <h2 id="space-account-spaces" class="hv-section-title">spaces</h2>
+      <p class="hv-sub">Spaces this account belongs to or has written in.</p>
+      <div class="hv-slot" data-slot="spaces"></div>
+    </section>
+    <section class="hv-section" aria-labelledby="space-account-records" data-needs="spaces:inspect">
+      <h2 id="space-account-records" class="hv-section-title">records</h2>
+      <div class="hv-slot" data-slot="records"></div>
+    </section>
+  </div>
+
+  <AccessDialogs prefix="account" />
+
+  <template data-copy><CopyButton label="Copy" /></template>
+</div>
+
+<script>
+  import "./spaceAccount";
+</script>

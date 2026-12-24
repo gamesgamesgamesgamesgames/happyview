@@ -1,0 +1,44 @@
+---
+import Button from "@happyview/design-system/astro/Button.astro";
+import Dialog from "@happyview/design-system/astro/Dialog.astro";
+
+/** Request access, and a record read under it (access.ts). `prefix` keeps the ids apart where two pages share one. */
+interface Props {
+  prefix: string;
+}
+const { prefix } = Astro.props;
+---
+
+<Dialog id={`${prefix}-access`} description="none" title="Request access">
+  <div class="hv-stack">
+    <p>Your reason, and every record and blob you open, is logged under your account. The log can't be purged by hand; it's kept for the instance's space access log retention period.</p>
+    <fieldset class="hv-choice-set" data-slot="scopes" hidden>
+      <legend class="hv-field-label">Access to</legend>
+      <div class="hv-slot" data-slot="scope-list"></div>
+    </fieldset>
+    <div class="hv-field">
+      <label for={`${prefix}-access-reason`} class="hv-field-label">Reason</label>
+      <textarea id={`${prefix}-access-reason`} class="hv-input hv-textarea" rows="3" maxlength="2000" placeholder="Report #123: harassment in a thread" autofocus></textarea>
+    </div>
+    <div class="hv-field">
+      <span id={`${prefix}-access-duration-label`} class="hv-field-label">Duration</span>
+      <div class="hv-slot" data-slot="duration"></div>
+    </div>
+  </div>
+  <p class="hv-field-error" role="alert" data-slot="error" hidden></p>
+  <Fragment slot="actions">
+    <Button data-hv-close="cancel">Cancel</Button>
+    <Button variant="primary" data-confirm>Grant access</Button>
+  </Fragment>
+</Dialog>
+
+<Dialog id={`${prefix}-record`} variant="sheet" size="wide" title="Record" subtitle=" ">
+  <div class="hv-stack">
+    <div class="hv-slot" data-slot="facts"></div>
+    <section class="hv-section" aria-labelledby={`${prefix}-record-blobs`} data-slot="blobs" hidden>
+      <h2 id={`${prefix}-record-blobs`} class="hv-section-title">blobs</h2>
+      <div class="hv-slot" data-slot="blob-list"></div>
+    </section>
+    <div class="hv-slot" data-slot="json"></div>
+  </div>
+</Dialog>

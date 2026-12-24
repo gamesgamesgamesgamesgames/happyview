@@ -113,6 +113,7 @@ export const OPERATION_TONES: Record<string, "success" | "warning" | "danger" | 
 
 export const SPACE_TAB_LABELS: Record<SpaceTab, string> = {
   overview: "Overview",
+  records: "Records",
   identity: "Identity",
   hosting: "Hosting",
 };

@@ -8,8 +8,9 @@ import { corePaths, type SpaceTab } from "../../routes";
 import CopyButton from "@happyview/design-system/astro/CopyButton.astro";
 import { SPACE_TAB_LABELS } from "./spaceIdentity";
 import ConfirmDid from "./ConfirmDid.astro";
+import AccessDialogs from "./AccessDialogs.astro";
 
-/** One space: what it holds, its DID, and where it's hosted, each tab its own address (space.ts). */
+/** One space: what it holds, its records, its DID, and where it's hosted, each tab its own address (space.ts). */
 const tabs = Object.keys(SPACE_TAB_LABELS) as SpaceTab[];
 ---
 
@@ -25,6 +26,7 @@ const tabs = Object.keys(SPACE_TAB_LABELS) as SpaceTab[];
     <Tabs label="Space sections" items={tabs.map((key) => ({ key, label: SPACE_TAB_LABELS[key], href: corePaths.space("_", key) }))} data-tabs />
     <div class="hv-tab-panel">
       <div class="hv-slot" data-panel="overview" hidden></div>
+      <div class="hv-slot" data-panel="records" hidden></div>
       <div class="hv-slot" data-panel="identity" hidden></div>
       <div class="hv-slot" data-panel="hosting" hidden></div>
     </div>
@@ -143,6 +145,8 @@ const tabs = Object.keys(SPACE_TAB_LABELS) as SpaceTab[];
       <Button variant="danger" data-confirm>Release</Button>
     </Fragment>
   </Dialog>
+
+  <AccessDialogs prefix="space" />
 
   <template data-copy><CopyButton label="Copy" /></template>
   <template data-key-icon><Icon grid={24} name="key" /></template>

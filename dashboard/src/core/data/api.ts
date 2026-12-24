@@ -44,6 +44,14 @@ import type {
   SpaceIdentityChanges,
   ExportedRotationKey,
   SpacePage,
+  AccessGrant,
+  AccountSpace,
+  AccountSpaceRecord,
+  GrantScope,
+  InspectorStatus,
+  RetiredSpaces,
+  SpaceConversion,
+  SpaceRecordPage,
   Totals,
   VerificationMethod,
   Labeler,
@@ -304,6 +312,24 @@ export interface AdminApi {
   getSpaceHandoff(id: string): Promise<SpaceHandoffStatus>;
   /** Signing for a space's DID. Refused everywhere unless the `spaceIdentity` capability is on. */
   spaceIdentity: SpaceIdentityActions;
+  /** Spaces in a policy shape that no longer exists. */
+  listRetiredSpaces(): Promise<RetiredSpaces>;
+  /** Give a retired space a policy; `managingApp` picks one when its rules name two. */
+  convertSpace(id: string, to: SpaceConversion, managingApp?: string): Promise<{ droppedAllowedApps: string[] | null }>;
+  getInspector(): Promise<InspectorStatus>;
+  /** The viewer's live grant that covers a space's records, if any. */
+  getSpaceAccess(id: string): Promise<AccessGrant | null>;
+  /** The viewer's live grant that covers an account's records, if any. */
+  getAccountAccess(did: string): Promise<AccessGrant | null>;
+  /** Logged with its reason, as is every read made under it. */
+  requestAccess(input: { scope: GrantScope; target: string; reason: string; minutes: number }): Promise<AccessGrant>;
+  endAccess(grantId: string): Promise<void>;
+  /** Refused with `SpaceAccessGrantRequired` without a grant. Each page read is logged. */
+  listSpaceRecords(id: string, query?: { collection?: string; repo?: string; cursor?: string; limit?: number }): Promise<SpaceRecordPage>;
+  /** A blob a record in the space references. Each read is logged. */
+  spaceBlob(id: string, cid: string): Promise<Blob>;
+  listAccountSpaces(did: string): Promise<AccountSpace[]>;
+  listAccountSpaceRecords(did: string, query?: { cursor?: string; limit?: number }): Promise<SpaceRecordPage<AccountSpaceRecord>>;
 
   /** Null when the instance has no service identity set up. */
   getServiceIdentity(): Promise<ServiceIdentity | null>;

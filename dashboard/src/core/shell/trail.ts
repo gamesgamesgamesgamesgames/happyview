@@ -72,6 +72,8 @@ export function trail(route: CoreRoute, basePath: string): Crumb[] {
         ? [spaces, mono(route.id.slice(0, 8))]
         : [spaces, mono(route.id.slice(0, 8), at(corePaths.space(route.id))), { label: SPACE_TAB_LABELS[route.tab] }];
     }
+    case "space-account":
+      return [{ label: "Spaces", to: at(corePaths.spaces()) }, mono(route.did)];
     case "service-identity":
       return route.tab === "identity"
         ? [{ label: "Service Identity" }]

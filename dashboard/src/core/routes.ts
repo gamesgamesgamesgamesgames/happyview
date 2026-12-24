@@ -18,9 +18,9 @@ export const LEXICON_TABS: LexiconTab[] = ["details", "json", "scripts", "record
 export type ScriptsTab = "list" | "env" | "dead-letters" | "performance";
 const SCRIPTS_TABS = new Set(["env", "dead-letters", "performance"]);
 
-/** A space's tabs: what it holds, its DID, and where it's hosted. */
-export type SpaceTab = "overview" | "identity" | "hosting";
-const SPACE_TABS = new Set<string>(["identity", "hosting"]);
+/** A space's tabs: what it holds, its records, its DID, and where it's hosted. */
+export type SpaceTab = "overview" | "records" | "identity" | "hosting";
+const SPACE_TABS = new Set<string>(["records", "identity", "hosting"]);
 
 /** Service Identity and its sub-pages (the identity, OAuth keys, instance domains). */
 export type ServiceIdentityTab = "identity" | "oauth-keys" | "domains";
@@ -59,6 +59,7 @@ export type CoreRoute =
   | { screen: "team" }
   | { screen: "spaces" }
   | { screen: "space"; id: string; tab: SpaceTab }
+  | { screen: "space-account"; did: string }
   | { screen: "service-identity"; tab: ServiceIdentityTab }
   | { screen: "linked-repos" }
   | { screen: "general"; tab: GeneralTab }
@@ -170,6 +171,7 @@ export function resolveCoreRoute(relative: string): CoreRoute {
   if (section === "team" && !a) return { screen: "team" };
   if (section === "spaces") {
     if (!a) return { screen: "spaces" };
+    if (a === "accounts" && b && !c) return { screen: "space-account", did: b };
     if (!b) return { screen: "space", id: a, tab: "overview" };
     if (!c && SPACE_TABS.has(b)) return { screen: "space", id: a, tab: b as SpaceTab };
   }
@@ -225,6 +227,8 @@ export const corePaths = {
   team: () => "/team",
   spaces: () => "/spaces",
   space: (id: string, tab: SpaceTab = "overview") => (tab === "overview" ? `/spaces/${enc(id)}` : `/spaces/${enc(id)}/${tab}`),
+  /** The spaces an account is in, and its records across them. */
+  spaceAccount: (did: string) => `/spaces/accounts/${enc(did)}`,
   serviceIdentity: (tab: ServiceIdentityTab = "identity") => (tab === "identity" ? "/service-identity" : `/service-identity/${tab}`),
   linkedRepos: () => "/linked-repos",
   general: (tab: GeneralTab = "settings") => (tab === "settings" ? "/general" : `/general/${tab}`),

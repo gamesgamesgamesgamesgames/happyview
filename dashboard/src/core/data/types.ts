@@ -663,8 +663,28 @@ export type OrphanedPublication = { nsid: string; did: string };
 
 export type RuleInput = { targetKind: "instance" | "linked_repo"; linkedRepoId?: string | null; autoPublish?: boolean };
 
+/** Who a space lets read or write: anyone, its members, or what a managing app decides. */
+export type SpaceRule = { kind: "public" } | { kind: "members" } | { kind: "app"; app: string } | { kind: "other"; type: string };
+/** Which apps a space lets in: any, or the OAuth clients on its allow list. */
+export type SpaceAppAccess = { kind: "open" } | { kind: "allow-list"; allowed: string[] } | { kind: "other"; type: string };
+
 /** A space on the instance (GET /admin/spaces). */
-export type Space = { id: string; uri: string; type: string; key: string; name: string | null; description: string | null; creatorDid: string; createdAt: string; updatedAt: string };
+export type Space = {
+  id: string;
+  uri: string;
+  did: string;
+  authorityDid: string;
+  type: string;
+  key: string;
+  name: string | null;
+  description: string | null;
+  creatorDid: string;
+  readPolicy: SpaceRule;
+  writePolicy: SpaceRule;
+  appAccess: SpaceAppAccess;
+  createdAt: string;
+  updatedAt: string;
+};
 export type SpacePage = {
   spaces: Space[];
   cursor?: string;
@@ -673,6 +693,24 @@ export type SpacePage = {
 };
 /** A space's members and record counts (GET /admin/spaces/{id}). */
 export type SpaceDetail = { space: Space; members: { did: string; read: boolean; write: boolean }[]; collections: { collection: string; count: number }[] };
+
+/** Whether moderators can read space contents here, and for how long a grant lasts (GET /admin/spaces/inspector). */
+export type InspectorStatus = { enabled: boolean; defaultMinutes: number; maxMinutes: number };
+export type GrantScope = "space" | "account";
+/** A moderator's time-limited access to one space's contents, or to one account's in every space. */
+export type AccessGrant = { id: string; userDid: string; scope: GrantScope; target: string; reason: string; createdAt: string; expiresAt: string };
+/** A record in a space, read under a grant. */
+export type SpaceRecord = { uri: string; did: string; collection: string; rkey: string; cid: string; indexedAt: string; value: unknown };
+/** One account's record, with the space it's in. */
+export type AccountSpaceRecord = SpaceRecord & { spaceId: string; spaceUri: string };
+export type SpaceRecordPage<R extends SpaceRecord = SpaceRecord> = { records: R[]; cursor?: string };
+/** A space an account is a member of or wrote in, with how many records it has there. */
+export type AccountSpace = { space: Space; recordCount: number };
+/** A space whose rules predate policies and match none, so it needs converting. */
+export type RetiredSpace = { id: string; uri: string; type: string; key: string; creatorDid: string; readPolicy: SpaceRule; writePolicy: SpaceRule; allowedApps: string[] | null };
+/** `spaces` is null while the inspector is off: the instance then gives only the count. */
+export type RetiredSpaces = { count: number; spaces: RetiredSpace[] | null };
+export type SpaceConversion = "memberspace" | "managedspace";
 
 /** Who holds one of a space DID's rotation keys, as far as the instance knows. */
 export type RotationKeyHolder = "happyview" | "creator" | "other";

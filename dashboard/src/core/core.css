@@ -252,6 +252,19 @@ a.hv-handler:hover {
   cursor: not-allowed;
 }
 
+/* A space blob, opened from its record's sheet. */
+.hv-blob-preview {
+  display: block;
+  align-self: flex-start;
+  width: auto;
+  height: auto;
+  max-width: 100%;
+  max-height: 20rem;
+  margin-block: var(--hv-space-2);
+  border: 1px solid var(--hv-border);
+  border-radius: var(--hv-radius);
+}
+
 /* ---- Code, editor, diff (Figma 34:14134) ------------------------------- */
 
 .hv-code-line[data-diff="removed"] {
