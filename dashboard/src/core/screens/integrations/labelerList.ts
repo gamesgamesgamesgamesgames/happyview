@@ -31,6 +31,7 @@ onInstance("[data-screen=labelers]", (root, { api }, signal) => {
   let held: { did: string; paused: boolean; failures: number; timer: ReturnType<typeof setTimeout> } | null = null;
 
   const list = resource(() => api.listLabelers(), () => draw(), signal);
+  signal.addEventListener("abort", () => clearTimeout(held?.timer));
 
   const settle = () => {
     if (!held) return;
@@ -130,6 +131,7 @@ onInstance("[data-screen=labelers]", (root, { api }, signal) => {
   let resolved: { input: string; did: string } | null = null;
   let lookup: { input: string; error: string } | null = null;
   let timer: ReturnType<typeof setTimeout> | undefined;
+  signal.addEventListener("abort", () => clearTimeout(timer));
   let asking = 0;
   const typed = () => typeahead.value().trim();
   const checkable = (value: string) => Boolean(value) && (value.startsWith("did:") || value.includes("."));
