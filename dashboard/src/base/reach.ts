@@ -73,11 +73,16 @@ export function reachNow(): void {
  */
 export function reachInstance(instanceUrl: string, reached: () => void): void {
   let attempt = 0;
+  let runs = 0;
+  let done = false;
   let timer: ReturnType<typeof setTimeout> | undefined;
   const run = async () => {
     clearTimeout(timer);
+    const mine = ++runs;
     const outcome = await readConfig(instanceUrl);
+    if (done || mine !== runs) return;
     if ("branding" in outcome) {
+      done = true;
       again = () => {};
       branding.set(outcome.branding);
       reach.set({ status: "reached" });

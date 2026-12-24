@@ -1,8 +1,9 @@
-import { afterEach, describe, expect, test } from "bun:test";
+import { afterEach, describe, expect, jest, test } from "bun:test";
 import { branding, brandingOf, reach, reachInstance, reachNow, retryDelay, unreached } from "./reach";
 
 const realFetch = globalThis.fetch;
 afterEach(() => {
+  jest.useRealTimers();
   globalThis.fetch = realFetch;
   reach.set({ status: "reaching" });
   branding.set({ appName: null, logoUrl: null });
@@ -78,5 +79,21 @@ describe("reaching the instance", () => {
     await settle();
     expect(calls).toBe(2);
     expect(went).toBe(true);
+  });
+
+  test("a retry and Try again both out at once open the dashboard once", async () => {
+    jest.useFakeTimers();
+    const answers: ((response: Response) => void)[] = [];
+    let calls = 0;
+    globalThis.fetch = (() => (++calls === 1 ? Promise.reject(new TypeError("Failed to fetch")) : new Promise((done) => answers.push(done)))) as unknown as typeof fetch;
+    let went = 0;
+    reachInstance("https://hv.example", () => went++);
+    for (let i = 0; i < 5; i++) await Promise.resolve();
+    jest.advanceTimersByTime(1_000);
+    reachNow();
+    expect(answers.length).toBe(2);
+    for (const answer of answers) answer(new Response("{}", { status: 200 }));
+    for (let i = 0; i < 10; i++) await Promise.resolve();
+    expect(went).toBe(1);
   });
 });
