@@ -14,11 +14,11 @@ const flush = async () => {
 
 describe("the Jetstream panel", () => {
   test("a failed read stops the reads and says so", async () => {
+    const status = await createFixtureAdapter({ latencyMs: 0 }).getJetstreamStatus();
     jest.useFakeTimers();
-    const fixtures = createFixtureAdapter({ latencyMs: 0 });
     let reads = 0;
     const api = {
-      getJetstreamStatus: () => (++reads === 1 ? fixtures.getJetstreamStatus() : Promise.reject(new Error("The instance didn't answer."))),
+      getJetstreamStatus: () => (++reads === 1 ? Promise.resolve(status) : Promise.reject(new Error("The instance didn't answer."))),
     } as unknown as AdminApi;
     const panel = document.createElement("div");
     const control = new AbortController();

@@ -42,7 +42,7 @@ export function followFeatures(): void {
     instance.set({ ...now, spaceInspector: features.spaceInspector });
   });
 }
-if (typeof window !== "undefined") window.addEventListener(FEATURES_CHANGED, followFeatures);
+if (typeof window !== "undefined" && "addEventListener" in window) window.addEventListener(FEATURES_CHANGED, followFeatures);
 
 type ConfigCache = { read: Promise<unknown> | null };
 
