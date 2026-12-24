@@ -30,6 +30,26 @@ export function actorFor(api: AdminApi, did: string): Promise<Actor> {
   return found;
 }
 
+const profiles = new WeakMap<AdminApi, Map<string, Promise<{ handle?: string; displayName?: string }>>>();
+
+/** A DID's handle and display name, as the instance reads them from its profile record. */
+export function profileFor(api: AdminApi, did: string): Promise<{ handle?: string; displayName?: string }> {
+  let known = profiles.get(api);
+  if (!known) profiles.set(api, (known = new Map()));
+  let found = known.get(did);
+  if (!found) {
+    found = api.resolveIdentity(did, { profile: true }).then(
+      (r) => (r.did === did ? { handle: r.handle ?? undefined, displayName: r.displayName } : {}),
+      () => {
+        known.delete(did);
+        return {};
+      },
+    );
+    known.set(did, found);
+  }
+  return found;
+}
+
 /**
  * The DID an account typed as a handle or DID stands for, checked by the
  * instance: a handle counts only when its DID names it back.

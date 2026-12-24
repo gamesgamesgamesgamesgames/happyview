@@ -1,6 +1,7 @@
 import { describe, expect, test } from "bun:test";
 import type { AdminApi } from "./api";
-import { actorFor, confirmAccount } from "./actors";
+import { actorFor, confirmAccount, profileFor } from "./actors";
+import { createHappyViewAdapter, type AdminRequest } from "./happyview";
 
 const instance = (answers: Record<string, { did: string; handle: string | null } | Error>) => {
   const asked: string[] = [];
@@ -42,5 +43,22 @@ describe("identity through the instance (review, Dec 2)", () => {
   test("an answer for another DID shows no handle", async () => {
     const { api } = instance({ "did:plc:erin": { did: "did:plc:other", handle: "other.test" } });
     expect(await actorFor(api, "did:plc:erin")).toEqual({});
+  });
+});
+
+describe("display names through the instance", () => {
+  test("the profile is asked for once, with profile=true, and never from the browser", async () => {
+    const calls: string[] = [];
+    const api = createHappyViewAdapter({
+      send: async ({ path, query }: AdminRequest) => {
+        calls.push(`${path}?${query}`);
+        return new Response(JSON.stringify({ did: "did:plc:dana", handle: "dana.test", display_name: " Dana ", avatar: "https://pds.example.com/blob" }), { status: 200 });
+      },
+    });
+    expect(await profileFor(api, "did:plc:dana")).toEqual({ handle: "dana.test", displayName: "Dana" });
+    expect(await profileFor(api, "did:plc:dana")).toEqual({ handle: "dana.test", displayName: "Dana" });
+    expect(calls).toEqual(["/admin/identity/resolve?identifier=did%3Aplc%3Adana&profile=true"]);
+    expect(await api.resolveIdentity("did:plc:dana")).toEqual({ did: "did:plc:dana", handle: "dana.test", displayName: "Dana" });
+    expect(calls[1]).toBe("/admin/identity/resolve?identifier=did%3Aplc%3Adana");
   });
 });

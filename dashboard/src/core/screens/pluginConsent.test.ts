@@ -197,8 +197,8 @@ describe("lexicons a plugin no longer ships", () => {
 describe("the fixtures' caller", () => {
   test("is the super user, or the team member named as the viewer", async () => {
     expect(await createFixtureAdapter().getCaller()).toMatchObject({ isSuper: true });
-    expect(await createFixtureAdapter({ viewer: "did:plc:ragtjsm2j2vknwkz3zp4oxrd" }).getCaller()).toEqual({
-      did: "did:plc:ragtjsm2j2vknwkz3zp4oxrd",
+    expect(await createFixtureAdapter({ viewer: "did:plc:fxdanaaaaaaaaaaaaaaaaaaa" }).getCaller()).toEqual({
+      did: "did:plc:fxdanaaaaaaaaaaaaaaaaaaa",
       isSuper: false,
       permissions: ["lexicons:read", "lexicons:create", "records:read", "scripts:read", "scripts:manage"],
     });

@@ -2125,9 +2125,12 @@ export function createHappyViewAdapter(options: HappyViewAdapterOptions): AdminA
       return entries.map((e) => ({ id: String(e.id), fragment: e.fragment_id, type: e.service_type, access: asAccess(e.access_mode) }));
     },
 
-    async resolveIdentity(identifier) {
-      const answer = await request<{ did: string; handle?: string | null }>("GET", `/admin/identity/resolve?identifier=${encodeURIComponent(identifier.trim().replace(/^@/, ""))}`);
-      return { did: answer.did, handle: answer.handle ?? null };
+    async resolveIdentity(identifier, options) {
+      const answer = await request<{ did: string; handle?: string | null; display_name?: string | null }>(
+        "GET",
+        `/admin/identity/resolve?identifier=${encodeURIComponent(identifier.trim().replace(/^@/, ""))}${options?.profile ? "&profile=true" : ""}`,
+      );
+      return { did: answer.did, handle: answer.handle ?? null, ...(answer.display_name?.trim() ? { displayName: answer.display_name.trim() } : {}) };
     },
 
     async createServiceEntry(input) {

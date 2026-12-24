@@ -322,9 +322,10 @@ export interface AdminApi {
   /**
    * A handle or DID resolved by the instance (GET /admin/identity/resolve):
    * the DID, and its handle when it names the DID back. The browser itself
-   * never asks a PDS, PLC or did:web host (review, Dec 2).
+   * never asks a PDS, PLC or did:web host (review, Dec 2). With `profile`,
+   * the display name from the account's profile record too.
    */
-  resolveIdentity(identifier: string): Promise<{ did: string; handle: string | null }>;
+  resolveIdentity(identifier: string, options?: { profile?: boolean }): Promise<{ did: string; handle: string | null; displayName?: string }>;
   /** Add a service to the DID document (POST /admin/service-entries). */
   createServiceEntry(input: { fragment: string; type: string }): Promise<void>;
   /** Remove one (DELETE /admin/service-entries/{id}). */

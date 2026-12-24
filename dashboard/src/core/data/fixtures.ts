@@ -78,6 +78,12 @@ export const FIXTURE_MODES: FixtureMode[] = ["normal", "empty", "error", "forbid
 const NS = "games.gamesgamesgamesgames";
 const HAPPYPROTO = { did: "did:plc:mo7vq4jbioxwafy5zkcc3eux", handle: "happyproto.at" };
 
+/** Display names the instance would read from profile records. */
+const FIXTURE_DISPLAY_NAMES: Record<string, string> = {
+  [HAPPYPROTO.did]: "HappyProto",
+  "did:plc:fxdanaaaaaaaaaaaaaaaaaaa": "Dana Reyes",
+};
+
 /** The retention settings a plan caps, as HappyView names them. */
 const RETENTION_CEILED = ["event_log_retention_days", "backfill_retention_days"];
 /** The fixture project's plan limits: a Small plan, as test4 has. */
@@ -873,9 +879,9 @@ function fixtureSpaceIdentity(
 
 const OWNERS = [
   { did: "did:web:gamesgamesgamesgames.games", handle: "gamesgamesgamesgames.games" },
-  { did: "did:plc:ragtjsm2j2vknwkz3zp4oxrd", handle: "trezy.codes" },
+  { did: "did:plc:fxdanaaaaaaaaaaaaaaaaaaa", handle: "dana.test" },
   { did: "did:plc:z72i7hdynmk6r22z27h6tvur", handle: "bsky.app" },
-  { did: "did:plc:44ybard66vv44zksje25o7dz", handle: "atproto.com" },
+  { did: "did:plc:fxerinaaaaaaaaaaaaaaaaaa", handle: "erin.test" },
 ];
 
 /** A stable pseudo-random CID-like string per seed. */
@@ -1031,7 +1037,7 @@ function seedJobs(): Job[] {
     id: "80ed5099-17ee-412e-9651-08d7e9426111",
     type: "happyview.backfill",
     status: "completed",
-    input: { dids: ["did:plc:ragtjsm2j2vknwkz3zp4oxrd"], source: "auto" },
+    input: { dids: ["did:plc:fxdanaaaaaaaaaaaaaaaaaaa"], source: "auto" },
     progress: { processed: 0, total: 1, unit: "repos" },
     summary: { processed: 0, total: 1, unit: "repos", stage: "completed", recordsSeen: 0, recordsWritten: null, ratePerS: null, etaS: null },
     result: { note: "Each collection is backfilled by its own job." },
@@ -1043,7 +1049,7 @@ function seedJobs(): Job[] {
     completedAt: iso(2 * HOUR),
     backfill: backfillInfo({
       scope: "dids",
-      did: "did:plc:ragtjsm2j2vknwkz3zp4oxrd",
+      did: "did:plc:fxdanaaaaaaaaaaaaaaaaaaa",
       source: "auto",
       totalRepos: 1,
       processedRepos: 0,
@@ -1371,11 +1377,11 @@ function seedJobLogs(): Map<string, JobLog[]> {
 function seedEvents(): LogEvent[] {
   const kinds: { type: string; severity: string; subject: string; detail: Record<string, unknown> }[] = [
     { type: "lexicon.published", severity: "info", subject: `${NS}.game`, detail: { did: HAPPYPROTO.did } },
-    { type: "record.indexed", severity: "info", subject: `at://did:plc:ragtjsm2j2vknwkz3zp4oxrd/${NS}.game/igdb-429269`, detail: {} },
+    { type: "record.indexed", severity: "info", subject: `at://did:plc:fxdanaaaaaaaaaaaaaaaaaaa/${NS}.game/igdb-429269`, detail: {} },
     { type: "script.error", severity: "error", subject: `${NS}.listGames`, detail: { error: "attempt to index a nil value (field 'cursor')", method: `${NS}.listGames` } },
     { type: "backfill.progress", severity: "info", subject: `${NS}.game`, detail: { processed: 812_004_221 } },
     { type: "rate_limit.exceeded", severity: "warn", subject: "hvc_8f3a1c", detail: { method: `${NS}.getGame`, retry_after_s: 4 } },
-    { type: "user.permissions_updated", severity: "info", subject: "did:plc:44ybard66vv44zksje25o7dz", detail: { added: ["lexicons:publish"] } },
+    { type: "user.permissions_updated", severity: "info", subject: "did:plc:fxerinaaaaaaaaaaaaaaaaaa", detail: { added: ["lexicons:publish"] } },
     { type: "lexicon.publish_failed", severity: "error", subject: `${NS}.platform`, detail: { error: "DNS record names another DID" } },
   ];
   return Array.from({ length: 120 }, (_, i) => {
@@ -1468,7 +1474,7 @@ function seedApiClients(): ApiClient[] {
 }
 
 function seedDeadLetters(): DeadLetterDetail[] {
-  const author = "did:plc:ragtjsm2j2vknwkz3zp4oxrd";
+  const author = "did:plc:fxdanaaaaaaaaaaaaaaaaaaa";
   const records = Array.from({ length: 14 }, (_, i): DeadLetterDetail => {
     const rkey = `igdb-${428000 + i * 17}`;
     const collection = i % 4 === 3 ? `${NS}.platform` : `${NS}.game`;
@@ -1492,8 +1498,8 @@ function seedDeadLetters(): DeadLetterDetail[] {
     {
       id: "200",
       lexicon: `${NS}.game`,
-      uri: `at://did:plc:2iegxpdalcsx3mrmazrkd4vo/${NS}.game/igdb-9921`,
-      did: "did:plc:2iegxpdalcsx3mrmazrkd4vo",
+      uri: `at://did:plc:fxauthoraaaaaaaaaaaaaaaa/${NS}.game/igdb-9921`,
+      did: "did:plc:fxauthoraaaaaaaaaaaaaaaa",
       collection: `${NS}.game`,
       action: "update",
       error: "script error: search index refused the document (413)",
@@ -1506,7 +1512,7 @@ function seedDeadLetters(): DeadLetterDetail[] {
       id: "201",
       lexicon: "label:com.example.moderation",
       uri: null,
-      did: "did:plc:njcjrdnjulr67pvpe4voh7yr",
+      did: "did:plc:fxauthorbbbbbbbbbbbbbbbb",
       collection: "com.example.moderation",
       action: "label",
       error: "script error: unknown label value 'spam-ish'",
@@ -1519,7 +1525,7 @@ function seedDeadLetters(): DeadLetterDetail[] {
       id: "202",
       lexicon: null,
       uri: null,
-      did: "did:plc:jsefe57h67huzlql7xqjc3um",
+      did: "did:plc:fxauthorcccccccccccccccc",
       collection: null,
       action: "account:delete",
       error: "script error: db.delete failed: record locked",
@@ -2141,8 +2147,8 @@ export function createFixtureAdapter(options: FixtureOptions = {}): AdminApi {
     ).flatMap(([category, rows]) => rows.map(([key, name, description]) => ({ key, name, description, category })));
   const team = [
     { id: "u1", did: HAPPYPROTO.did, handle: HAPPYPROTO.handle as string | undefined, isSuper: true, permissions: ["*"], createdAt: new Date(NOW - 30 * DAY).toISOString(), lastUsedAt: new Date(NOW - 5 * MINUTE).toISOString() as string | null },
-    { id: "u2", did: "did:plc:ragtjsm2j2vknwkz3zp4oxrd", handle: "trezy.codes", isSuper: false, permissions: ["lexicons:read", "lexicons:create", "records:read", "scripts:read", "scripts:manage"], createdAt: new Date(NOW - 12 * DAY).toISOString(), lastUsedAt: new Date(NOW - 2 * DAY).toISOString() },
-    { id: "u3", did: "did:plc:44ybard66vv44zksje25o7dz", handle: "atproto.com", isSuper: false, permissions: ["stats:read", "events:read", "dead-letters:read"], createdAt: new Date(NOW - 3 * DAY).toISOString(), lastUsedAt: null },
+    { id: "u2", did: "did:plc:fxdanaaaaaaaaaaaaaaaaaaa", handle: "dana.test", isSuper: false, permissions: ["lexicons:read", "lexicons:create", "records:read", "scripts:read", "scripts:manage"], createdAt: new Date(NOW - 12 * DAY).toISOString(), lastUsedAt: new Date(NOW - 2 * DAY).toISOString() },
+    { id: "u3", did: "did:plc:fxerinaaaaaaaaaaaaaaaaaa", handle: "erin.test", isSuper: false, permissions: ["stats:read", "events:read", "dead-letters:read"], createdAt: new Date(NOW - 3 * DAY).toISOString(), lastUsedAt: null },
   ];
   let proxy: { mode: string; nsids: string[]; routing: string } = { mode: "allowlist", nsids: ["app.bsky.*", "games.gamesgamesgamesgames.*"], routing: "authority" };
   const rules: { id: string; pattern: string; targetKind: "instance" | "linked_repo"; linkedRepoId: string | null; autoPublish: boolean }[] = [
@@ -3283,11 +3289,16 @@ export function createFixtureAdapter(options: FixtureOptions = {}): AdminApi {
 
     listServiceEntries: () => read(() => currentEntries()),
 
-    resolveIdentity: (identifier) =>
+    resolveIdentity: (identifier, options) =>
       read(() => {
         const value = identifier.trim().replace(/^@/, "");
         // A DID the fixtures know resolves to its handle, as the instance's own lookup would.
-        if (value.startsWith("did:")) return { did: value, handle: value === HAPPYPROTO.did ? HAPPYPROTO.handle : null };
+        if (value.startsWith("did:")) {
+          const user = team.find((u) => u.did === value);
+          const handle = value === HAPPYPROTO.did ? HAPPYPROTO.handle : (user?.handle ?? null);
+          const displayName = options?.profile ? FIXTURE_DISPLAY_NAMES[value] : undefined;
+          return { did: value, handle, ...(displayName ? { displayName } : {}) };
+        }
         if (!value.includes(".")) throw new AdminApiError("invalid", `${value} isn't a DID or a handle.`, { status: 400 });
         return { did: `did:plc:${value.replace(/[^a-z0-9]/g, "").padEnd(24, "a").slice(0, 24)}`, handle: value };
       }),

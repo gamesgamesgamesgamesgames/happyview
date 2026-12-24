@@ -7,7 +7,7 @@ import { purgeSection } from "./purgeSection";
 
 withDom();
 
-const SUBJECT = "did:plc:ragtjsm2j2vknwkz3zp4oxrd";
+const SUBJECT = "did:plc:fxdanaaaaaaaaaaaaaaaaaaa";
 
 function recorder(answer: Record<string, unknown>) {
   const calls: { method: string; path: string; query?: string; json?: unknown }[] = [];

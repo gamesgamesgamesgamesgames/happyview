@@ -1,4 +1,5 @@
 import { openDialog } from "@happyview/design-system/behaviors";
+import { profileFor } from "../../data/actors";
 import type { TeamMember } from "../../data/types";
 import { badge, stacked } from "../../dom/bits";
 import { confirming } from "../../dom/confirm";
@@ -53,6 +54,19 @@ onInstance("[data-screen=team]", (root, { api, viewerDid, extensions }, signal) 
   const viewer = () => resolveViewer(team.get(), viewerDid);
   const nameOf = (member: TeamMember) => (member.handle ? `@${member.handle}` : member.did);
 
+  /** The member's display name, from the instance's read of their profile record, above their handle and DID. */
+  const memberIdentity = (member: TeamMember) => {
+    const shown = identity(api, member.handle ? `@${member.handle}` : undefined, member.did);
+    if (!member.handle) return shown;
+    void profileFor(api, member.did).then(({ displayName }) => {
+      if (!displayName || signal.aborted) return;
+      const name = shown.querySelector(".hv-identity-name")!;
+      name.textContent = displayName;
+      name.after(h("span", { class: "hv-identity-did" }, `@${member.handle}`));
+    });
+    return shown;
+  };
+
   const row = (member: TeamMember) => {
     const me = viewer();
     const { canChange, canRemove } = teamActions(me);
@@ -72,7 +86,7 @@ onInstance("[data-screen=team]", (root, { api, viewerDid, extensions }, signal) 
           h(
             "div",
             { class: "hv-row-head" },
-            h("h2", { class: "hv-row-title" }, identity(api, member.handle ? `@${member.handle}` : undefined, member.did)),
+            h("h2", { class: "hv-row-title" }, memberIdentity(member)),
             h("span", { class: "hv-inline" }, member.isSuper && badge("owner", "accent"), self && badge("you")),
           ),
           h(
