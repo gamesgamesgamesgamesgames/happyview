@@ -13,17 +13,27 @@ export function handles(api: AdminApi): (did: string) => Promise<string | undefi
 /**
  * Accounts by their handles: "@handle" with the DID on hover,
  * else the DID. The team's own handles first, then the instance's lookup,
- * once per DID.
+ * once per DID; one found is shown at once the next time.
  */
 export function memberNames(api: AdminApi, signal: AbortSignal): (did: string) => HTMLSpanElement {
   const handle = handles(api);
+  const found = new Map<string, string>();
+  const named = (shown: HTMLSpanElement, did: string, name: string) => {
+    shown.className = "";
+    shown.title = did;
+    shown.textContent = `@${name}`;
+  };
   return (did) => {
     const shown = h("span", { class: "hv-mono hv-break" }, did);
-    void handle(did).then((found) => {
-      if (!found || signal.aborted) return;
-      shown.className = "";
-      shown.title = did;
-      shown.textContent = `@${found}`;
+    const known = found.get(did);
+    if (known) {
+      named(shown, did, known);
+      return shown;
+    }
+    void handle(did).then((name) => {
+      if (!name || signal.aborted) return;
+      found.set(did, name);
+      named(shown, did, name);
     });
     return shown;
   };

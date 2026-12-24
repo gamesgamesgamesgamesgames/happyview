@@ -112,6 +112,25 @@ export function redraw(slot: Element, content: Child): void {
   if (key) slot.querySelector<HTMLElement>(`[data-keep="${CSS.escape(key)}"]`)?.focus();
 }
 
+/**
+ * As redraw, but only what reads differently is replaced, so a poll keeps a
+ * selection or a hover in the rest: nothing when it all reads the same, and
+ * just the changed children when one element keeps its shape.
+ */
+export function redrawChanged(slot: Element, content: Child): void {
+  const next = document.createElement("div");
+  next.append(frag(content));
+  if (next.innerHTML === slot.innerHTML) return;
+  const [was, now] = [slot.firstElementChild, next.firstElementChild];
+  const same = (a: Element, b: Element) => a.cloneNode(false).isEqualNode(b.cloneNode(false));
+  if (slot.childNodes.length === 1 && next.childNodes.length === 1 && was && now && same(was, now) && was.children.length === now.children.length) {
+    const before = [...was.children];
+    [...now.children].forEach((child, i) => before[i]!.outerHTML !== child.outerHTML && before[i]!.replaceWith(child));
+    return;
+  }
+  redraw(slot, [...next.childNodes]);
+}
+
 /** A fact in an `hv-facts` list: its label, then its value. */
 export const fact = (label: string, value: Child, wide = false) => h("div", { class: wide ? "hv-fact hv-fact--wide" : "hv-fact" }, h("dt", null, label), h("dd", null, value));
 

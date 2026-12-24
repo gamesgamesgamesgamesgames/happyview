@@ -58,6 +58,15 @@ describe("memberNames", () => {
     expect([alice.textContent, alice.title]).toEqual(["@alice.test", "did:plc:a"]);
     expect([bob.textContent, bob.className]).toEqual(["did:plc:b", "hv-mono hv-break"]);
   });
+
+  test("a handle once found is shown at once", async () => {
+    const api = { listTeam: async () => [{ did: "did:plc:a", handle: "alice.test" }] } as unknown as AdminApi;
+    const name = memberNames(api, new AbortController().signal);
+    const first = name("did:plc:a");
+    await wait();
+    await wait();
+    expect(name("did:plc:a").outerHTML).toBe(first.outerHTML);
+  });
 });
 
 describe("liveChart", () => {
@@ -91,5 +100,22 @@ describe("stacked tables", () => {
     );
     expect(table.classList.contains("hv-table--stack-container")).toBe(true);
     expect([...table.querySelectorAll("td")].map((td) => td.dataset.label ?? null)).toEqual(["Name", "Name", "Status", null]);
+  });
+});
+
+describe("redrawChanged", () => {
+  test("leaves what reads the same, and swaps only the children that changed", async () => {
+    const { redrawChanged } = await import("./h");
+    const slot = h("div", null, h("dl", { class: "hv-facts" }, h("div", null, "status: running"), h("div", null, "ran for 1s")));
+    const list = slot.firstElementChild!;
+    const [status] = list.children;
+    redrawChanged(slot, h("dl", { class: "hv-facts" }, h("div", null, "status: running"), h("div", null, "ran for 1s")));
+    expect(slot.firstElementChild).toBe(list);
+    redrawChanged(slot, h("dl", { class: "hv-facts" }, h("div", null, "status: running"), h("div", null, "ran for 4s")));
+    expect(slot.firstElementChild).toBe(list);
+    expect(list.children[0]).toBe(status!);
+    expect(list.children[1]!.textContent).toBe("ran for 4s");
+    redrawChanged(slot, h("p", null, "gone"));
+    expect(slot.innerHTML).toBe("<p>gone</p>");
   });
 });

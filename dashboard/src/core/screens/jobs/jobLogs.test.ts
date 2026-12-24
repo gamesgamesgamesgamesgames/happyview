@@ -101,4 +101,28 @@ describe("the logs section", () => {
     expect(slot.textContent).not.toContain("Load more");
     stop();
   });
+
+  test("a poll adds only new lines to those drawn, and leaves them be when nothing came", async () => {
+    const slot = document.createElement("div");
+    document.body.append(slot);
+    const more: JobLog = { id: "b", level: "warn", message: "slow", at: "2026-12-14T10:00:01Z" };
+    const pages = [{ logs: lines, cursor: null }, { logs: [], cursor: null }, { logs: [more], cursor: null }];
+    const api = { getJobLogs: async () => pages.shift()! } as unknown as AdminApi;
+    const control = new AbortController();
+    const active = jobLogs(slot, api, "j", control.signal);
+    await settle();
+    active(true);
+    const first = slot.querySelector(".hv-code-line")!;
+    const figure = slot.querySelector("figure")!;
+    document.dispatchEvent(new Event("visibilitychange"));
+    await settle();
+    expect(slot.querySelector("figure")).toBe(figure);
+    document.dispatchEvent(new Event("visibilitychange"));
+    await settle();
+    expect(slot.querySelector("figure")).toBe(figure);
+    expect(slot.querySelector(".hv-code-line")).toBe(first);
+    expect(slot.querySelectorAll(".hv-code-line").length).toBe(2);
+    expect(slot.querySelector("figcaption")!.textContent).toBe("2 lines");
+    control.abort();
+  });
 });

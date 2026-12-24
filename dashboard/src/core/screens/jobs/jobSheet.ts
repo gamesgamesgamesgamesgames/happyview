@@ -4,7 +4,7 @@ import { badge, stacked } from "../../dom/bits";
 import { codeView } from "../../dom/code";
 import { confirming } from "../../dom/confirm";
 import { copyButton } from "../../dom/copy";
-import { button, fact, h, loading, redraw } from "../../dom/h";
+import { button, fact, h, loading, redraw, redrawChanged } from "../../dom/h";
 import { host } from "../../dom/host";
 import { headerPart } from "../../dom/pageHeader";
 import { resource, staleNotice, viewState } from "../../dom/resource";
@@ -38,7 +38,6 @@ export function jobSheet(root: HTMLElement, instance: CoreInstance, id: string, 
   const body = $<HTMLElement>("[data-slot=body]");
   const cancelling = root.querySelector<HTMLDialogElement>("#job-cancel")!;
   const name = memberNames(api, signal);
-  const names = new Map<string, HTMLElement>();
   const history: ProgressPoint[] = [];
   const detail = resource(() => api.getJob(id), draw, signal);
   let busy: "pause" | "resume" | null = null;
@@ -118,7 +117,7 @@ export function jobSheet(root: HTMLElement, instance: CoreInstance, id: string, 
 
   const createdBy = (who: string) => {
     if (!who.startsWith("did:")) return who;
-    return names.get(who) ?? names.set(who, name(who)).get(who)!;
+    return name(who);
   };
 
   const facts = (job: Job, summarised: boolean) => {
@@ -162,8 +161,8 @@ export function jobSheet(root: HTMLElement, instance: CoreInstance, id: string, 
     const loaded = detail.get();
     const waiting = viewState(loaded, "this job", detail.reload);
     header.hidden = body.hidden = waiting !== null;
-    redraw($("[data-slot=state]"), waiting ?? staleNotice(loaded, detail.reload));
-    redraw(
+    redrawChanged($("[data-slot=state]"), waiting ?? staleNotice(loaded, detail.reload));
+    redrawChanged(
       $("[data-slot=all-jobs]"),
       loaded.status === "error" && loaded.kind === "not-found" && button({ onclick: () => host().navigate(`${basePath}${corePaths.jobs()}`) }, "All jobs"),
     );
@@ -188,7 +187,7 @@ export function jobSheet(root: HTMLElement, instance: CoreInstance, id: string, 
     // The button pressed went with the state it changed: focus stays in the sheet.
     if (held && !bar.contains(document.activeElement)) (bar.querySelector("button") ?? sheet.querySelector<HTMLElement>("[data-hv-close]"))?.focus();
     // Left to the collections' own backfills (the network store's): nothing failed, and it says why.
-    redraw(
+    redrawChanged(
       $("[data-slot=progress]"),
       outcome.handedOff
         ? h("p", { class: "hv-notice", role: "note" }, `Handled by the network store's backfill. ${jobNote(job) ?? ""}`)
@@ -197,7 +196,7 @@ export function jobSheet(root: HTMLElement, instance: CoreInstance, id: string, 
           : isBackfill(job) && backfillProgressView(job),
     );
     if (job.backfill) backfill.draw(job, job.backfill);
-    redraw($("[data-slot=facts]"), facts(job, summary !== null));
+    redrawChanged($("[data-slot=facts]"), facts(job, summary !== null));
     const logs = $<HTMLElement>("[data-slot=logs-section]");
     logs.hidden = isBackfill(job);
     if (!isBackfill(job)) {
