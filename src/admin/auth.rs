@@ -316,8 +316,10 @@ pub struct TicketCaller {
     pub issuer: String,
     pub jkt: String,
     pub ticket_jti: String,
-    /// The v2 ticket's role; `None` for a v1 ticket.
+    /// The ticket's role; `None` for a ticket naming a user of this instance.
     pub role: Option<crate::auth::ticket::TicketRole>,
+    /// The v3 ticket's limit; `None` for an unlimited ticket.
+    pub max_role: Option<crate::auth::ticket::TicketRole>,
 }
 
 impl UserAuth {
@@ -326,6 +328,8 @@ impl UserAuth {
     /// ticket's DID must already be a user here, and gets that user's
     /// permissions. A v2 ticket's DID gets its role's fixed permissions,
     /// whether or not it is also a user: the issuer's role is what counts.
+    /// A v3 ticket gets either of those, limited to its `max_role`'s
+    /// permissions, and is never the super user.
     async fn ticket_auth(parts: &Parts, state: &AppState) -> Result<Self, AppError> {
         use crate::auth::ticket::{Refusal, Verified};
 
@@ -357,6 +361,11 @@ impl UserAuth {
             jkt: verified.jkt.clone(),
             ticket_jti: verified.ticket_jti.clone(),
             role: verified.role,
+            max_role: verified.max_role,
+        };
+        let limit = |permissions: HashSet<Permission>| match verified.max_role {
+            Some(max_role) => max_role.limit(permissions),
+            None => permissions,
         };
 
         if let Some(role) = verified.role {
@@ -366,6 +375,7 @@ impl UserAuth {
                 jkt = %verified.jkt,
                 ticket_jti = %verified.ticket_jti,
                 role = role.as_str(),
+                max_role = verified.max_role.map(|r| r.as_str()),
                 method = %parts.method,
                 path = uri.path(),
                 "admin request by management ticket"
@@ -376,7 +386,7 @@ impl UserAuth {
                 is_super: false,
                 is_platform: false,
                 ticket: Some(caller),
-                permissions: role.permissions(),
+                permissions: limit(role.permissions()),
                 db: state.db.clone(),
                 db_backend: backend,
             });
@@ -412,17 +422,19 @@ impl UserAuth {
             return Err(refuse(r));
         };
         let is_super = is_super_int != 0;
-        let permissions = if is_super {
-            HashSet::new()
-        } else {
-            Self::load_permissions(&state.db, &user_id, backend).await?
+        let permissions = match (is_super, verified.max_role) {
+            (true, Some(max_role)) => max_role.permissions(),
+            (true, None) => HashSet::new(),
+            (false, _) => limit(Self::load_permissions(&state.db, &user_id, backend).await?),
         };
+        let is_super = is_super && verified.max_role.is_none();
 
         tracing::info!(
             did = %verified.did,
             issuer = %verified.issuer,
             jkt = %verified.jkt,
             ticket_jti = %verified.ticket_jti,
+            max_role = verified.max_role.map(|r| r.as_str()),
             method = %parts.method,
             path = uri.path(),
             "admin request by management ticket"

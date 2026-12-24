@@ -18,6 +18,12 @@
 //! issuer stops vouching for stops working within that minute. A v1 ticket
 //! carries no role and keeps naming a user of this instance.
 //!
+//! Version 3 adds a `max_role` claim: the most the ticket may do, whatever its
+//! holder could otherwise do here. Its `role` is optional: with one it is a
+//! role ticket, without one it names a user of this instance, as in v1. The
+//! request gets the permissions it would have had, limited to `max_role`'s,
+//! and is never the super user. An instance that predates v3 refuses it.
+//!
 //! Off unless `MANAGEMENT_TICKET_ISSUER`, `MANAGEMENT_TICKET_AUDIENCE` and
 //! `MANAGEMENT_TICKET_JWKS` are all set. The issuer's keys are pinned there,
 //! so verifying a ticket fetches nothing.
@@ -53,6 +59,8 @@ const PROOF_TYP: &str = "hv-ticket-proof+jwt";
 const TICKET_V1: u64 = 1;
 /// A ticket carrying a `role`, whose holder gets the role's permissions.
 const TICKET_V2: u64 = 2;
+/// A ticket carrying a `max_role`, limiting what either of the above may do.
+const TICKET_V3: u64 = 3;
 
 /// Leeway on the ticket's own times, for the gap between the issuer's clock
 /// and this instance's.
@@ -244,8 +252,10 @@ pub struct Verified {
     pub ticket_jti: String,
     pub issuer: String,
     pub htu_origin: String,
-    /// The v2 ticket's role; `None` for a v1 ticket.
+    /// The ticket's role; `None` for a ticket naming a user of this instance.
     pub role: Option<TicketRole>,
+    /// The v3 ticket's limit; `None` for an unlimited ticket.
+    pub max_role: Option<TicketRole>,
 }
 
 /// What [`verify_head`] verified from the headers alone, and what is left to
@@ -298,10 +308,13 @@ struct TicketClaims {
     exp: u64,
     jti: String,
     v: u64,
-    /// Required in v2. A v1 ticket's `role`, like any other claim v1 doesn't
-    /// define, is ignored.
+    /// Required in v2, optional in v3. A v1 ticket's `role`, like any other
+    /// claim v1 doesn't define, is ignored.
     #[serde(default)]
     role: Option<serde_json::Value>,
+    /// Required in v3, ignored before it.
+    #[serde(default)]
+    max_role: Option<serde_json::Value>,
 }
 
 #[derive(Deserialize)]
@@ -346,10 +359,17 @@ pub struct VerifiedTicket {
     pub ticket_jti: String,
     pub issuer: String,
     pub role: Option<TicketRole>,
+    pub max_role: Option<TicketRole>,
     exp: u64,
 }
 
-/// Verify the ticket alone: signature, issuer, audience, version, role and
+fn parse_role(value: Option<serde_json::Value>, step: &'static str) -> Result<TicketRole, Refusal> {
+    value
+        .and_then(|r| serde_json::from_value::<TicketRole>(r).ok())
+        .ok_or(Refusal::Ticket(step))
+}
+
+/// Verify the ticket alone: signature, issuer, audience, version, roles and
 /// times.
 pub fn verify_ticket(
     trust: &TicketTrust,
@@ -357,12 +377,12 @@ pub fn verify_ticket(
     now: u64,
 ) -> Result<VerifiedTicket, Refusal> {
     let t = ticket_claims(trust, ticket, now)?;
-    let role = match t.v {
-        TICKET_V1 => None,
-        _ => Some(
-            t.role
-                .and_then(|r| serde_json::from_value::<TicketRole>(r).ok())
-                .ok_or(Refusal::Ticket("role"))?,
+    let (role, max_role) = match t.v {
+        TICKET_V1 => (None, None),
+        TICKET_V2 => (Some(parse_role(t.role, "role")?), None),
+        _ => (
+            t.role.map(|r| parse_role(Some(r), "role")).transpose()?,
+            Some(parse_role(t.max_role, "max_role")?),
         ),
     };
     Ok(VerifiedTicket {
@@ -371,6 +391,7 @@ pub fn verify_ticket(
         ticket_jti: t.jti,
         issuer: t.iss,
         role,
+        max_role,
         exp: t.exp,
     })
 }
@@ -393,6 +414,7 @@ impl VerifiedTicket {
                 issuer: self.issuer.clone(),
                 htu_origin: p.origin,
                 role: self.role,
+                max_role: self.max_role,
             },
             bh: p.bh,
             proof_jti: p.jti,
@@ -418,7 +440,7 @@ fn ticket_claims(trust: &TicketTrust, ticket: &str, now: u64) -> Result<TicketCl
     verify_signature(key, signing_input, &sig).map_err(|_| bad("signature"))?;
 
     let t: TicketClaims = serde_json::from_slice(&claims).map_err(|_| bad("claims"))?;
-    if t.v != TICKET_V1 && t.v != TICKET_V2 {
+    if ![TICKET_V1, TICKET_V2, TICKET_V3].contains(&t.v) {
         return Err(bad("version"));
     }
     if t.iss != trust.issuer {
@@ -687,10 +709,11 @@ pub async fn scope<F: std::future::Future>(ticket: Verified, f: F) -> F::Output 
 
 /// Event-log detail for an event written while handling a ticket request:
 /// `detail` with `auth: "ticket"` and the ticket's `jti`, issuer, key
-/// thumbprint and, for a v2 ticket, role added. `None` outside a ticket
+/// thumbprint and, when the ticket carries them, role and max role added. `None` outside a ticket
 /// request, where the detail is written as it is.
 pub fn event_detail(detail: &serde_json::Value) -> Option<serde_json::Value> {
-    current().map(|t| with_ticket_detail(detail, &t.ticket_jti, &t.issuer, &t.jkt, t.role))
+    current()
+        .map(|t| with_ticket_detail(detail, &t.ticket_jti, &t.issuer, &t.jkt, t.role, t.max_role))
 }
 
 fn with_ticket_detail(
@@ -699,6 +722,7 @@ fn with_ticket_detail(
     issuer: &str,
     jkt: &str,
     role: Option<TicketRole>,
+    max_role: Option<TicketRole>,
 ) -> serde_json::Value {
     use serde_json::{Value, json};
     let mut out = match detail {
@@ -710,6 +734,9 @@ fn with_ticket_detail(
     out["ticket"] = json!({ "jti": jti, "iss": issuer, "jkt": jkt });
     if let Some(role) = role {
         out["ticket"]["role"] = json!(role.as_str());
+    }
+    if let Some(max_role) = max_role {
+        out["ticket"]["max_role"] = json!(max_role.as_str());
     }
     out
 }
@@ -753,6 +780,7 @@ pub async fn log_refusal(
         &ticket.issuer,
         &ticket.jkt,
         ticket.role,
+        ticket.max_role,
     );
     crate::event_log::log_event(
         &state.db,
@@ -1059,7 +1087,7 @@ pub(crate) mod tests {
         for (field, value, step) in [
             ("aud", json!("hpy:instance:other"), "audience"),
             ("iss", json!("https://elsewhere.example"), "issuer"),
-            ("v", json!(3), "version"),
+            ("v", json!(4), "version"),
             ("v", json!(0), "version"),
             ("sub", json!("not-a-did"), "subject"),
         ] {
@@ -1128,6 +1156,7 @@ pub(crate) mod tests {
             issuer: ISS.into(),
             htu_origin: "https://instance.example".into(),
             role: None,
+            max_role: None,
         };
         let stamped = scope(ticket, async { event_detail(&detail) })
             .await
@@ -1142,16 +1171,20 @@ pub(crate) mod tests {
         );
 
         assert_eq!(
-            with_ticket_detail(&Value::Null, "j", "i", "k", None)["auth"],
+            with_ticket_detail(&Value::Null, "j", "i", "k", None, None)["auth"],
             "ticket"
         );
         assert_eq!(
-            with_ticket_detail(&json!([1]), "j", "i", "k", None)["value"],
+            with_ticket_detail(&json!([1]), "j", "i", "k", None, None)["value"],
             json!([1])
         );
         assert_eq!(
-            with_ticket_detail(&json!({}), "j", "i", "k", Some(TicketRole::Deployer))["ticket"],
+            with_ticket_detail(&json!({}), "j", "i", "k", Some(TicketRole::Deployer), None)["ticket"],
             json!({ "jti": "j", "iss": "i", "jkt": "k", "role": "deployer" })
+        );
+        assert_eq!(
+            with_ticket_detail(&json!({}), "j", "i", "k", None, Some(TicketRole::Member))["ticket"],
+            json!({ "jti": "j", "iss": "i", "jkt": "k", "max_role": "member" })
         );
     }
 
@@ -1214,6 +1247,70 @@ pub(crate) mod tests {
         let ticket = f.ticket_with(claims);
         let proof = f.proof_with(f.proof_claims(&ticket, &unique("v1-role")));
         assert_eq!(f.check(&ticket, &proof).unwrap().role, None);
+    }
+
+    #[test]
+    fn a_v3_ticket_carries_its_max_role_and_optional_role() {
+        let f = fixture();
+        for (role, max_role) in [
+            (None, TicketRole::Member),
+            (None, TicketRole::Admin),
+            (Some(TicketRole::Admin), TicketRole::Deployer),
+            (Some(TicketRole::Member), TicketRole::Member),
+        ] {
+            let mut claims = f.ticket_claims();
+            claims["v"] = json!(3);
+            claims["max_role"] = json!(max_role.as_str());
+            if let Some(role) = role {
+                claims["role"] = json!(role.as_str());
+            }
+            let ticket = f.ticket_with(claims);
+            let proof = f.proof_with(f.proof_claims(&ticket, &unique("v3")));
+            let v = f.check(&ticket, &proof).unwrap();
+            assert_eq!((v.role, v.max_role), (role, Some(max_role)));
+        }
+    }
+
+    #[test]
+    fn a_v3_ticket_needs_a_max_role_and_any_role_it_names_known() {
+        let f = fixture();
+        for (role, max_role, step) in [
+            (None, None, "max_role"),
+            (None, Some(json!("owner")), "max_role"),
+            (None, Some(json!(null)), "max_role"),
+            (Some(json!("billing")), Some(json!("member")), "role"),
+        ] {
+            let mut claims = f.ticket_claims();
+            claims["v"] = json!(3);
+            if let Some(role) = role {
+                claims["role"] = role;
+            }
+            if let Some(max_role) = max_role {
+                claims["max_role"] = max_role;
+            }
+            let ticket = f.ticket_with(claims);
+            let proof = f.proof_with(f.proof_claims(&ticket, &unique(step)));
+            assert_eq!(f.check(&ticket, &proof).unwrap_err(), Refusal::Ticket(step));
+        }
+    }
+
+    #[test]
+    fn tickets_before_v3_ignore_a_max_role() {
+        let f = fixture();
+        let mut claims = f.ticket_claims();
+        claims["max_role"] = json!("member");
+        let ticket = f.ticket_with(claims);
+        let proof = f.proof_with(f.proof_claims(&ticket, &unique("v1-max")));
+        assert_eq!(f.check(&ticket, &proof).unwrap().max_role, None);
+
+        let mut claims = f.ticket_claims();
+        claims["v"] = json!(2);
+        claims["role"] = json!("admin");
+        claims["max_role"] = json!("member");
+        let ticket = f.ticket_with(claims);
+        let proof = f.proof_with(f.proof_claims(&ticket, &unique("v2-max")));
+        let v = f.check(&ticket, &proof).unwrap();
+        assert_eq!((v.role, v.max_role), (Some(TicketRole::Admin), None));
     }
 
     #[test]
