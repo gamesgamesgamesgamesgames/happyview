@@ -1,10 +1,9 @@
-import { test, expect } from "@playwright/test";
-import { loginAsTestAdmin } from "./auth-helper";
+import { test, expect, type Page } from "./fixtures";
+import { fact } from "./screen";
 
-// The e2e stack runs no project, so the API's answer for a project-owned entry
-// is supplied here. What this pins is how the dashboard renders an entry the
-// API says a file owns: locked when that file is on the instance's own disk,
-// editable when it came in a deploy.
+// The stack runs no project, so the API's answer for a project-owned entry is
+// stubbed: locked when the file is on the instance's own disk, editable when it
+// came in a deploy.
 
 const SCRIPT_ID = "xrpc.query:test.e2e.project.thing";
 const SCRIPT_PATH = "src/lexicons/test/e2e/project/thing.lua";
@@ -45,226 +44,93 @@ const projectLexicon = {
   token_cost: null,
   locked: true,
   edited_since_deploy: null,
-  lexicon_json: {
-    lexicon: 1,
-    id: LEXICON_ID,
-    defs: { main: { type: "query", output: { encoding: "application/json" } } },
-  },
+  lexicon_json: { lexicon: 1, id: LEXICON_ID, defs: { main: { type: "query", output: { encoding: "application/json" } } } },
 };
 
+async function stubScript(page: Page, script: object) {
+  await page.route(
+    (url) => url.pathname.endsWith(`/admin/scripts/${encodeURIComponent(SCRIPT_ID)}`),
+    (route) => (route.request().method() === "GET" ? route.fulfill({ json: script }) : route.fallback()),
+  );
+}
+
+async function stubLexicon(page: Page, lexicon: object) {
+  await page.route(
+    (url) => url.pathname.endsWith(`/admin/lexicons/${LEXICON_ID}`),
+    (route) => (route.request().method() === "GET" ? route.fulfill({ json: lexicon }) : route.fallback()),
+  );
+  await page.route(
+    (url) => url.pathname.endsWith("/admin/scripts") && url.searchParams.has("suffix"),
+    (route) => route.fulfill({ json: [] }),
+  );
+}
+
+const scriptPage = `/dashboard/scripts/${encodeURIComponent(SCRIPT_ID)}`;
+
 test.describe("Project-owned entries", () => {
-  test.beforeEach(async ({ page }) => {
-    await loginAsTestAdmin(page);
+  test("a project script on disk is read-only and names its file", async ({ page }) => {
+    await stubScript(page, projectScript);
+    await page.goto(scriptPage);
+    const main = page.getByRole("main");
+    await expect(fact(main, "Source")).toHaveText(SCRIPT_PATH);
+    await expect(main.getByRole("note").filter({ hasText: "A version saved on this instance is kept, and runs again if the file is removed." })).toBeVisible();
+    await expect(main.getByRole("link", { name: "Edit script" })).toBeHidden();
+    await expect(main.getByRole("button", { name: "Delete script" })).toBeHidden();
   });
 
-  test("a project script on disk renders read-only with its file path", async ({
-    page,
-  }) => {
+  test("the scripts list marks a project script", async ({ page }) => {
     await page.route(
-      (url) =>
-        url.pathname.endsWith(
-          `/admin/scripts/${encodeURIComponent(SCRIPT_ID)}`,
-        ),
-      async (route) => {
-        if (route.request().method() !== "GET") return route.continue();
-        await route.fulfill({ json: projectScript });
-      },
+      (url) => url.pathname.endsWith("/admin/scripts") && !url.searchParams.has("suffix"),
+      (route) => (route.request().method() === "GET" ? route.fulfill({ json: [projectScript] }) : route.fallback()),
     );
-
-    await page.goto(
-      `/dashboard/settings/scripts/${encodeURIComponent(SCRIPT_ID)}`,
-    );
-
-    const footer = page.locator("footer");
-    await expect(footer.getByText(SCRIPT_PATH)).toBeVisible({ timeout: 5000 });
-    await expect(footer.getByRole("button", { name: /^save/i })).toHaveCount(0);
-    await expect(
-      footer.getByRole("button", { name: /delete script/i }),
-    ).toHaveCount(0);
-    await expect(page.locator("#description")).toHaveAttribute("readonly", "");
-    await expect(
-      page.getByText(/dashboard version of this script is kept/i),
-    ).toBeVisible();
+    await page.goto("/dashboard/scripts");
+    const row = page.getByRole("list", { name: "Scripts" }).getByRole("listitem").filter({ hasText: LEXICON_ID });
+    await expect(row).toBeVisible();
+    await expect(row.getByText("project file", { exact: true })).toBeVisible();
   });
 
-  test("the scripts list offers no delete for a project script on disk", async ({
-    page,
-  }) => {
-    await page.route(
-      (url) =>
-        url.pathname.endsWith("/admin/scripts") &&
-        !url.searchParams.has("suffix"),
-      async (route) => {
-        if (route.request().method() !== "GET") return route.continue();
-        await route.fulfill({ json: [projectScript] });
-      },
-    );
-
-    await page.goto("/dashboard/settings/scripts");
-
-    const row = page.locator("table tbody tr", {
-      hasText: "test.e2e.project.thing",
-    });
-    await expect(row).toBeVisible({ timeout: 5000 });
-    await expect(row.getByText("Project file")).toBeVisible();
-    await expect(
-      row.getByRole("button", { name: /delete script/i }),
-    ).toHaveCount(0);
-  });
-
-  test("a project lexicon on disk renders read-only with its file path", async ({
-    page,
-  }) => {
-    await page.route(
-      (url) => url.pathname.endsWith(`/admin/lexicons/${LEXICON_ID}`),
-      async (route) => {
-        if (route.request().method() !== "GET") return route.continue();
-        await route.fulfill({ json: projectLexicon });
-      },
-    );
-    await page.route(
-      (url) =>
-        url.pathname.endsWith("/admin/scripts") &&
-        url.searchParams.has("suffix"),
-      (route) => route.fulfill({ json: [] }),
-    );
-
+  test("a project lexicon on disk is read-only and names its file", async ({ page }) => {
+    await stubLexicon(page, projectLexicon);
     await page.goto(`/dashboard/lexicons/${LEXICON_ID}`);
+    const main = page.getByRole("main");
+    await expect(fact(main, "source")).toContainText(LEXICON_PATH);
+    await expect(fact(main, "source")).toContainText("a stored copy answers again if this file is removed");
+    await expect(main.getByRole("button", { name: "Actions" })).toBeHidden();
 
-    const footer = page.locator("footer");
-    await expect(footer.getByText(LEXICON_PATH)).toBeVisible({ timeout: 5000 });
-    await expect(footer.getByRole("button", { name: /^save/i })).toHaveCount(0);
-    await expect(
-      footer.getByRole("button", { name: /delete lexicon/i }),
-    ).toHaveCount(0);
-    await expect(page.locator("#token-cost")).toBeDisabled();
-    await expect(
-      page.getByText(/stored version of this lexicon is kept/i),
-    ).toBeVisible();
-    // The JSON editor is read-only: typing into it must not change it.
-    const editor = page.locator(".monaco-editor").first();
-    await expect(editor).toBeVisible({ timeout: 10000 });
-    const lines = editor.locator(".view-lines");
-    await expect(lines).toContainText("application/json");
-    await lines.click();
-    await page.keyboard.type("zzz");
-    await expect(lines).not.toContainText("zzz");
+    await main.getByRole("link", { name: "JSON", exact: true }).click();
+    await expect(main.getByText(`Defined in ${LEXICON_PATH} on the instance's own disk. Change it there.`)).toBeVisible();
+    await expect(main.getByLabel("Lexicon JSON")).toContainText("application/json");
+    await expect(main.locator(".monaco-editor")).toHaveCount(0);
+
+    await main.getByRole("link", { name: "Settings", exact: true }).click();
+    await expect(main.getByText(`Defined in ${LEXICON_PATH} on the instance's own disk. Change its indexing and token cost there.`)).toBeVisible();
+    await expect(main.getByLabel("Token cost")).toBeDisabled();
   });
 
-  test("the lexicons list offers no delete for a project lexicon on disk", async ({
-    page,
-  }) => {
-    await page.route(
-      (url) => url.pathname.endsWith("/admin/lexicons"),
-      async (route) => {
-        if (route.request().method() !== "GET") return route.continue();
-        await route.fulfill({ json: [projectLexicon] });
-      },
-    );
-
-    await page.goto("/dashboard/lexicons");
-
-    const row = page.locator("table tbody tr", { hasText: LEXICON_ID });
-    await expect(row).toBeVisible({ timeout: 5000 });
-    await expect(row.getByRole("button", { name: /delete/i })).toHaveCount(0);
-  });
-
-  test("the lexicons list filters to project lexicons", async ({ page }) => {
-    const manualLexicon = {
-      ...projectLexicon,
-      id: "test.e2e.manual.thing",
-      source: "manual",
-      layer: "manual",
-      path: null,
-      shadows_stored: false,
-    };
-    await page.route(
-      (url) => url.pathname.endsWith("/admin/lexicons"),
-      async (route) => {
-        if (route.request().method() !== "GET") return route.continue();
-        await route.fulfill({ json: [projectLexicon, manualLexicon] });
-      },
-    );
-
-    await page.goto("/dashboard/lexicons");
-
-    const projectRow = page.locator("table tbody tr", { hasText: LEXICON_ID });
-    const manualRow = page.locator("table tbody tr", {
-      hasText: manualLexicon.id,
-    });
-    await expect(manualRow).toBeVisible({ timeout: 5000 });
-
-    await page
-      .getByRole("toolbar")
-      .getByRole("button", { name: "Source" })
-      .click();
-    await page.getByRole("option", { name: /^project/i }).click();
-
-    await expect(projectRow).toBeVisible();
-    await expect(manualRow).toHaveCount(0);
-  });
-
-  test("a deployed project lexicon is editable and marked when edited", async ({
-    page,
-  }) => {
-    const deployed = {
-      ...projectLexicon,
-      locked: false,
-      edited_since_deploy: {
-        at: "2026-11-29T12:00:00Z",
-        by: "did:plc:editor",
-      },
-    };
-    await page.route(
-      (url) => url.pathname.endsWith(`/admin/lexicons/${LEXICON_ID}`),
-      async (route) => {
-        if (route.request().method() !== "GET") return route.continue();
-        await route.fulfill({ json: deployed });
-      },
-    );
-    await page.route(
-      (url) =>
-        url.pathname.endsWith("/admin/scripts") &&
-        url.searchParams.has("suffix"),
-      (route) => route.fulfill({ json: [] }),
-    );
-
+  test("a deployed project lexicon is editable and marked when edited", async ({ page }) => {
+    await stubLexicon(page, { ...projectLexicon, locked: false, edited_since_deploy: { at: "2026-11-29T12:00:00Z", by: "did:plc:editor" } });
     await page.goto(`/dashboard/lexicons/${LEXICON_ID}`);
+    const main = page.getByRole("main");
+    await expect(fact(main, "source")).toContainText(LEXICON_PATH);
+    await expect(main.getByText("edited since deploy", { exact: true })).toBeVisible();
+    await expect(main.getByRole("note").filter({ hasText: "Changed here since the last deploy" })).toBeVisible();
+    await main.getByRole("button", { name: "Actions" }).click();
+    await expect(page.getByRole("menuitem", { name: "Delete lexicon" })).toBeVisible();
+    await page.keyboard.press("Escape");
 
-    await expect(page.getByText(LEXICON_PATH)).toBeVisible({ timeout: 5000 });
-    await expect(page.getByText("Edited since deploy")).toBeVisible();
-    const footer = page.locator("footer");
-    await expect(footer.getByRole("button", { name: /^save/i })).toBeVisible();
-    await expect(
-      footer.getByRole("button", { name: /delete lexicon/i }),
-    ).toBeVisible();
-    await expect(page.locator("#token-cost")).toBeEnabled();
+    await main.getByRole("link", { name: "JSON", exact: true }).click();
+    await expect(main.locator(".monaco-editor")).toBeVisible({ timeout: 15_000 });
+
+    await main.getByRole("link", { name: "Settings", exact: true }).click();
+    await expect(main.getByLabel("Token cost")).toBeEnabled();
   });
 
   test("a deployed project script is editable", async ({ page }) => {
-    const deployed = { ...projectScript, locked: false };
-    await page.route(
-      (url) =>
-        url.pathname.endsWith(
-          `/admin/scripts/${encodeURIComponent(SCRIPT_ID)}`,
-        ),
-      async (route) => {
-        if (route.request().method() !== "GET") return route.continue();
-        await route.fulfill({ json: deployed });
-      },
-    );
-
-    await page.goto(
-      `/dashboard/settings/scripts/${encodeURIComponent(SCRIPT_ID)}`,
-    );
-
-    await expect(page.getByText(SCRIPT_PATH)).toBeVisible({ timeout: 5000 });
-    await expect(
-      page.locator("footer").getByRole("button", { name: /delete script/i }),
-    ).toBeVisible();
-    await expect(page.locator("#description")).not.toHaveAttribute(
-      "readonly",
-      "",
-    );
+    await stubScript(page, { ...projectScript, locked: false });
+    await page.goto(scriptPage);
+    const main = page.getByRole("main");
+    await expect(fact(main, "Source")).toHaveText(SCRIPT_PATH);
+    await expect(main.getByRole("link", { name: "Edit script" })).toBeVisible();
+    await expect(main.getByRole("button", { name: "Delete script" })).toBeVisible();
   });
 });

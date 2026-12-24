@@ -1,24 +1,13 @@
-import { test, expect, type Page } from "@playwright/test";
-import { loginAsTestAdmin } from "./auth-helper";
+import { test, expect, type APIRequestContext, type Page } from "./fixtures";
 
-/**
- * Coverage for issue #101: duplicating a client so a near-identical one does
- * not have to be retyped.
- *
- * `client_id_url` is UNIQUE, so a true 1:1 copy can never be saved. The
- * duplicate therefore mirrors every other field and leaves that one blank for
- * the operator to fill — which is the behaviour these tests pin down. A test
- * that only asserted "the sheet opened" would pass against a Duplicate button
- * that copied nothing at all.
- */
+// client_id_url is unique, so a copy carries every other field and leaves that one for the operator.
 
 const SOURCE_NAME = "Prefill Source";
 const SOURCE_SCOPE = "repo:com.example.post";
 
 const SOURCE = {
   name: SOURCE_NAME,
-  client_id_url:
-    "https://duplicate-source.e2e.invalid/oauth-client-metadata.json",
+  client_id_url: "https://duplicate-source.e2e.invalid/oauth-client-metadata.json",
   client_uri: "https://duplicate-source.e2e.invalid",
   redirect_uris: ["https://duplicate-source.e2e.invalid/callback"],
   scopes: `atproto ${SOURCE_SCOPE}`,
@@ -28,96 +17,89 @@ const SOURCE = {
   rate_limit_refill_rate: 3.5,
 };
 
-const COPY_CLIENT_ID_URL =
-  "https://duplicate-copy.e2e.invalid/oauth-client-metadata.json";
+const COPY_CLIENT_ID_URL = "https://duplicate-copy.e2e.invalid/oauth-client-metadata.json";
 
-async function deleteClientsNamed(page: Page, prefix: string) {
-  const resp = await page.request.get("/admin/api-clients");
-  if (!resp.ok()) return;
-  const clients = (await resp.json()) as { id: string; name: string }[];
-  for (const client of clients) {
-    if (client.name.startsWith(prefix)) {
-      await page.request.delete(`/admin/api-clients/${client.id}`);
-    }
+type Client = Record<string, unknown> & { id: string; name: string };
+
+async function clients(api: APIRequestContext): Promise<Client[]> {
+  const resp = await api.get("/admin/api-clients");
+  if (!resp.ok()) return [];
+  const body = (await resp.json()) as Client[] | { api_clients: Client[] };
+  return Array.isArray(body) ? body : body.api_clients;
+}
+
+async function deleteClientsNamed(api: APIRequestContext, prefix: string) {
+  for (const client of await clients(api)) {
+    if (client.name.startsWith(prefix)) await api.delete(`/admin/api-clients/${client.id}`);
   }
 }
 
+const card = (page: Page, name: string) =>
+  page.getByRole("list", { name: "API clients" }).getByRole("listitem").filter({ has: page.getByRole("heading", { name, exact: true }) });
+
 test.describe("Duplicate API client", () => {
-  test.beforeEach(async ({ page }) => {
-    await loginAsTestAdmin(page);
-    await deleteClientsNamed(page, SOURCE_NAME);
-
-    const created = await page.request.post("/admin/api-clients", {
-      data: SOURCE,
-    });
+  test.beforeEach(async ({ page, api }) => {
+    await deleteClientsNamed(api, SOURCE_NAME);
+    const created = await api.post("/admin/api-clients", { data: SOURCE });
     expect(created.status()).toBe(201);
-
-    await page.goto("/dashboard/settings/api-clients/");
-    await expect(
-      page.getByRole("cell", { name: SOURCE_NAME, exact: true }),
-    ).toBeVisible();
+    await page.goto("/dashboard/api/clients");
+    await expect(card(page, SOURCE_NAME)).toBeVisible();
   });
 
-  test.afterEach(async ({ page }) => {
-    await deleteClientsNamed(page, SOURCE_NAME);
+  test.afterEach(async ({ api }) => {
+    await deleteClientsNamed(api, SOURCE_NAME);
   });
 
-  async function openDuplicateSheet(page: Page) {
-    const row = page.getByRole("row", { name: new RegExp(SOURCE_NAME) });
-    await row.getByRole("button", { name: "Duplicate", exact: true }).click();
-    await expect(
-      page.getByRole("heading", { name: "Duplicate API Client" }),
-    ).toBeVisible();
+  async function openDuplicate(page: Page) {
+    await card(page, SOURCE_NAME).getByRole("button", { name: `More actions for ${SOURCE_NAME}` }).click();
+    await page.getByRole("menuitem", { name: "Duplicate" }).click();
+    const dialog = page.getByRole("dialog", { name: `Register a copy of ${SOURCE_NAME}` });
+    await expect(dialog).toBeVisible();
+    return dialog;
   }
 
   test("prefills every field from the source client", async ({ page }) => {
-    await openDuplicateSheet(page);
-
-    await expect(page.getByLabel("Name", { exact: true })).toHaveValue(
-      `${SOURCE_NAME} (copy)`,
-    );
-    await expect(page.getByLabel("Client URI")).toHaveValue(SOURCE.client_uri);
-    await expect(page.locator("#redirect-uris")).toHaveValue(
-      SOURCE.redirect_uris[0],
-    );
-    await expect(page.locator("#scopes")).toHaveValue(SOURCE_SCOPE);
-    await expect(page.locator("#allowed-origins")).toHaveValue(
-      SOURCE.allowed_origins[0],
-    );
-    await expect(page.getByLabel("Bucket Size")).toHaveValue(
-      String(SOURCE.rate_limit_capacity),
-    );
-    await expect(page.getByLabel("Refill Rate")).toHaveValue(
-      String(SOURCE.rate_limit_refill_rate),
-    );
-    await expect(page.getByRole("radio", { name: "Public" })).toBeChecked();
+    const dialog = await openDuplicate(page);
+    await expect(dialog.getByLabel("Name", { exact: true })).toHaveValue(`${SOURCE_NAME} (copy)`);
+    await expect(dialog.getByLabel("Home URL")).toHaveValue(SOURCE.client_uri);
+    await expect(dialog.getByRole("textbox", { name: "Redirect URI 1" })).toHaveValue(SOURCE.redirect_uris[0]!);
+    await expect(dialog.getByLabel("Scopes")).toHaveValue(new RegExp(SOURCE_SCOPE));
+    await expect(dialog.getByRole("textbox", { name: "Allowed origin 1" })).toHaveValue(SOURCE.allowed_origins[0]!);
+    await expect(dialog.getByRole("radio", { name: "Custom" })).toBeChecked();
+    await expect(dialog.getByLabel("Bucket size")).toHaveValue(String(SOURCE.rate_limit_capacity));
+    await expect(dialog.getByLabel("Refill rate")).toHaveValue(String(SOURCE.rate_limit_refill_rate));
+    await expect(dialog.getByRole("radio", { name: /^public/ })).toBeChecked();
   });
 
-  test("leaves the Client ID URL blank, since it must be unique", async ({
-    page,
-  }) => {
-    await openDuplicateSheet(page);
-
-    await expect(page.getByLabel("Client ID URL")).toHaveValue("");
+  test("leaves the client metadata URL blank, since it must be unique", async ({ page }) => {
+    const dialog = await openDuplicate(page);
+    const url = dialog.getByLabel("Client metadata URL");
+    await expect(url).toHaveValue("");
+    await expect(url).toHaveAccessibleDescription("Each client needs its own.");
   });
 
-  test("saves a client carrying the source's settings", async ({ page }) => {
-    await openDuplicateSheet(page);
+  test("registers a client carrying the source's settings", async ({ page, api }) => {
+    const dialog = await openDuplicate(page);
+    await dialog.getByLabel("Client metadata URL").fill(COPY_CLIENT_ID_URL);
+    const owner = dialog.getByRole("radio", { name: "My own app" });
+    if (await owner.isVisible()) await owner.check();
+    await dialog.getByRole("button", { name: "Register client" }).click();
 
-    await page.getByLabel("Client ID URL").fill(COPY_CLIENT_ID_URL);
-    await page.getByRole("button", { name: "Create", exact: true }).click();
+    const registered = page.getByRole("dialog", { name: `${SOURCE_NAME} (copy) is registered` });
+    await expect(registered).toBeVisible();
+    await registered.getByRole("button", { name: "Done" }).click();
+    await expect(card(page, `${SOURCE_NAME} (copy)`)).toBeVisible();
 
-    await expect(
-      page.getByRole("heading", { name: "API Client Created" }),
-    ).toBeVisible();
-    await page.getByRole("button", { name: "Done" }).click();
-
-    const copyRow = page.getByRole("row", {
-      name: new RegExp(`${SOURCE_NAME} \\(copy\\)`),
+    const copy = (await clients(api)).find((c) => c.name === `${SOURCE_NAME} (copy)`);
+    expect(copy).toMatchObject({
+      client_id_url: COPY_CLIENT_ID_URL,
+      client_uri: SOURCE.client_uri,
+      client_type: "public",
+      scopes: SOURCE.scopes,
+      redirect_uris: SOURCE.redirect_uris,
+      allowed_origins: SOURCE.allowed_origins,
+      rate_limit_capacity: SOURCE.rate_limit_capacity,
+      rate_limit_refill_rate: SOURCE.rate_limit_refill_rate,
     });
-    await expect(copyRow).toBeVisible();
-    await expect(copyRow.getByText("Public")).toBeVisible();
-    await expect(copyRow.getByText(SOURCE_SCOPE)).toBeVisible();
-    await expect(copyRow.getByText(COPY_CLIENT_ID_URL)).toBeVisible();
   });
 });

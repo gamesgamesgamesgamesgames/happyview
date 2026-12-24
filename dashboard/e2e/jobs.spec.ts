@@ -74,7 +74,7 @@ async function cleanupJobs(): Promise<void> {
 }
 
 /** The Jobs list, searched down to this spec's jobs. */
-async function jobsList(page: Page, search = "test.e2e") {
+async function jobsList(page: Page, search = "test.e2e.job.") {
   await page.goto("/dashboard/jobs");
   await page.getByRole("searchbox", { name: "Search" }).fill(search);
   return page.getByRole("list", { name: "Jobs" });
@@ -101,23 +101,23 @@ test.describe("Jobs", () => {
   });
 
   test("lists seeded jobs", async ({ page }) => {
-    await seedJob("pending", "test.e2e.alpha");
-    await seedJob("running", "test.e2e.beta");
+    await seedJob("pending", "test.e2e.job.alpha");
+    await seedJob("running", "test.e2e.job.beta");
     const list = await jobsList(page);
     await expect(list.getByRole("listitem")).toHaveCount(2);
-    await expect(list.getByRole("link", { name: "test.e2e.alpha", exact: true })).toBeVisible();
-    await expect(list.getByRole("link", { name: "test.e2e.beta", exact: true })).toBeVisible();
+    await expect(list.getByRole("link", { name: "test.e2e.job.alpha", exact: true })).toBeVisible();
+    await expect(list.getByRole("link", { name: "test.e2e.job.beta", exact: true })).toBeVisible();
   });
 
   test("filters jobs by status", async ({ page }) => {
-    await seedJob("pending", "test.e2e.pending-job");
-    await seedJob("completed", "test.e2e.completed-job");
+    await seedJob("pending", "test.e2e.job.pending-job");
+    await seedJob("completed", "test.e2e.job.completed-job");
     const list = await jobsList(page);
     await expect(list.getByRole("listitem")).toHaveCount(2);
     await page.getByRole("button", { name: "Status: any" }).click();
     await page.getByRole("menuitemradio", { name: "completed", exact: true }).click();
     await expect(list.getByRole("listitem")).toHaveCount(1);
-    await expect(list.getByRole("link", { name: "test.e2e.completed-job", exact: true })).toBeVisible();
+    await expect(list.getByRole("link", { name: "test.e2e.job.completed-job", exact: true })).toBeVisible();
   });
 
   test("a job opens in a sheet", async ({ page }) => {

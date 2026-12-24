@@ -16,7 +16,7 @@ test.describe("Instance unavailable", () => {
     });
 
     await page.goto("/dashboard/");
-    const connecting = page.getByText("Loading…", { exact: true });
+    const connecting = page.locator("[data-gate-state=loading]");
     await expect(connecting).toBeVisible();
     release();
     await expect(connecting).toBeHidden();

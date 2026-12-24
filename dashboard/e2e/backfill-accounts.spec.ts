@@ -1,128 +1,53 @@
-import { test, expect } from "@playwright/test";
-import { loginAsTestAdmin } from "./auth-helper";
+import { test, expect, type Page } from "./fixtures";
+import { createPdsAccount, type Account } from "./session";
 
-const IDENTITIES: Record<string, { did: string; handle: string }> = {
-  "alice.test": { did: "did:plc:e2ealice", handle: "alice.test" },
-  "did:plc:e2ebob": { did: "did:plc:e2ebob", handle: "bob.test" },
-};
+async function openStart(page: Page) {
+  await page.goto("/dashboard/jobs");
+  await page.getByRole("button", { name: "Start backfill" }).click();
+  const dialog = page.getByRole("dialog", { name: "Start a backfill" });
+  await expect(dialog).toBeVisible();
+  return dialog;
+}
 
 test.describe("Backfill for specific accounts", () => {
-  test.beforeEach(async ({ page }) => {
-    await page.route("**/xrpc/tech.waow.typeahead.searchActors**", (route) =>
-      route.fulfill({
-        json: {
-          actors: [
-            {
-              did: "did:plc:e2ealice",
-              handle: "alice.test",
-              displayName: "Alice",
-            },
-          ],
-        },
-      }),
+  let alice: Account;
+  let bob: Account;
+
+  test.beforeAll(async () => {
+    [alice, bob] = await Promise.all([createPdsAccount("alice"), createPdsAccount("bob")]);
+  });
+
+  test("starts one job for the accounts typed, one per row", async ({ page }) => {
+    const dialog = await openStart(page);
+    await dialog.getByRole("textbox", { name: "Account 1" }).fill(alice.did);
+    await dialog.getByRole("textbox", { name: "Account 2" }).fill(`@${bob.did}`);
+    await expect(dialog.getByRole("textbox", { name: "Account 3" })).toHaveValue("");
+    await expect(dialog.getByText("Account backfills always crawl each account's data server.")).toBeVisible();
+
+    const started = page.waitForRequest((r) => r.url().endsWith("/admin/backfill") && r.method() === "POST");
+    await dialog.getByRole("button", { name: "Start backfill" }).click();
+    expect((await started).postDataJSON().dids).toEqual([alice.did, bob.did]);
+    await expect(page).toHaveURL(/\/dashboard\/jobs\/[^/]+$/);
+    await expect(page.locator("#job-sheet")).toBeVisible();
+  });
+
+  test("a pasted list becomes a row per account, and a repeat is sent once", async ({ page }) => {
+    const dialog = await openStart(page);
+    const first = dialog.getByRole("textbox", { name: "Account 1" });
+    await first.focus();
+    await page.evaluate(
+      (text) => {
+        const data = new DataTransfer();
+        data.setData("text", text);
+        document.activeElement!.dispatchEvent(new ClipboardEvent("paste", { clipboardData: data, bubbles: true, cancelable: true }));
+      },
+      `${alice.did}, ${bob.did}\n${alice.did}`,
     );
-    await page.route("**/admin/identity/resolve?**", (route) => {
-      const identifier = new URL(route.request().url()).searchParams.get(
-        "identifier",
-      );
-      const identity = identifier ? IDENTITIES[identifier] : undefined;
-      return identity
-        ? route.fulfill({ json: identity })
-        : route.fulfill({
-            status: 400,
-            json: { error: `could not resolve handle ${identifier}` },
-          });
-    });
+    await expect(dialog.getByRole("textbox", { name: "Account 2" })).toHaveValue(bob.did);
+    await expect(dialog.getByRole("textbox", { name: "Account 3" })).toHaveValue(alice.did);
 
-    await loginAsTestAdmin(page);
-    await page.goto("/dashboard/backfill");
-  });
-
-  test("creates one job for a suggested handle and a typed DID", async ({
-    page,
-  }) => {
-    await page.getByRole("button", { name: "New backfill" }).click();
-
-    const input = page.getByLabel("Accounts (optional)");
-    await input.fill("ali");
-    await page.getByRole("option", { name: /Alice/ }).click();
-
-    await input.fill("did:plc:e2ebob");
-    await input.press("Enter");
-
-    const chips = page.locator('[data-slot="combobox-chip"]');
-    await expect(
-      page.locator('[data-slot="combobox-chip"][data-status="resolved"]'),
-    ).toHaveCount(2);
-    await expect(chips.nth(0)).toContainText("@alice.test");
-    await expect(chips.nth(0)).toContainText("did:plc:e2ealice");
-    await expect(chips.nth(1)).toContainText("@bob.test");
-
-    const request = page.waitForRequest(
-      (r) => r.url().endsWith("/admin/backfill") && r.method() === "POST",
-    );
-    await page.getByRole("button", { name: "Create", exact: true }).click();
-    expect((await request).postDataJSON().dids).toEqual([
-      "did:plc:e2ealice",
-      "did:plc:e2ebob",
-    ]);
-
-    await expect(page.getByText("Backfill created")).toBeVisible();
-    await expect(page.locator("table tbody tr").first()).toContainText(
-      "2 accounts",
-    );
-  });
-
-  test("an account that cannot be resolved blocks creation", async ({
-    page,
-  }) => {
-    await page.getByRole("button", { name: "New backfill" }).click();
-
-    const input = page.getByLabel("Accounts (optional)");
-    await input.fill("nobody.invalid");
-    await input.press("Enter");
-
-    await expect(page.locator('[data-status="error"]')).toHaveCount(1);
-    await expect(
-      page.getByRole("button", { name: "Create", exact: true }),
-    ).toBeDisabled();
-  });
-
-  test("choosing the same suggested account twice leaves one tag", async ({
-    page,
-  }) => {
-    await page.getByRole("button", { name: "New backfill" }).click();
-
-    const input = page.getByLabel("Accounts (optional)");
-    await input.fill("ali");
-    await page.getByRole("option", { name: /Alice/ }).click();
-
-    await input.fill("ali");
-    await page.getByRole("option", { name: /Alice/ }).click();
-
-    await expect(
-      page.locator('[data-slot="combobox-chip"][data-status="resolved"]'),
-    ).toHaveCount(1);
-  });
-
-  test("Escape while reopening suggestions does not drop an already-added account", async ({
-    page,
-  }) => {
-    await page.getByRole("button", { name: "New backfill" }).click();
-
-    const input = page.getByLabel("Accounts (optional)");
-    await input.fill("ali");
-    await page.getByRole("option", { name: /Alice/ }).click();
-    await expect(
-      page.locator('[data-slot="combobox-chip"][data-status="resolved"]'),
-    ).toHaveCount(1);
-
-    await input.fill("ali");
-    await expect(page.getByRole("option", { name: /Alice/ })).toBeVisible();
-    await input.press("Escape");
-
-    await expect(
-      page.locator('[data-slot="combobox-chip"][data-status="resolved"]'),
-    ).toHaveCount(1);
+    const started = page.waitForRequest((r) => r.url().endsWith("/admin/backfill") && r.method() === "POST");
+    await dialog.getByRole("button", { name: "Start backfill" }).click();
+    expect((await started).postDataJSON().dids).toEqual([alice.did, bob.did]);
   });
 });

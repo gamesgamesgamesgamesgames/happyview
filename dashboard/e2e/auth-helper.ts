@@ -4,7 +4,6 @@ import pg from "pg";
 
 const SESSION_SECRET = "e2e-test-secret-that-is-at-least-32-bytes";
 const COOKIE_NAME = "happyview_session";
-const TEST_DID = "did:plc:e2e-test-admin";
 // The e2e stack's Postgres, on the host port `docker-compose.e2e.yml` publishes.
 const DB_PORT = process.env.E2E_POSTGRES_PORT || "5434";
 export const DB_URL = `postgres://happyview:happyview@localhost:${DB_PORT}/happyview_test`;
@@ -46,23 +45,6 @@ function signCookieValue(signingKey: Buffer, value: string): string {
   mac.update(value);
   const digest = mac.digest("base64");
   return digest + value;
-}
-
-async function ensureTestUser(did: string): Promise<void> {
-  const client = new pg.Client(DB_URL);
-  await client.connect();
-  try {
-    const id = "e2e-test-user-id";
-    const now = new Date().toISOString();
-    await client.query(
-      `INSERT INTO happyview_users (id, did, is_super, created_at)
-       VALUES ($1, $2, 1, $3)
-       ON CONFLICT (did) DO NOTHING`,
-      [id, did, now],
-    );
-  } finally {
-    await client.end();
-  }
 }
 
 export async function resetServiceIdentity(): Promise<void> {
@@ -209,13 +191,14 @@ export async function getOauthSessionTokenState(did: string): Promise<{
       "SELECT session_data, encrypted FROM happyview_oauth_sessions WHERE did = $1",
       [did],
     );
-    if (rows.length === 0) {
+    const row = rows[0];
+    if (!row) {
       throw new Error(`no happyview_oauth_sessions row for ${did}`);
     }
-    if (rows[0].encrypted !== 1) {
+    if (row.encrypted !== 1) {
       throw new Error(`the session for ${did} is stored unencrypted`);
     }
-    const session = JSON.parse(openSealed(rows[0].session_data));
+    const session = JSON.parse(openSealed(row.session_data));
     return {
       accessToken: session.token_set.access_token,
       expiresAt: session.token_set.expires_at ?? null,
@@ -263,48 +246,6 @@ export async function createFakeOauthSessionPinnedToKid(
   }
 }
 
-export async function loginAsTestAdmin(page: Page): Promise<void> {
-  await ensureTestUser(TEST_DID);
-  await setSessionCookie(page, TEST_DID);
-}
-
-/**
- * Sign in as a non-super user holding exactly `permissions`, for asserting
- * what a limited operator can and cannot do.
- */
-export async function loginAsUserWithPermissions(
-  page: Page,
-  did: string,
-  permissions: string[],
-): Promise<void> {
-  const client = new pg.Client(DB_URL);
-  await client.connect();
-  try {
-    const id = `e2e-user-${did}`;
-    const now = new Date().toISOString();
-    await client.query(
-      `INSERT INTO happyview_users (id, did, is_super, created_at)
-       VALUES ($1, $2, 0, $3)
-       ON CONFLICT (did) DO NOTHING`,
-      [id, did, now],
-    );
-    await client.query(
-      "DELETE FROM happyview_user_permissions WHERE user_id = $1",
-      [id],
-    );
-    for (const permission of permissions) {
-      await client.query(
-        `INSERT INTO happyview_user_permissions (user_id, permission, granted_by, granted_at)
-         VALUES ($1, $2, NULL, $3)`,
-        [id, permission, now],
-      );
-    }
-  } finally {
-    await client.end();
-  }
-  await setSessionCookie(page, did);
-}
-
 export async function removeTestUser(did: string): Promise<void> {
   const client = new pg.Client(DB_URL);
   await client.connect();
@@ -322,27 +263,6 @@ export async function removeTestUser(did: string): Promise<void> {
 /** The signed session cookie for `did`, as a Cookie header's pair, for API requests made outside the browser. */
 export function sessionCookie(did: string): string {
   return `${COOKIE_NAME}=${signCookieValue(deriveSigningKey(SESSION_SECRET), did)}`;
-}
-
-async function setSessionCookie(page: Page, did: string): Promise<void> {
-  const signingKey = deriveSigningKey(SESSION_SECRET);
-  const signedValue = signCookieValue(signingKey, did);
-
-  const baseURL =
-    process.env.PLAYWRIGHT_BASE_URL || "https://happyview.127-0-0-1.sslip.io";
-  const url = new URL(baseURL);
-
-  await page.context().addCookies([
-    {
-      name: COOKIE_NAME,
-      value: signedValue,
-      domain: url.hostname,
-      path: "/",
-      httpOnly: true,
-      sameSite: "Lax",
-      secure: url.protocol === "https:",
-    },
-  ]);
 }
 
 /**
@@ -417,10 +337,11 @@ export async function dpopKeyIdForProvision(
       "SELECT id FROM happyview_dpop_keys WHERE provision_id = $1",
       [provisionId],
     );
-    if (rows.length === 0) {
+    const row = rows[0];
+    if (!row) {
       throw new Error(`no happyview_dpop_keys row for ${provisionId}`);
     }
-    return rows[0].id;
+    return row.id;
   } finally {
     await client.end();
   }

@@ -1,26 +1,12 @@
-import { expect, test, type Page } from "@playwright/test";
+import { test, expect, type Page } from "./fixtures";
 
-import { loginAsTestAdmin } from "./auth-helper";
+const TEXT = "Help shape HappyView.";
 
-const TOAST = /help shape happyview/i;
-
-// The telemetry toast itself, rather than whichever toast is on screen. The
-// dashboard raises others -- a plugin update, for one -- and a bare
-// `getByRole("button", { name: /^review$/i })` matches theirs too, which is a
-// strict-mode violation rather than a wrong click.
-function telemetryToast(page: import("@playwright/test").Page) {
-  return page.getByRole("listitem").filter({ hasText: TOAST });
-}
+const prompt = (page: Page) => page.getByRole("region", { name: "Telemetry" }).filter({ hasText: TEXT });
 
 /**
- * Stub the consent read.
- *
- * The suite runs serially against one shared database and there is no API to
- * *un*-answer the telemetry question — by design, since "never again" is the
- * whole point. Driving the prompt from real state would therefore work exactly
- * once, and only in whichever test happened to run first. Stubbing the read
- * makes each case independent of run order; the dismissal write below is left
- * unstubbed so it still exercises the real endpoint.
+ * There's no way to un-answer the question, so the consent read is stubbed
+ * and each case runs on its own; the dismissal write still reaches the server.
  */
 async function withPrompted(page: Page, prompted: boolean) {
   await page.route(
@@ -28,86 +14,46 @@ async function withPrompted(page: Page, prompted: boolean) {
     async (route) => {
       if (route.request().method() !== "GET") return route.fallback();
       const res = await route.fetch();
-      const body = await res.json();
-      await route.fulfill({ json: { ...body, prompted } });
+      await route.fulfill({ json: { ...(await res.json()), prompted } });
     },
   );
 }
 
+const dismissal = (page: Page) => page.waitForResponse((res) => res.url().includes("/admin/settings/telemetry/dismiss") && res.request().method() === "POST");
+
 test.describe("telemetry prompt", () => {
-  test.beforeEach(async ({ page }) => {
-    await loginAsTestAdmin(page);
-  });
-
-  test("asks an instance that has never been asked", async ({ page }) => {
+  test("asks an instance that has never been asked, and says what's left out", async ({ page }) => {
     await withPrompted(page, false);
-    await page.goto("/dashboard");
-
-    await expect(page.getByText(TOAST)).toBeVisible();
-    // The motivation has to be on the toast itself — this is the only time it
-    // is ever shown, so "click through to find out why" is one click too many.
-    await expect(page.getByText(/no records, handles, or dids/i)).toBeVisible();
+    await page.goto("/dashboard/");
+    await expect(prompt(page)).toBeVisible();
+    await expect(prompt(page)).toContainText("No records, handles, or DIDs are ever included.");
   });
 
   test("stays quiet once the question has been answered", async ({ page }) => {
     await withPrompted(page, true);
-
-    // Absence is only meaningful once the read the toast depends on has
-    // actually landed — otherwise this passes by checking too early, which is
-    // exactly how a broken guard would slip through. Wait for that response
-    // specifically, then let the page settle so React has flushed.
-    const consentRead = page.waitForResponse(
-      (res) =>
-        new URL(res.url()).pathname === "/admin/settings/telemetry" &&
-        res.request().method() === "GET",
-    );
-    await page.goto("/dashboard");
-    await consentRead;
+    const read = page.waitForResponse((res) => new URL(res.url()).pathname === "/admin/settings/telemetry" && res.request().method() === "GET");
+    await page.goto("/dashboard/");
+    await read;
     await page.waitForLoadState("networkidle");
-
-    await expect(page.getByText(TOAST)).toHaveCount(0);
+    await expect(page.getByText(TEXT)).toHaveCount(0);
   });
 
-  test("Review records the answer and opens the telemetry page", async ({
-    page,
-  }) => {
+  test("Review records the answer and opens the telemetry page", async ({ page }) => {
     await withPrompted(page, false);
-    await page.goto("/dashboard");
-    await expect(page.getByText(TOAST)).toBeVisible();
-
-    const dismissed = page.waitForResponse(
-      (res) =>
-        res.url().includes("/admin/settings/telemetry/dismiss") &&
-        res.request().method() === "POST",
-    );
-    await telemetryToast(page)
-      .getByRole("button", { name: /^review$/i })
-      .click();
-
-    await dismissed;
-    await expect(page).toHaveURL(/\/dashboard\/settings\/telemetry\/?$/);
+    await page.goto("/dashboard/");
+    const dismissed = dismissal(page);
+    await prompt(page).getByRole("button", { name: "Review" }).click();
+    expect((await dismissed).ok()).toBe(true);
+    await expect(page).toHaveURL(/\/dashboard\/telemetry$/);
+    await expect(page.getByRole("heading", { name: "Telemetry" })).toBeVisible();
   });
 
-  test("dismissing records the answer, so it is never asked again", async ({
-    page,
-  }) => {
+  test("Not now records the answer, so it isn't asked again", async ({ page }) => {
     await withPrompted(page, false);
-    await page.goto("/dashboard");
-    await expect(page.getByText(TOAST)).toBeVisible();
-
-    const dismissed = page.waitForResponse(
-      (res) =>
-        res.url().includes("/admin/settings/telemetry/dismiss") &&
-        res.request().method() === "POST",
-    );
-    await telemetryToast(page)
-      .getByLabel(/close toast/i)
-      .click();
-
-    // The write is what makes it stick across browsers and admins; a toast
-    // that merely disappears would be back on the next page load.
-    const response = await dismissed;
-    expect(response.ok()).toBe(true);
-    await expect(page.getByText(TOAST)).toHaveCount(0);
+    await page.goto("/dashboard/");
+    const dismissed = dismissal(page);
+    await prompt(page).getByRole("button", { name: "Not now" }).click();
+    expect((await dismissed).ok()).toBe(true);
+    await expect(page.getByText(TEXT)).toHaveCount(0);
   });
 });

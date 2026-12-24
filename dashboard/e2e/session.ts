@@ -81,20 +81,13 @@ export async function routeIdentity(context: BrowserContext): Promise<void> {
   });
 }
 
-/**
- * The stack's PDS can't expand `include:dev.happyview.adminFull`: it resolves
- * permission sets only from public hosts, and the set's authority isn't one
- * here. So every sign-in it grants is refused at /admin. The dashboard's admin
- * requests go to the server as the same account's cookie session instead,
- * which needs no grant. The grant check itself is covered by the server's own
- * tests.
- */
+/** Test only: the stack's PDS can't grant `include:dev.happyview.adminFull`, so the dashboard's /admin requests go as the same DID's cookie session. */
 export async function adminAsCookie(context: BrowserContext, did: string): Promise<void> {
   const cookie = sessionCookie(did);
   await context.route(`${BASE_URL}/admin/**`, async (route) => {
     const { authorization: _a, dpop: _d, "x-client-key": _k, ...headers } = route.request().headers();
     // The browser adds fetch metadata after the route sees the request; a request from the dashboard's own pages is same-origin.
-    const site = new URL(route.request().frame().url()).origin === new URL(BASE_URL).origin ? { "sec-fetch-site": "same-origin" } : {};
+    const site: Record<string, string> = new URL(route.request().frame().url()).origin === new URL(BASE_URL).origin ? { "sec-fetch-site": "same-origin" } : {};
     await route.fulfill({ response: await route.fetch({ headers: { ...headers, ...site, cookie } }) });
   });
 }
