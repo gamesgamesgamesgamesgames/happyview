@@ -1559,20 +1559,6 @@ function seedApiClients(): ApiClient[] {
       builtin: false,
       spaceConsent: false,
     },
-    {
-      id: "builtin-hpy",
-      key: "hvc_hpy",
-      name: "hpy",
-      clientUri: "https://happyview.dev",
-      clientIdUrl: "https://happyview.dev/hpy/client-metadata.json",
-      scopes: "atproto include:dev.happyview.adminFull",
-      rateLimitCapacity: null,
-      rateLimitRefill: null,
-      active: true,
-      createdAt: iso(1 * HOUR),
-      builtin: true,
-      spaceConsent: false,
-    },
   ];
 }
 

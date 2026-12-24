@@ -62,9 +62,8 @@ describe("logs", () => {
 });
 
 describe("API clients", () => {
-  test("list, with the built-in hpy client marked", async () => {
-    const clients = await api().listApiClients();
-    expect(clients.find((c) => c.builtin)?.key).toBe("hvc_hpy");
+  test("list", async () => {
+    expect((await api().listApiClients()).some((c) => c.builtin)).toBe(false);
     expect(rateLimitLine({ rateLimitCapacity: 500, rateLimitRefill: 10 })).toBe("500 tokens, 10/s");
     expect(rateLimitLine({ rateLimitCapacity: null, rateLimitRefill: null })).toBeNull();
   });

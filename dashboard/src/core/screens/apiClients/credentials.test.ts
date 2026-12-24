@@ -179,10 +179,6 @@ describe("credentials on fixtures", () => {
     await expect(api.addClientSecret(WEB, "x".repeat(101))).rejects.toMatchObject({ kind: "invalid" });
   });
 
-  test("the built-in client's credentials can't be touched", async () => {
-    await expect(fixtures().addClientSecret("builtin-hpy", "x")).rejects.toMatchObject({ kind: "forbidden" });
-  });
-
   test("a key is generated, staged, switched, revoked and removed", async () => {
     const api = fixtures();
     const client = "01JB8W9A2K";

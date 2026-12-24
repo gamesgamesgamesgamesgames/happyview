@@ -209,15 +209,13 @@ describe("API clients", () => {
     expect((await api.createApiClient({ ...input, type: "public" })).secret).toBeNull();
   });
 
-  test("disable and delete, but never the built-in client", async () => {
+  test("disable and delete", async () => {
     const api = fixtures();
-    const [first] = (await api.listApiClients()).filter((c) => !c.builtin);
+    const [first] = await api.listApiClients();
     await api.setApiClientActive(first!.id, false);
     expect((await api.listApiClients()).find((c) => c.id === first!.id)!.active).toBe(false);
     await api.deleteApiClient(first!.id);
     expect((await api.listApiClients()).some((c) => c.id === first!.id)).toBe(false);
-    await expect(api.deleteApiClient("builtin-hpy")).rejects.toMatchObject({ status: 409 });
-    await expect(api.setApiClientActive("builtin-hpy", false)).rejects.toMatchObject({ status: 409 });
   });
 
   test("the adapter sends the documented fields and returns the secret without keeping it", async () => {
@@ -307,7 +305,6 @@ describe("API clients' rate limit (HAP-460)", () => {
     await api.updateApiClient(web!.id, { rateLimit: { mode: "off" } });
     // Off keeps the bucket, so switching back finds it.
     expect((await api.listApiClients()).find((c) => c.id === web!.id)).toMatchObject({ rateLimitEnabled: false, rateLimitCapacity: 500 });
-    await expect(api.updateApiClient("builtin-hpy", { name: "x" })).rejects.toMatchObject({ status: 409 });
   });
 });
 
@@ -374,13 +371,12 @@ describe("API client space consent (HAP-547)", () => {
     expect(on.calls.at(-1)).toEqual({ method: "PUT", path: "/admin/api-clients/c1", json: { require_space_consent: false } });
   });
 
-  test("fixtures: new clients default to own app; the built-in client can't change", async () => {
+  test("fixtures: new clients default to own app", async () => {
     const api = createFixtureAdapter({ latencyMs: 0 });
     const made = await api.createApiClient({ ...input, requireSpaceConsent: undefined });
     expect(made.client.spaceConsent).toBe(false);
     await api.setApiClientSpaceConsent(made.client.id, true);
     expect((await api.listApiClients()).find((c) => c.id === made.client.id)!.spaceConsent).toBe(true);
-    await expect(api.setApiClientSpaceConsent("builtin-hpy", true)).rejects.toMatchObject({ status: 409 });
   });
 });
 
