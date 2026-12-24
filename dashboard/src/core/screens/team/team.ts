@@ -38,6 +38,7 @@ onInstance("[data-screen=team]", (root, { api, viewerDid, extensions }, signal) 
   let editing: TeamMember | null = null;
   let target: TeamMember | null = null;
   let picker: Picker | undefined;
+  let pickerRun: AbortController | undefined;
 
   redraw($("[data-slot=note]"), extensions?.teamNote?.());
   const team = resource(() => api.listTeam(), () => draw(), signal);
@@ -112,7 +113,10 @@ onInstance("[data-screen=team]", (root, { api, viewerDid, extensions }, signal) 
                     editing = member;
                     editingDialog.querySelector(".hv-dialog-title")!.textContent = `Permissions for ${name}`;
                     editingDialog.querySelector<HTMLElement>("[data-slot=unknown]")!.hidden = !viewer().unknown;
-                    picker = permissionPicker(editingDialog.querySelector("[data-permission-picker]")!, { catalog: permissions(), grantable: viewer().holds }, signal);
+                    pickerRun?.abort();
+                    pickerRun = new AbortController();
+                    signal.addEventListener("abort", () => pickerRun?.abort(), { signal: pickerRun.signal });
+                    picker = permissionPicker(editingDialog.querySelector("[data-permission-picker]")!, { catalog: permissions(), grantable: viewer().holds }, pickerRun.signal);
                     picker.set(new Set(member.permissions), member.permissions);
                     openDialog(editingDialog, event.currentTarget as HTMLElement);
                   },

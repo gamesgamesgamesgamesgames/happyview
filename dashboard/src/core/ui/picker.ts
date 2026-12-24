@@ -36,7 +36,7 @@ export function permissionPicker(
   const tally = root.querySelector<HTMLElement>("[data-slot=tally]")!;
   const all = root.querySelector<HTMLLabelElement>("[data-slot=all]")!;
   const allBox = all.querySelector("input")!;
-  const allText = all.appendChild(document.createTextNode(""));
+  const allText = all.querySelector("[data-slot=all-label]") ?? all.appendChild(h("span", { "data-slot": "all-label" }));
   let allChange: (on: boolean) => void = () => {};
   allBox.addEventListener("change", () => allChange(allBox.dataset.state !== "on"), { signal });
   const slot = root.querySelector<HTMLElement>("[data-slot=groups]")!;
@@ -97,7 +97,7 @@ export function permissionPicker(
     );
     const every = check(shown);
     all.hidden = shown.length === 0;
-    allText.data = query ? "All matches" : "All permissions";
+    allText.textContent = query ? "All matches" : "All permissions";
     allBox.checked = every.state === "on";
     allBox.indeterminate = every.state === "mixed";
     allBox.dataset.state = every.state;

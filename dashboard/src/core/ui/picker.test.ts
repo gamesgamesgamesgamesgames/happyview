@@ -30,6 +30,12 @@ function mount() {
 const switchFor = (root: HTMLElement, name: string) => [...root.querySelectorAll<HTMLButtonElement>("[role=switch]")].find((s) => s.closest(".hv-setting")!.textContent!.startsWith(name))!;
 
 describe("permissionPicker", () => {
+  test("opened again on the same dialog, it says All permissions once", () => {
+    const root = mount();
+    for (let i = 0; i < 3; i++) permissionPicker(root, { catalog }, new AbortController().signal).set(new Set(), []);
+    expect(root.querySelector("[data-slot=all]")!.textContent).toBe("All permissions");
+  });
+
   test("switches keep linked keys, and the tally counts what changed", () => {
     const root = mount();
     const seen: string[][] = [];
