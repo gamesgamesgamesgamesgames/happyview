@@ -191,7 +191,7 @@ onInstance("[data-screen=spaces]", (root, instance, signal) => {
                 { class: "hv-row-main" },
                 h(
                   "div",
-                  { class: "hv-row-head" },
+                  { class: "hv-row-head hv-row-head--badge" },
                   h(
                     "h2",
                     { class: "hv-row-title" },
