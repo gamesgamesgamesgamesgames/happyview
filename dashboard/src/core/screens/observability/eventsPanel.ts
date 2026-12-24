@@ -4,7 +4,7 @@ import { button, emptyState, fact, h, loading, redraw, skeleton, type Child } fr
 import { host } from "../../dom/host";
 import { choiceMenu } from "../../dom/menu";
 import { currentCursor, firstPage, nextPage, pageIndex, pager, previousPage, type Paging } from "../../dom/pager";
-import { failed, resource, type Resource } from "../../dom/resource";
+import { failed, resource, staleNotice, type Resource } from "../../dom/resource";
 import type { CoreInstance } from "../../shell/instance";
 import { formatTimestamp } from "../../format";
 import { memberNames } from "../../ui/memberName";
@@ -302,8 +302,8 @@ export function eventsPanel(panel: HTMLElement, { api }: CoreInstance, signal: A
     if (shape === drawn) return;
     drawn = shape;
     rows = events.length > 0 ? h("ul", { class: "hv-rows", "aria-label": "Events" }, events.map(row)) : undefined;
-    redraw(
-      slot,
+    redraw(slot, [
+      staleNotice(state, page.reload),
       events.length === 0
         ? active
           ? h(
@@ -334,11 +334,12 @@ export function eventsPanel(panel: HTMLElement, { api }: CoreInstance, signal: A
               },
             }),
           ],
-    );
+    ]);
   }
 
   const poll = setInterval(() => {
-    if (document.visibilityState !== "hidden" && pageIndex(paging) === 0 && page.get().status === "ready") page.reload();
+    const now = page.get();
+    if (document.visibilityState !== "hidden" && pageIndex(paging) === 0 && now.status === "ready" && !now.stale) page.reload();
   }, POLL_MS);
   signal.addEventListener("abort", () => clearInterval(poll));
 

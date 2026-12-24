@@ -1,6 +1,6 @@
 import { badge, settingRow, stackedTable, timestamp } from "../../dom/bits";
 import { h, redraw, skeleton } from "../../dom/h";
-import { failed, resource } from "../../dom/resource";
+import { failed, resource, staleNotice } from "../../dom/resource";
 import { formatCount, formatDuration } from "../../format";
 import type { CoreInstance } from "../../shell/instance";
 import { addSample, liveChart, type LiveSample } from "../../ui/liveChart";
@@ -13,7 +13,7 @@ const muted = (text: string) => h("span", { class: "hv-muted" }, text);
 /**
  * Observability › Jetstream (GET /admin/jetstream/status): the live
  * consumer, read again every 5 seconds while the tab is open and the read
- * works, so a failing read doesn't announce its error every 5 seconds. The
+ * works; one that fails stops the reads, says so, and offers to try again. The
  * charts are what this page has read: the instance keeps no history.
  */
 export function jetstreamPanel(panel: HTMLElement, { api }: CoreInstance, signal: AbortSignal): void {
@@ -22,7 +22,8 @@ export function jetstreamPanel(panel: HTMLElement, { api }: CoreInstance, signal
   let seen: unknown;
   const status = resource(() => api.getJetstreamStatus(), () => draw(), signal);
   const timer = setInterval(() => {
-    if (!document.hidden && status.get().status === "ready") status.reload();
+    const now = status.get();
+    if (!document.hidden && now.status === "ready" && !now.stale) status.reload();
   }, 5000);
   signal.addEventListener("abort", () => clearInterval(timer));
 
@@ -42,6 +43,7 @@ export function jetstreamPanel(panel: HTMLElement, { api }: CoreInstance, signal
       h(
         "div",
         { class: "hv-stack" },
+        staleNotice(state, status.reload),
         h(
           "section",
           { class: "hv-section", "aria-labelledby": "js-heading" },
