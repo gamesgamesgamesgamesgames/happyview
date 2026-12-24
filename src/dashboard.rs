@@ -5,13 +5,16 @@
 use std::borrow::Cow;
 use std::collections::HashMap;
 use std::path::PathBuf;
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, LazyLock, Mutex};
 
 use axum::Router;
 use axum::http::{HeaderValue, StatusCode, Uri, header};
 use axum::response::{IntoResponse, Redirect, Response};
 use axum::routing::get;
+use base64::Engine;
 use bytes::Bytes;
+use regex::Regex;
+use sha2::{Digest, Sha256};
 
 use crate::config::Config;
 
@@ -23,6 +26,80 @@ pub const MOUNT: &str = "/dashboard";
 pub const BASE_PATH_SENTINEL: &str = "/__HAPPYVIEW_BP__";
 
 const REWRITTEN_EXTENSIONS: &[&str] = &["html", "js", "css"];
+
+/// The policy the dashboard's pages go out with. Every script is one of its
+/// own files or an inline script of that very page, by hash; it connects to
+/// any https origin, since it signs in with whichever PDS a user has.
+const CSP: &[(&str, &[&str])] = &[
+    ("default-src", &["'self'"]),
+    ("script-src", &["'self'"]),
+    ("style-src", &["'self'", "'unsafe-inline'"]),
+    ("img-src", &["'self'", "data:", "blob:", "https:"]),
+    ("font-src", &["'self'", "data:"]),
+    ("connect-src", &["'self'", "https:"]),
+    ("worker-src", &["'self'", "blob:"]),
+    ("frame-src", &["'none'"]),
+    ("object-src", &["'none'"]),
+    ("base-uri", &["'self'"]),
+    ("form-action", &["'self'"]),
+    ("frame-ancestors", &["'none'"]),
+];
+
+/// An instance on a loopback address also reaches a PDS run beside it.
+const LOOPBACK_CONNECT: &[&str] = &["http://127.0.0.1:*", "http://localhost:*"];
+
+static INLINE_SCRIPT: LazyLock<Regex> =
+    LazyLock::new(|| Regex::new(r"(?s)<script([^>]*)>(.*?)</script>").unwrap());
+
+/// Adds the `script-src` hash of each inline script in `html` to `hashes`, once each.
+fn inline_script_hashes(html: &str, hashes: &mut Vec<String>) {
+    for found in INLINE_SCRIPT.captures_iter(html) {
+        let (attributes, body) = (&found[1], &found[2]);
+        if body.is_empty() || attributes.contains(" src=") {
+            continue;
+        }
+        let hash = format!(
+            "'sha256-{}'",
+            base64::engine::general_purpose::STANDARD.encode(Sha256::digest(body.as_bytes()))
+        );
+        if !hashes.contains(&hash) {
+            hashes.push(hash);
+        }
+    }
+}
+
+/// A page's policy names the inline scripts of every page in the build, as
+/// well as its own: the router moves between pages under the first one's.
+fn csp_for(html: &[u8], every_page: &[String], loopback: bool) -> HeaderValue {
+    let mut hashes = every_page.to_vec();
+    if let Ok(text) = std::str::from_utf8(html) {
+        inline_script_hashes(text, &mut hashes);
+    }
+    let policy = CSP
+        .iter()
+        .map(|(name, sources)| {
+            let extra: Vec<&str> = match *name {
+                "script-src" => hashes.iter().map(String::as_str).collect(),
+                "connect-src" if loopback => LOOPBACK_CONNECT.to_vec(),
+                _ => Vec::new(),
+            };
+            std::iter::once(*name)
+                .chain(sources.iter().copied())
+                .chain(extra)
+                .collect::<Vec<_>>()
+                .join(" ")
+        })
+        .collect::<Vec<_>>()
+        .join("; ");
+    HeaderValue::from_str(&policy).unwrap_or(HeaderValue::from_static("default-src 'self'"))
+}
+
+fn is_loopback(public_url: &str) -> bool {
+    url::Url::parse(public_url).is_ok_and(|url| {
+        url.scheme() == "http"
+            && matches!(url.host_str(), Some("127.0.0.1" | "localhost" | "[::1]"))
+    })
+}
 
 pub enum Source {
     Dir(PathBuf),
@@ -163,9 +240,26 @@ pub trait Assets: Send + Sync + 'static {
     fn exists(&self, path: &str) -> bool {
         self.get(path).is_some()
     }
+
+    /// Every file's path, relative to the build.
+    fn paths(&self) -> Vec<String>;
 }
 
 struct DirAssets(PathBuf);
+
+fn walk(root: &std::path::Path, dir: &std::path::Path, found: &mut Vec<String>) {
+    let Ok(entries) = std::fs::read_dir(dir) else {
+        return;
+    };
+    for entry in entries.flatten() {
+        let path = entry.path();
+        if path.is_dir() {
+            walk(root, &path, found);
+        } else if let Ok(rel) = path.strip_prefix(root) {
+            found.push(rel.to_string_lossy().replace('\\', "/"));
+        }
+    }
+}
 
 impl Assets for DirAssets {
     fn get(&self, path: &str) -> Option<Cow<'static, [u8]>> {
@@ -174,6 +268,12 @@ impl Assets for DirAssets {
 
     fn exists(&self, path: &str) -> bool {
         self.0.join(path).is_file()
+    }
+
+    fn paths(&self) -> Vec<String> {
+        let mut found = Vec::new();
+        walk(&self.0, &self.0, &mut found);
+        found
     }
 }
 
@@ -185,16 +285,34 @@ pub struct Dashboard {
     /// Text files compiled into the binary, rewritten once rather than on
     /// every request. Files read from disk can change, so they aren't kept.
     rewritten: Mutex<HashMap<String, Bytes>>,
+    loopback: bool,
+    scripts: Vec<String>,
 }
 
 impl Dashboard {
     pub fn new(assets: Arc<dyn Assets>, config: &Config) -> Self {
+        let mut scripts = Vec::new();
+        let mut pages: Vec<String> = assets
+            .paths()
+            .into_iter()
+            .filter(|path| path.ends_with(".html"))
+            .collect();
+        pages.sort();
+        for page in pages {
+            if let Some(raw) = assets.get(&page)
+                && let Ok(text) = std::str::from_utf8(&raw)
+            {
+                inline_script_hashes(text, &mut scripts);
+            }
+        }
         Self {
+            scripts,
             assets,
             base_path: config.base_path.clone().unwrap_or_default(),
             config: Bytes::from(dashboard_json(config).to_string()),
             metadata: Bytes::from(client_metadata(config).to_string()),
             rewritten: Default::default(),
+            loopback: is_loopback(&config.public_url),
         }
     }
 
@@ -203,6 +321,15 @@ impl Dashboard {
     /// build's `_redirects` says; anything else that isn't a file is the root
     /// page, which says there's nothing there.
     pub fn respond(&self, rel: &str) -> Response {
+        let mut res = self.find(rel);
+        res.headers_mut().insert(
+            header::X_CONTENT_TYPE_OPTIONS,
+            HeaderValue::from_static("nosniff"),
+        );
+        res
+    }
+
+    fn find(&self, rel: &str) -> Response {
         let rel = rel.trim_start_matches('/');
         match rel {
             "dashboard.json" => return generated(self.config.clone()),
@@ -274,20 +401,25 @@ impl Dashboard {
         } else {
             "no-cache"
         };
-        Some(
-            (
-                [
-                    (
-                        header::CONTENT_TYPE,
-                        HeaderValue::from_str(mime.as_ref())
-                            .unwrap_or(HeaderValue::from_static("application/octet-stream")),
-                    ),
-                    (header::CACHE_CONTROL, HeaderValue::from_static(cache)),
-                ],
-                bytes,
-            )
-                .into_response(),
+        let csp = (mime.essence_str() == "text/html")
+            .then(|| csp_for(&bytes, &self.scripts, self.loopback));
+        let mut res = (
+            [
+                (
+                    header::CONTENT_TYPE,
+                    HeaderValue::from_str(mime.as_ref())
+                        .unwrap_or(HeaderValue::from_static("application/octet-stream")),
+                ),
+                (header::CACHE_CONTROL, HeaderValue::from_static(cache)),
+            ],
+            bytes,
         )
+            .into_response();
+        if let Some(csp) = csp {
+            res.headers_mut()
+                .insert(header::CONTENT_SECURITY_POLICY, csp);
+        }
+        Some(res)
     }
 
     /// A text file that isn't UTF-8 can't be searched for the sentinel
@@ -334,6 +466,10 @@ mod embedded {
         fn get(&self, path: &str) -> Option<Cow<'static, [u8]>> {
             Build::get(path).map(|f| f.data)
         }
+
+        fn paths(&self) -> Vec<String> {
+            Build::iter().map(|path| path.into_owned()).collect()
+        }
     }
 
     pub(super) fn assets() -> Arc<dyn Assets> {
@@ -378,6 +514,10 @@ mod tests {
         fn get(&self, path: &str) -> Option<Cow<'static, [u8]>> {
             self.0.get(path).map(|b| Cow::Borrowed(*b))
         }
+
+        fn paths(&self) -> Vec<String> {
+            self.0.keys().map(|path| path.to_string()).collect()
+        }
     }
 
     fn build() -> Arc<dyn Assets> {
@@ -392,6 +532,10 @@ mod tests {
             ("lexicons/_/records/_/_/index.html", b"record".as_slice()),
             ("plugins/add/_/_/index.html", b"registry plugin".as_slice()),
             ("scripts/_/edit/index.html", b"edit".as_slice()),
+            (
+                "settings/index.html",
+                b"<script type=\"module\" src=\"/_astro/a.js\"></script><script>go()</script><script>go()</script>".as_slice(),
+            ),
             (
                 "_astro/app.js",
                 b"fetch(\"/__HAPPYVIEW_BP__/admin\")".as_slice(),
@@ -414,6 +558,72 @@ mod tests {
     async fn body(res: Response) -> String {
         use http_body_util::BodyExt;
         String::from_utf8(res.into_body().collect().await.unwrap().to_bytes().to_vec()).unwrap()
+    }
+
+    #[tokio::test]
+    async fn pages_carry_a_policy_that_names_their_inline_scripts() {
+        let d = dashboard(None);
+        let res = d.respond("/settings");
+        let csp = res.headers()["content-security-policy"]
+            .to_str()
+            .unwrap()
+            .to_string();
+        let go = format!(
+            "'sha256-{}'",
+            base64::engine::general_purpose::STANDARD.encode(Sha256::digest(b"go()"))
+        );
+        assert!(csp.contains(&format!("script-src 'self' {go};")), "{csp}");
+        assert_eq!(csp.matches("sha256-").count(), 1);
+        for directive in [
+            "worker-src 'self' blob:",
+            "style-src 'self' 'unsafe-inline'",
+            "img-src 'self' data: blob: https:",
+            "connect-src 'self' https:;",
+            "frame-ancestors 'none'",
+            "object-src 'none'",
+            "base-uri 'self'",
+        ] {
+            assert!(csp.contains(directive), "{directive} in {csp}");
+        }
+        assert_eq!(res.headers()["x-content-type-options"], "nosniff");
+        let elsewhere = d.respond("/lexicons");
+        assert!(
+            elsewhere.headers()["content-security-policy"]
+                .to_str()
+                .unwrap()
+                .contains(&go)
+        );
+    }
+
+    #[tokio::test]
+    async fn only_pages_carry_the_policy_and_every_answer_is_nosniff() {
+        let d = dashboard(None);
+        for rel in ["/_astro/app.js", "/logo.png", "/dashboard.json", "/nope.js"] {
+            let res = d.respond(rel);
+            assert!(
+                res.headers().get("content-security-policy").is_none(),
+                "{rel}"
+            );
+            assert_eq!(res.headers()["x-content-type-options"], "nosniff", "{rel}");
+        }
+    }
+
+    #[test]
+    fn a_loopback_instance_also_connects_to_loopback_http() {
+        assert!(
+            csp_for(b"", &[], true)
+                .to_str()
+                .unwrap()
+                .contains("connect-src 'self' https: http://127.0.0.1:* http://localhost:*;")
+        );
+        assert!(
+            !csp_for(b"", &[], false)
+                .to_str()
+                .unwrap()
+                .contains("127.0.0.1")
+        );
+        assert!(is_loopback("http://127.0.0.1:3000"));
+        assert!(!is_loopback("https://hv.example"));
     }
 
     #[tokio::test]
