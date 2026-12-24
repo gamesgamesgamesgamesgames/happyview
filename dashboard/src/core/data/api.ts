@@ -87,6 +87,8 @@ import type {
   LexiconType,
   LexiconSummary,
   PublishResult,
+  RecordDeletion,
+  Resolution,
   RecordPage,
   RecordQuery,
   SaveResult,
@@ -119,7 +121,7 @@ export interface AdminApi {
    * `create`, refuses one that already exists rather than replacing it.
    * Rejects with kind `invalid` and `issues` when it can't be stored.
    */
-  saveLexicon(json: unknown, options?: { create?: boolean }): Promise<SaveResult>;
+  saveLexicon(json: unknown, options?: { create?: boolean; indexed?: boolean; backfill?: boolean }): Promise<SaveResult>;
   publishLexicon(nsid: string): Promise<PublishResult>;
   /** Delete an uploaded lexicon, or stop following a network one. */
   /**
@@ -135,10 +137,16 @@ export interface AdminApi {
    */
   resolveNetworkLexicon(nsid: string, signal?: AbortSignal): Promise<ResolvedNetworkLexicon>;
   /**
-   * Follow a network lexicon. `indexed` is for record lexicons; indexing one
-   * starts its backfill, as adding an uploaded lexicon does (decision, Nov 2).
+   * Follow a network lexicon. `indexed` and `backfill` are for record
+   * lexicons; an indexed one backfills unless `backfill` is false, as adding
+   * an uploaded lexicon does (decision, Nov 2).
    */
-  addNetworkLexicon(nsid: string, options: { indexed?: boolean }): Promise<AddedNetworkLexicon>;
+  addNetworkLexicon(nsid: string, options: { indexed?: boolean; backfill?: boolean }): Promise<AddedNetworkLexicon>;
+  /** Fetch a followed network lexicon's schema from its authority again. */
+  refetchNetworkLexicon(nsid: string): Promise<void>;
+
+  /** Look the lexicon's `_lexicon` record up again. */
+  checkLexiconDns(nsid: string): Promise<Resolution>;
 
   listLexiconServices(nsid: string): Promise<ServiceEntry[]>;
   /** Stop routing this lexicon through the service. The service itself stays in the DID document. */
@@ -147,6 +155,11 @@ export interface AdminApi {
   listRecords(nsid: string, query?: RecordQuery): Promise<RecordPage>;
   getRecord(uri: string): Promise<IndexedRecord>;
   deleteRecord(uri: string): Promise<void>;
+  recordDeletion(nsid: string): Promise<RecordDeletion>;
+  /** Delete every record in a collection, as a job. */
+  deleteCollectionRecords(nsid: string): Promise<{ jobId: string }>;
+  /** Check a collection's records against their PDSes, as a job. `apply` also deletes the ones the PDSes no longer hold. */
+  reconcileCollection(nsid: string, options: { apply: boolean }): Promise<{ jobId: string }>;
 
   listScripts(): Promise<ScriptSummary[]>;
   getScript(id: string): Promise<ScriptDetail>;
@@ -205,6 +218,8 @@ export interface AdminApi {
   getJobLogs(id: string, query?: { after?: string; limit?: number }): Promise<JobLogPage>;
 
   listEvents(query?: EventQuery): Promise<EventPage>;
+  /** The reads made under a space access grant, oldest first. */
+  listGrantReads(grantId: string, cursor?: string): Promise<EventPage>;
   /** How many event log entries a purge would delete (GET /admin/events/count): protected entries aren't counted. */
   countEvents(filter: EventPurgeFilter): Promise<number>;
   /** Delete the matching entries in a background job (POST /admin/events/purge). Answers the job's id. */
@@ -686,7 +701,7 @@ export function kindForStatus(status: number): AdminErrorKind {
 export type LexiconQuery = {
   q?: string;
   type?: "record" | "query" | "procedure" | "space" | "definitions";
-  layer?: "project" | "manual" | "network";
+  layer?: "project" | "manual" | "network" | "plugin";
   sort?: "id" | "type" | "layer" | "created_at" | "updated_at" | "record_count";
   dir?: "asc" | "desc";
   limit?: number;

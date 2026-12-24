@@ -12,9 +12,10 @@ export type LexiconType = "record" | "query" | "procedure" | "subscription" | "s
 /**
  * Where a lexicon comes from. `project`: a file in the instance's deployed
  * project. `manual`: uploaded through the admin API or dashboard. `network`:
- * fetched from the network and followed, never edited here.
+ * fetched from the network and followed, never edited here. `plugin`:
+ * installed with a plugin, whose document only the plugin changes.
  */
-export type LexiconSource = "project" | "manual" | "network";
+export type LexiconSource = "project" | "manual" | "network" | "plugin";
 
 /** The account that controls a lexicon's namespace, through its `_lexicon` DNS record. */
 export type Authority = {
@@ -44,6 +45,14 @@ export type Publication = {
   rulePattern?: string;
   /** Whether the matching rule publishes without a click. Rule-wide, not per lexicon. */
   autoPublish: boolean;
+  /** The account the record now in a repo was written to, when that isn't the destination any more. */
+  publishedTo?: string;
+  /** Why the destination can't be published to. */
+  unavailableReason?: string;
+  /** Whether the record in the repo can be removed from here. */
+  canUnpublish?: boolean;
+  /** The last attempt failed: why, and when. */
+  lastError?: { message: string; at?: string };
 };
 
 /** Every trigger a script can answer for one lexicon. */
@@ -103,6 +112,15 @@ export type LexiconSummary = {
   declared?: boolean;
   /** Changed in the dashboard since the last `hpy` deploy: when, and by whom (a DID). */
   editedSinceDeploy?: { at: string; by: string } | null;
+  /** The plugin that installed it, while it owns it, and when the plugin stopped shipping it. */
+  plugin?: { id: string; droppedAt?: string };
+  /** Record lexicons: whether a backfill takes its records. */
+  backfill?: boolean;
+  /** Network lexicons: when its schema was last fetched, and the DID it was fetched from. */
+  lastFetchedAt?: string;
+  authorityDid?: string;
+  /** Project lexicons: a stored copy sits under the file and answers again if the file goes. */
+  shadowsStored?: boolean;
 };
 
 /** Whether the dashboard may change a lexicon or script: anything but a locked project resource. */
@@ -126,6 +144,8 @@ export type Resolution = {
   found: string | null;
   /** The lookup itself failed, such as a timeout. */
   error?: string;
+  /** How many of this instance's lexicons the one record covers. */
+  covers?: number;
 };
 
 export type LexiconSettings = {
@@ -166,8 +186,11 @@ export type IndexedRecord = {
   /** Null where the instance didn't record it. */
   indexedAt: string | null;
   value: unknown;
-  labels: string[];
+  labels: RecordLabel[];
 };
+
+/** A label on a record: its value, and the DID that applied it (the record's own owner for a self-label). */
+export type RecordLabel = { value: string; source: string | null };
 
 export type RecordPage = {
   records: IndexedRecord[];
@@ -176,6 +199,9 @@ export type RecordPage = {
   /** The instance ignored the filters (a release before them): these are the matches on one unfiltered page. */
   unfiltered?: boolean;
 };
+
+/** Whether a collection's records can be deleted here, and how many there are (null when the count gave up). */
+export type RecordDeletion = { count: number | null; deletable: boolean; reason: string | null };
 
 export type RecordQuery = {
   cursor?: string;
@@ -280,7 +306,8 @@ export type ValidationIssue = {
   severity: "error" | "warning";
 };
 
-export type SaveResult = { nsid: string; revision: number; issues: ValidationIssue[] };
+/** `backfillJobId`: the backfill a new record lexicon started, if it did. */
+export type SaveResult = { nsid: string; revision: number; issues: ValidationIssue[]; backfillJobId?: string | null };
 
 export type PublishResult = { ok: true; publishedAt: string } | { ok: false; error: string };
 

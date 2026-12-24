@@ -1,9 +1,9 @@
 import { openDialog, type KeptPath } from "@happyview/design-system/behaviors";
 import { lexiconTitle } from "../../data/nsid";
-import { isLocked, type LexiconDetail } from "../../data/types";
+import { isLocked, type LexiconDetail, type RecordDeletion } from "../../data/types";
 import { confirming } from "../../dom/confirm";
 import { copyButton } from "../../dom/copy";
-import { redraw } from "../../dom/h";
+import { h, redraw } from "../../dom/h";
 import { host } from "../../dom/host";
 import { actionMenu, type ActionEntry } from "../../dom/menu";
 import { headerPart } from "../../dom/pageHeader";
@@ -22,7 +22,7 @@ import { draftsFor, forget, reloaded, type LexiconDrafts } from "./drafts";
 import { jsonPanel, type SaveLexicon } from "./lexiconEditor";
 import { recordSheet } from "./recordSheet";
 import { recordsTab } from "./recordsTab";
-import { deleteLexiconEffect, lexiconTabs, readOnlyReason } from "./rules";
+import { canPublishNow, deleteLexiconEffect, lexiconTabs, publishLabel, readOnlyReason, unpublishEffect } from "./rules";
 import { takeAddedScript } from "../scripts/added";
 import { scriptsTab } from "./scriptsTab";
 import { settingsTab } from "./settingsTab";
@@ -44,6 +44,7 @@ onInstance("[data-screen=lexicon]", (root, instance, signal) => {
   const body = $<HTMLElement>("[data-slot=body]");
   const state = $<HTMLElement>("[data-slot=state]");
   const synced = $<HTMLElement>("[data-slot=synced]");
+  const dropped = $<HTMLElement>("[data-slot=dropped]");
   if (route.screen === "redirect") {
     root.hidden = true;
     host().navigate(`${basePath}${route.to}`, { replace: true });
@@ -52,7 +53,7 @@ onInstance("[data-screen=lexicon]", (root, instance, signal) => {
   root.hidden = false;
   $<HTMLElement>("[data-slot=not-found]").hidden = route.screen === "lexicon" || route.screen === "record";
   if (route.screen !== "lexicon" && route.screen !== "record") {
-    header.hidden = body.hidden = synced.hidden = true;
+    header.hidden = body.hidden = synced.hidden = dropped.hidden = true;
     return;
   }
   const { nsid } = route;
@@ -64,6 +65,7 @@ onInstance("[data-screen=lexicon]", (root, instance, signal) => {
   const withRecords = $<HTMLInputElement>("[data-slot=with-records] input");
   let drafts: LexiconDrafts | undefined;
   let shown: LexiconDetail | undefined;
+  let deletion: RecordDeletion | undefined;
   let started = false;
   const go = (to: LexiconTab) => host().navigate(`${basePath}${corePaths.lexicon(nsid, to)}`);
 
@@ -144,10 +146,11 @@ onInstance("[data-screen=lexicon]", (root, instance, signal) => {
   /** Publish now, and Delete or Remove, where the lexicon allows them. */
   const actions = (lexicon: LexiconDetail) => {
     const items: ActionEntry[] = [];
-    if (lexicon.publication && lexicon.source !== "network" && viewer.holds("lexicons:publish")) {
+    const publication = lexicon.publication;
+    if (publication && lexicon.source !== "network" && viewer.holds("lexicons:publish")) {
       items.push({
-        label: "Publish now",
-        disabled: ["current", "no_rule", "target_unavailable"].includes(lexicon.publication.status),
+        label: publishLabel(publication),
+        disabled: !canPublishNow(publication),
         onSelect: async () => {
           try {
             const result = await api.publishLexicon(nsid);
@@ -159,28 +162,60 @@ onInstance("[data-screen=lexicon]", (root, instance, signal) => {
           }
         },
       });
+      if (publication.publishedAt && publication.canUnpublish !== false && ["current", "outdated", "moved"].includes(publication.status)) {
+        items.push({ label: "Unpublish", onSelect: () => openUnpublish(publication) });
+      }
     }
-    // The instance refuses to delete what its own happyview.toml declares.
-    if (!isLocked(lexicon) && !lexicon.declared && viewer.holds("lexicons:delete")) {
+    if (lexicon.source === "network" && viewer.holds("lexicons:create")) {
+      items.push({
+        label: "Fetch from the network again",
+        onSelect: async () => {
+          try {
+            await api.refetchNetworkLexicon(nsid);
+            toast("Fetched again.");
+            detail.reload();
+          } catch (cause) {
+            toast(cause instanceof Error ? cause.message : "Couldn't fetch it.", "error");
+          }
+        },
+      });
+    }
+    // The instance refuses to delete what its own happyview.toml declares, and what a plugin owns.
+    if (!isLocked(lexicon) && !lexicon.declared && lexicon.source !== "plugin" && viewer.holds("lexicons:delete")) {
       items.push({
         label: lexicon.source === "network" ? "Remove network lexicon" : "Delete lexicon",
         tone: "danger",
-        onSelect: () => openDialog(deleting, $<HTMLElement>("#lexicon-actions-button")),
+        onSelect: () => void openDelete(),
       });
     }
     return items;
+  };
+
+  /** Asks how many records there are, and whether they can go too, before the dialog opens. */
+  const openDelete = async () => {
+    deletion = undefined;
+    if (shown?.type === "record" && viewer.holds("records:delete-collection") && viewer.holds("records:delete")) {
+      deletion = await api.recordDeletion(nsid).catch(() => undefined);
+    }
+    deleteWords();
+    openDialog(deleting, $<HTMLElement>("#lexicon-actions-button"));
   };
 
   /** The delete dialog's words follow the lexicon and whether its records go too. */
   const deleteWords = () => {
     if (!shown) return;
     const network = shown.source === "network";
-    const records = shown.type === "record" && shown.source !== "project" && viewer.holds("records:delete-collection") && viewer.holds("records:delete");
+    const records = shown.type === "record" && viewer.holds("records:delete-collection") && viewer.holds("records:delete") && deletion?.deletable !== false;
+    if (!records) withRecords.checked = false;
     deleting.querySelector(".hv-dialog-title")!.textContent = network ? `Remove network lexicon ${shown.nsid}?` : `Delete ${shown.nsid}?`;
     $("[data-slot=effect]").textContent = deleteLexiconEffect(shown);
     $<HTMLElement>("[data-slot=with-records]").hidden = !records;
-    $("[data-slot=records-label]").textContent = `Also delete its indexed records${shown.recordCount !== undefined ? ` (${formatCount(shown.recordCount)})` : ""}`;
+    const count = deletion?.count ?? shown.recordCount;
+    $("[data-slot=records-label]").textContent = `Also delete its indexed records${count != null ? ` (${formatCount(count)})` : ""}`;
     $<HTMLElement>("[data-slot=kept]").hidden = !records || withRecords.checked;
+    const refused = $<HTMLElement>("[data-slot=records-refused]");
+    refused.textContent = deletion?.deletable === false ? (deletion.reason ?? "") : "";
+    refused.hidden = !refused.textContent;
     const confirm = deleting.querySelector("[data-confirm] .hv-button-body > span:last-child") ?? deleting.querySelector("[data-confirm]")!;
     confirm.textContent = network ? (withRecords.checked ? "Remove and delete records" : "Remove lexicon") : withRecords.checked ? "Delete with its records" : "Delete lexicon";
   };
@@ -202,6 +237,24 @@ onInstance("[data-screen=lexicon]", (root, instance, signal) => {
     signal,
   );
   deleting.setAttribute("aria-describedby", "delete-lexicon-effect");
+
+  const unpublishing = $<HTMLDialogElement>("#lexicon-unpublish");
+  const openUnpublish = (publication: NonNullable<LexiconDetail["publication"]>) => {
+    unpublishing.querySelector(".hv-dialog-title")!.textContent = `Unpublish ${nsid}?`;
+    unpublishing.querySelector("[data-slot=effect]")!.textContent = unpublishEffect(publication);
+    openDialog(unpublishing, $<HTMLElement>("#lexicon-actions-button"));
+  };
+  unpublishing.setAttribute("aria-describedby", "lexicon-unpublish-effect");
+  confirming(
+    unpublishing,
+    async () => {
+      await api.unpublishLexicon(nsid);
+      toast("Unpublished.");
+      detail.reload();
+    },
+    {},
+    signal,
+  );
 
   function start(lexicon: LexiconDetail): void {
     drafts = draftsFor(api, basePath, lexicon);
@@ -244,7 +297,7 @@ onInstance("[data-screen=lexicon]", (root, instance, signal) => {
     header.hidden = body.hidden = waiting !== null;
     redraw(state, waiting ?? staleNotice(loaded, detail.reload));
     if (loaded.status !== "ready") {
-      synced.hidden = true;
+      synced.hidden = dropped.hidden = true;
       return;
     }
     const lexicon = loaded.data;
@@ -260,6 +313,17 @@ onInstance("[data-screen=lexicon]", (root, instance, signal) => {
     const menu = actionMenu({ id: "lexicon-actions", label: "Actions", items, appearance: "button", into: actionSlot.querySelector<HTMLElement>("[data-hv-menu]") ?? undefined });
     if (!menu.isConnected) actionSlot.replaceChildren(menu);
     synced.hidden = !(lexicon.source === "project" && !isLocked(lexicon) && lexicon.editedSinceDeploy);
+    const plugin = lexicon.plugin?.droppedAt ? lexicon.plugin.id : undefined;
+    dropped.hidden = !plugin;
+    redraw(
+      dropped,
+      plugin && [
+        h("strong", null, `The ${plugin} plugin no longer ships this lexicon.`),
+        " It stays in use until you keep or remove it on the ",
+        h("a", { href: `${basePath}${corePaths.plugin(plugin)}` }, "plugin's page"),
+        ".",
+      ],
+    );
     const tabs = tabsFor(lexicon);
     LEXICON_TABS.forEach((key, i) => (links[i]!.closest("li")!.hidden = !tabs.includes(key)));
     deleteWords();

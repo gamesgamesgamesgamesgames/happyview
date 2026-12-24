@@ -2,7 +2,23 @@ import type { EventQuery } from "../../data/types";
 
 export const SEVERITIES = ["info", "warn", "error"] as const;
 /** The event categories the admin API filters by prefix. */
-export const CATEGORIES = ["lexicon", "record", "script", "backfill", "user", "rate_limit"] as const;
+export const CATEGORIES = ["lexicon", "record", "script", "backfill", "plugin", "space", "user", "api_client", "labeler", "linked_repo", "setting", "rate_limit", "admin"] as const;
+
+export const CATEGORY_LABELS: Record<(typeof CATEGORIES)[number], string> = {
+  lexicon: "lexicon",
+  record: "record",
+  script: "script",
+  backfill: "backfill",
+  plugin: "plugin",
+  space: "space",
+  user: "user",
+  api_client: "API client",
+  labeler: "labeler",
+  linked_repo: "linked repo",
+  setting: "setting",
+  rate_limit: "rate limit",
+  admin: "admin",
+};
 /** The quick time windows; "custom" takes dates. */
 export const WINDOWS = [
   { id: "1h", label: "Last hour", ms: 3_600_000 },

@@ -1,6 +1,6 @@
 import { AdminApiError, type LexiconQuery } from "../../data/api";
 import { handlerSlots } from "../../data/handlers";
-import { isLocked, type LexiconDetail, type LexiconSettingsPatch, type LexiconSummary, type LexiconType, type RecordQuery, type ValidationIssue } from "../../data/types";
+import { isLocked, type LexiconDetail, type LexiconSettingsPatch, type Publication, type LexiconSummary, type LexiconType, type RecordQuery, type ValidationIssue } from "../../data/types";
 import { lineForPath, parseJson, validateLexicon } from "../../data/validate";
 import type { LexiconTab } from "../../routes";
 import type { FilterDef, ListState, SortField } from "@happyview/design-system/behaviors";
@@ -34,7 +34,7 @@ export function lexiconTabs(lexicon: Pick<LexiconDetail, "type" | "source">): Le
   const tabs: LexiconTab[] = ["details", "json"];
   if (handlerSlots(lexicon.type).length > 0) tabs.push("scripts");
   if (lexicon.type === "record") tabs.push("records");
-  if (lexicon.source !== "network") tabs.push("publishing");
+  if (lexicon.source !== "network" && lexicon.source !== "plugin") tabs.push("publishing");
   if (lexicon.type === "record" || lexicon.type === "query" || lexicon.type === "procedure") tabs.push("settings");
   return tabs;
 }
@@ -67,12 +67,13 @@ export function lexiconFilters(types: LexiconType[]): FilterDef<LexiconSummary>[
       kind: "choice",
       id: "source",
       label: "Source",
-      // A lexicon added here, pasted, written or synced from a project, is one kind; only the network's differ.
+      // A lexicon added here, pasted, written or synced from a project, is one kind; the network's and a plugin's differ.
       options: [
         { value: "here", label: "Added here" },
         { value: "network", label: "Network" },
+        { value: "plugin", label: "Plugin" },
       ],
-      get: (l) => (l.source === "network" ? "network" : "here"),
+      get: (l) => (l.source === "network" || l.source === "plugin" ? l.source : "here"),
     },
     {
       kind: "choice",
@@ -107,7 +108,7 @@ export function lexiconQuery(query: string, list: ListState): LexiconQuery {
   return {
     q: query.trim() || undefined,
     type: type && (SERVER_TYPES as string[]).includes(type) ? (type as LexiconQuery["type"]) : undefined,
-    layer: list.filters.source?.choice === "network" ? "network" : undefined,
+    layer: list.filters.source?.choice === "network" || list.filters.source?.choice === "plugin" ? list.filters.source.choice : undefined,
     sort: SERVER_SORTS[list.sort] ?? "id",
     dir: list.descending ? "desc" : "asc",
   };
@@ -127,8 +128,9 @@ export function lintText(text: string, expectedId?: string): IssueAt[] {
  * lexicons are followed, and project lexicons belong to the project's
  * files, so both are read-only with the reason shown.
  */
-export function readOnlyReason(lexicon: Pick<LexiconDetail, "source" | "path" | "locked">): string | undefined {
+export function readOnlyReason(lexicon: Pick<LexiconDetail, "source" | "path" | "locked" | "plugin">): string | undefined {
   if (lexicon.source === "network") return "From the network. It updates when its authority publishes a new version.";
+  if (lexicon.source === "plugin") return `Installed with the ${lexicon.plugin?.id ?? "plugin"} plugin. It changes when the plugin ships a new version.`;
   // `locked: true` is a file on the instance's own disk (HAP-548); before HAP-548 every project lexicon is locked.
   if (lexicon.locked === true) return `Defined in ${lexicon.path ?? "the project"} on the instance's own disk. Change it there.`;
   if (isLocked(lexicon)) return `Defined in ${lexicon.path ?? "the project"}. Change it there and deploy.`;
@@ -211,6 +213,25 @@ export function fixedReason(lexicon: Pick<LexiconDetail, "source" | "path" | "lo
   return lexicon.locked === true
     ? `Defined in ${lexicon.path ?? "the project"} on the instance's own disk. Change its indexing and token cost there.`
     : `Defined in ${lexicon.path ?? "the project"}. Change its indexing and token cost there and deploy.`;
+}
+
+type PublicationState = Pick<Publication, "status" | "lastError" | "publishedTo" | "destination" | "autoPublish">;
+
+/** Publish when nothing is published or it's out of date, and again after a failed attempt. */
+export const canPublishNow = (publication: PublicationState) =>
+  ["unpublished", "withdrawn", "outdated", "moved"].includes(publication.status) || (publication.status === "current" && publication.lastError !== undefined);
+
+export const publishLabel = (publication: PublicationState) => (publication.status === "unpublished" || publication.status === "withdrawn" ? "Publish now" : "Republish");
+
+/** What unpublishing does, for its dialog. */
+export function unpublishEffect(publication: PublicationState): string {
+  const where = publication.publishedTo ?? publication.destination?.handle ?? publication.destination?.did;
+  return [
+    `This deletes its schema record${where ? ` from ${where}` : ""}, so other apps can't resolve this lexicon any more.`,
+    publication.autoPublish && "Automatic publishing skips it until it's published by hand.",
+  ]
+    .filter(Boolean)
+    .join(" ");
 }
 
 /** What deleting or removing a lexicon does, for its dialog. */

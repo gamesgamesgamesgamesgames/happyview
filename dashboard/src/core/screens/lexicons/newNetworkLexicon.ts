@@ -33,6 +33,7 @@ onInstance("[data-screen=new-network-lexicon]", (root, instance, signal) => {
   let typed = "";
   let lookup: Lookup | null = null;
   let indexed = true;
+  let backfill = true;
   let adding = false;
   let timer: ReturnType<typeof setTimeout> | undefined;
   let running: AbortController | undefined;
@@ -86,7 +87,8 @@ onInstance("[data-screen=new-network-lexicon]", (root, instance, signal) => {
     adding = true;
     draw();
     try {
-      const added = await api.addNetworkLexicon(lexicon.nsid, { indexed: lexicon.type === "record" ? indexed : undefined });
+      const record = lexicon.type === "record";
+      const added = await api.addNetworkLexicon(lexicon.nsid, { indexed: record ? indexed : undefined, backfill: record ? backfill : undefined });
       toast(added.backfillJobId ? `Added ${added.nsid}. Its backfill has started.` : `Added ${added.nsid}.`);
       host().navigate(`${basePath}${corePaths.lexicon(added.nsid)}`, { force: true });
     } catch (cause) {
@@ -117,19 +119,30 @@ onInstance("[data-screen=new-network-lexicon]", (root, instance, signal) => {
               `${lexicon.nsid} is already on this instance. `,
               h("a", { href: `${basePath}${corePaths.lexicon(lexicon.nsid)}` }, "Open it"),
             )
-          : lexicon.type === "record" &&
-            switchRow({
-              label: "Index records",
-              description: backfills
-                ? "Indexing starts a backfill of the records already on the network."
-                : "New records index as they arrive. A backfill of older records needs the backfill:create permission.",
-              checked: indexed,
-              keep: "network-index",
-              onChange: (on) => {
-                indexed = on;
-                draw();
-              },
-            }),
+          : lexicon.type === "record" && [
+              switchRow({
+                label: "Index records",
+                description: backfills ? undefined : "New records index as they arrive. A backfill of older records needs the backfill:create permission.",
+                checked: indexed,
+                keep: "network-index",
+                onChange: (on) => {
+                  indexed = on;
+                  draw();
+                },
+              }),
+              backfills &&
+                indexed &&
+                switchRow({
+                  label: "Backfill existing records",
+                  description: "Fetches the records already on the network.",
+                  checked: backfill,
+                  keep: "network-backfill",
+                  onChange: (on) => {
+                    backfill = on;
+                    draw();
+                  },
+                }),
+            ],
       ],
     );
     redraw(jsonSlot, lexicon && codeView(JSON.stringify(lexicon.json, null, 2), "Lexicon JSON"));

@@ -27,6 +27,7 @@ import { LEXICON_TAB_LABELS } from "./rules";
     <div data-slot="meta"></div>
     <div slot="actions" class="hv-slot" data-slot="actions"></div>
   </PageHeader>
+  <p class="hv-notice" role="note" data-slot="dropped" hidden></p>
   <p class="hv-notice" role="note" data-slot="synced" hidden>
     Changed here since the last deploy, so your local project files may not match until you sync them.
   </p>
@@ -42,6 +43,7 @@ import { LEXICON_TAB_LABELS } from "./rules";
           <div class="hv-toolbar">
             <p class="hv-count" aria-live="polite" data-slot="count"></p>
             <div class="hv-toolbar-end">
+              <span class="hv-slot" data-slot="collection"></span>
               <button type="button" class="hv-icon-button hv-icon-button--secondary" data-action="order"></button>
               <button type="button" class="hv-button hv-button--secondary" aria-expanded="false" aria-controls="record-filters" data-action="filters">
                 <span class="hv-button-body"><Icon grid={24} name="filter" /><span>Filters</span></span>
@@ -85,6 +87,7 @@ import { LEXICON_TAB_LABELS } from "./rules";
             </div>
           </form>
           <p class="hv-notice" role="note" data-slot="unfiltered" hidden></p>
+          <div class="hv-inline" data-slot="selection" data-needs="records:delete"></div>
           <div class="hv-slot" data-slot="list"></div>
           <div class="hv-slot" data-slot="pager"></div>
         </div>
@@ -103,10 +106,20 @@ import { LEXICON_TAB_LABELS } from "./rules";
     <p class="hv-notice" role="note" data-slot="kept">
       Records you keep can only be removed later by adding this lexicon again and deleting it with its records, or in the database.
     </p>
+    <p class="hv-sub" data-slot="records-refused" hidden></p>
     <p class="hv-field-error" role="alert" data-slot="error" hidden></p>
     <Fragment slot="actions">
       <Button data-hv-close="cancel" autofocus>Cancel</Button>
       <Button variant="danger" data-confirm>Delete lexicon</Button>
+    </Fragment>
+  </Dialog>
+
+  <Dialog id="lexicon-unpublish" description="none" title="Unpublish this lexicon?">
+    <p id="lexicon-unpublish-effect" data-slot="effect"></p>
+    <p class="hv-field-error" role="alert" data-slot="error" hidden></p>
+    <Fragment slot="actions">
+      <Button data-hv-close="cancel" autofocus>Cancel</Button>
+      <Button variant="danger" data-confirm>Unpublish</Button>
     </Fragment>
   </Dialog>
 
@@ -147,6 +160,49 @@ import { LEXICON_TAB_LABELS } from "./rules";
     <Fragment slot="actions">
       <Button data-hv-close="cancel" autofocus>Cancel</Button>
       <Button variant="danger" data-confirm>Delete record</Button>
+    </Fragment>
+  </Dialog>
+
+  <Dialog id="records-delete-selected" title="Delete these records from the index?">
+    <p>This removes them from this instance only. They stay in their owners' repos, and each comes back if it changes there.</p>
+    <p class="hv-field-error" role="alert" data-slot="error" hidden></p>
+    <Fragment slot="actions">
+      <Button data-hv-close="cancel" autofocus>Cancel</Button>
+      <Button variant="danger" data-confirm>Delete records</Button>
+    </Fragment>
+  </Dialog>
+
+  <Dialog id="records-delete-all" description="none" title="Delete every record in this collection?">
+    <p id="records-delete-all-effect" data-slot="effect"></p>
+    <p class="hv-notice" role="note" data-slot="vacuum" hidden>
+      This instance hasn't run its one-time database cleanup yet, so the space these records free won't go back to the disk until it does.
+      <a data-slot="database" hidden>Database</a>
+    </p>
+    <div class="hv-field" data-slot="confirm-field">
+      <label for="records-delete-all-name" class="hv-field-label">Type <span class="hv-mono" data-slot="name"></span> to confirm</label>
+      <input id="records-delete-all-name" class="hv-input hv-mono" autocomplete="off" spellcheck="false" />
+    </div>
+    <p class="hv-field-error" role="alert" data-slot="error" hidden></p>
+    <Fragment slot="actions">
+      <Button data-hv-close="cancel" autofocus>Cancel</Button>
+      <Button variant="danger" data-confirm>Delete every record</Button>
+    </Fragment>
+  </Dialog>
+
+  <Dialog id="records-check" description="none" title="Check against PDSes?">
+    <p id="records-check-effect">
+      Compares each account's stored <span class="hv-mono" data-slot="name"></span> records with its PDS and finds the ones the PDS no longer holds. A record
+      counts only once its PDS confirms it's gone. An account whose PDS can't be read, or that lists far fewer records than are stored, is skipped. Requests are
+      paced at five a second.
+    </p>
+    <label class="hv-check">
+      <input type="checkbox" data-slot="report-only" checked />
+      <span>Report only. Untick to also delete the missing records. Each delete runs the collection's delete hook, which can keep the record.</span>
+    </label>
+    <p class="hv-field-error" role="alert" data-slot="error" hidden></p>
+    <Fragment slot="actions">
+      <Button data-hv-close="cancel" autofocus>Cancel</Button>
+      <Button variant="primary" data-confirm>Check</Button>
     </Fragment>
   </Dialog>
 

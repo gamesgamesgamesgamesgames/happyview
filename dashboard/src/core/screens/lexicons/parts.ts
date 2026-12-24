@@ -1,9 +1,9 @@
 import type { AdminApi } from "../../data/api";
 import { handlerSlots, scriptId } from "../../data/handlers";
-import type { LexiconSummary, LexiconType, Publication, ScriptSummary } from "../../data/types";
+import type { IndexedRecord, LexiconSummary, LexiconType, Publication, ScriptSummary } from "../../data/types";
 import { badge, stacked } from "../../dom/bits";
 import { identity } from "../../dom/controls";
-import { fact, frag, h } from "../../dom/h";
+import { fact, frag, h, type Child } from "../../dom/h";
 import { formatCount } from "../../format";
 import { corePaths } from "../../routes";
 import { editedBadge } from "../../ui/memberName";
@@ -75,7 +75,7 @@ export function lexiconCard(lexicon: LexiconSummary, scripts: ScriptSummary[] | 
           "dl",
           { class: "hv-facts hv-facts--stack" },
           fact("namespace authority", authority(api, lexicon)),
-          lexicon.source !== "network" && fact("last publish", publishCell(lexicon.publication)),
+          lexicon.source !== "network" && lexicon.source !== "plugin" && fact("last publish", publishCell(lexicon.publication)),
           lexicon.type === "record" &&
             fact("record count", lexicon.recordCount === undefined ? notApplicable("Not counted") : h("span", { class: "hv-num" }, formatCount(lexicon.recordCount))),
         ),
@@ -105,5 +105,19 @@ export function lexiconCard(lexicon: LexiconSummary, scripts: ScriptSummary[] | 
       ),
     ),
     open(),
+  );
+}
+
+/** A record's labels: its owner's own in a quiet badge, a labeler's as a warning, each saying who applied it. */
+export function recordLabels(record: Pick<IndexedRecord, "did" | "labels">, name?: (did: string) => Child): HTMLElement {
+  return h(
+    "span",
+    { class: "hv-inline" },
+    record.labels.map((label) => {
+      const self = label.source === record.did;
+      const tag = badge(label.value, self ? "neutral" : "warning");
+      tag.title = self ? "Applied by the record's owner" : label.source ? `Applied by ${label.source}` : "Applied by a labeler";
+      return name && label.source && !self ? h("span", { class: "hv-inline" }, tag, h("span", { class: "hv-sub" }, "from ", name(label.source))) : tag;
+    }),
   );
 }

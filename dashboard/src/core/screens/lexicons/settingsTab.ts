@@ -1,11 +1,13 @@
 import { openDialog } from "@happyview/design-system/behaviors";
+import { nsidAuthority } from "../../data/nsid";
 import { isLocked, type LexiconDetail, type ServiceAccess, type ServiceEntry } from "../../data/types";
 import { badge, cloneFrom, settingRow, stackedTable } from "../../dom/bits";
 import { confirming } from "../../dom/confirm";
 import { switchRow } from "../../dom/controls";
 import { copyButton } from "../../dom/copy";
-import { frag, h, redraw, type Child } from "../../dom/h";
+import { button, frag, h, loading, redraw, type Child } from "../../dom/h";
 import { pending, resource } from "../../dom/resource";
+import { formatTimestamp } from "../../format";
 import type { CoreInstance } from "../../shell/instance";
 import { viewing } from "../../shell/viewer";
 import type { LexiconDrafts } from "./drafts";
@@ -28,8 +30,9 @@ function settingFact(label: string, value: Child, sub?: string, hint?: Child): H
   return row;
 }
 
-function resolution(found: NonNullable<LexiconDetail["resolution"]>, copy: HTMLTemplateElement): Child {
-  if (found.expected === null) return [h("span", null, "DNS record"), h("span", { class: "hv-sub" }, `${found.name} · ${found.found ?? "not set"}`)];
+function resolution(found: NonNullable<LexiconDetail["resolution"]>, copy: HTMLTemplateElement, recheck: HTMLButtonElement | null): Child {
+  const covers = found.covers !== undefined && found.covers > 1 && h("span", { class: "hv-sub" }, `It covers all ${found.covers} lexicons under ${found.name.replace(/^_lexicon\./, "")} here.`);
+  if (found.expected === null) return [h("span", null, "DNS record"), h("span", { class: "hv-sub" }, `${found.name} · ${found.found ?? "not set"}`), covers, recheck];
   const matches = found.found === found.expected;
   return [
     h(
@@ -46,6 +49,23 @@ function resolution(found: NonNullable<LexiconDetail["resolution"]>, copy: HTMLT
     ),
     h("span", { class: "hv-sub" }, found.name),
     !matches && h("span", { class: "hv-sub hv-inline" }, `set it to ${found.expected}`, copyButton(copy, found.expected, "Copy record value")),
+    found.error && h("span", { class: "hv-sub hv-danger-text" }, found.error),
+    covers,
+    recheck,
+  ];
+}
+
+/** The last publish, and the last attempt when it failed. */
+function lastPublishCell(publication: LexiconDetail["publication"]): Child {
+  const failed = publication?.lastError;
+  return [
+    publishCell(publication),
+    failed &&
+      h(
+        "span",
+        { class: "hv-sub hv-danger-text" },
+        failed.at ? ["The last attempt, ", h("time", { datetime: failed.at }, formatTimestamp(failed.at)), `, failed: ${failed.message}`] : `The last attempt failed: ${failed.message}`,
+      ),
   ];
 }
 
@@ -80,6 +100,32 @@ export function settingsTab(
   const destination = h("div", { class: "hv-slot" });
   const lastPublish = h("span", { class: "hv-setting-value" });
   const resolved = h("span", { class: "hv-setting-value" });
+  let checked: LexiconDetail["resolution"];
+  let checking = false;
+  const recheck = () => {
+    const press = button(
+      {
+        size: "sm",
+        variant: "ghost",
+        "data-keep": "lexicon-dns-recheck",
+        onclick: async () => {
+          checking = true;
+          sync();
+          try {
+            checked = await api.checkLexiconDns(first.nsid);
+          } catch (cause) {
+            checked = { ...(checked ?? lexicon().resolution ?? { name: `_lexicon.${nsidAuthority(first.nsid)}`, expected: null, found: null }), error: cause instanceof Error ? cause.message : "The lookup failed." };
+          } finally {
+            checking = false;
+            sync();
+          }
+        },
+      },
+      "Check again",
+    );
+    if (checking) loading(press, true);
+    return press;
+  };
   const indexing = h("div", { class: "hv-slot" });
   const limiting = h("div", { class: "hv-slot" });
   const tokenError = h("p", { id: "lexicon-token-error", class: "hv-field-error" });
@@ -126,7 +172,7 @@ export function settingsTab(
           ),
         ),
       // Its services are the instance's settings: reading them needs settings:manage.
-      own && isXrpc && viewer.holds("settings:manage") && services(root, api, first.nsid, first.source === "network", signal),
+      own && isXrpc && viewer.holds("settings:manage") && services(root, api, first.nsid, signal),
     ),
   );
 
@@ -153,17 +199,20 @@ export function settingsTab(
               ),
       );
       const to = now.publication?.destination;
+      const moved = now.publication?.status === "moved" && now.publication.publishedTo;
+      const unavailable = now.publication?.status === "target_unavailable" && now.publication.unavailableReason;
       redraw(
         destination,
         settingFact(
           "Destination",
           to ? (to.handle ? `@${to.handle}` : to.did) : now.publication?.status === "target_unavailable" ? "Unavailable" : "None",
           now.publication?.rulePattern ? `Handled by the ${now.publication.rulePattern} rule` : undefined,
-          extensions?.destinationHint?.(now),
+          moved ? `Its record is still in ${moved}. Republish to move it.` : unavailable || extensions?.destinationHint?.(now),
         ),
       );
-      redraw(lastPublish, publishCell(now.publication));
-      redraw(resolved, now.resolution ? resolution(now.resolution, copy) : muted("Not checked"));
+      redraw(lastPublish, lastPublishCell(now.publication));
+      const found = checked ?? now.resolution;
+      redraw(resolved, found ? resolution(found, copy, recheck()) : [muted("Not checked"), recheck()]);
     }
     if (own && now.type === "record") {
       redraw(
@@ -210,7 +259,7 @@ export function settingsTab(
  * one unbinds the lexicon from it, as the admin API does; the service
  * itself stays in the DID document, which the dialog says.
  */
-function services(root: HTMLElement, api: CoreInstance["api"], nsid: string, fixed: boolean, signal: AbortSignal): HTMLElement {
+function services(root: HTMLElement, api: CoreInstance["api"], nsid: string, signal: AbortSignal): HTMLElement {
   const trash = root.querySelector<HTMLTemplateElement>("template[data-icon=trash]")!;
   const removing = root.querySelector<HTMLDialogElement>("#lexicon-service-remove")!;
   const heading = h("h2", { id: "services-heading", class: "hv-section-title", tabindex: "-1" }, "services");
@@ -248,7 +297,6 @@ function services(root: HTMLElement, api: CoreInstance["api"], nsid: string, fix
         { class: "hv-actions-cell" },
         // A service that routes every lexicon has no binding to remove.
         service.access === "specific" &&
-          !fixed &&
           h(
             "button",
             {

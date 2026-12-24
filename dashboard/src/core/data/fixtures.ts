@@ -41,6 +41,7 @@ import type {
   Publication,
   RecordPage,
   RecordQuery,
+  Resolution,
   SaveResult,
   ScriptDetail,
   ScriptInput,
@@ -169,6 +170,9 @@ type FixtureLexicon = {
   authorityHandle?: string;
   locked?: boolean;
   editedSinceDeploy?: { at: string; by: string } | null;
+  plugin?: { id: string; droppedAt?: string };
+  backfill?: boolean;
+  lastFetchedAt?: string;
 };
 
 function recordDoc(nsid: string, description: string, properties: Record<string, unknown>, required: string[], key = "any") {
@@ -397,7 +401,7 @@ function seedLexicons(): FixtureLexicon[] {
       updatedAt: ago(8 * DAY),
       revision: 1,
       settings: xrpcSettings(10),
-      publication: publication("current", ago(8 * DAY)),
+      publication: { ...publication("current", ago(8 * DAY)), lastError: { message: "The PDS answered 502 Bad Gateway.", at: ago(3 * HOUR) } },
       ...games,
     },
     {
@@ -439,9 +443,39 @@ function seedLexicons(): FixtureLexicon[] {
       recordCount: 48_211,
       createdAt: ago(20 * DAY),
       updatedAt: ago(20 * DAY),
+      lastFetchedAt: ago(2 * HOUR),
+      backfill: true,
       settings: recordSettings(true),
       authorityDid: "did:plc:4v4y5r3lwsbtmsxhile2ljac",
       authorityHandle: "bsky.app",
+    },
+    {
+      nsid: "com.example.search.doc",
+      type: "record",
+      source: "plugin",
+      json: recordDoc("com.example.search.doc", "A document the search plugin indexes.", { title: { type: "string" }, body: { type: "string" } }, ["title"]),
+      recordCount: 1_204,
+      createdAt: ago(9 * DAY),
+      updatedAt: ago(9 * DAY),
+      revision: 1,
+      backfill: true,
+      settings: recordSettings(true),
+      authorityDid: null,
+      plugin: { id: "atmosphere-search" },
+    },
+    {
+      nsid: "com.example.search.legacyDoc",
+      type: "record",
+      source: "plugin",
+      json: recordDoc("com.example.search.legacyDoc", "The search plugin's older document shape.", { title: { type: "string" } }, ["title"]),
+      recordCount: 37,
+      createdAt: ago(40 * DAY),
+      updatedAt: ago(40 * DAY),
+      revision: 2,
+      backfill: false,
+      settings: recordSettings(true),
+      authorityDid: null,
+      plugin: { id: "atmosphere-search", droppedAt: ago(2 * DAY) },
     },
   ];
 }
@@ -975,7 +1009,15 @@ function recordAt(lexicon: FixtureLexicon, index: number): IndexedRecord {
     createdAt,
     indexedAt,
     value,
-    labels: index === 3 ? ["!warn"] : [],
+    labels:
+      index === 3
+        ? [{ value: "!warn", source: "did:plc:ar7c4by46qjdydhdevvrndac" }]
+        : index === 5
+          ? [
+              { value: "graphic-media", source: did },
+              { value: "spam", source: "did:plc:ar7c4by46qjdydhdevvrndac" },
+            ]
+          : [],
   };
 }
 
@@ -1420,6 +1462,28 @@ function seedEvents(): LogEvent[] {
     { type: "rate_limit.exceeded", severity: "warn", subject: "hvc_8f3a1c", detail: { method: `${NS}.getGame`, retry_after_s: 4 } },
     { type: "user.permissions_updated", severity: "info", subject: "did:plc:fxerinaaaaaaaaaaaaaaaaaa", detail: { added: ["lexicons:publish"] } },
     { type: "lexicon.publish_failed", severity: "error", subject: `${NS}.platform`, detail: { error: "DNS record names another DID" } },
+    {
+      type: "script.error",
+      severity: "error",
+      subject: `${NS}.getGame`,
+      detail: {
+        error: "attempt to compare nil with number",
+        errorType: "runtime",
+        line: 4,
+        method: `${NS}.getGame`,
+        caller_did: "did:plc:fxdanaaaaaaaaaaaaaaaaaaa",
+        duration_ms: 12,
+        params: { uri: `at://${HAPPYPROTO.did}/${NS}.game/igdb-429269` },
+        script_source: 'local game = db.get(params.uri)\nif not game then return nil end\nlocal score = game.rating\nif score > 90 then\n  game.badge = "classic"\nend\nreturn game\n',
+      },
+    },
+    { type: "plugin.log", severity: "warn", subject: "atmosphere-search", detail: { level: "warn", message: "The search index is 3 hours behind.\nReindexing in the background." } },
+    {
+      type: "space.access_granted",
+      severity: "info",
+      subject: "at://did:web:cartridge.happyview.dev/space/games.gamesgamesgamesgames.party/main",
+      detail: { grant_id: "grant-fixture-1", reason: "Checking a report about spam in the main hall.", scope: "space", duration_minutes: 30 },
+    },
   ];
   return Array.from({ length: 120 }, (_, i) => {
     const kind = kinds[i % kinds.length]!;
@@ -2299,14 +2363,21 @@ export function createFixtureAdapter(options: FixtureOptions = {}): AdminApi {
     return lexicon;
   }
 
+  const resolutionOf = (lexicon: FixtureLexicon): Resolution => {
+    const domain = nsidAuthority(lexicon.nsid);
+    const expected = lexicon.authorityDid ? `did=${lexicon.authorityDid}` : null;
+    const covers = visible().filter((l) => l.source !== "network" && l.source !== "plugin" && nsidAuthority(l.nsid) === domain).length || 1;
+    return { name: `_lexicon.${domain}`, expected, found: expected, covers };
+  };
+
+  const liveCount = (lexicon: FixtureLexicon) =>
+    lexicon.recordCount === undefined ? undefined : lexicon.recordCount - [...deletedRecords].filter((uri) => uri.includes(`/${lexicon.nsid}/`)).length;
+
   function summarize(lexicon: FixtureLexicon): LexiconSummary {
     const slots = handlerSlots(lexicon.type);
     const set = slots.filter((slot) => scripts.some((s) => s.id === scriptId(slot.trigger, lexicon.nsid))).length;
     const main = (lexicon.json.defs as Record<string, { description?: string }> | undefined)?.main;
-    const count =
-      lexicon.recordCount === undefined
-        ? undefined
-        : lexicon.recordCount - [...deletedRecords].filter((uri) => uri.includes(`/${lexicon.nsid}/`)).length;
+    const count = liveCount(lexicon);
     return {
       nsid: lexicon.nsid,
       type: lexicon.type,
@@ -2322,6 +2393,10 @@ export function createFixtureAdapter(options: FixtureOptions = {}): AdminApi {
       revision: lexicon.revision,
       locked: lexicon.locked,
       editedSinceDeploy: lexicon.editedSinceDeploy ?? null,
+      plugin: lexicon.plugin,
+      backfill: lexicon.type === "record" ? (lexicon.backfill ?? true) : undefined,
+      lastFetchedAt: lexicon.lastFetchedAt,
+      authorityDid: lexicon.source === "network" ? (lexicon.authorityDid ?? undefined) : undefined,
     };
   }
 
@@ -2456,11 +2531,11 @@ export function createFixtureAdapter(options: FixtureOptions = {}): AdminApi {
             const script = scripts.find((s) => s.id === id);
             return { trigger: slot.trigger, scriptId: id, script: script && summarizeScript(script) };
           }),
-          resolution: lexicon.source === "network"
-            ? undefined
-            : { name: `_lexicon.${summary.authority.domain}`, expected, found: expected },
+          resolution: lexicon.source === "network" ? undefined : { ...resolutionOf(lexicon), found: expected },
         };
       }),
+
+    checkLexiconDns: (nsid) => read(() => resolutionOf(find(nsid))),
 
     saveLexicon: (json, options = {}) =>
       write((): SaveResult => {
@@ -2500,11 +2575,17 @@ export function createFixtureAdapter(options: FixtureOptions = {}): AdminApi {
           updatedAt: now,
           revision: 1,
           settings: type === "record"
-            ? { indexed: true, defaultTokenCost: 3, autoPublish: null }
+            ? { indexed: options.indexed ?? true, defaultTokenCost: 3, autoPublish: null }
             : { tokenCost: null, defaultTokenCost: 3, autoPublish: null },
           authorityDid: null,
+          backfill: options.backfill ?? true,
         });
-        return { nsid: doc.id, revision: 1, issues };
+        let backfillJobId: string | null = null;
+        if (type === "record" && options.indexed !== false && options.backfill !== false) {
+          backfillJobId = `backfill-${Date.now()}`;
+          jobs.unshift({ id: backfillJobId, type: "happyview.backfill", status: "running", input: { collection: doc.id }, progress: null, result: null, error: null, createdBy: HAPPYPROTO.did, attempt: 1, createdAt: now, startedAt: now, completedAt: null });
+        }
+        return { nsid: doc.id, revision: 1, issues, backfillJobId };
       }),
 
     publishLexicon: (nsid) =>
@@ -2514,7 +2595,7 @@ export function createFixtureAdapter(options: FixtureOptions = {}): AdminApi {
           return { ok: false as const, error: "No publishing rule matches this lexicon." };
         }
         const publishedAt = new Date().toISOString();
-        lexicon.publication = { ...lexicon.publication, status: "current", publishedAt };
+        lexicon.publication = { ...lexicon.publication, status: "current", publishedAt, lastError: undefined, publishedTo: undefined };
         return { ok: true as const, publishedAt };
       }),
 
@@ -2523,6 +2604,7 @@ export function createFixtureAdapter(options: FixtureOptions = {}): AdminApi {
         const index = lexicons.findIndex((l) => l.nsid === nsid);
         if (index === -1) throw new AdminApiError("not-found", `No lexicon ${nsid} on this instance.`, { status: 404 });
         const lexicon = lexicons[index]!;
+        if (lexicon.plugin) throw new AdminApiError("invalid", `'${nsid}' is owned by the plugin '${lexicon.plugin.id}'. Remove it from the plugin's page.`, { status: 409 });
         if (source === "network" && options.deleteRecords && lexicon.type !== "record") {
           throw new AdminApiError("invalid", "Only a record lexicon has records to delete.", { status: 400 });
         }
@@ -2577,7 +2659,7 @@ export function createFixtureAdapter(options: FixtureOptions = {}): AdminApi {
       return found;
     },
 
-    addNetworkLexicon: (nsid, { indexed }) =>
+    addNetworkLexicon: (nsid, { indexed, backfill }) =>
       write(() => {
         const published = NETWORK_LEXICONS[nsid];
         if (!published) throw new AdminApiError("not-found", `No lexicon found for ${nsid}.`, { status: 404 });
@@ -2597,13 +2679,22 @@ export function createFixtureAdapter(options: FixtureOptions = {}): AdminApi {
           settings: type === "record" ? { indexed: index, defaultTokenCost: 3, autoPublish: null } : { defaultTokenCost: 3, autoPublish: null },
           authorityDid: published.authorityDid,
           authorityHandle: published.authorityHandle,
+          backfill: index && backfill !== false,
+          lastFetchedAt: now,
         });
         let backfillJobId: string | null = null;
-        if (index) {
+        if (index && backfill !== false) {
           backfillJobId = `backfill-${Date.now()}`;
           jobs.unshift({ id: backfillJobId, type: "happyview.backfill", status: "running", input: { collection: nsid, scope: "network", source: "store-pass" }, progress: null, result: null, error: null, createdBy: HAPPYPROTO.did, attempt: 1, createdAt: now, startedAt: now, completedAt: null });
         }
         return { nsid, authorityDid: published.authorityDid, revision: 1, backfillJobId };
+      }),
+
+    refetchNetworkLexicon: (nsid) =>
+      write(() => {
+        const lexicon = find(nsid);
+        if (lexicon.source !== "network") throw new AdminApiError("invalid", `'${nsid}' isn't a network lexicon.`, { status: 400 });
+        lexicon.lastFetchedAt = new Date().toISOString();
       }),
 
     listLexiconServices: (nsid) => read(() => [...(services.get(find(nsid).nsid) ?? [])]),
@@ -2632,6 +2723,35 @@ export function createFixtureAdapter(options: FixtureOptions = {}): AdminApi {
     deleteRecord: (uri) =>
       write(() => {
         deletedRecords.add(uri);
+      }),
+
+    recordDeletion: (nsid) =>
+      read(() => {
+        const lexicon = find(nsid);
+        if (lexicon.type !== "record") throw new AdminApiError("invalid", `'${nsid}' is a ${lexicon.type} lexicon, so it stores no records of its own`, { status: 400 });
+        return { count: liveCount(lexicon) ?? 0, deletable: true, reason: null };
+      }),
+
+    deleteCollectionRecords: (nsid) =>
+      write(() => {
+        find(nsid);
+        const now = new Date().toISOString();
+        const id = `del-${Date.now()}`;
+        jobs.unshift({ id, type: "happyview.delete-collection", status: "pending", input: { collection: nsid }, progress: null, result: null, error: null, createdBy: HAPPYPROTO.did, attempt: 1, createdAt: now, startedAt: null, completedAt: null });
+        return { jobId: id };
+      }),
+
+    reconcileCollection: (nsid, { apply }) =>
+      write(() => {
+        const lexicon = find(nsid);
+        if (lexicon.type !== "record") throw new AdminApiError("invalid", `'${nsid}' is not a record collection this instance has a lexicon for`, { status: 400 });
+        if (lexicon.settings.indexed === false) {
+          throw new AdminApiError("invalid", `'${nsid}' is not an indexed record collection here, so nothing would apply its deletes. Index it first.`, { status: 400 });
+        }
+        const now = new Date().toISOString();
+        const id = `rec-${Date.now()}`;
+        jobs.unshift({ id, type: "happyview.reconcile-collection", status: "pending", input: { collection: nsid, dry_run: !apply }, progress: null, result: null, error: null, createdBy: HAPPYPROTO.did, attempt: 1, createdAt: now, startedAt: null, completedAt: null });
+        return { jobId: id };
       }),
 
     listScripts: () => read(() => visibleScripts().map(summarizeScript)),
@@ -2843,6 +2963,17 @@ export function createFixtureAdapter(options: FixtureOptions = {}): AdminApi {
         const page = pageOf(list, query.cursor, query.limit ?? 50);
         return { events: page.items, cursor: page.cursor };
       }),
+
+    listGrantReads: (grantId) =>
+      read((): EventPage => ({
+        events:
+          grantId === "grant-fixture-1"
+            ? [
+                { id: "read-1", type: "space.get", severity: "info", actorDid: HAPPYPROTO.did, subject: grantId, detail: { action: "records", uris: [`at://did:plc:fxdanaaaaaaaaaaaaaaaaaaa/${NS}.reaction/3l2a`, `at://did:plc:fxdanaaaaaaaaaaaaaaaaaaa/${NS}.post/3l2b`] }, createdAt: new Date(NOW - 20 * MINUTE).toISOString() },
+                { id: "read-2", type: "space.get", severity: "info", actorDid: HAPPYPROTO.did, subject: grantId, detail: { action: "blob", cid: "bafkreifixtureblob" }, createdAt: new Date(NOW - 18 * MINUTE).toISOString() },
+              ]
+            : [],
+      })),
 
     countEvents: (filter) => read(() => (mode === "empty" ? [] : events).filter((e) => purged(e, filter)).length),
 
@@ -3863,7 +3994,7 @@ export function createFixtureAdapter(options: FixtureOptions = {}): AdminApi {
         if (index !== -1) return void orphans.splice(index, 1);
         const lexicon = find(nsid);
         if (!lexicon.publication?.publishedAt) throw new AdminApiError("invalid", `${nsid} isn't published.`, { status: 400 });
-        lexicon.publication = { ...lexicon.publication, status: "unpublished", publishedAt: undefined };
+        lexicon.publication = { ...lexicon.publication, status: "withdrawn", publishedAt: undefined, publishedTo: undefined };
       }),
 
     createPublishingRule: (input) =>

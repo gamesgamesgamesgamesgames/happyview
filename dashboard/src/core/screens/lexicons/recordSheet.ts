@@ -1,5 +1,5 @@
 import { openDialog } from "@happyview/design-system/behaviors";
-import { badge, timestamp } from "../../dom/bits";
+import { timestamp } from "../../dom/bits";
 import { codeView } from "../../dom/code";
 import { confirming } from "../../dom/confirm";
 import { identity } from "../../dom/controls";
@@ -9,7 +9,7 @@ import { host } from "../../dom/host";
 import { resource, staleNotice, viewState } from "../../dom/resource";
 import { corePaths } from "../../routes";
 import type { CoreInstance } from "../../shell/instance";
-import { muted } from "./parts";
+import { muted, recordLabels } from "./parts";
 
 /**
  * One indexed record, in a sheet over its lexicon's records: where it came
@@ -58,7 +58,7 @@ export function recordSheet(root: HTMLElement, { api, basePath }: CoreInstance, 
         fact("Created", found.createdAt ? timestamp(found.createdAt) : muted("Not given")),
         fact("Indexed", found.indexedAt ? timestamp(found.indexedAt) : muted("not recorded")),
         fact("CID", [h("span", { class: "hv-mono hv-break" }, found.cid), copyButton(root.querySelector<HTMLTemplateElement>("template[data-copy]")!, found.cid, "Copy CID")], true),
-        found.labels.length > 0 && fact("Labels", found.labels.map((label) => badge(label, "warning"))),
+        found.labels.length > 0 && fact("Labels", recordLabels(found, (did) => identity(api, undefined, did)), true),
       ),
     );
     redraw($("[data-slot=json]"), codeView(JSON.stringify(found.value, null, 2), "Record JSON"));

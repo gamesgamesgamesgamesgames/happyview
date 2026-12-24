@@ -4,7 +4,7 @@ import Button from "@happyview/design-system/astro/Button.astro";
 import Dialog from "@happyview/design-system/astro/Dialog.astro";
 import Tabs from "@happyview/design-system/astro/Tabs.astro";
 import { corePaths, type ObservabilityTab } from "../../routes";
-import { CATEGORIES, SEVERITIES } from "../logs/eventQuery";
+import { CATEGORIES, CATEGORY_LABELS, SEVERITIES } from "../logs/eventQuery";
 import PageHeader from "@happyview/design-system/astro/PageHeader.astro";
 import { OBSERVABILITY_TAB_LABELS } from "./health";
 
@@ -58,7 +58,7 @@ const tabs = Object.keys(OBSERVABILITY_TAB_LABELS) as ObservabilityTab[];
                   CATEGORIES.map((c) => (
                     <label class="hv-check">
                       <input type="checkbox" name="category" value={c} />
-                      {c}
+                      {CATEGORY_LABELS[c]}
                     </label>
                   ))
                 }

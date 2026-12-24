@@ -146,11 +146,14 @@ describe("the fixtures", () => {
     expect((await api.getJob(jobId)).type).toBe("happyview.purge-event-logs");
   });
 
-  test("purge everything when no filter is set", async () => {
+  test("purge everything but the protected audit entries when no filter is set", async () => {
     const api = createFixtureAdapter();
-    expect(await api.countEvents({})).toBe((await api.listEvents({ limit: 1000 })).events.length);
+    const listed = (await api.listEvents({ limit: 1000 })).events;
+    const audit = listed.filter((e) => e.type.startsWith("space."));
+    expect(audit.length).toBeGreaterThan(0);
+    expect(await api.countEvents({})).toBe(listed.length - audit.length);
     await api.purgeEvents({});
-    expect((await api.listEvents({ limit: 1000 })).events).toEqual([]);
+    expect((await api.listEvents({ limit: 1000 })).events).toEqual(audit);
   });
 });
 

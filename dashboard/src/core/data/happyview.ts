@@ -37,7 +37,9 @@ import type {
   LexiconSource,
   LexiconSummary,
   LexiconType,
+  LogEvent,
   Publication,
+  Resolution,
   PublishStatus,
   ScriptStats,
   ScriptSummary,
@@ -152,6 +154,11 @@ type WireLexicon = {
   /** HAP-548: absent on older releases. */
   locked?: boolean;
   edited_since_deploy?: { at: string; by: string } | null;
+  plugin_id?: string;
+  plugin_dropped_at?: string;
+  last_fetched_at?: string | null;
+  authority_did?: string | null;
+  shadows_stored?: boolean;
 };
 
 type WireScript = {
@@ -184,9 +191,9 @@ type WirePublishingLexicon = {
   rule_id: string | null;
   rule_pattern: string | null;
   auto_publish: boolean;
-  target: { did?: string | null; handle?: string | null } | null;
+  target: { did?: string | null; handle?: string | null; unavailable_reason?: string | null; can_unpublish?: boolean } | null;
   status: PublishStatus;
-  publication: { published_at: string | null } | null;
+  publication: { did?: string | null; published_at: string | null; last_error?: string | null; last_attempt_at?: string | null } | null;
 };
 
 type WireProgressSummary = {
@@ -464,6 +471,16 @@ type WireEvent = {
   detail?: unknown;
   created_at: string;
 };
+
+const toEvent = (e: WireEvent): LogEvent => ({
+  id: e.id,
+  type: e.event_type,
+  severity: e.severity,
+  actorDid: e.actor_did ?? null,
+  subject: e.subject ?? null,
+  detail: e.detail ?? null,
+  createdAt: instant(e.created_at),
+});
 
 type WireApiClient = {
   id: string;
@@ -841,12 +858,12 @@ export function createHappyViewAdapter(options: HappyViewAdapterOptions): AdminA
   function upload(
     json: unknown,
     row: WireLexicon | undefined,
-    changes: { indexed?: boolean; tokenCost?: number | null; rateLimited?: boolean } = {},
+    changes: { indexed?: boolean; backfill?: boolean; tokenCost?: number | null; rateLimited?: boolean } = {},
   ) {
     const tokenCost = changes.tokenCost !== undefined ? changes.tokenCost : row?.token_cost;
-    return request<{ id: string; revision: number; issues?: ValidationIssue[] }>("POST", "/admin/lexicons", {
+    return request<{ id: string; revision: number; issues?: ValidationIssue[]; backfill_job_id?: string | null }>("POST", "/admin/lexicons", {
       lexicon_json: json,
-      ...(row ? { backfill: row.backfill ?? false } : {}),
+      ...(row ? { backfill: row.backfill ?? false } : changes.backfill !== undefined ? { backfill: changes.backfill } : {}),
       ...(changes.indexed !== undefined ? { indexed: changes.indexed } : {}),
       // Left out, the instance keeps what it has stored.
       ...(changes.rateLimited !== undefined ? { rate_limited: changes.rateLimited } : {}),
@@ -858,6 +875,16 @@ export function createHappyViewAdapter(options: HappyViewAdapterOptions): AdminA
     const overview = await optional(request<{ lexicons: WirePublishingLexicon[] }>("GET", "/admin/lexicon-publishing"));
     return new Map((overview?.lexicons ?? []).map((l) => [l.nsid, l]));
   }
+
+  type WireDnsCheck = WireDns & { record_name: string; expected_did: string | null };
+  const toResolution = (check: WireDnsCheck, covers: number): Resolution => ({
+    name: check.record_name,
+    expected: check.expected_did ? `did=${check.expected_did}` : null,
+    found: check.did ? `did=${check.did}` : null,
+    error: check.error ?? undefined,
+    covers,
+  });
+  const covering = (lexicons: Map<string, WirePublishingLexicon>, domain: string) => [...lexicons.keys()].filter((n) => nsidAuthority(n) === domain).length || 1;
 
   async function dns(): Promise<Map<string, string | null>> {
     const records = await optional(request<WireDns[]>("GET", "/admin/lexicon-publishing/dns"));
@@ -922,12 +949,17 @@ export function createHappyViewAdapter(options: HappyViewAdapterOptions): AdminA
 
   function toPublication(wire: WirePublishingLexicon | undefined): Publication | undefined {
     if (!wire) return undefined;
+    const error = wire.publication?.last_error;
     return {
       status: wire.status,
       publishedAt: wire.publication?.published_at ?? undefined,
       destination: wire.target?.did ? { did: wire.target.did, handle: wire.target.handle ?? undefined } : undefined,
       rulePattern: wire.rule_pattern ?? undefined,
       autoPublish: wire.auto_publish,
+      publishedTo: wire.publication?.did && wire.publication.did !== wire.target?.did ? wire.publication.did : undefined,
+      unavailableReason: wire.target?.unavailable_reason ?? undefined,
+      canUnpublish: wire.target?.can_unpublish ?? true,
+      lastError: error ? { message: error, at: instant(wire.publication?.last_attempt_at ?? null) ?? undefined } : undefined,
     };
   }
 
@@ -956,6 +988,11 @@ export function createHappyViewAdapter(options: HappyViewAdapterOptions): AdminA
       locked: wire.locked,
       editedSinceDeploy: wire.edited_since_deploy ?? null,
       declared: wire.declared ?? false,
+      plugin: wire.plugin_id ? { id: wire.plugin_id, droppedAt: instant(wire.plugin_dropped_at ?? null) ?? undefined } : undefined,
+      backfill: type === "record" ? wire.backfill : undefined,
+      lastFetchedAt: instant(wire.last_fetched_at ?? null) ?? undefined,
+      authorityDid: wire.authority_did ?? undefined,
+      shadowsStored: wire.shadows_stored,
     };
   }
 
@@ -1270,7 +1307,7 @@ export function createHappyViewAdapter(options: HappyViewAdapterOptions): AdminA
         isRecord ? soon(recordCount(nsid).catch(() => undefined), undefined) : Promise.resolve(undefined),
         publishing(),
         soon(
-          optional(request<WireDns & { record_name: string; expected_did: string | null }>("GET", `/admin/lexicon-publishing/dns/${enc(nsid)}`)).catch(
+          optional(request<WireDnsCheck>("GET", `/admin/lexicon-publishing/dns/${enc(nsid)}`)).catch(
             () => undefined,
           ),
           undefined,
@@ -1297,14 +1334,7 @@ export function createHappyViewAdapter(options: HappyViewAdapterOptions): AdminA
           defaultTokenCost,
           autoPublish: publication?.rule_id ? publication.auto_publish : null,
         },
-        resolution: dnsOne
-          ? {
-              name: dnsOne.record_name,
-              expected: dnsOne.expected_did ? `did=${dnsOne.expected_did}` : null,
-              found: dnsOne.did ? `did=${dnsOne.did}` : null,
-              error: dnsOne.error ?? undefined,
-            }
-          : undefined,
+        resolution: dnsOne ? toResolution(dnsOne, covering(publishingMap, domain)) : undefined,
       };
     },
 
@@ -1316,8 +1346,13 @@ export function createHappyViewAdapter(options: HappyViewAdapterOptions): AdminA
           issues: [{ path: "id", message: "A lexicon with this NSID already exists.", severity: "error" }],
         });
       }
-      const result = await upload(json, row);
-      return { nsid: result.id, revision: result.revision, issues: result.issues ?? [] };
+      const result = await upload(json, row, row ? {} : { indexed: options.indexed, backfill: options.backfill });
+      return { nsid: result.id, revision: result.revision, issues: result.issues ?? [], backfillJobId: result.backfill_job_id ?? null };
+    },
+
+    async checkLexiconDns(nsid) {
+      const [check, lexicons] = await Promise.all([request<WireDnsCheck>("GET", `/admin/lexicon-publishing/dns/${enc(nsid)}`), publishing()]);
+      return toResolution(check, covering(lexicons, nsidAuthority(nsid)));
     },
 
     async publishLexicon(nsid) {
@@ -1376,15 +1411,21 @@ export function createHappyViewAdapter(options: HappyViewAdapterOptions): AdminA
       };
     },
 
-    async addNetworkLexicon(nsid, { indexed }) {
+    async addNetworkLexicon(nsid, { indexed, backfill }) {
       // The network route defaults to no backfill, where an upload backfills
       // when left out; so an indexed one asks, to match (decision, Nov 2).
       const added = await request<{ nsid: string; authority_did: string; revision: number; backfill_job_id: string | null }>(
         "POST",
         "/admin/network-lexicons",
-        { nsid, ...(indexed !== undefined ? { indexed } : {}), backfill: indexed === true },
+        { nsid, ...(indexed !== undefined ? { indexed } : {}), backfill: indexed === true && backfill !== false },
       );
       return { nsid: added.nsid, authorityDid: added.authority_did, revision: added.revision, backfillJobId: added.backfill_job_id ?? null };
+    },
+
+    async refetchNetworkLexicon(nsid) {
+      // Following it again fetches the schema; the stored flag keeps indexing as it is.
+      const wire = await request<WireLexicon>("GET", `/admin/lexicons/${enc(nsid)}`);
+      await request("POST", "/admin/network-lexicons", { nsid, indexed: wire.indexed ?? true, backfill: false });
     },
 
     async updateLexiconSettings(nsid, patch: LexiconSettingsPatch) {
@@ -1458,7 +1499,9 @@ export function createHappyViewAdapter(options: HappyViewAdapterOptions): AdminA
           createdAt: typeof value?.createdAt === "string" ? value.createdAt : undefined,
           indexedAt: instant(r.indexed_at),
           value: r.record,
-          labels: (r.labels ?? []).map((label) => (typeof label === "string" ? label : String((label as { val?: string }).val ?? ""))),
+          labels: (r.labels ?? []).map((label) =>
+            typeof label === "string" ? { value: label, source: null } : { value: String((label as { val?: string }).val ?? ""), source: (label as { src?: string }).src ?? null },
+          ),
         };
       });
       for (const record of records) seen.set(record.uri, record);
@@ -1479,6 +1522,21 @@ export function createHappyViewAdapter(options: HappyViewAdapterOptions): AdminA
     async deleteRecord(uri) {
       await request("DELETE", `/admin/records?uri=${enc(uri)}`);
       seen.delete(uri);
+    },
+
+    async recordDeletion(nsid) {
+      const answer = await request<{ count: number | null; deletable?: boolean; not_deletable_reason?: string | null }>("GET", `/admin/lexicons/${enc(nsid)}/record-count`);
+      return { count: answer.count, deletable: answer.deletable ?? true, reason: answer.not_deletable_reason ?? null };
+    },
+
+    async deleteCollectionRecords(nsid) {
+      const answer = await request<{ job_id: string }>("DELETE", `/admin/records/collection?collection=${enc(nsid)}`);
+      return { jobId: answer.job_id };
+    },
+
+    async reconcileCollection(nsid, { apply }) {
+      const answer = await request<{ job_id: string }>("POST", "/admin/records/collection/reconcile", { collection: nsid, dry_run: !apply });
+      return { jobId: answer.job_id };
     },
 
     async listScripts() {
@@ -1671,18 +1729,13 @@ export function createHappyViewAdapter(options: HappyViewAdapterOptions): AdminA
       if (query.before) params.set("before", query.before);
       if (query.cursor) params.set("cursor", query.cursor);
       const page = await request<{ events: WireEvent[]; cursor?: string | null }>("GET", `/admin/events?${params}`);
-      return {
-        events: page.events.map((e) => ({
-          id: e.id,
-          type: e.event_type,
-          severity: e.severity,
-          actorDid: e.actor_did ?? null,
-          subject: e.subject ?? null,
-          detail: e.detail ?? null,
-          createdAt: instant(e.created_at),
-        })),
-        cursor: page.cursor ?? undefined,
-      };
+      return { events: page.events.map(toEvent), cursor: page.cursor ?? undefined };
+    },
+
+    async listGrantReads(grantId, cursor) {
+      const params = new URLSearchParams(cursor ? { cursor } : {});
+      const page = await request<{ events: WireEvent[]; cursor?: string | null }>("GET", `/admin/spaces/access-grants/${enc(grantId)}/reads${cursor ? `?${params}` : ""}`);
+      return { events: page.events.map(toEvent), cursor: page.cursor ?? undefined };
     },
 
     async listApiClients() {

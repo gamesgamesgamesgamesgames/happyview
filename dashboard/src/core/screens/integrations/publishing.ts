@@ -268,7 +268,7 @@ onInstance("[data-screen=publishing]", (root, instance, signal) => {
     const pattern = patternInput.value;
     const problem = patternProblem(pattern);
     const state = lexicons.get();
-    const publishable = state.status === "ready" ? state.data.filter((l) => l.source !== "network").map((l) => l.nsid) : [];
+    const publishable = state.status === "ready" ? state.data.filter((l) => l.source !== "network" && l.source !== "plugin").map((l) => l.nsid) : [];
     const existing = rules.get();
     const others = existing.status === "ready" ? existing.data.map((r) => r.pattern) : [];
     const coverage = coverageOf(pattern, others, publishable);

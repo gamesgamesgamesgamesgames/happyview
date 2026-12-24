@@ -9,7 +9,7 @@ describe("the fixtures adapter", () => {
   test("lists every kind of lexicon, one with a very large record count", async () => {
     const list = await api().listLexicons();
     expect(new Set(list.map((l) => l.type))).toEqual(new Set(["record", "query", "procedure", "definitions"]));
-    expect(new Set(list.map((l) => l.source))).toEqual(new Set(["manual", "project", "network"]));
+    expect(new Set(list.map((l) => l.source))).toEqual(new Set(["manual", "project", "network", "plugin"]));
     const game = list.find((l) => l.nsid === `${NS}.game`)!;
     expect(game.recordCount).toBeGreaterThan(1_000_000_000);
     expect(game.handlers).toEqual({ set: 4, total: 5 });

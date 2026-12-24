@@ -165,7 +165,7 @@ onInstance("[data-screen=lexicons]", (root, { api, basePath }, signal) => {
     const shown = !paged
       ? applyList(filterLexicons(all, { query, type: "all" }), controls.get(), LEXICON_SORTS, filters, (a, b) => a.nsid.localeCompare(b.nsid))
       : controls.get().filters.source?.choice === "here"
-        ? all.filter((l) => l.source !== "network")
+        ? all.filter((l) => l.source !== "network" && l.source !== "plugin")
         : all;
     if (view === "cards") scripts ??= resource(() => api.listScripts(), draw, signal, { basePath, key: "scripts" });
     const scriptList = scripts?.get();

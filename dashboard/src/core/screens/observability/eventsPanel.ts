@@ -1,13 +1,14 @@
 import type { EventPage, LogEvent } from "../../data/types";
 import { badge, stacked } from "../../dom/bits";
-import { codeView } from "../../dom/code";
-import { button, emptyState, fact, h, redraw, skeleton } from "../../dom/h";
+import { button, emptyState, fact, h, loading, redraw, skeleton, type Child } from "../../dom/h";
 import { host } from "../../dom/host";
 import { choiceMenu } from "../../dom/menu";
 import { currentCursor, firstPage, nextPage, pageIndex, pager, previousPage, type Paging } from "../../dom/pager";
 import { failed, resource, type Resource } from "../../dom/resource";
 import type { CoreInstance } from "../../shell/instance";
+import { formatTimestamp } from "../../format";
 import { memberNames } from "../../ui/memberName";
+import { eventDetail, grantOf } from "./eventDetail";
 import {
   activeEventFilters,
   eventQuery,
@@ -22,15 +23,19 @@ import {
 } from "../logs/eventQuery";
 
 const PAGE_SIZE = 50;
+const POLL_MS = 10_000;
+
+type Reads = { status: "loading" | "ready" | "error"; events: LogEvent[]; cursor?: string; more?: boolean };
 
 /**
  * Observability › Events (GET /admin/events), newest first: lexicon
  * changes, record operations, script errors, and admin actions. A row per
  * event, its type as the title and its severity as the badge, with its
- * detail JSON behind a disclosure. Search and filters run on the instance
- * and live in the address: a search on the subject, any mix of severities
- * and categories, and a time window. A window is measured from when the
- * filters were set, so paging doesn't drift.
+ * detail laid out behind a disclosure. Search and filters run on the
+ * instance and live in the address: a search on the subject, any mix of
+ * severities and categories, and a time window. A window is measured from
+ * when the filters were set, so paging doesn't drift. The first page looks
+ * for new events every ten seconds while it's showing.
  */
 export function eventsPanel(panel: HTMLElement, { api }: CoreInstance, signal: AbortSignal): void {
   const $ = <E extends Element>(selector: string) => panel.querySelector<E>(selector)!;
@@ -48,6 +53,59 @@ export function eventsPanel(panel: HTMLElement, { api }: CoreInstance, signal: A
   let paging: Paging = firstPage();
   let run: AbortController | undefined;
   let page: Resource<EventPage>;
+  let drawn = "";
+  const opened = new Set<string>();
+  const reads = new Map<string, Reads>();
+
+  const readMore = (grant: string) => {
+    const before = reads.get(grant);
+    reads.set(grant, before ? { ...before, more: true } : { status: "loading", events: [] });
+    redrawRows();
+    api.listGrantReads(grant, before?.cursor).then(
+      (next) => {
+        if (signal.aborted) return;
+        reads.set(grant, { status: "ready", events: [...(before?.events ?? []), ...next.events], cursor: next.cursor });
+        redrawRows();
+      },
+      () => {
+        if (signal.aborted) return;
+        reads.set(grant, { ...(before ?? { events: [] }), status: "error", more: false });
+        redrawRows();
+      },
+    );
+  };
+
+  const readsUnder = (grant: string): Child => {
+    const state = reads.get(grant);
+    const more = state?.cursor && state.status === "ready" && button({ size: "sm", "data-keep": `grant-reads-more-${grant}`, onclick: () => readMore(grant) }, "Load more");
+    if (more && state?.more) loading(more, true);
+    return h(
+      "section",
+      { class: "hv-stack" },
+      h("h3", { class: "hv-section-title" }, "reads under this grant"),
+      !state || state.status === "loading"
+        ? h("p", { class: "hv-sub" }, "Loading…")
+        : state.status === "error" && state.events.length === 0
+          ? h("p", { class: "hv-sub hv-danger-text" }, "Couldn't load the reads for this grant.")
+          : state.events.length === 0
+            ? h("p", { class: "hv-sub" }, "Nothing was read.")
+            : h(
+                "ul",
+                { class: "hv-plain-list hv-stack" },
+                state.events.map((read) => {
+                  const d = (read.detail ?? {}) as { action?: unknown; uris?: unknown; cid?: unknown };
+                  return h(
+                    "li",
+                    null,
+                    h("p", { class: "hv-inline" }, h("span", { class: "hv-mono" }, String(d.action ?? read.type)), h("time", { class: "hv-sub", datetime: read.createdAt }, formatTimestamp(read.createdAt))),
+                    Array.isArray(d.uris) && h("ul", { class: "hv-plain-list hv-mono hv-break hv-sub" }, d.uris.map((uri) => h("li", null, String(uri)))),
+                    typeof d.cid === "string" && h("p", { class: "hv-mono hv-break hv-sub" }, `blob ${d.cid}`),
+                  );
+                }),
+              ),
+      more,
+    );
+  };
 
   const load = () => {
     run?.abort();
@@ -175,10 +233,38 @@ export function eventsPanel(panel: HTMLElement, { api }: CoreInstance, signal: A
             fact("subject", event.subject ?? h("span", { class: "hv-muted" }, "none")),
             fact("actor", event.actorDid ? nameOf(event.actorDid) : h("span", { class: "hv-muted" }, "the instance")),
           ),
-          hasDetail && h("details", { class: "hv-disclosure" }, h("summary", null, "detail"), codeView(JSON.stringify(event.detail, null, 2), "Detail")),
+          hasDetail &&
+            h(
+              "details",
+              {
+                class: "hv-disclosure",
+                open: opened.has(event.id),
+                ontoggle: (toggled: Event) => {
+                  const open = (toggled.currentTarget as HTMLDetailsElement).open;
+                  if (open) opened.add(event.id);
+                  else opened.delete(event.id);
+                  const grant = grantOf(event);
+                  if (open && grant && !reads.has(grant)) readMore(grant);
+                },
+              },
+              h("summary", { "data-keep": `event-detail-${event.id}` }, "detail"),
+              eventDetail(event, { name: nameOf, reads: grantOf(event) && readsUnder(grantOf(event)!) }),
+            ),
         ),
       ),
     );
+  };
+
+  let rows: HTMLUListElement | undefined;
+  const redrawRows = () => {
+    const state = page.get();
+    if (!rows || state.status !== "ready") return;
+    const fresh = h("ul", { class: "hv-rows", "aria-label": "Events" }, state.data.events.map(row));
+    const active = document.activeElement;
+    const key = active instanceof HTMLElement && rows.contains(active) ? active.dataset.keep : undefined;
+    rows.replaceWith(fresh);
+    rows = fresh;
+    if (key) rows.querySelector<HTMLElement>(`[data-keep="${CSS.escape(key)}"]`)?.focus();
   };
 
   function draw(): void {
@@ -202,9 +288,20 @@ export function eventsPanel(panel: HTMLElement, { api }: CoreInstance, signal: A
     const notice = $<HTMLElement>("[data-slot=ignored]");
     notice.hidden = ignored.length === 0;
     notice.textContent = ignored.length === 1 ? `"${ignored[0]}" isn't a date, so it's left out.` : `${ignored.map((d) => `"${d}"`).join(" and ")} aren't dates, so they're left out.`;
-    if (state.status === "loading") return redraw(slot, skeleton("Loading events…"));
-    if (state.status === "error") return redraw(slot, failed("events", state, page.reload));
+    if (state.status === "loading") {
+      drawn = "";
+      return redraw(slot, skeleton("Loading events…"));
+    }
+    if (state.status === "error") {
+      drawn = "";
+      return redraw(slot, failed("events", state, page.reload));
+    }
     const { events, cursor } = state.data;
+    // A poll that found nothing new leaves the list, and whatever is open in it, alone.
+    const shape = JSON.stringify([pageIndex(paging), cursor, events.map((e) => e.id), Boolean(state.stale)]);
+    if (shape === drawn) return;
+    drawn = shape;
+    rows = events.length > 0 ? h("ul", { class: "hv-rows", "aria-label": "Events" }, events.map(row)) : undefined;
     redraw(
       slot,
       events.length === 0
@@ -217,7 +314,7 @@ export function eventsPanel(panel: HTMLElement, { api }: CoreInstance, signal: A
             )
           : emptyState("No events yet")
         : [
-            h("ul", { class: "hv-rows", "aria-label": "Events" }, events.map(row)),
+            rows,
             pager({
               label: "Event pages",
               index: pageIndex(paging),
@@ -239,6 +336,11 @@ export function eventsPanel(panel: HTMLElement, { api }: CoreInstance, signal: A
           ],
     );
   }
+
+  const poll = setInterval(() => {
+    if (document.visibilityState !== "hidden" && pageIndex(paging) === 0 && page.get().status === "ready") page.reload();
+  }, POLL_MS);
+  signal.addEventListener("abort", () => clearInterval(poll));
 
   search.value = filters.q;
   form.hidden = activeEventFilters(filters) - (filters.q ? 1 : 0) === 0;

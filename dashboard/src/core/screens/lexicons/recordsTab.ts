@@ -1,16 +1,22 @@
+import { openDialog } from "@happyview/design-system/behaviors";
 import { confirmAccount } from "../../data/actors";
-import { filtersRecords, type IndexedRecord, type LexiconDetail, type RecordPage } from "../../data/types";
-import { badge, cloneFrom, stacked } from "../../dom/bits";
+import { filtersRecords, type IndexedRecord, type LexiconDetail, type RecordDeletion, type RecordPage } from "../../data/types";
+import { cloneFrom, stacked } from "../../dom/bits";
+import { confirming } from "../../dom/confirm";
 import { identity } from "../../dom/controls";
 import { button, emptyState, fact, h, redraw, skeleton } from "../../dom/h";
+import { host } from "../../dom/host";
+import { actionMenu, type ActionEntry } from "../../dom/menu";
 import { currentCursor, firstPage, nextPage, pageIndex, pager, previousPage } from "../../dom/pager";
 import { failed, resource, type Resource } from "../../dom/resource";
 import { formatCount } from "../../format";
 import { corePaths } from "../../routes";
 import type { CoreInstance } from "../../shell/instance";
+import { viewing } from "../../shell/viewer";
+import { toast } from "../../ui/toasts";
 import { actorTypeahead } from "../../ui/typeahead";
 import type { LexiconDrafts } from "./drafts";
-import { muted } from "./parts";
+import { muted, recordLabels } from "./parts";
 import { NO_RECORD_FILTERS, RECORD_PAGE, recordQuery, type RecordDraft } from "./rules";
 
 /**
@@ -18,9 +24,14 @@ import { NO_RECORD_FILTERS, RECORD_PAGE, recordQuery, type RecordDraft } from ".
  * filters by account, time indexed, and a field's value, and a row per
  * record that opens it in a sheet. Newest indexed first unless turned round.
  * The paging and filters are kept while a record's sheet opens over them.
+ * Records on a page can be selected and deleted, and the whole collection
+ * checked against its PDSes or deleted, each as a job.
  */
-export function recordsTab(panel: HTMLElement, root: HTMLElement, { api, basePath }: CoreInstance, drafts: LexiconDrafts, lexicon: () => LexiconDetail, signal: AbortSignal): void {
+export function recordsTab(panel: HTMLElement, root: HTMLElement, instance: CoreInstance, drafts: LexiconDrafts, lexicon: () => LexiconDetail, signal: AbortSignal): void {
+  const { api, basePath } = instance;
+  const viewer = viewing(instance);
   const $ = <E extends Element>(selector: string) => panel.querySelector<E>(selector)!;
+  const dialog = (id: string) => root.querySelector<HTMLDialogElement>(`#${id}`)!;
   const view = drafts.records;
   const { nsid } = lexicon();
   const emptySlot = $<HTMLElement>("[data-slot=empty]");
@@ -35,6 +46,13 @@ export function recordsTab(panel: HTMLElement, root: HTMLElement, { api, basePat
   const unfiltered = $<HTMLElement>("[data-slot=unfiltered]");
   const list = $<HTMLElement>("[data-slot=list]");
   const pagerSlot = $<HTMLElement>("[data-slot=pager]");
+  const selectionSlot = $<HTMLElement>("[data-slot=selection]");
+  const collectionSlot = $<HTMLElement>("[data-slot=collection]");
+  const deleteSelected = dialog("records-delete-selected");
+  const deleteAll = dialog("records-delete-all");
+  const check = dialog("records-check");
+  let selected = new Set<string>();
+  let deletion: RecordDeletion | undefined;
   const icons = { up: root.querySelector<HTMLTemplateElement>("template[data-icon=sort-up]")!, down: root.querySelector<HTMLTemplateElement>("template[data-icon=sort-down]")! };
   let problem: string | null = null;
   let applying = false;
@@ -71,6 +89,7 @@ export function recordsTab(panel: HTMLElement, root: HTMLElement, { api, basePat
   const load = () => {
     run?.abort();
     run = new AbortController();
+    selected = new Set();
     const filters = view.filters;
     const cursor = currentCursor(view.paging);
     page = resource(() => api.listRecords(nsid, { ...filters, cursor, limit: RECORD_PAGE }), draw, run.signal);
@@ -133,6 +152,7 @@ export function recordsTab(panel: HTMLElement, root: HTMLElement, { api, basePat
     apply.querySelector(".hv-button-body > span:last-child")!.textContent = applying ? "Checking…" : "Apply";
   }
 
+  const pick = viewer.holds("records:delete");
   const row = (record: IndexedRecord) =>
     h(
       "li",
@@ -146,8 +166,28 @@ export function recordsTab(panel: HTMLElement, root: HTMLElement, { api, basePat
           h(
             "div",
             { class: "hv-row-head" },
-            h("h3", { class: "hv-row-title" }, h("a", { class: "hv-row-link", href: `${basePath}${corePaths.record(nsid, record.did, record.rkey)}` }, record.rkey)),
-            record.labels.length > 0 && h("span", { class: "hv-inline" }, record.labels.map((label) => badge(label, "warning"))),
+            h(
+              "h3",
+              { class: "hv-row-title" },
+              pick &&
+                h(
+                  "label",
+                  { class: "hv-check hv-layered" },
+                  h("input", {
+                    type: "checkbox",
+                    "aria-label": `Select record ${record.rkey}`,
+                    "data-keep": `record-select-${record.uri}`,
+                    checked: selected.has(record.uri),
+                    onchange: (event: Event) => {
+                      if ((event.currentTarget as HTMLInputElement).checked) selected.add(record.uri);
+                      else selected.delete(record.uri);
+                      drawSelection();
+                    },
+                  }),
+                ),
+              h("a", { class: "hv-row-link", href: `${basePath}${corePaths.record(nsid, record.did, record.rkey)}` }, record.rkey),
+            ),
+            record.labels.length > 0 && recordLabels(record),
           ),
           h(
             "dl",
@@ -163,6 +203,132 @@ export function recordsTab(panel: HTMLElement, root: HTMLElement, { api, basePat
         h("span", { class: "hv-row-open", "aria-hidden": "true" }, "→"),
       ),
     );
+
+  const pageRecords = () => {
+    const loaded = page.get();
+    return loaded.status === "ready" ? loaded.data.records : [];
+  };
+
+  function drawSelection(): void {
+    const records = pageRecords();
+    if (!pick || records.length === 0) return redraw(selectionSlot, null);
+    const picked = records.filter((r) => selected.has(r.uri));
+    const all = h("input", {
+      type: "checkbox",
+      "data-keep": "record-select-all",
+      checked: picked.length === records.length,
+      onchange: (event: Event) => {
+        selected = (event.currentTarget as HTMLInputElement).checked ? new Set(records.map((r) => r.uri)) : new Set();
+        draw();
+      },
+    });
+    all.indeterminate = picked.length > 0 && picked.length < records.length;
+    redraw(selectionSlot, [
+      h("label", { class: "hv-check" }, all, picked.length > 0 ? `${formatCount(picked.length)} selected` : "Select all on this page"),
+      picked.length > 0 &&
+        button(
+          { size: "sm", variant: "danger", "data-keep": "record-delete-selected", onclick: (event) => openSelectedDelete(event.currentTarget as HTMLElement) },
+          `Delete ${formatCount(picked.length)}`,
+        ),
+    ]);
+  }
+
+  const openSelectedDelete = (opener: HTMLElement) => {
+    const count = pageRecords().filter((r) => selected.has(r.uri)).length;
+    deleteSelected.querySelector(".hv-dialog-title")!.textContent = `Delete ${formatCount(count)} ${count === 1 ? "record" : "records"} from the index?`;
+    openDialog(deleteSelected, opener);
+  };
+  confirming(
+    deleteSelected,
+    async () => {
+      const uris = pageRecords()
+        .filter((r) => selected.has(r.uri))
+        .map((r) => r.uri);
+      const results = await Promise.allSettled(uris.map((uri) => api.deleteRecord(uri)));
+      const failures = results.filter((r) => r.status === "rejected").length;
+      const done = uris.length - failures;
+      if (done === 0) throw results.find((r): r is PromiseRejectedResult => r.status === "rejected")?.reason;
+      if (failures === 0) toast(`Deleted ${formatCount(done)} ${done === 1 ? "record" : "records"}.`);
+      else toast(`Deleted ${formatCount(done)} of ${formatCount(uris.length)} records. ${formatCount(failures)} couldn't be deleted.`, "error");
+      drafts.reload();
+      load();
+    },
+    {},
+    signal,
+  );
+
+  /** Check against PDSes and Delete every record, for whoever may. */
+  function drawCollection(): void {
+    const items: ActionEntry[] = [];
+    if (viewer.holds("records:read")) items.push({ label: "Check against PDSes", onSelect: () => openCheck() });
+    if (viewer.holds("records:delete-collection") && viewer.holds("records:delete")) {
+      items.push({ label: "Delete every record", tone: "danger", onSelect: () => void openDeleteAll() });
+    }
+    const into = collectionSlot.querySelector<HTMLElement>("[data-hv-menu]") ?? undefined;
+    collectionSlot.hidden = items.length === 0;
+    const menu = actionMenu({ id: "records-collection", label: "Collection", items, appearance: "button", into });
+    if (!menu.isConnected) collectionSlot.replaceChildren(menu);
+  }
+
+  const reportOnly = check.querySelector<HTMLInputElement>("[data-slot=report-only]")!;
+  const checkLabel = () => {
+    const confirm = check.querySelector("[data-confirm] .hv-button-body > span:last-child")!;
+    confirm.textContent = reportOnly.checked ? "Check" : "Check and delete";
+    check.querySelector("[data-confirm]")!.classList.toggle("hv-button--danger", !reportOnly.checked);
+    check.querySelector("[data-confirm]")!.classList.toggle("hv-button--primary", reportOnly.checked);
+  };
+  const openCheck = () => {
+    check.querySelector("[data-slot=name]")!.textContent = nsid;
+    reportOnly.checked = true;
+    reportOnly.disabled = !viewer.holds("records:delete");
+    checkLabel();
+    openDialog(check, collectionSlot.querySelector<HTMLElement>("button"));
+  };
+  check.setAttribute("aria-describedby", "records-check-effect");
+  reportOnly.addEventListener("change", checkLabel, { signal });
+  confirming(
+    check,
+    async () => {
+      const { jobId } = await api.reconcileCollection(nsid, { apply: !reportOnly.checked });
+      host().navigate(`${basePath}${corePaths.job(jobId)}`);
+    },
+    {},
+    signal,
+  );
+
+  const nameInput = deleteAll.querySelector<HTMLInputElement>("#records-delete-all-name")!;
+  const drawDeleteAll = (vacuum: boolean) => {
+    const known = deletion;
+    const refused = known !== undefined && !known.deletable;
+    deleteAll.querySelector(".hv-dialog-title")!.textContent = `Delete every record in ${nsid}?`;
+    deleteAll.querySelector("[data-slot=effect]")!.textContent = refused
+      ? (known.reason ?? "This instance can't delete this collection's records.")
+      : `${known?.count != null ? `${formatCount(known.count)} ${known.count === 1 ? "record" : "records"}` : "Every record"} indexed here will be deleted by a job. The lexicon stays, and so do the records in their owners' repos, so a backfill indexes them again.`;
+    deleteAll.querySelector<HTMLElement>("[data-slot=confirm-field]")!.hidden = refused;
+    deleteAll.querySelector("[data-slot=name]")!.textContent = nsid;
+    nameInput.placeholder = nsid;
+    deleteAll.querySelector<HTMLElement>("[data-slot=vacuum]")!.hidden = refused || !vacuum;
+    const link = deleteAll.querySelector<HTMLAnchorElement>("[data-slot=database]")!;
+    link.href = `${basePath}${corePaths.observability("database")}`;
+    link.hidden = !viewer.holds("settings:manage");
+  };
+  const openDeleteAll = async () => {
+    deletion = undefined;
+    const [counted, status] = await Promise.all([api.recordDeletion(nsid).catch(() => undefined), api.getDatabaseStatus().catch(() => undefined)]);
+    deletion = counted;
+    drawDeleteAll(status?.backend === "sqlite" && status.vacuum !== null && !status.vacuum.completedAt);
+    openDialog(deleteAll, collectionSlot.querySelector<HTMLElement>("button"));
+  };
+  deleteAll.setAttribute("aria-describedby", "records-delete-all-effect");
+  confirming(
+    deleteAll,
+    async () => {
+      const { jobId } = await api.deleteCollectionRecords(nsid);
+      host().navigate(`${basePath}${corePaths.job(jobId)}`);
+    },
+    { ready: () => deletion?.deletable !== false && nameInput.value.trim() === nsid, enter: true },
+    signal,
+  );
 
   function draw(): void {
     const loaded = page.get();
@@ -231,6 +397,7 @@ export function recordsTab(panel: HTMLElement, root: HTMLElement, { api, basePat
           },
         }),
     );
+    drawSelection();
     controls();
   }
 
@@ -261,5 +428,6 @@ export function recordsTab(panel: HTMLElement, root: HTMLElement, { api, basePat
     { signal },
   );
   fill();
+  drawCollection();
   load();
 }

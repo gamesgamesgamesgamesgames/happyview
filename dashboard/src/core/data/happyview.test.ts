@@ -126,7 +126,7 @@ describe("the HappyView adapter", () => {
     const page = await api.listRecords("com.example.post", { cursor: "abc", limit: 25 });
     expect(calls[0]!.url).toBe("/admin/records?collection=com.example.post&limit=25&cursor=abc");
     expect(page.cursor).toBe("20");
-    expect(page.records[0]).toMatchObject({ rkey: "3k", createdAt: "2025-12-31T00:00:00Z", labels: ["!warn"] });
+    expect(page.records[0]).toMatchObject({ rkey: "3k", createdAt: "2025-12-31T00:00:00Z", labels: [{ value: "!warn", source: null }] });
     expect(await api.getRecord("at://did:plc:a/com.example.post/3k")).toMatchObject({ cid: "bafy" });
     await expect(api.getRecord("at://did:plc:b/com.example.post/x")).rejects.toMatchObject({ kind: "not-found" });
   });
