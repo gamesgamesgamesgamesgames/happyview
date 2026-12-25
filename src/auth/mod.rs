@@ -4,6 +4,7 @@ pub mod caller_assertion;
 pub mod cli_client;
 pub mod client_registry;
 pub mod dashboard_client;
+pub mod mcp_client;
 pub mod middleware;
 pub mod oauth_store;
 pub mod reauth;

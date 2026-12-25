@@ -871,13 +871,26 @@ async fn as_role(
     body: Value,
 ) -> StatusCode {
     let ticket = issuer.role_ticket(did, role);
+    with_ticket(app, issuer, &ticket, method, path, body).await
+}
+
+/// Send `method path` with `ticket` and a JSON `body` (none when
+/// `Value::Null`), returning the status.
+async fn with_ticket(
+    app: &TestApp,
+    issuer: &Issuer,
+    ticket: &str,
+    method: &str,
+    path: &str,
+    body: Value,
+) -> StatusCode {
     let bytes = if body.is_null() {
         Vec::new()
     } else {
         serde_json::to_vec(&body).unwrap()
     };
     let req = issuer
-        .request_with(&ticket, method, path, &bytes, &bytes, ORIGIN)
+        .request_with(ticket, method, path, &bytes, &bytes, ORIGIN)
         .body(Body::from(bytes.clone()))
         .unwrap();
     send(app, req).await
@@ -1644,4 +1657,200 @@ async fn the_service_identity_needs_settings_manage_from_every_ticket() {
         .await,
         StatusCode::OK
     );
+}
+
+/// A v3 ticket for `did` limited to `max_role`, carrying `role` when given.
+fn capped_ticket(issuer: &Issuer, did: &str, role: Option<&str>, max_role: &str) -> String {
+    let mut claims = json!({ "v": 3, "max_role": max_role });
+    if let Some(role) = role {
+        claims["role"] = json!(role);
+    }
+    issuer.ticket_with_claims(did, claims).0
+}
+
+async fn as_capped(
+    app: &TestApp,
+    issuer: &Issuer,
+    did: &str,
+    role: Option<&str>,
+    max_role: &str,
+    (method, path, body): (&str, &str, Value),
+) -> StatusCode {
+    let ticket = capped_ticket(issuer, did, role, max_role);
+    with_ticket(app, issuer, &ticket, method, path, body).await
+}
+
+fn set_app_name() -> (&'static str, &'static str, Value) {
+    ("PUT", "/admin/settings/app_name", json!({ "value": "x" }))
+}
+
+fn read_stats() -> (&'static str, &'static str, Value) {
+    ("GET", "/admin/stats", Value::Null)
+}
+
+#[tokio::test]
+#[serial]
+async fn a_capped_super_user_ticket_is_refused_above_its_max_role() {
+    let issuer = Issuer::new();
+    let app = app_trusting(&issuer).await;
+    let admin = app.admin_did.clone();
+    seed_script(&app, "record.index:com.example.seeded").await;
+
+    assert_eq!(
+        as_capped(&app, &issuer, &admin, None, "member", read_stats()).await,
+        StatusCode::OK
+    );
+    for (method, path, body) in writes(&app).await {
+        assert_eq!(
+            as_capped(&app, &issuer, &admin, None, "member", (method, &path, body)).await,
+            StatusCode::FORBIDDEN,
+            "{method} {path}"
+        );
+    }
+
+    assert_eq!(
+        as_capped(
+            &app,
+            &issuer,
+            &admin,
+            None,
+            "deployer",
+            ("POST", "/admin/lexicons", lexicon_body())
+        )
+        .await,
+        StatusCode::CREATED
+    );
+    assert_eq!(
+        as_capped(&app, &issuer, &admin, None, "deployer", set_app_name()).await,
+        StatusCode::FORBIDDEN
+    );
+
+    assert!(
+        as_capped(&app, &issuer, &admin, None, "admin", set_app_name())
+            .await
+            .is_success()
+    );
+    let super_id = super_user_id(&app).await;
+    assert_eq!(
+        as_capped(
+            &app,
+            &issuer,
+            &admin,
+            None,
+            "admin",
+            (
+                "POST",
+                "/admin/users/transfer-super",
+                json!({ "target_user_id": super_id })
+            ),
+        )
+        .await,
+        StatusCode::FORBIDDEN
+    );
+}
+
+/// A max role only takes away: a user's capped ticket never gets a
+/// permission the user lacks, and a capped role ticket never gets more than
+/// its role.
+#[tokio::test]
+#[serial]
+async fn a_max_role_never_raises_a_ticket() {
+    let issuer = Issuer::new();
+    let app = app_trusting(&issuer).await;
+    add_user(&app, MEMBER, &["stats:read"]).await;
+
+    assert_eq!(
+        as_capped(&app, &issuer, MEMBER, None, "admin", read_stats()).await,
+        StatusCode::OK
+    );
+    assert_eq!(
+        as_capped(&app, &issuer, MEMBER, None, "admin", set_app_name()).await,
+        StatusCode::FORBIDDEN
+    );
+    assert_eq!(
+        as_capped(
+            &app,
+            &issuer,
+            MEMBER,
+            Some("member"),
+            "admin",
+            set_app_name()
+        )
+        .await,
+        StatusCode::FORBIDDEN
+    );
+    assert_eq!(
+        as_capped(
+            &app,
+            &issuer,
+            MEMBER,
+            Some("admin"),
+            "member",
+            set_app_name()
+        )
+        .await,
+        StatusCode::FORBIDDEN
+    );
+    assert!(
+        as_capped(
+            &app,
+            &issuer,
+            MEMBER,
+            Some("admin"),
+            "admin",
+            set_app_name()
+        )
+        .await
+        .is_success()
+    );
+
+    assert_eq!(
+        as_capped(
+            &app,
+            &issuer,
+            "did:plc:stranger",
+            None,
+            "admin",
+            read_stats()
+        )
+        .await,
+        StatusCode::FORBIDDEN
+    );
+}
+
+#[tokio::test]
+#[serial]
+async fn a_v3_ticket_without_a_known_max_role_is_refused() {
+    let issuer = Issuer::new();
+    let app = app_trusting(&issuer).await;
+    for extra in [
+        json!({ "v": 3 }),
+        json!({ "v": 3, "role": "admin" }),
+        json!({ "v": 3, "max_role": "owner" }),
+        json!({ "v": 3, "role": "billing", "max_role": "member" }),
+    ] {
+        let (ticket, _) = issuer.ticket_with_claims(&app.admin_did, extra.clone());
+        assert_eq!(
+            with_ticket(&app, &issuer, &ticket, "GET", "/admin/stats", Value::Null).await,
+            StatusCode::UNAUTHORIZED,
+            "{extra}"
+        );
+    }
+}
+
+#[tokio::test]
+#[serial]
+async fn the_event_log_records_a_ticket_max_role() {
+    let issuer = Issuer::new();
+    let app = app_trusting(&issuer).await;
+    let admin = app.admin_did.clone();
+    assert!(
+        as_capped(&app, &issuer, &admin, None, "admin", set_app_name())
+            .await
+            .is_success()
+    );
+    let updated = events(&app, "setting.updated").await;
+    let (detail, _) = updated.last().expect("a setting.updated event");
+    assert_eq!(detail["ticket"]["max_role"], "admin");
+    assert!(detail["ticket"].get("role").is_none());
 }

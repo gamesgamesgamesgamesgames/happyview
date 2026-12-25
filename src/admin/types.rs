@@ -519,6 +519,9 @@ pub(super) struct ReloadPluginBody {
     /// channel's, or a pinned version.
     #[serde(default)]
     pub(super) registry: Option<RegistrySelector>,
+    /// The digest of the preview the reload was made from.
+    #[serde(default)]
+    pub(super) preview_digest: Option<crate::plugin::consent::PreviewDigest>,
     #[serde(flatten)]
     pub(super) accepted: crate::plugin::consent::Accepted,
 }
@@ -572,6 +575,9 @@ pub(super) struct AddPluginBody {
     #[serde(default)]
     pub(super) registry: Option<RegistryProjectRef>,
     pub(super) sha256: Option<String>,
+    /// The digest of the preview the install was made from.
+    #[serde(default)]
+    pub(super) preview_digest: Option<crate::plugin::consent::PreviewDigest>,
     #[serde(flatten)]
     pub(super) accepted: crate::plugin::consent::Accepted,
 }
@@ -625,6 +631,8 @@ pub(super) struct PluginPreviewResponse {
     /// Every lexicon the plugin ships, and what installing it would do here.
     pub(super) lexicons: Vec<ShippedLexicon>,
     pub(super) sha256: String,
+    /// Sent back with the install or reload, which is refused if any of this changed.
+    pub(super) preview_digest: crate::plugin::consent::PreviewDigest,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub(super) registry: Option<PreviewRegistry>,
 }

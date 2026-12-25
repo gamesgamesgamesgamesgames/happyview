@@ -21,6 +21,10 @@ const CLIENT_URI: &str = "https://happyproto.at";
 
 const NAME: &str = "hpy";
 
+/// The `created_by` of every row HappyView seeds itself. An admin's client
+/// always carries their DID there, so this marks the built-in rows.
+pub const BUILT_IN_CREATOR: &str = "happyview";
+
 /// Loopback redirects; RFC 8252 lets the port vary.
 const REDIRECT_URIS: &[&str] = &[
     "http://127.0.0.1/oauth/callback",
@@ -38,10 +42,10 @@ pub async fn seed(db: &sqlx::AnyPool, backend: DatabaseBackend) -> Result<(), Ap
     let redirect_uris = serde_json::to_string(REDIRECT_URIS).expect("static strings serialise");
     let sql = adapt_sql(
         "INSERT INTO happyview_api_clients (id, client_key, client_secret_hash, name, client_id_url, client_uri, redirect_uris, scopes, client_type, allowed_origins, is_active, created_by, created_at, updated_at) \
-         VALUES (?, ?, '', ?, ?, ?, ?, ?, 'public', NULL, 1, 'happyview', ?, ?) \
+         VALUES (?, ?, '', ?, ?, ?, ?, ?, 'public', NULL, 1, ?, ?, ?) \
          ON CONFLICT (id) DO UPDATE SET client_key = excluded.client_key, client_secret_hash = '', name = excluded.name, \
          client_id_url = excluded.client_id_url, client_uri = excluded.client_uri, redirect_uris = excluded.redirect_uris, \
-         scopes = excluded.scopes, client_type = 'public', allowed_origins = NULL, is_active = 1",
+         scopes = excluded.scopes, client_type = 'public', allowed_origins = NULL, is_active = 1, created_by = excluded.created_by",
         backend,
     );
     crate::db::query(&sql)
@@ -52,6 +56,7 @@ pub async fn seed(db: &sqlx::AnyPool, backend: DatabaseBackend) -> Result<(), Ap
         .bind(CLIENT_URI)
         .bind(&redirect_uris)
         .bind(SCOPES)
+        .bind(BUILT_IN_CREATOR)
         .bind(&now)
         .bind(&now)
         .execute(db)
@@ -60,13 +65,15 @@ pub async fn seed(db: &sqlx::AnyPool, backend: DatabaseBackend) -> Result<(), Ap
     Ok(())
 }
 
-/// The admin API's refusal for an attempt to change the built-in row, which
+/// The admin API's refusal for an attempt to change a built-in row, which
 /// the next boot would restore anyway.
 pub fn refuse_change(id: &str) -> Result<(), AppError> {
-    if id == CLIENT_ID {
-        return Err(AppError::Conflict(
-            "the hpy client is built in and cannot be changed or removed".into(),
-        ));
-    }
-    Ok(())
+    let name = match id {
+        CLIENT_ID => "hpy",
+        crate::auth::mcp_client::CLIENT_ID => "HappyView MCP",
+        _ => return Ok(()),
+    };
+    Err(AppError::Conflict(format!(
+        "the {name} client is built in and cannot be changed or removed"
+    )))
 }

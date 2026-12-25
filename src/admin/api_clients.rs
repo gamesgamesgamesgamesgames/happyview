@@ -201,7 +201,7 @@ pub(super) async fn create_api_client(
     ))
 }
 
-/// GET /admin/api-clients — list all API clients.
+/// GET /admin/api-clients — list the API clients admins registered.
 pub(super) async fn list_api_clients(
     State(state): State<AppState>,
     auth: UserAuth,
@@ -286,6 +286,9 @@ pub(super) async fn list_api_clients(
             }
         })
         .collect();
+    // Built-in clients can't be changed, so they're left out of the list;
+    // `GET /admin/api-clients/{id}` still answers for them.
+    clients.retain(|c| c.created_by != crate::auth::cli_client::BUILT_IN_CREATOR);
 
     let q = list_params::normalized_q(query.q.as_deref());
     clients.retain(|c| {

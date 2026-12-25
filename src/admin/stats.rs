@@ -59,10 +59,13 @@ pub(super) async fn counts(
 ) -> Result<Json<CountsResponse>, AppError> {
     auth.require(Permission::StatsRead).await?;
 
-    let count = |table: &'static str| {
+    let count = |table: &'static str, filter: String| {
         let state = state.clone();
         async move {
-            let sql = adapt_sql(&format!("SELECT COUNT(*) FROM {table}"), state.db_backend);
+            let sql = adapt_sql(
+                &format!("SELECT COUNT(*) FROM {table}{filter}"),
+                state.db_backend,
+            );
             let (n,): (i64,) = crate::db::query_as(&sql)
                 .fetch_one(&state.db)
                 .await
@@ -72,8 +75,16 @@ pub(super) async fn counts(
     };
 
     Ok(Json(CountsResponse {
-        users: count("happyview_users").await?,
-        api_clients: count("happyview_api_clients").await?,
+        users: count("happyview_users", String::new()).await?,
+        // Leaves out the built-in clients, as the list does.
+        api_clients: count(
+            "happyview_api_clients",
+            format!(
+                " WHERE created_by <> '{}'",
+                crate::auth::cli_client::BUILT_IN_CREATOR
+            ),
+        )
+        .await?,
     }))
 }
 

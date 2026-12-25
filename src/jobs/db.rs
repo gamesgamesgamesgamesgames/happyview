@@ -992,6 +992,7 @@ mod lease_tests {
             issuer: "https://issuer.example".into(),
             htu_origin: "https://instance.example".into(),
             role: None,
+            max_role: None,
         };
         let input = serde_json::json!({});
         let job = |inherit| {

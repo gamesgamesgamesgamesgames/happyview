@@ -850,6 +850,16 @@ impl crate::auth::ticket::TicketRole {
         }
         perms
     }
+
+    /// `permissions` limited to this role's: what a v3 ticket with this
+    /// `max_role` may use.
+    pub fn limit(&self, permissions: HashSet<Permission>) -> HashSet<Permission> {
+        let allowed = self.permissions();
+        permissions
+            .into_iter()
+            .filter(|p| allowed.contains(p))
+            .collect()
+    }
 }
 
 #[cfg(test)]
@@ -857,6 +867,25 @@ mod tests {
     use super::*;
 
     use crate::auth::ticket::TicketRole;
+
+    #[test]
+    fn a_max_role_only_takes_permissions_away() {
+        let user = HashSet::from([Permission::StatsRead, Permission::UsersCreate]);
+        for role in [TicketRole::Admin, TicketRole::Deployer, TicketRole::Member] {
+            let limited = role.limit(user.clone());
+            assert!(limited.is_subset(&user), "{role:?}");
+            assert!(limited.is_subset(&role.permissions()), "{role:?}");
+            assert!(limited.contains(&Permission::StatsRead), "{role:?}");
+        }
+        assert_eq!(
+            TicketRole::Member.limit(Permission::all()),
+            TicketRole::Member.permissions()
+        );
+        assert_eq!(
+            TicketRole::Deployer.limit(TicketRole::Admin.permissions()),
+            TicketRole::Deployer.permissions()
+        );
+    }
 
     #[test]
     fn a_member_role_only_reads() {

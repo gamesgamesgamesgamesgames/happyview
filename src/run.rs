@@ -555,7 +555,10 @@ async fn boot(
     // Initialize plugin registry (with DB for persistence)
     let plugin_registry = Arc::new(
         crate::plugin::PluginRegistry::with_db(db_pool.clone(), db_backend)
-            .with_runtime(wasm_runtime.clone()),
+            .with_runtime(wasm_runtime.clone())
+            .with_artifacts(crate::plugin::artifacts::ArtifactSources::for_config(
+                &config,
+            )),
     );
 
     // Initialize attestation signer (auto-generates key if none exists)
@@ -584,7 +587,42 @@ async fn boot(
     let mut boot_plugins: Vec<crate::plugin::LoadedPlugin> = Vec::new();
 
     if let Some(urls) = crate::config::vars::var("PLUGIN_URLS") {
-        for (id, url, sha256) in crate::plugin::loader::parse_plugin_urls(&urls) {
+        let registry_config =
+            crate::plugin::official_registry::RegistryConfig::production().with_registry_from_env();
+        let registry = registry_config
+            .registry
+            .as_ref()
+            .filter(|_| !registry_config.disabled);
+        for entry in crate::plugin::loader::parse_plugin_urls(&urls) {
+            let entry = match entry {
+                Ok(entry) => entry,
+                Err(e) => {
+                    tracing::error!(error = %e, "Skipping a PLUGIN_URLS entry");
+                    continue;
+                }
+            };
+            let (id, url, sha256) = match entry {
+                crate::plugin::loader::BootPlugin::Registry { id, reference } => {
+                    match crate::plugin::reference::load(
+                        &http,
+                        plugin_registry.artifacts(),
+                        registry,
+                        &reference,
+                    )
+                    .await
+                    {
+                        Ok(plugin) => {
+                            tracing::info!(id = %id, reference = %reference, "Loaded plugin from the registry");
+                            boot_plugins.push(plugin);
+                        }
+                        Err(e) => {
+                            tracing::error!(id = %id, reference = %reference, error = %e, "Failed to load plugin from the registry");
+                        }
+                    }
+                    continue;
+                }
+                crate::plugin::loader::BootPlugin::Url { id, url, sha256 } => (id, url, sha256),
+            };
             match crate::plugin::loader::fetch_manifest(&http, &url).await {
                 Ok(preview) => {
                     match crate::plugin::loader::load_from_manifest(
@@ -658,6 +696,10 @@ async fn boot(
     }
     if let Err(e) = crate::auth::dashboard_client::seed(&db_pool, db_backend, &config).await {
         tracing::error!(error = %e, "the dashboard cannot sign in to this instance");
+    }
+
+    if let Err(e) = crate::auth::mcp_client::seed(&db_pool, db_backend).await {
+        tracing::error!(error = %e, "the HappyView MCP cannot sign in to this instance");
     }
 
     // Seed and load per-instance default token costs from instance_settings.
