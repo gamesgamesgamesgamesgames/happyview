@@ -35,7 +35,8 @@ services:
   happyview:
     # No default: `latest` is the newest stable release, which is v2 until
     # v3 ships, so leaving this unset would run a different major line.
-    image: ghcr.io/gamesgamesgamesgamesgames/happyview:${HAPPYVIEW_VERSION:?Set HAPPYVIEW_VERSION to the release to run, such as 3.0.0-beta.1}
+    # HAPPYVIEW_IMAGE overrides the registry path the release is pulled from.
+    image: ${HAPPYVIEW_IMAGE:-ghcr.io/gamesgamesgamesgamesgames/happyview}:${HAPPYVIEW_VERSION:?Set HAPPYVIEW_VERSION to the release to run, such as 3.0.0-beta.1}
     restart: unless-stopped
 
     # Published on loopback by default — the reverse proxy in front is what
