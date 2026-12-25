@@ -2,12 +2,14 @@
 //! updated: each capability it is granted, the collections each record-script
 //! capability reaches, the hosts `network:request` reaches, and the lexicons
 //! it ships. A version that adds any of these is refused until a request
-//! accepts what it adds.
+//! accepts what it adds. A request may also echo the digest of the preview it
+//! was made from, and is then refused if anything the preview showed changed.
 
 use std::collections::{BTreeMap, BTreeSet};
 
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
+use sha2::{Digest, Sha256};
 
 use crate::plugin::capabilities::PluginCapability;
 use crate::plugin::records::{ANY, HeldElsewhere, RecordScope};
@@ -145,6 +147,40 @@ impl Grants {
     /// The capability names, sorted.
     pub fn capability_names(&self) -> Vec<String> {
         self.capabilities.keys().cloned().collect()
+    }
+}
+
+/// Everything a preview showed of a plugin, as one value: where its manifest
+/// and module were read from, the module's hash, the manifest, and what it
+/// would be granted here.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(transparent)]
+pub struct PreviewDigest(String);
+
+impl PreviewDigest {
+    pub fn of(
+        manifest_url: &str,
+        wasm_url: &str,
+        plugin: &LoadedPlugin,
+        held: &HeldElsewhere,
+    ) -> Self {
+        #[derive(Serialize)]
+        struct Previewed<'a> {
+            manifest_url: &'a str,
+            wasm_url: &'a str,
+            sha256: String,
+            manifest: Option<&'a PluginManifest>,
+            grants: Grants,
+        }
+        let previewed = Previewed {
+            manifest_url,
+            wasm_url,
+            sha256: hex::encode(Sha256::digest(&plugin.wasm_bytes)),
+            manifest: plugin.manifest.as_ref(),
+            grants: Grants::of(plugin, held),
+        };
+        let bytes = serde_json::to_vec(&previewed).expect("string-keyed maps always serialize");
+        Self(hex::encode(Sha256::digest(bytes)))
     }
 }
 
@@ -440,6 +476,34 @@ mod tests {
             ["network:request (elsewhere.example)"]
         );
         assert_eq!(plugin.manifest.unwrap().allowed_hosts, ["api.example.com"]);
+    }
+
+    #[test]
+    fn a_preview_digest_changes_with_anything_the_preview_showed() {
+        let held = HeldElsewhere::default();
+        let plugin = loaded(manifest(serde_json::json!({})));
+        let digest = PreviewDigest::of("m", "w", &plugin, &held);
+        assert_eq!(digest, PreviewDigest::of("m", "w", &plugin, &held));
+        assert_ne!(digest, PreviewDigest::of("m2", "w", &plugin, &held));
+        assert_ne!(digest, PreviewDigest::of("m", "w2", &plugin, &held));
+
+        let mut module = loaded(manifest(serde_json::json!({})));
+        module.wasm_bytes = vec![0];
+        assert_ne!(digest, PreviewDigest::of("m", "w", &module, &held));
+
+        for changed in [
+            serde_json::json!({"allowed_hosts": ["api.example.com"]}),
+            serde_json::json!({"capabilities": ["kv:read", "kv:write"]}),
+            serde_json::json!({"lexicons": [record(THING)]}),
+            serde_json::json!({"required_secrets": [{"key": "PLUGIN_P_TOKEN", "name": "Token"}]}),
+        ] {
+            let other = loaded(manifest(changed.clone()));
+            assert_ne!(
+                digest,
+                PreviewDigest::of("m", "w", &other, &held),
+                "{changed}"
+            );
+        }
     }
 
     #[test]

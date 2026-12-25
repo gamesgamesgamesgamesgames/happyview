@@ -484,8 +484,15 @@ async fn a_plugin_installs_by_its_registry_project_and_channel() {
         "a preview installs nothing"
     );
 
-    let (status, body) =
-        install_from_registry(&app, json!({ "did": STRANGER, "name": "extra" })).await;
+    let (status, body) = app
+        .post_json_status(
+            "/admin/plugins",
+            json!({
+                "registry": { "did": STRANGER, "name": "extra" },
+                "preview_digest": preview["preview_digest"],
+            }),
+        )
+        .await;
     assert_eq!(status, 200, "{body}");
     assert_eq!(body["version"], "1.0.0");
     assert_eq!(body["registry"]["channel"], "latest");
@@ -804,8 +811,18 @@ async fn reload_updates_to_the_channels_new_version() {
         "only releases on latest's track"
     );
 
+    let (status, preview) = app
+        .post_json_status(
+            "/admin/plugins/preview",
+            json!({ "registry": { "did": OFFICIAL, "name": "lua" } }),
+        )
+        .await;
+    assert_eq!(status, 200, "{preview}");
     let (status, body) = app
-        .post_json_status("/admin/plugins/lua/reload", json!({ "registry": {} }))
+        .post_json_status(
+            "/admin/plugins/lua/reload",
+            json!({ "registry": {}, "preview_digest": preview["preview_digest"] }),
+        )
         .await;
     assert_eq!(status, 200, "{body}");
     assert_eq!(body["version"], "1.2.0");
