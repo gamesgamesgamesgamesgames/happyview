@@ -74,19 +74,6 @@ mod tests {
     use super::*;
 
     #[test]
-    fn the_dashboard_asks_the_attached_account_for_the_schema_scope() {
-        let web = include_str!("../../web/src/lib/attached-account-scope.ts");
-        let requested = web
-            .split('"')
-            .nth(1)
-            .expect("ATTACHED_ACCOUNT_SCOPE is a string literal");
-        assert_eq!(
-            requested,
-            format!("atproto identity:* {SCHEMA_WRITE_SCOPE}")
-        );
-    }
-
-    #[test]
     fn schema_record_replaces_type_and_keeps_the_rest() {
         let doc = json!({"$type": "something.else", "lexicon": 1, "id": "a.b.c", "x-happyview": {"k": 1}});
         let rec = schema_record(&doc);

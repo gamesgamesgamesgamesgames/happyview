@@ -1,0 +1,63 @@
+---
+import PageHeader from "@happyview/design-system/astro/PageHeader.astro";
+import Icon from "@happyview/design-system/astro/Icon.astro";
+import Button from "@happyview/design-system/astro/Button.astro";
+import Dialog from "@happyview/design-system/astro/Dialog.astro";
+import CopyButton from "@happyview/design-system/astro/CopyButton.astro";
+import MigrateDialog from "./MigrateDialog.astro";
+
+/**
+ * One script (script.ts): what it handles, how it's doing, and its source,
+ * with Edit and Delete for a script saved on this instance.
+ */
+---
+
+<div class="hv-page hv-page--detail" data-screen="script" hidden>
+  <div class="hv-slot" data-slot="state"></div>
+  <PageHeader variant="detail" title="" titleProps={{ "data-slot": "title" }} hidden>
+    <span slot="subtitle" data-slot="id"></span><span slot="subtitle" class="hv-slot" data-slot="copy"></span>
+    <div data-slot="meta"></div>
+    <div slot="actions" class="hv-slot" data-slot="actions">
+      <a class="hv-button" data-slot="edit" data-needs="scripts:manage">
+        <span class="hv-button-body"><Icon grid={24} name="code" /><span>Edit script</span></span>
+      </a>
+      <button type="button" class="hv-button hv-button--danger" data-action="delete" data-needs="scripts:manage">
+        <span class="hv-button-body"><Icon grid={24} name="trash" /><span>Delete script</span></span>
+      </button>
+    </div>
+  </PageHeader>
+  <p class="hv-notice" role="note" data-slot="synced" hidden>
+    Changed here since the last deploy, so your local project files may not match until you sync them.
+  </p>
+  <div class="hv-stack" data-slot="body" hidden>
+    <div class="hv-slot" data-slot="notices"></div>
+    <div class="hv-slot" data-slot="facts"></div>
+    <section class="hv-section" aria-labelledby="script-stats" data-slot="stats" hidden>
+      <h2 id="script-stats" class="hv-section-title">Last 24 hours</h2>
+      <div class="hv-slot" data-slot="figures"></div>
+    </section>
+    <section class="hv-section" aria-labelledby="script-source" data-slot="source-section">
+      <h2 id="script-source" class="hv-section-title">Source</h2>
+      <div class="hv-slot" data-slot="source"></div>
+    </section>
+  </div>
+
+  <Dialog id="script-delete" title="Delete this script?">
+    <p data-slot="effect"></p>
+    <p class="hv-notice hv-notice--danger" role="note" data-slot="final" hidden>
+      Its ID breaks today's NSID rules. It keeps running and can still be edited, but once it's deleted, a script with this ID can't be made again.
+    </p>
+    <p class="hv-field-error" role="alert" data-slot="error" hidden></p>
+    <Fragment slot="actions">
+      <Button data-hv-close="cancel" autofocus>Cancel</Button>
+      <Button variant="danger" data-confirm>Delete script</Button>
+    </Fragment>
+  </Dialog>
+
+  <MigrateDialog />
+  <template data-copy><CopyButton label="Copy" /></template>
+</div>
+
+<script>
+  import "./script";
+</script>

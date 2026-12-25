@@ -61,7 +61,7 @@ services:
       - "3080:80"
     depends_on:
       - happyview
-      - web
+      - dashboard
 
   tunnel:
     image: alpine:latest
@@ -81,18 +81,15 @@ services:
         restart: true
     restart: unless-stopped
 
-  web:
-    image: node:24-alpine
+  dashboard:
+    image: oven/bun:1.4-alpine
     working_dir: /app
-    command: sh -c "npm install && npm run dev"
+    command: sh -c "bun install && bun run dev --host 0.0.0.0 --port 3001 --allowed-hosts"
     ports:
       - "3001:3001"
     volumes:
-      - ./web:/app
-      - web-node-modules:/app/node_modules
-    environment:
-      HOSTNAME: ${WEB_HOSTNAME}
-      API_URL: ${API_URL}
+      - ./dashboard:/app
+      - dashboard-node-modules:/app/node_modules
 
 volumes:
   # Uncomment if using Postgres:
@@ -100,5 +97,5 @@ volumes:
   cargo-registry:
   cargo-git:
   cargo-target:
-  web-node-modules:
+  dashboard-node-modules:
   tunnel-url:

@@ -12,6 +12,7 @@ build/
 .worktrees/
 next-env.d.ts
 bun.lock
+!/dashboard/bun.lock
 lcov.info
 
 # Fetched by scripts/fetch-lua-plugin.sh, not source.

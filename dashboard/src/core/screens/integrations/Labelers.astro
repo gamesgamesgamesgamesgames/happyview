@@ -1,0 +1,52 @@
+---
+import Icon from "@happyview/design-system/astro/Icon.astro";
+import Button from "@happyview/design-system/astro/Button.astro";
+import Dialog from "@happyview/design-system/astro/Dialog.astro";
+import ActorTypeahead from "../../ui/ActorTypeahead.astro";
+import PageHeader from "@happyview/design-system/astro/PageHeader.astro";
+
+/** Integrations › Labelers (labelerList.ts). */
+---
+
+<div class="hv-page" data-screen="labelers">
+  <PageHeader title="Labelers" icon={{ grid: 24, name: "tag" }}>
+    <Fragment slot="actions">
+      <button type="button" class="hv-button hv-button--primary" data-action="add" data-needs="labelers:create" hidden>
+        <span class="hv-button-body"><Icon grid={24} name="plus" /><span>Add labeler</span></span>
+      </button>
+    </Fragment>
+  </PageHeader>
+  <p class="hv-field-error" role="alert" data-slot="failure" hidden></p>
+  <div class="hv-slot" data-slot="list"></div>
+
+  <Dialog id="labeler-add" description="none" title="Add a labeler">
+    <div class="hv-form">
+      <ActorTypeahead
+        label="Labeler"
+        placeholder="did:plc:… or labels.example.com"
+        helper="A DID, or a handle that's checked against its DID. Suggestions come from waow.tech as you type."
+      />
+      <p class="hv-visually-hidden" role="status" data-slot="check"></p>
+    </div>
+    <p class="hv-field-error" role="alert" data-slot="error" hidden></p>
+    <Fragment slot="actions">
+      <Button data-hv-close="cancel">Cancel</Button>
+      <Button variant="primary" data-confirm>Add labeler</Button>
+    </Fragment>
+  </Dialog>
+  <Dialog id="labeler-remove" title="Remove this labeler?">
+    <p>The instance stops taking its labels and deletes every label it emitted. This can't be undone.</p>
+    <p class="hv-field-error" role="alert" data-slot="error" hidden></p>
+    <Fragment slot="actions">
+      <Button data-hv-close="cancel" autofocus>Cancel</Button>
+      <Button variant="danger" data-confirm>Remove labeler</Button>
+    </Fragment>
+  </Dialog>
+  <template data-remove>
+    <button type="button" class="hv-icon-button hv-icon-button--danger"><Icon grid={24} name="trash" /></button>
+  </template>
+</div>
+
+<script>
+  import "./labelerList";
+</script>

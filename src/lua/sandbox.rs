@@ -490,8 +490,8 @@ mod tests {
     /// template failing either would be refused by the very form it prefills.
     #[test]
     fn every_editor_template_loads_under_the_guard_and_would_save() {
-        let dir =
-            std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("web/src/lib/lua-templates");
+        let dir = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("dashboard/src/core/screens/scripts/starters/lua");
         let mut templates: Vec<_> = std::fs::read_dir(&dir)
             .unwrap_or_else(|e| panic!("{}: {e}", dir.display()))
             .map(|entry| entry.unwrap().path())

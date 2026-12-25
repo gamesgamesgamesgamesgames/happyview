@@ -1,0 +1,57 @@
+{
+  "name": "@happyview/dashboard",
+  "version": "0.0.0",
+  "description": "HappyView's admin dashboard: the Astro pages HappyView serves, and the screens other dashboards build on.",
+  "license": "MIT",
+  "repository": {
+    "type": "git",
+    "url": "git+https://github.com/gamesgamesgamesgamesgames/happyview.git",
+    "directory": "dashboard"
+  },
+  "type": "module",
+  "exports": {
+    "./core/*": "./src/core/*",
+    "./base/*": "./src/base/*",
+    "./package.json": "./package.json"
+  },
+  "files": [
+    "src/core",
+    "src/base",
+    "!src/**/*.test.ts",
+    "!src/core/testing"
+  ],
+  "publishConfig": {
+    "access": "public"
+  },
+  "scripts": {
+    "dev": "DASHBOARD_BASE=/dashboard astro dev",
+    "build": "tsc --noEmit && astro build",
+    "typecheck": "tsc --noEmit",
+    "lint": "eslint src",
+    "test": "bun test",
+    "e2e": "playwright test"
+  },
+  "peerDependencies": {
+    "@happyview/design-system": "1.15.1",
+    "@happyview/oauth-client-browser": "1.5.0-beta.2",
+    "astro": "^7.5.3"
+  },
+  "dependencies": {
+    "monaco-editor": "^0.58.0",
+    "shiki": "^4.6.0"
+  },
+  "devDependencies": {
+    "@happy-dom/global-registrator": "^21.0.4",
+    "@happyview/design-system": "1.15.1",
+    "@happyview/oauth-client-browser": "1.5.0-beta.2",
+    "@playwright/test": "^1.60.0",
+    "@types/bun": "^1.4.1",
+    "@types/pg": "^8.20.0",
+    "astro": "^7.5.3",
+    "eslint": "9.39.1",
+    "pg": "^8.21.0",
+    "typescript": "^5",
+    "typescript-eslint": "8.46.4",
+    "vite": "^8.4.2"
+  }
+}

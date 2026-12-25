@@ -1,0 +1,34 @@
+---
+import Button from "@happyview/design-system/astro/Button.astro";
+
+/** The handle field and Continue. signIn.ts resolves the handle as it's typed and starts the redirect. */
+---
+
+<form class="hv-gate-form" novalidate data-sign-in>
+  <label class="hv-gate-label" for="hv-handle">Handle</label>
+  <div class="hv-gate-field">
+    <span class="hv-gate-affix" aria-hidden="true">@</span>
+    <input
+      id="hv-handle"
+      name="handle"
+      placeholder="alice.bsky.social"
+      autocomplete="username"
+      autocapitalize="none"
+      autocorrect="off"
+      spellcheck="false"
+      inputmode="url"
+      enterkeyhint="go"
+      aria-describedby="hv-handle-status"
+    />
+  </div>
+  <!-- Reserved space, so the layout does not jump as this fills in. -->
+  <p class="hv-gate-status" id="hv-handle-status" data-tone="muted" role="status" aria-live="polite"></p>
+  <Button variant="primary" type="submit"><span data-label>Continue</span></Button>
+  {
+    Astro.slots.has("consent") && (
+      <p class="hv-gate-consent">
+        <slot name="consent" />
+      </p>
+    )
+  }
+</form>

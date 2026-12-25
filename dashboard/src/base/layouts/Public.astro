@@ -1,0 +1,14 @@
+---
+import "@happyview/design-system/happyui.css";
+import "../../core/core.css";
+import "../base.css";
+import Dashboard from "./Dashboard.astro";
+
+/** A page anyone may open, such as a linked-repo invite: no sign-in and no shell. */
+type Props = { title: string };
+const { title } = Astro.props;
+---
+
+<Dashboard title={title}>
+  <slot />
+</Dashboard>

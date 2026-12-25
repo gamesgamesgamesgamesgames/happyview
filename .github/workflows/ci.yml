@@ -151,7 +151,7 @@ jobs:
           filters: |
             server:
               - 'src/**'
-              - 'web/**'
+              - 'dashboard/**'
               - 'migrations/**'
               - 'tests/**'
               - 'Cargo.*'
@@ -790,31 +790,28 @@ jobs:
       - name: Checkout repository
         uses: actions/checkout@v7
 
-      - name: Setup Node.js
-        uses: actions/setup-node@v7
-        with:
-          node-version: 24
+      - name: Setup Bun
+        uses: oven-sh/setup-bun@v2
 
       - name: Install dependencies
-        working-directory: web
-        run: npm ci
+        working-directory: dashboard
+        run: bun install --frozen-lockfile
 
-      # Ahead of the build, so a formatting failure costs seconds. The
-      # pre-commit hook rewrites these files, but a hook can be skipped and
-      # is not installed in a fresh clone.
-      - name: Check formatting
-        working-directory: web
-        run: npm run format:check
+      - name: Typecheck
+        working-directory: dashboard
+        run: bun run typecheck
+
+      - name: Lint
+        working-directory: dashboard
+        run: bun run lint
 
       - name: Unit tests
-        working-directory: web
-        run: npm test
+        working-directory: dashboard
+        run: bun test
 
-      - name: Build frontend
-        working-directory: web
-        env:
-          NEXT_PUBLIC_BASE_PATH: /__HAPPYVIEW_BP__
-        run: npm run build
+      - name: Build the dashboard
+        working-directory: dashboard
+        run: bun run build
 
       - name: Cache cargo
         uses: Swatinem/rust-cache@v2
@@ -834,9 +831,9 @@ jobs:
             echo "no lib test binary was built (got '$bin')" >&2
             exit 1
           fi
-          mv web/out web/out.aside
-          "$bin" dashboard::
-          mv web/out.aside web/out
+          mv dashboard/dist dashboard/dist.aside
+          "$bin" dashboard:: --include-ignored
+          mv dashboard/dist.aside dashboard/dist
 
   lint:
     concurrency:
@@ -982,18 +979,16 @@ jobs:
       - name: Checkout repository
         uses: actions/checkout@v7
 
-      - name: Setup Node.js
-        uses: actions/setup-node@v7
-        with:
-          node-version: 24
+      - name: Setup Bun
+        uses: oven-sh/setup-bun@v2
 
-      - name: Install frontend dependencies
-        working-directory: web
-        run: npm ci
+      - name: Install dashboard dependencies
+        working-directory: dashboard
+        run: bun install --frozen-lockfile
 
       - name: Install Playwright browsers
-        working-directory: web
-        run: npx playwright install chromium --with-deps
+        working-directory: dashboard
+        run: bun x playwright install chromium --with-deps
 
       - name: Download server binary
         uses: actions/download-artifact@v8
@@ -1027,8 +1022,8 @@ jobs:
             --format 'tranquil-pds resolved to {{.RepoTags}} digest {{.RepoDigests}}'
 
       - name: Run Playwright tests
-        working-directory: web
-        run: npx playwright test
+        working-directory: dashboard
+        run: bun x playwright test
 
       - name: Dump container logs
         if: failure()
@@ -1039,7 +1034,7 @@ jobs:
         uses: actions/upload-artifact@v7
         with:
           name: playwright-report
-          path: web/playwright-report/
+          path: dashboard/playwright-report/
           retention-days: 14
 
       - name: Stop E2E services

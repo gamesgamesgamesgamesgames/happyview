@@ -2,6 +2,7 @@ use std::sync::Arc;
 
 use atrium_oauth::{AuthorizeOptions, Scope};
 use axum::extract::{Query, State};
+use axum::http::StatusCode;
 use axum::response::{IntoResponse, Redirect, Response};
 use base64::Engine;
 use rand::Rng;
@@ -615,19 +616,20 @@ pub struct InviteInfoQuery {
     pub token: String,
 }
 
-fn link_page(state: &AppState, path: &str) -> String {
-    format!(
-        "{}/link/{path}",
-        state.config.effective_public_url().trim_end_matches('/')
-    )
+/// The dashboard's page for `path`, or None on a headless instance with no
+/// `DASHBOARD_URL`.
+fn link_page(state: &AppState, path: &str) -> Option<String> {
+    crate::dashboard::url(&state.config).map(|dashboard| format!("{dashboard}/link/{path}"))
 }
 
+const NO_DASHBOARD: &str =
+    "This instance has no dashboard to finish linking in. Its admin can set DASHBOARD_URL.";
+
 pub fn link_result_redirect(state: &AppState, status: &str, handle: Option<&str>) -> Response {
-    let mut url = format!(
-        "{}?status={}",
-        link_page(state, "result"),
-        urlencoding::encode(status)
-    );
+    let Some(page) = link_page(state, "result") else {
+        return (StatusCode::OK, format!("Link status: {status}")).into_response();
+    };
+    let mut url = format!("{page}?status={}", urlencoding::encode(status));
     if let Some(handle) = handle {
         url.push_str(&format!("&handle={}", urlencoding::encode(handle)));
     }
@@ -644,9 +646,11 @@ pub async fn start_handler(
         .map(str::trim)
         .filter(|s| !s.is_empty())
     else {
+        let Some(page) = link_page(&state, "start") else {
+            return Ok((StatusCode::NOT_FOUND, NO_DASHBOARD).into_response());
+        };
         return Ok(Redirect::to(&format!(
-            "{}?token={}",
-            link_page(&state, "start"),
+            "{page}?token={}",
             urlencoding::encode(&query.token)
         ))
         .into_response());

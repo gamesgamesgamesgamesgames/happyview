@@ -455,6 +455,7 @@ pub fn admin_routes(state: AppState) -> Router<AppState> {
         .route("/dead-letters/{id}/dismiss", post(dead_letters::dismiss))
         .route("/dead-letters/{id}/retry", post(dead_letters::retry))
         .route("/dead-letters/{id}/reindex", post(dead_letters::reindex))
+        .route("/me", get(users::me))
         .route("/permissions", get(users::list_permissions))
         .route(
             "/service-identity",

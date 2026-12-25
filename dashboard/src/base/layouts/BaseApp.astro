@@ -1,0 +1,23 @@
+---
+import "@happyview/design-system/happyui.css";
+import "../../core/core.css";
+import "../base.css";
+import Dashboard from "./Dashboard.astro";
+import AdminFrame from "../../core/shell/AdminFrame.astro";
+import BaseGate from "../gate/BaseGate.astro";
+
+/** Every HappyView dashboard page: the gate, then the shell (app/frame.ts draws its viewer's parts), and the page's <main> in the slot. */
+---
+
+<Dashboard title="HappyView">
+  <BaseGate />
+  <AdminFrame>
+    <span slot="brand" class="hv-wordmark" data-brand>HappyView</span>
+    <div class="hv-banner-slot" data-banners transition:persist="hv-base-banners"></div>
+    <slot />
+  </AdminFrame>
+  <script>
+    import "../app/frame";
+    import "../app/notices";
+  </script>
+</Dashboard>

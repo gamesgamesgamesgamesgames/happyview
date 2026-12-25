@@ -1,0 +1,14 @@
+---
+import SearchField from "@happyview/design-system/astro/SearchField.astro";
+
+/** Choosing permissions (picker.ts). */
+---
+
+<div class="hv-perm-picker" data-permission-picker>
+  <div class="hv-perm-head">
+    <SearchField label="Search permissions" hideLabel placeholder="Search permissions" />
+    <div class="hv-perm-tally" aria-live="polite" data-slot="tally"></div>
+    <label class="hv-perm-check" data-slot="all" hidden><input type="checkbox" data-keep="perm-all" /></label>
+  </div>
+  <div class="hv-slot" data-slot="groups"></div>
+</div>

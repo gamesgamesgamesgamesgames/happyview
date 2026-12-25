@@ -439,7 +439,8 @@ async fn list_jobs(
 pub struct JobListFilter<'a> {
     pub status: Option<&'a str>,
     pub job_type: Option<&'a str>,
-    /// Matched, ignoring case, against the id, the job type and the error.
+    /// Matched, ignoring case, against the id, the job type, the error, the
+    /// collection a job's input names, and a merged backfill's collection.
     pub q: Option<&'a str>,
     /// Oldest first, instead of newest.
     pub oldest_first: bool,
@@ -479,10 +480,17 @@ pub async fn list_jobs_filtered(
         sql.push_str(" AND job_type = ?");
     }
     if filter.q.is_some() {
-        sql.push_str(
+        let collection = match state.db_backend {
+            DatabaseBackend::Sqlite => {
+                "CASE WHEN json_valid(input) THEN json_extract(input, '$.collection') END"
+            }
+            DatabaseBackend::Postgres => "(input::jsonb ->> 'collection')",
+        };
+        sql.push_str(&format!(
             " AND (LOWER(id) LIKE LOWER(?) ESCAPE '\\' OR LOWER(job_type) LIKE LOWER(?) ESCAPE '\\' \
-             OR LOWER(COALESCE(error, '')) LIKE LOWER(?) ESCAPE '\\')",
-        );
+             OR LOWER(COALESCE(error, '')) LIKE LOWER(?) ESCAPE '\\' \
+             OR LOWER(COALESCE(CAST({collection} AS TEXT), '')) LIKE LOWER(?) ESCAPE '\\')"
+        ));
     }
     match cursor {
         Some((_, Some(_))) => sql.push_str(&format!(
@@ -504,6 +512,7 @@ pub async fn list_jobs_filtered(
     if let Some(q) = filter.q {
         let pattern = like_pattern(q);
         query = query
+            .bind(pattern.clone())
             .bind(pattern.clone())
             .bind(pattern.clone())
             .bind(pattern);

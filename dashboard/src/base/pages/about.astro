@@ -1,0 +1,14 @@
+---
+import BaseApp from "../layouts/BaseApp.astro";
+import About from "../screens/about/About.astro";
+import InstanceFrame from "../../core/shell/InstanceFrame.astro";
+---
+
+<BaseApp>
+  <InstanceFrame>
+    <About />
+  </InstanceFrame>
+  <script>
+    import "../screens/about/about";
+  </script>
+</BaseApp>

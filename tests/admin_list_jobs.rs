@@ -121,6 +121,24 @@ async fn jobs_narrow_by_type_and_text_in_either_order() {
 
 #[tokio::test]
 #[serial]
+async fn text_also_matches_the_collection_a_job_names() {
+    common::require_db!();
+    let app = with_jobs().await;
+    let sql = adapt_sql(
+        "INSERT INTO happyview_jobs (id, job_type, status, input, progress, created_by, created_at) \
+         VALUES ('job-6', 'happyview.reconcile-collection', 'completed', '{\"collection\":\"com.example.Feed\"}', '{}', 'did:plc:admin', '2026-12-01T06:00:00+00:00')",
+        app.state.db_backend,
+    );
+    happyview::db::query(&sql)
+        .execute(&app.state.db)
+        .await
+        .expect("seed a job with a collection");
+    let page = app.get_json("/admin/jobs?q=example.feed").await;
+    assert_eq!(ids(&page), ["job-6"]);
+}
+
+#[tokio::test]
+#[serial]
 async fn backfills_merge_in_by_time_and_page_across_both() {
     common::require_db!();
     let app = with_jobs().await;
@@ -261,6 +279,11 @@ async fn text_and_type_filters_apply_to_backfills() {
     let app = with_jobs().await;
     let by_id = app.get_json("/admin/jobs?include=backfills&q=BF-4").await;
     assert_eq!(ids(&by_id), ["bf-4"]);
+
+    let by_collection = app
+        .get_json("/admin/jobs?include=backfills&q=example.post")
+        .await;
+    assert_eq!(ids(&by_collection), ["bf-4", "bf-2"]);
 
     let other_type = app
         .get_json("/admin/jobs?include=backfills&type=com.example.sync")

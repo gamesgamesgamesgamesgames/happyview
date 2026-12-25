@@ -1,0 +1,217 @@
+---
+import PageHeader from "@happyview/design-system/astro/PageHeader.astro";
+import Icon from "@happyview/design-system/astro/Icon.astro";
+import Button from "@happyview/design-system/astro/Button.astro";
+import Dialog from "@happyview/design-system/astro/Dialog.astro";
+import Tabs from "@happyview/design-system/astro/Tabs.astro";
+import { corePaths, LEXICON_TABS } from "../../routes";
+import ActorTypeahead from "../../ui/ActorTypeahead.astro";
+import CopyButton from "@happyview/design-system/astro/CopyButton.astro";
+import UnsavedDialog from "../../ui/UnsavedDialog.astro";
+import { LEXICON_TAB_LABELS } from "./rules";
+
+/**
+ * One lexicon (lexicon.ts): its details, JSON, handlers, records,
+ * publishing, and settings, each tab its own address, with one save bar
+ * for the edits made across them. A record opens in a sheet over Records.
+ */
+---
+
+<div class="hv-page hv-page--detail" data-screen="lexicon">
+  <div class="hv-state hv-state--empty" data-slot="not-found" hidden>
+    <h2 class="hv-state-title">There's nothing at this address</h2>
+  </div>
+  <div class="hv-slot" data-slot="state"></div>
+  <PageHeader variant="detail" title="" titleProps={{ "data-slot": "title" }} hidden>
+    <span slot="subtitle" data-slot="nsid"></span><span slot="subtitle" class="hv-slot" data-slot="copy"></span>
+    <div data-slot="meta"></div>
+    <div slot="actions" class="hv-slot" data-slot="actions"></div>
+  </PageHeader>
+  <p class="hv-notice" role="note" data-slot="dropped" hidden></p>
+  <p class="hv-notice" role="note" data-slot="synced" hidden>
+    Changed here since the last deploy, so your local project files may not match until you sync them.
+  </p>
+  <div class="hv-detail-body" data-slot="body" hidden>
+    <Tabs label="Lexicon sections" items={LEXICON_TABS.map((key) => ({ key, label: LEXICON_TAB_LABELS[key], href: corePaths.lexicon("_", key) }))} data-tabs />
+    <div class="hv-tab-panel">
+      <div class="hv-slot" data-panel="details" hidden></div>
+      <div class="hv-slot" data-panel="json" hidden></div>
+      <div class="hv-slot" data-panel="scripts" hidden></div>
+      <div class="hv-slot" data-panel="records" hidden>
+        <div class="hv-slot" data-slot="empty"></div>
+        <div class="hv-slot" data-slot="listing">
+          <div class="hv-toolbar">
+            <p class="hv-count" aria-live="polite" data-slot="count"></p>
+            <div class="hv-toolbar-end">
+              <span class="hv-slot" data-slot="collection"></span>
+              <button type="button" class="hv-icon-button hv-icon-button--secondary" data-action="order"></button>
+              <button type="button" class="hv-button hv-button--secondary" aria-expanded="false" aria-controls="record-filters" data-action="filters">
+                <span class="hv-button-body"><Icon grid={24} name="filter" /><span>Filters</span></span>
+              </button>
+            </div>
+          </div>
+          <form id="record-filters" class="hv-filter-panel" aria-label="Record filters" hidden novalidate>
+            <div class="hv-filter-grid">
+              <ActorTypeahead id="record-account" label="Account" placeholder="did:plc:… or alice.example.com" />
+              <fieldset class="hv-range">
+                <legend class="hv-field-label">Indexed</legend>
+                <div class="hv-range-row">
+                  <div class="hv-field hv-range-end">
+                    <label for="record-from" class="hv-field-label">From</label>
+                    <input id="record-from" class="hv-input" type="date" data-draft="from" />
+                  </div>
+                  <div class="hv-field hv-range-end">
+                    <label for="record-to" class="hv-field-label">To</label>
+                    <input id="record-to" class="hv-input" type="date" data-draft="to" />
+                  </div>
+                </div>
+              </fieldset>
+              <fieldset class="hv-range">
+                <legend class="hv-field-label">Field</legend>
+                <div class="hv-range-row">
+                  <div class="hv-field hv-range-end">
+                    <label for="record-field" class="hv-field-label">Key</label>
+                    <input id="record-field" class="hv-input" placeholder="subject.uri" autocomplete="off" spellcheck="false" data-draft="field" />
+                  </div>
+                  <div class="hv-field hv-range-end">
+                    <label for="record-value" class="hv-field-label">Value</label>
+                    <input id="record-value" class="hv-input" placeholder="1000, true or text" autocomplete="off" spellcheck="false" data-draft="value" />
+                  </div>
+                </div>
+              </fieldset>
+            </div>
+            <p class="hv-error" role="alert" data-slot="problem" hidden></p>
+            <div class="hv-section-actions">
+              <Button variant="ghost" data-action="clear" hidden>Clear filters</Button>
+              <Button type="submit" variant="primary" data-action="apply">Apply</Button>
+            </div>
+          </form>
+          <p class="hv-notice" role="note" data-slot="unfiltered" hidden></p>
+          <div class="hv-inline" data-slot="selection" data-needs="records:delete"></div>
+          <div class="hv-slot" data-slot="list"></div>
+          <div class="hv-slot" data-slot="pager"></div>
+        </div>
+      </div>
+      <div class="hv-slot" data-panel="publishing" hidden></div>
+      <div class="hv-slot" data-panel="settings" hidden></div>
+    </div>
+  </div>
+  <div class="hv-slot" data-slot="save-bar"></div>
+
+  <UnsavedDialog id="lexicon-unsaved" />
+
+  <Dialog id="lexicon-delete" description="none" title="Delete this lexicon?">
+    <p id="delete-lexicon-effect" data-slot="effect"></p>
+    <label class="hv-check" data-slot="with-records"><input type="checkbox" /><span data-slot="records-label"></span></label>
+    <p class="hv-notice" role="note" data-slot="kept">
+      Records you keep can only be removed later by adding this lexicon again and deleting it with its records, or in the database.
+    </p>
+    <p class="hv-sub" data-slot="records-refused" hidden></p>
+    <p class="hv-field-error" role="alert" data-slot="error" hidden></p>
+    <Fragment slot="actions">
+      <Button data-hv-close="cancel" autofocus>Cancel</Button>
+      <Button variant="danger" data-confirm>Delete lexicon</Button>
+    </Fragment>
+  </Dialog>
+
+  <Dialog id="lexicon-unpublish" description="none" title="Unpublish this lexicon?">
+    <p id="lexicon-unpublish-effect" data-slot="effect"></p>
+    <p class="hv-field-error" role="alert" data-slot="error" hidden></p>
+    <Fragment slot="actions">
+      <Button data-hv-close="cancel" autofocus>Cancel</Button>
+      <Button variant="danger" data-confirm>Unpublish</Button>
+    </Fragment>
+  </Dialog>
+
+  <Dialog id="lexicon-service-remove" title="Remove this service from this lexicon?">
+    <p>
+      Clients that resolve <span class="hv-mono" data-slot="fragment"></span> to call <span class="hv-mono" data-slot="nsid"></span> will get errors.
+      The service stays in the DID document for other lexicons.
+    </p>
+    <p class="hv-field-error" role="alert" data-slot="error" hidden></p>
+    <Fragment slot="actions">
+      <Button data-hv-close="cancel" autofocus>Cancel</Button>
+      <Button variant="danger" data-confirm>Remove service</Button>
+    </Fragment>
+  </Dialog>
+
+  <Dialog id="record-sheet" variant="sheet" size="wide" title="Record">
+    <div class="hv-page hv-page--detail">
+      <div class="hv-slot" data-slot="state"></div>
+      <PageHeader level={3} title="" titleProps={{ "data-slot": "title" }} hidden>
+        <span slot="subtitle" data-slot="uri"></span><span slot="subtitle" class="hv-slot" data-slot="copy"></span>
+        <button slot="actions" type="button" class="hv-button hv-button--danger" data-action="delete-record" data-needs="records:delete">
+          <span class="hv-button-body"><Icon grid={24} name="trash" /><span>Delete record</span></span>
+        </button>
+      </PageHeader>
+      <div class="hv-stack" data-slot="body" hidden>
+        <div class="hv-slot" data-slot="facts"></div>
+        <section class="hv-section" aria-labelledby="record-json">
+          <h2 id="record-json" class="hv-section-title">Record</h2>
+          <div class="hv-slot" data-slot="json"></div>
+        </section>
+      </div>
+    </div>
+  </Dialog>
+
+  <Dialog id="record-delete" title="Delete this record from the index?">
+    <p>This removes it from this instance only. It stays in its owner's repo, and comes back if it changes there.</p>
+    <p class="hv-field-error" role="alert" data-slot="error" hidden></p>
+    <Fragment slot="actions">
+      <Button data-hv-close="cancel" autofocus>Cancel</Button>
+      <Button variant="danger" data-confirm>Delete record</Button>
+    </Fragment>
+  </Dialog>
+
+  <Dialog id="records-delete-selected" title="Delete these records from the index?">
+    <p>This removes them from this instance only. They stay in their owners' repos, and each comes back if it changes there.</p>
+    <p class="hv-field-error" role="alert" data-slot="error" hidden></p>
+    <Fragment slot="actions">
+      <Button data-hv-close="cancel" autofocus>Cancel</Button>
+      <Button variant="danger" data-confirm>Delete records</Button>
+    </Fragment>
+  </Dialog>
+
+  <Dialog id="records-delete-all" description="none" title="Delete every record in this collection?">
+    <p id="records-delete-all-effect" data-slot="effect"></p>
+    <p class="hv-notice" role="note" data-slot="vacuum" hidden>
+      This instance hasn't run its one-time database cleanup yet, so the space these records free won't go back to the disk until it does.
+      <a data-slot="database" hidden>Database</a>
+    </p>
+    <div class="hv-field" data-slot="confirm-field">
+      <label for="records-delete-all-name" class="hv-field-label">Type <span class="hv-mono" data-slot="name"></span> to confirm</label>
+      <input id="records-delete-all-name" class="hv-input hv-mono" autocomplete="off" spellcheck="false" />
+    </div>
+    <p class="hv-field-error" role="alert" data-slot="error" hidden></p>
+    <Fragment slot="actions">
+      <Button data-hv-close="cancel" autofocus>Cancel</Button>
+      <Button variant="danger" data-confirm>Delete every record</Button>
+    </Fragment>
+  </Dialog>
+
+  <Dialog id="records-check" description="none" title="Check against PDSes?">
+    <p id="records-check-effect">
+      Compares each account's stored <span class="hv-mono" data-slot="name"></span> records with its PDS and finds the ones the PDS no longer holds. A record
+      counts only once its PDS confirms it's gone. An account whose PDS can't be read, or that lists far fewer records than are stored, is skipped. Requests are
+      paced at five a second.
+    </p>
+    <label class="hv-check">
+      <input type="checkbox" data-slot="report-only" checked />
+      <span>Report only. Untick to also delete the missing records. Each delete runs the collection's delete hook, which can keep the record.</span>
+    </label>
+    <p class="hv-field-error" role="alert" data-slot="error" hidden></p>
+    <Fragment slot="actions">
+      <Button data-hv-close="cancel" autofocus>Cancel</Button>
+      <Button variant="primary" data-confirm>Check</Button>
+    </Fragment>
+  </Dialog>
+
+  <template data-copy><CopyButton label="Copy" /></template>
+  <template data-icon="sort-up"><Icon grid={24} name="sort-up" /></template>
+  <template data-icon="sort-down"><Icon grid={24} name="sort-down" /></template>
+  <template data-icon="trash"><Icon grid={24} name="trash" /></template>
+</div>
+
+<script>
+  import "./lexicon";
+</script>

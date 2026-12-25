@@ -1,0 +1,14 @@
+---
+import "./gate.css";
+/** A gate state with nothing to do but wait. The `initial` one shows before any script runs. */
+interface Props {
+  state: string;
+  initial?: boolean;
+}
+
+const { state, initial = false } = Astro.props;
+---
+
+<div class="hv-root hv-gate restoring" data-gate-state={state} hidden={!initial}>
+  <span><slot /></span>
+</div>

@@ -1,0 +1,17 @@
+---
+import BaseApp from "../../../layouts/BaseApp.astro";
+import Space from "../../../../core/screens/spaces/Space.astro";
+import SpaceAccount from "../../../../core/screens/spaces/SpaceAccount.astro";
+import InstanceFrame from "../../../../core/shell/InstanceFrame.astro";
+
+export function getStaticPaths() {
+  return [{ params: { id: "_", tab: "_" } }];
+}
+---
+
+<BaseApp>
+  <InstanceFrame>
+    <Space />
+    <SpaceAccount />
+  </InstanceFrame>
+</BaseApp>

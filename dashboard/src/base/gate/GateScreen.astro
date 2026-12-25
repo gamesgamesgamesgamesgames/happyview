@@ -1,0 +1,34 @@
+---
+import "./gate.css";
+/** One of the gate's screens: shown by state, hidden otherwise (gate.ts). */
+interface Props {
+  state: string;
+  /** For a screen that is an alert, such as a failure. */
+  role?: "alert";
+}
+
+const { state, role } = Astro.props;
+---
+
+<main class="hv-root hv-gate" data-gate-state={state} hidden>
+  <div class="hv-gate-column">
+    <div role={role}>
+      {
+        Astro.slots.has("logo") && (
+          <div class="hv-gate-logo">
+            <slot name="logo" />
+          </div>
+        )
+      }
+      <h1 class="hv-gate-title"><slot name="title" /></h1>
+      {
+        Astro.slots.has("purpose") && (
+          <p class="hv-gate-purpose">
+            <slot name="purpose" />
+          </p>
+        )
+      }
+    </div>
+    <slot />
+  </div>
+</main>

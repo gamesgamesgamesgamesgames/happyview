@@ -1,0 +1,106 @@
+---
+import Icon from "@happyview/design-system/astro/Icon.astro";
+import Button from "@happyview/design-system/astro/Button.astro";
+import Dialog from "@happyview/design-system/astro/Dialog.astro";
+import ActorTypeahead from "../../ui/ActorTypeahead.astro";
+import CopyButton from "@happyview/design-system/astro/CopyButton.astro";
+import ListControls from "@happyview/design-system/astro/ListControls.astro";
+import ListFilters from "@happyview/design-system/astro/ListFilters.astro";
+import SearchField from "@happyview/design-system/astro/SearchField.astro";
+import PageHeader from "@happyview/design-system/astro/PageHeader.astro";
+import { REPO_FILTERS, REPO_SORTS } from "./grants";
+
+/** Integrations › Linked Repos (linkedRepos.ts). */
+---
+
+<div class="hv-page" data-screen="linked-repos">
+  <PageHeader title="Linked Repos" icon={{ grid: 24, name: "chain" }}>
+    <Fragment slot="actions">
+      <button type="button" class="hv-button hv-button--primary" data-action="add" data-needs="linked-repos:create" hidden>
+        <span class="hv-button-body"><Icon grid={24} name="plus" /><span>Add grant</span></span>
+      </button>
+    </Fragment>
+  </PageHeader>
+  <div class="hv-toolbar" data-slot="toolbar" hidden>
+    <SearchField label="Search" hideLabel placeholder="Search" />
+    <div class="hv-toolbar-end">
+      <ListControls id="repo" sorts={REPO_SORTS} sort="created" descending filters />
+    </div>
+  </div>
+  <ListFilters id="repo" filters={REPO_FILTERS} />
+  <p class="hv-field-error" role="alert" data-slot="failure" hidden></p>
+  <div class="hv-slot" data-slot="list"></div>
+  <div class="hv-slot" data-slot="more"></div>
+
+  <Dialog id="repo-sheet" variant="sheet" title="Linked repo">
+    <div class="hv-slot" data-slot="body"></div>
+    <Fragment slot="actions"><span class="hv-slot" data-slot="actions"></span></Fragment>
+  </Dialog>
+  <Dialog id="repo-add" description="none" title="Add a grant">
+    <div class="hv-form">
+      <ActorTypeahead
+        label="Account"
+        placeholder="alice.example.com"
+        helper="A handle or DID, or leave it empty for an open grant, which an invite assigns. Suggestions come from waow.tech as you type."
+      />
+      <p class="hv-visually-hidden" role="status" data-slot="check"></p>
+      <div class="hv-field">
+        <label for="repo-reason" class="hv-field-label">Reason</label>
+        <input id="repo-reason" class="hv-input" autocomplete="off" aria-describedby="repo-reason-helper" />
+        <p id="repo-reason-helper" class="hv-field-helper">Shown to whoever gets an invite.</p>
+      </div>
+      <div class="hv-field">
+        <span id="repo-scopes-label" class="hv-field-label">Scopes</span>
+        <p class="hv-field-helper">They can't be changed later.</p>
+        <div class="hv-slot" data-slot="scopes" role="group" aria-labelledby="repo-scopes-label"></div>
+      </div>
+    </div>
+    <p class="hv-field-error" role="alert" data-slot="error" hidden></p>
+    <Fragment slot="actions">
+      <Button data-hv-close="cancel">Cancel</Button>
+      <Button data-action="authorize-now" hidden>Authorize now</Button>
+      <Button variant="primary" data-confirm>Create invite link</Button>
+    </Fragment>
+  </Dialog>
+  <Dialog id="repo-invite" description="none" title="Send an invite for this grant">
+    <div class="hv-form">
+      <div class="hv-field">
+        <label id="repo-lifetime-label" for="repo-lifetime-button" class="hv-field-label">Expires after</label>
+        <div class="hv-slot" data-slot="lifetime"></div>
+      </div>
+    </div>
+    <p class="hv-field-error" role="alert" data-slot="error" hidden></p>
+    <Fragment slot="actions">
+      <Button data-hv-close="cancel">Cancel</Button>
+      <Button variant="primary" data-confirm>Create invite</Button>
+    </Fragment>
+  </Dialog>
+  <Dialog id="repo-minted" title="The invite for this grant" dismiss="none">
+    <p id="repo-minted-note">Copy the link now. It won't be shown again, and works once.</p>
+    <div class="hv-slot" data-slot="invite"></div>
+    <Fragment slot="actions">
+      <Button variant="primary" data-hv-close="done">Done</Button>
+    </Fragment>
+  </Dialog>
+  <Dialog id="repo-delete" title="Delete the grant for this account?">
+    <p>Scripts can't write to that repo from then on. The account's authorization at its PDS stays until they revoke it there.</p>
+    <p class="hv-field-error" role="alert" data-slot="error" hidden></p>
+    <Fragment slot="actions">
+      <Button data-hv-close="cancel" autofocus>Cancel</Button>
+      <Button variant="danger" data-confirm>Delete grant</Button>
+    </Fragment>
+  </Dialog>
+  <Dialog id="repo-revoke" title="Revoke this invite?">
+    <p>Its link stops working.</p>
+    <p class="hv-field-error" role="alert" data-slot="error" hidden></p>
+    <Fragment slot="actions">
+      <Button data-hv-close="cancel" autofocus>Cancel</Button>
+      <Button variant="danger" data-confirm>Revoke invite</Button>
+    </Fragment>
+  </Dialog>
+  <template data-copy><CopyButton label="Copy" /></template>
+</div>
+
+<script>
+  import "./linkedRepos";
+</script>

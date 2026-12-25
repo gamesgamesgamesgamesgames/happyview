@@ -11,7 +11,27 @@ use crate::event_log::{EventLog, Severity, log_event};
 
 use super::auth::UserAuth;
 use super::permissions::{self, Permission};
-use super::types::{CreateUserBody, TransferSuperBody, UpdatePermissionsBody, UserSummary};
+use super::types::{
+    CallerSummary, CreateUserBody, TransferSuperBody, UpdatePermissionsBody, UserSummary,
+};
+
+/// GET /admin/me — the caller's own DID and what this request may do: every
+/// permission for a super user, an API key's own for a key. It needs no
+/// permission, and says nothing about any other user.
+pub(super) async fn me(auth: UserAuth) -> Json<CallerSummary> {
+    let held = if auth.is_super {
+        Permission::all()
+    } else {
+        auth.permissions
+    };
+    let mut permissions: Vec<&'static str> = held.iter().map(Permission::as_str).collect();
+    permissions.sort_unstable();
+    Json(CallerSummary {
+        did: auth.did,
+        is_super: auth.is_super,
+        permissions,
+    })
+}
 
 /// POST /admin/users — create a new user with template or explicit permissions.
 pub(super) async fn create_user(

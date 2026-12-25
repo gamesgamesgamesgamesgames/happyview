@@ -1,0 +1,12 @@
+---
+import Dialog from "@happyview/design-system/astro/Dialog.astro";
+
+/** The DS guard's "Discard unsaved changes?" for a save bar drawn in script (saveBar.ts), which moves it into the bar. */
+interface Props {
+  id: string;
+}
+
+const { id } = Astro.props;
+---
+
+<Dialog id={id} title="Discard unsaved changes?" cancel="Keep editing" confirm="Discard" tone="danger" data-hv-unsaved="" />

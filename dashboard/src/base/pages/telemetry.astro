@@ -1,0 +1,14 @@
+---
+import BaseApp from "../layouts/BaseApp.astro";
+import Telemetry from "../screens/telemetry/Telemetry.astro";
+import InstanceFrame from "../../core/shell/InstanceFrame.astro";
+---
+
+<BaseApp>
+  <InstanceFrame>
+    <Telemetry />
+  </InstanceFrame>
+  <script>
+    import "../screens/telemetry/telemetry";
+  </script>
+</BaseApp>

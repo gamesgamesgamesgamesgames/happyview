@@ -1,0 +1,120 @@
+html,
+body,
+#root {
+  height: 100%;
+}
+
+body {
+  margin: 0;
+  background: var(--hv-bg);
+}
+
+.hv-wordmark {
+  font-family: var(--hv-font-sans);
+  font-size: var(--hv-text-md);
+  font-weight: 700;
+  color: var(--hv-fg);
+}
+
+.hv-brand-logo {
+  display: block;
+  max-width: 10rem;
+  max-height: 2rem;
+  object-fit: contain;
+}
+
+.hv-link-part {
+  display: grid;
+  gap: var(--hv-space-2);
+}
+
+.hv-link-part > :where(p, ul) {
+  margin: 0;
+}
+
+.hv-link-reason {
+  white-space: pre-line;
+  text-wrap: pretty;
+}
+
+.hv-link-grants {
+  display: grid;
+  gap: var(--hv-space-2);
+  padding: 0;
+  list-style: none;
+}
+
+.hv-link-targets,
+.hv-link-raw ul {
+  margin: var(--hv-space-1) 0 0;
+  padding-left: var(--hv-space-4);
+  font-family: var(--hv-font-mono);
+  font-size: var(--hv-text-xs);
+  color: var(--hv-muted);
+  overflow-wrap: anywhere;
+}
+
+.hv-link-raw summary {
+  font-size: var(--hv-text-sm);
+  color: var(--hv-muted);
+  cursor: pointer;
+}
+
+.hv-link-account {
+  margin: 0;
+  font-family: var(--hv-font-mono);
+  font-size: var(--hv-text-sm);
+  overflow-wrap: anywhere;
+}
+
+.hv-link-logo {
+  display: block;
+  border-radius: var(--hv-radius);
+  object-fit: contain;
+}
+
+/* A page without the shell waits behind the gate, as the shell does (core.css). */
+:root:not([data-session="signed-in"]) [data-focus] {
+  display: none;
+}
+
+.hv-gate-column.hv-first-run {
+  max-width: 44rem;
+}
+
+.hv-steps {
+  display: flex;
+  flex-wrap: wrap;
+  gap: var(--hv-space-2) var(--hv-space-4);
+  margin: 0;
+  padding: 0;
+  list-style: none;
+  counter-reset: step;
+  font-family: var(--hv-font-mono);
+  font-size: var(--hv-text-xs);
+  color: var(--hv-muted);
+}
+
+.hv-steps li {
+  counter-increment: step;
+}
+
+.hv-steps li::before {
+  content: counter(step) ". ";
+}
+
+.hv-steps [aria-current="step"] {
+  color: var(--hv-fg);
+}
+
+.hv-first-run [tabindex="-1"]:focus {
+  outline: none;
+}
+
+.hv-banner-slot > .hv-banner + .hv-banner {
+  margin-top: var(--hv-space-2);
+}
+
+.hv-first-run [data-slot="step"]:empty {
+  display: none;
+}

@@ -1,0 +1,48 @@
+---
+import Segmented from "@happyview/design-system/astro/Segmented.astro";
+import ListControls from "@happyview/design-system/astro/ListControls.astro";
+import ListFilters from "@happyview/design-system/astro/ListFilters.astro";
+import PageHeader from "@happyview/design-system/astro/PageHeader.astro";
+import { INGEST_SORTS, RANGES } from "./analyticsFigures";
+
+/** Metrics › Analytics (analytics.ts). */
+---
+
+<div class="hv-page" data-screen="analytics">
+  <PageHeader title="Analytics" icon={{ grid: 24, name: "chart" }} />
+  <div class="hv-stack hv-analytics">
+    <section class="hv-section" aria-labelledby="analytics-headline">
+      <div class="hv-toolbar">
+        <h2 id="analytics-headline" class="hv-section-title">the last 24 hours</h2>
+        <div class="hv-toolbar-end">
+          <Segmented label="Range" options={RANGES.map((r) => ({ value: r.key, label: r.label }))} value="24h" data-range />
+        </div>
+      </div>
+      <div class="hv-slot" data-slot="headline"></div>
+    </section>
+    <section class="hv-section" aria-labelledby="analytics-time" data-slot="time" hidden>
+      <h2 id="analytics-time" class="hv-section-title">over time</h2>
+      <div class="hv-bars-pair" data-slot="bars"></div>
+    </section>
+    <div class="hv-slot" data-slot="collections-state"></div>
+    <section class="hv-section" aria-labelledby="analytics-collections" data-slot="collections" hidden>
+      <h2 id="analytics-collections" class="hv-section-title">collections</h2>
+      <div class="hv-top-grid" data-slot="top"></div>
+      <details class="hv-disclosure">
+        <summary>All collections</summary>
+        <div class="hv-toolbar">
+          <p class="hv-count" data-slot="count"></p>
+          <div class="hv-toolbar-end">
+            <ListControls id="ingest" sorts={INGEST_SORTS} sort="records" descending filters />
+          </div>
+        </div>
+        <ListFilters id="ingest" filters={[]} />
+        <div class="hv-slot" data-slot="ingest"></div>
+      </details>
+    </section>
+  </div>
+</div>
+
+<script>
+  import "./analytics";
+</script>

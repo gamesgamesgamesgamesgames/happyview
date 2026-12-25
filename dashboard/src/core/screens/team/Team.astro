@@ -1,0 +1,70 @@
+---
+import Icon from "@happyview/design-system/astro/Icon.astro";
+import Button from "@happyview/design-system/astro/Button.astro";
+import Dialog from "@happyview/design-system/astro/Dialog.astro";
+import ActorTypeahead from "../../ui/ActorTypeahead.astro";
+import PermissionPicker from "../../ui/PermissionPicker.astro";
+import PageHeader from "@happyview/design-system/astro/PageHeader.astro";
+
+/** Settings › Team (team.ts). */
+---
+
+<div class="hv-page" data-screen="team">
+  <PageHeader title="Team" icon={{ grid: 24, name: "people" }}>
+    <Fragment slot="actions">
+      <span class="hv-inline" data-slot="add" hidden>
+        <button type="button" class="hv-button hv-button--primary" data-action="add">
+          <span class="hv-button-body"><Icon grid={24} name="plus" /><span>Add member</span></span>
+        </button>
+      </span>
+    </Fragment>
+  </PageHeader>
+  <div class="hv-slot" data-slot="note"></div>
+  <div class="hv-slot" data-slot="members"></div>
+
+  <Dialog id="team-add" description="none" title="Add a team member">
+    <div class="hv-form">
+      <ActorTypeahead label="Handle or DID" placeholder="alice.example.com" helper="Suggestions come from waow.tech as you type." />
+      <p class="hv-visually-hidden" role="status" data-slot="check"></p>
+      <div class="hv-field" data-field="template">
+        <label id="team-template-label" for="team-template-button" class="hv-field-label">Permissions</label>
+        <div class="hv-slot" data-slot="template"></div>
+        <p id="team-template-helper" class="hv-field-helper"></p>
+      </div>
+    </div>
+    <p class="hv-field-error" role="alert" data-slot="error" hidden></p>
+    <Fragment slot="actions">
+      <Button data-hv-close="cancel">Cancel</Button>
+      <Button variant="primary" data-confirm>Add member</Button>
+    </Fragment>
+  </Dialog>
+  <Dialog id="team-permissions" description="none" title="Permissions" size="wide">
+    <p class="hv-sub" data-slot="unknown" hidden>Your own permissions couldn't be read, so the instance decides what you can grant.</p>
+    <PermissionPicker />
+    <p class="hv-field-error" role="alert" data-slot="error" hidden></p>
+    <Fragment slot="actions">
+      <Button data-hv-close="cancel">Cancel</Button>
+      <Button variant="primary" data-confirm>Save</Button>
+    </Fragment>
+  </Dialog>
+  <Dialog id="team-owner" title="Make this member the owner?">
+    <p>They get every permission and you stop being the owner. Only they can make you the owner again.</p>
+    <p class="hv-field-error" role="alert" data-slot="error" hidden></p>
+    <Fragment slot="actions">
+      <Button data-hv-close="cancel" autofocus>Cancel</Button>
+      <Button variant="danger" data-confirm>Make owner</Button>
+    </Fragment>
+  </Dialog>
+  <Dialog id="team-remove" title="Remove this member?">
+    <p>Their permissions go with them. Adding them back starts from a template.</p>
+    <p class="hv-field-error" role="alert" data-slot="error" hidden></p>
+    <Fragment slot="actions">
+      <Button data-hv-close="cancel" autofocus>Cancel</Button>
+      <Button variant="danger" data-confirm>Remove member</Button>
+    </Fragment>
+  </Dialog>
+</div>
+
+<script>
+  import "./team";
+</script>

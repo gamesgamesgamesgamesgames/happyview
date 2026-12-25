@@ -1,0 +1,36 @@
+---
+import Button from "@happyview/design-system/astro/Button.astro";
+import PageHeader from "@happyview/design-system/astro/PageHeader.astro";
+
+/** Add a lexicon its authority publishes, followed by NSID (newNetworkLexicon.ts). */
+---
+
+<div class="hv-page" data-screen="new-network-lexicon">
+  <PageHeader title="Add network lexicon" icon={{ grid: 24, name: "lexicon" }} />
+  <form class="hv-form" data-slot="form" novalidate>
+    <div class="hv-field hv-mono">
+      <label for="network-nsid" class="hv-field-label">NSID</label>
+      <input
+        id="network-nsid"
+        class="hv-input"
+        autofocus
+        spellcheck="false"
+        autocomplete="off"
+        autocapitalize="off"
+        placeholder="app.bsky.feed.post"
+      />
+      <p id="network-nsid-error" class="hv-field-error" hidden></p>
+    </div>
+    <p role="status" class="hv-sub" data-slot="status"></p>
+    <div class="hv-slot" data-slot="resolved"></div>
+    <div class="hv-section-actions">
+      <Button data-action="cancel">Cancel</Button>
+      <Button type="submit" variant="primary" data-action="add" data-needs="lexicons:create">Add lexicon</Button>
+    </div>
+  </form>
+  <div class="hv-slot" data-slot="json"></div>
+</div>
+
+<script>
+  import "./newNetworkLexicon";
+</script>

@@ -117,7 +117,7 @@ thiserror = "2"
 toml = { version = "1", default-features = false, features = ["std", "serde", "parse"] }
 toml_edit = { version = "0.25", default-features = false, features = ["parse", "display"] }
 tower = { version = "0.5", features = ["util"] }
-tower-http = { version = "0.7", features = ["catch-panic", "cors", "fs", "trace"] }
+tower-http = { version = "0.7", features = ["catch-panic", "cors", "trace"] }
 http-body-util = "0.1"
 hickory-resolver = "0.26"
 # For the connected peer address `outbound` checks.
@@ -181,16 +181,16 @@ notify = "8.2"
 croner = "2"
 
 [features]
+default = ["embedded-dashboard"]
 # The native Lua runtime under `src/lua/`, kept to be compared against the
 # interpreter plugin by `tests/lua_differential.rs`. It is off by default so
 # that a release build carries no Lua interpreter of its own and the plugin is
 # the only path a script run can take.
 lua-reference = ["dep:mlua"]
-# The dashboard compiled into the binary, served when STATIC_DIR is unset.
-# Needs `web/out` (npm run build in web/, with
-# NEXT_PUBLIC_BASE_PATH=/__HAPPYVIEW_BP__) and refuses to compile without it,
-# which is why it is off by default: the release build turns it on after
-# building the frontend, and nothing else has to.
+# The dashboard compiled into the binary, served under /dashboard when
+# STATIC_DIR is unset. It embeds whatever `bun run build` in dashboard/ left
+# in dashboard/dist, and nothing when there is none. A build without it and
+# without STATIC_DIR is headless: it serves no dashboard.
 embedded-dashboard = ["dep:rust-embed"]
 # `happyview::testkit`'s `ProviderApp` and the provider conformance cases,
 # with the contract crate's `ScriptedSource`, for a record provider's tests.

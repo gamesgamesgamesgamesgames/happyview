@@ -1,0 +1,34 @@
+---
+import { uid } from "@happyview/design-system/astro/uid.ts";
+
+/** A handle field that suggests accounts as it's typed (typeahead.ts). */
+interface Props {
+  label: string;
+  helper?: string;
+  placeholder?: string;
+  id?: string;
+}
+
+const { label, helper, placeholder, id = uid("actor") } = Astro.props;
+---
+
+<div class="hv-field hv-typeahead" data-typeahead>
+  <label for={id} class="hv-field-label">{label}</label>
+  <div class="hv-typeahead-box">
+    <input
+      id={id}
+      class="hv-input"
+      role="combobox"
+      aria-expanded="false"
+      aria-controls={`${id}-list`}
+      aria-autocomplete="list"
+      aria-describedby={helper ? `${id}-helper` : undefined}
+      autocomplete="off"
+      spellcheck="false"
+      autocapitalize="off"
+      placeholder={placeholder}
+    />
+    <ul id={`${id}-list`} role="listbox" class="hv-typeahead-list" aria-label={`${label} suggestions`} hidden></ul>
+  </div>
+  {helper && <p id={`${id}-helper`} class="hv-field-helper">{helper}</p>}
+</div>

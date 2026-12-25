@@ -1,0 +1,16 @@
+---
+import Button from "@happyview/design-system/astro/Button.astro";
+import Dialog from "@happyview/design-system/astro/Dialog.astro";
+
+/** The v3 codemod's preview, and Apply or Use the rewrite (migrate.ts). */
+---
+
+<Dialog id="script-migrate" title="Migrate to the v3 contract" size="wide">
+  <p data-slot="about"></p>
+  <div class="hv-slot" data-slot="result"></div>
+  <p class="hv-field-error" role="alert" data-slot="error" hidden></p>
+  <Fragment slot="actions">
+    <Button data-hv-close="cancel">Cancel</Button>
+    <Button variant="primary" data-confirm>Apply</Button>
+  </Fragment>
+</Dialog>

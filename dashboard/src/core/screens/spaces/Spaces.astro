@@ -1,0 +1,44 @@
+---
+import PageHeader from "@happyview/design-system/astro/PageHeader.astro";
+import Button from "@happyview/design-system/astro/Button.astro";
+import Dialog from "@happyview/design-system/astro/Dialog.astro";
+
+/** Data › Spaces: every space on the instance, newest first, and any in a retired policy shape (spaces.ts). */
+---
+
+<div class="hv-page" data-screen="spaces">
+  <PageHeader title="Spaces" icon={{ grid: 24, name: "spaces" }} />
+  <div class="hv-slot" data-slot="retired"></div>
+  <div class="hv-toolbar" data-slot="toolbar" hidden>
+    <div class="hv-toolbar-end">
+      <form class="hv-search-form hv-search-form--grow" aria-label="Open an account" data-account>
+        <div class="hv-field hv-mono">
+          <label for="space-account-did" class="hv-visually-hidden">Account handle or DID</label>
+          <input id="space-account-did" class="hv-input" placeholder="Account handle or DID" autocomplete="off" spellcheck="false" />
+        </div>
+        <Button type="submit">Open account</Button>
+      </form>
+    </div>
+  </div>
+  <p class="hv-field-error" role="alert" data-slot="account-error" hidden></p>
+  <div class="hv-slot" data-slot="list"></div>
+
+  <Dialog id="space-convert" title="Convert this space?">
+    <div class="hv-stack">
+      <p data-slot="body"></p>
+      <fieldset class="hv-choice-set" data-slot="apps" hidden>
+        <legend class="hv-field-label">This space's rules name two managing apps. Which one does the managedspace keep?</legend>
+        <div class="hv-slot" data-slot="app-list"></div>
+      </fieldset>
+    </div>
+    <p class="hv-field-error" role="alert" data-slot="error" hidden></p>
+    <Fragment slot="actions">
+      <Button data-hv-close="cancel" autofocus>Cancel</Button>
+      <Button variant="primary" data-confirm>Convert</Button>
+    </Fragment>
+  </Dialog>
+</div>
+
+<script>
+  import "./spaces";
+</script>

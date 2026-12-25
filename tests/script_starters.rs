@@ -37,7 +37,7 @@ const STARTERS: [&str; 3] = ["job", "record-event", "trigger"];
 
 fn starter(language: &str, ext: &str, stem: &str) -> String {
     let path = Path::new(env!("CARGO_MANIFEST_DIR"))
-        .join("web/src/lib/script-templates")
+        .join("dashboard/src/core/screens/scripts/starters")
         .join(language)
         .join(format!("{stem}.{ext}.txt"));
     std::fs::read_to_string(&path).unwrap_or_else(|e| panic!("{}: {e}", path.display()))
@@ -49,7 +49,7 @@ fn starter(language: &str, ext: &str, stem: &str) -> String {
 fn every_starter_on_disk_is_covered() {
     for (language, ext) in [("javascript", "js"), ("typescript", "ts")] {
         let dir: PathBuf = Path::new(env!("CARGO_MANIFEST_DIR"))
-            .join("web/src/lib/script-templates")
+            .join("dashboard/src/core/screens/scripts/starters")
             .join(language);
         let mut found: Vec<String> = std::fs::read_dir(&dir)
             .unwrap_or_else(|e| panic!("{}: {e}", dir.display()))

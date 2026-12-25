@@ -1,0 +1,21 @@
+---
+import PageHeader from "@happyview/design-system/astro/PageHeader.astro";
+import UnsavedDialog from "../../ui/UnsavedDialog.astro";
+
+/** Add a lexicon by pasting or writing its document (newLexicon.ts). Saving opens it. */
+---
+
+<div class="hv-page" data-screen="new-lexicon">
+  <PageHeader title="Add lexicon" icon={{ grid: 24, name: "lexicon" }}>
+    <div slot="actions" class="hv-slot" data-slot="actions">
+      <a class="hv-button hv-button--primary" data-slot="open"></a>
+    </div>
+  </PageHeader>
+  <div class="hv-stack" data-slot="options"></div>
+  <div class="hv-slot" data-slot="editor"></div>
+  <UnsavedDialog id="lexicon-new-unsaved" />
+</div>
+
+<script>
+  import "./newLexicon";
+</script>

@@ -1,0 +1,310 @@
+---
+import Icon from "@happyview/design-system/astro/Icon.astro";
+import Button from "@happyview/design-system/astro/Button.astro";
+import Dialog from "@happyview/design-system/astro/Dialog.astro";
+import Tabs from "@happyview/design-system/astro/Tabs.astro";
+import ViewToggle from "@happyview/design-system/astro/ViewToggle.astro";
+import { API_TAB_LABELS, corePaths, type ApiTab } from "../../routes";
+import CopyButton from "@happyview/design-system/astro/CopyButton.astro";
+import ListControls from "@happyview/design-system/astro/ListControls.astro";
+import ListFilters from "@happyview/design-system/astro/ListFilters.astro";
+import PermissionPicker from "../../ui/PermissionPicker.astro";
+import SearchField from "@happyview/design-system/astro/SearchField.astro";
+import UnsavedDialog from "../../ui/UnsavedDialog.astro";
+import { CLIENT_FILTERS, CLIENT_SORTS, PERMISSION_SETS_DOCS, POLYFILL_CONSENT_DOCS } from "../apiClients/clientRules";
+import PageHeader from "@happyview/design-system/astro/PageHeader.astro";
+import { KEY_SORTS, keyFilters, PROXY_MODES, ROUTING } from "./rules";
+
+/**
+ * API (api.ts): the apps that call this instance (Clients), the admin API
+ * keys (Keys), and which unknown methods it forwards (XRPC Proxy).
+ */
+const tabs = Object.keys(API_TAB_LABELS) as ApiTab[];
+---
+
+<div class="hv-page" data-screen="api">
+  <div class="hv-state hv-state--empty" data-slot="not-found" hidden>
+    <h2 class="hv-state-title">There's nothing at this address</h2>
+  </div>
+  <PageHeader title="API" icon={{ grid: 24, name: "plug" }} />
+  <div class="hv-detail-body" data-slot="body">
+    <Tabs label="API sections" items={tabs.map((key) => ({ key, label: API_TAB_LABELS[key], href: corePaths.api(key) }))} data-tabs />
+    <div class="hv-tab-panel">
+      <div class="hv-slot" data-panel="clients" hidden>
+        <div class="hv-toolbar">
+          <span class="hv-slot" data-slot="search"><SearchField label="Search" hideLabel placeholder="Search" /></span>
+          <div class="hv-toolbar-end">
+            <span class="hv-slot" data-slot="controls"><ListControls id="client" sorts={CLIENT_SORTS} sort="name" descending={false} filters /></span>
+            <span class="hv-slot" data-slot="view" hidden><ViewToggle list="api-clients" label="API clients" controls="api-clients-list" /></span>
+            <span class="hv-slot" data-slot="upgrade"></span>
+            <button type="button" class="hv-button hv-button--primary" data-action="register" data-needs="api-clients:create">
+              <span class="hv-button-body"><Icon grid={24} name="plus" /><span>Register client</span></span>
+            </button>
+          </div>
+        </div>
+        <ListFilters id="client" filters={CLIENT_FILTERS} />
+        <p class="hv-field-error" role="alert" data-slot="failure" hidden></p>
+        <div class="hv-slot" id="api-clients-list" data-slot="list"></div>
+        <div class="hv-slot" data-slot="more"></div>
+      </div>
+      <div class="hv-slot" data-panel="keys" hidden>
+        <div class="hv-toolbar">
+          <span class="hv-slot" data-slot="search"><SearchField label="Search" hideLabel placeholder="Search" /></span>
+          <div class="hv-toolbar-end">
+            <span class="hv-slot" data-slot="controls"><ListControls id="key" sorts={KEY_SORTS} sort="created" descending filters /></span>
+            <span class="hv-slot" data-slot="view" hidden><ViewToggle list="api-keys" label="API keys" controls="api-keys-list" /></span>
+            <button type="button" class="hv-button hv-button--primary" data-action="create" data-needs="api-keys:create">
+              <span class="hv-button-body"><Icon grid={24} name="plus" /><span>Create key</span></span>
+            </button>
+          </div>
+        </div>
+        <ListFilters id="key" filters={keyFilters([])} />
+        <div class="hv-slot" id="api-keys-list" data-slot="list"></div>
+        <div class="hv-slot" data-slot="more"></div>
+      </div>
+      <div class="hv-slot" data-panel="xrpc-proxy" hidden>
+        <div class="hv-slot" data-slot="state"></div>
+        <div class="hv-stack" data-slot="form" hidden>
+          <p class="hv-notice" role="note" data-slot="old" hidden>Changing the proxy needs a newer HappyView release.</p>
+          <fieldset class="hv-section hv-choice-set" data-slot="choices">
+            <legend class="hv-section-title">mode</legend>
+            <p class="hv-sub">Locally registered lexicons are always served, whatever the mode.</p>
+            {
+              PROXY_MODES.map((m) => (
+                <div class="hv-choice">
+                  <input type="radio" id={`proxy-mode-${m.value}`} name="proxy-mode" value={m.value} aria-describedby={`proxy-mode-${m.value}-about`} />
+                  <span class="hv-choice-text">
+                    <label for={`proxy-mode-${m.value}`} class="hv-setting-label">{m.label}</label>
+                    <span id={`proxy-mode-${m.value}-about`} class="hv-sub">{m.description}</span>
+                  </span>
+                </div>
+              ))
+            }
+          </fieldset>
+          <fieldset class="hv-section hv-choice-set" data-slot="choices">
+            <legend class="hv-section-title">routing</legend>
+            <p class="hv-sub">Where a proxied call goes. The mode decides whether it may go at all.</p>
+            {
+              ROUTING.map((r) => (
+                <div class="hv-choice">
+                  <input type="radio" id={`proxy-routing-${r.value}`} name="proxy-routing" value={r.value} aria-describedby={`proxy-routing-${r.value}-about`} />
+                  <span class="hv-choice-text">
+                    <label for={`proxy-routing-${r.value}`} class="hv-setting-label">{r.label}</label>
+                    <span id={`proxy-routing-${r.value}-about`} class="hv-sub">
+                      {r.description} <span class="hv-warning-text">{r.caveat}</span>
+                    </span>
+                  </span>
+                </div>
+              ))
+            }
+          </fieldset>
+          <p class="hv-notice" role="note" data-slot="dropped" hidden></p>
+          <div class="hv-slot" data-slot="patterns"></div>
+          <div class="hv-slot" data-slot="save-bar"></div>
+        </div>
+      </div>
+    </div>
+  </div>
+
+  <Dialog id="api-client-sheet" variant="sheet" title="API client">
+    <div class="hv-stack">
+      <div class="hv-slot" data-slot="views"></div>
+      <div class="hv-slot" data-slot="body"></div>
+    </div>
+    <Fragment slot="actions"><span class="hv-slot" data-slot="actions"></span></Fragment>
+  </Dialog>
+  <Dialog id="api-client-form" description="none" title="Register a client">
+    <div class="hv-form">
+      <div class="hv-field">
+        <label for="client-name" class="hv-field-label">Name</label>
+        <input id="client-name" class="hv-input" autocomplete="off" />
+      </div>
+      <fieldset class="hv-fieldset" data-when="new">
+        <legend class="hv-setting-label">Type</legend>
+        <div class="hv-radios">
+          <label><input type="radio" name="client-type" id="client-type-confidential" />confidential (has a server)</label>
+          <label><input type="radio" name="client-type" id="client-type-public" />public (browser or native app)</label>
+        </div>
+      </fieldset>
+      <div class="hv-field" data-when="new">
+        <label for="client-id-url" class="hv-field-label">Client metadata URL</label>
+        <input id="client-id-url" class="hv-input" type="url" inputmode="url" autocomplete="off" spellcheck="false" placeholder="https://example.com/client-metadata.json" />
+        <p id="client-id-url-helper" class="hv-field-helper" hidden>Each client needs its own.</p>
+      </div>
+      <div class="hv-field">
+        <label for="client-uri" class="hv-field-label">Home URL</label>
+        <input id="client-uri" class="hv-input" type="url" inputmode="url" autocomplete="off" spellcheck="false" placeholder="https://example.com" />
+      </div>
+      <div class="hv-slot" data-slot="redirects"></div>
+      <div class="hv-slot" data-slot="origins"></div>
+      <div class="hv-field">
+        <label for="client-scopes" class="hv-field-label">Scopes</label>
+        <input id="client-scopes" class="hv-input" autocomplete="off" spellcheck="false" aria-describedby="client-scopes-helper" />
+        <p id="client-scopes-helper" class="hv-field-helper">Space-separated. atproto is always one of them.</p>
+        <p id="client-scopes-generic" class="hv-notice hv-notice--danger" role="note" hidden>
+          transition:generic lets the client write to any collection. Specific scopes or <a href={PERMISSION_SETS_DOCS} target="_blank" rel="noopener noreferrer">permission sets</a> grant less.
+        </p>
+      </div>
+      <fieldset class="hv-fieldset">
+        <legend class="hv-setting-label">Rate limit</legend>
+        <div class="hv-radios">
+          <label><input type="radio" name="client-rate-limit" id="client-rate-default" /><span data-slot="default-limit">Instance default</span></label>
+          <label><input type="radio" name="client-rate-limit" id="client-rate-custom" />Custom</label>
+          <label data-slot="rate-off"><input type="radio" name="client-rate-limit" id="client-rate-off" />No limit</label>
+        </div>
+        <div class="hv-form-row" data-slot="bucket" hidden>
+          <div class="hv-field">
+            <label for="client-capacity" class="hv-field-label">Bucket size</label>
+            <input id="client-capacity" class="hv-input" type="number" inputmode="numeric" min="1" step="1" autocomplete="off" aria-describedby="client-capacity-helper" />
+            <p id="client-capacity-helper" class="hv-field-helper">Tokens: the most requests in a burst.</p>
+          </div>
+          <div class="hv-field">
+            <label for="client-refill" class="hv-field-label">Refill rate</label>
+            <input id="client-refill" class="hv-input" type="number" inputmode="decimal" min="0" step="any" autocomplete="off" aria-describedby="client-refill-helper" />
+            <p id="client-refill-helper" class="hv-field-helper">Tokens added a second.</p>
+          </div>
+        </div>
+      </fieldset>
+      <fieldset class="hv-fieldset" data-slot="owner" hidden>
+        <legend class="hv-setting-label">Whose app is this?</legend>
+        <div class="hv-radios hv-radios--stack">
+          <label><input type="radio" name="client-owner" id="client-owner-mine" />My own app</label>
+          <label><input type="radio" name="client-owner" id="client-owner-theirs" />Someone else's app</label>
+        </div>
+        <p class="hv-sub" data-slot="consent-help"></p>
+      </fieldset>
+    </div>
+    <p class="hv-field-error" role="alert" data-slot="error" hidden></p>
+    <Fragment slot="actions">
+      <Button data-hv-close="cancel">Cancel</Button>
+      <Button variant="primary" data-confirm>Register client</Button>
+    </Fragment>
+  </Dialog>
+  <Dialog id="api-client-registered" description="none" title="Your client is registered" dismiss="none">
+    <div class="hv-slot" data-slot="registered"></div>
+    <Fragment slot="actions">
+      <Button variant="primary" data-hv-close="done">Done</Button>
+    </Fragment>
+  </Dialog>
+  <Dialog id="api-client-delete" title="Delete this client?">
+    <p>Apps using its key stop working at once. This can't be undone.</p>
+    <p class="hv-field-error" role="alert" data-slot="error" hidden></p>
+    <Fragment slot="actions">
+      <Button data-hv-close="cancel" autofocus>Cancel</Button>
+      <Button variant="danger" data-confirm>Delete client</Button>
+    </Fragment>
+  </Dialog>
+  <Dialog id="api-client-disable" title="Disable this client?">
+    <p>Apps using its key stop working until it's enabled again.</p>
+    <p class="hv-field-error" role="alert" data-slot="error" hidden></p>
+    <Fragment slot="actions">
+      <Button data-hv-close="cancel" autofocus>Cancel</Button>
+      <Button variant="danger" data-confirm>Disable client</Button>
+    </Fragment>
+  </Dialog>
+  <Dialog id="api-client-consent" title="Space consent for this client">
+    <div class="hv-form">
+      <div class="hv-slot" data-slot="switch"></div>
+      <p id="consent-warning" class="hv-danger-text" role="note" data-slot="warning" hidden>
+        This app's existing sessions lose access to the spaces HappyView holds for their users until those users sign in again with the polyfill permission set. The
+        app is told with a SpaceConsentRequired error.
+      </p>
+    </div>
+    <p class="hv-field-error" role="alert" data-slot="error" hidden></p>
+    <Fragment slot="actions">
+      <Button data-hv-close="cancel">Cancel</Button>
+      <Button variant="primary" data-confirm>Save</Button>
+    </Fragment>
+  </Dialog>
+  <Dialog id="api-secret-revoke" title="Revoke this secret?">
+    <p data-slot="text"></p>
+    <p class="hv-field-error" role="alert" data-slot="error" hidden></p>
+    <Fragment slot="actions">
+      <Button data-hv-close="cancel" autofocus>Cancel</Button>
+      <Button variant="danger" data-confirm>Revoke secret</Button>
+    </Fragment>
+  </Dialog>
+  <Dialog id="api-signing-rotate" title="Rotate the signing key?">
+    <div class="hv-form">
+      <p id="api-signing-rotate-text" data-slot="text"></p>
+      <label class="hv-check"><input type="checkbox" id="api-signing-now" />Switch now, for a leaked key</label>
+      <p class="hv-danger-text" data-slot="warning" hidden>Sign-ins through servers that cached the old keys can fail for up to an hour.</p>
+    </div>
+    <p class="hv-field-error" role="alert" data-slot="error" hidden></p>
+    <Fragment slot="actions">
+      <Button data-hv-close="cancel">Cancel</Button>
+      <Button variant="primary" data-confirm>Rotate key</Button>
+    </Fragment>
+  </Dialog>
+  <Dialog id="api-signing-revoke" title="Revoke this key?">
+    <p data-slot="text"></p>
+    <p class="hv-field-error" role="alert" data-slot="error" hidden></p>
+    <Fragment slot="actions">
+      <Button data-hv-close="cancel" autofocus>Cancel</Button>
+      <Button variant="danger" data-confirm>Revoke key</Button>
+    </Fragment>
+  </Dialog>
+  <Dialog id="api-signing-remove" title="Remove every signing key?">
+    <div class="hv-slot" data-slot="text"></div>
+    <p class="hv-field-error" role="alert" data-slot="error" hidden></p>
+    <Fragment slot="actions">
+      <Button data-hv-close="cancel" autofocus>Cancel</Button>
+      <Button variant="danger" data-confirm>Remove keys</Button>
+    </Fragment>
+  </Dialog>
+
+  <Dialog id="api-key-sheet" variant="sheet" title="API key">
+    <div class="hv-slot" data-slot="body"></div>
+    <Fragment slot="actions"><span class="hv-slot" data-slot="actions"></span></Fragment>
+  </Dialog>
+  <Dialog id="api-key-create" description="none" title="Create an API key" size="wide">
+    <div class="hv-form">
+      <div class="hv-field">
+        <label for="api-key-name" class="hv-field-label">Name</label>
+        <input id="api-key-name" class="hv-input" placeholder="CI deploy" autocomplete="off" />
+      </div>
+      <fieldset class="hv-fieldset">
+        <legend class="hv-setting-label">Permissions</legend>
+        <p class="hv-sub" data-slot="unknown" hidden>Your own permissions couldn't be read, so the instance decides what you can grant.</p>
+        <div class="hv-slot" data-slot="loading"></div>
+        <div data-slot="picker" hidden><PermissionPicker /></div>
+      </fieldset>
+    </div>
+    <p class="hv-field-error" role="alert" data-slot="error" hidden></p>
+    <Fragment slot="actions">
+      <Button data-hv-close="cancel">Cancel</Button>
+      <Button variant="primary" data-confirm>Create key</Button>
+    </Fragment>
+  </Dialog>
+  <Dialog id="api-key-secret" title="Your new key" dismiss="none">
+    <p id="api-key-secret-note">Copy it now. It won't be shown again.</p>
+    <div class="hv-slot" data-slot="secret"></div>
+    <Fragment slot="actions">
+      <Button variant="primary" data-hv-close="done">Done</Button>
+    </Fragment>
+  </Dialog>
+  <Dialog id="api-key-revoke" title="Revoke this key?">
+    <p>Anything using it stops working at once. This can't be undone.</p>
+    <p class="hv-field-error" role="alert" data-slot="error" hidden></p>
+    <Fragment slot="actions">
+      <Button data-hv-close="cancel" autofocus>Cancel</Button>
+      <Button variant="danger" data-confirm>Revoke key</Button>
+    </Fragment>
+  </Dialog>
+
+  <UnsavedDialog id="api-proxy-unsaved" />
+
+  <template data-copy><CopyButton label="Copy" /></template>
+  <template data-icon="more"><Icon grid={24} name="more" /></template>
+  <template data-icon="key"><Icon grid={24} name="key" /></template>
+  <template data-icon="plus"><Icon grid={24} name="plus" /></template>
+  <template data-consent-help>
+    Someone else's app: its users approve access to the spaces this instance holds for them, through the <a href={POLYFILL_CONSENT_DOCS} target="_blank" rel="noreferrer"
+      >polyfill permission set<span class="hv-visually-hidden"> (opens in a new tab)</span></a
+    >, when their PDS doesn't support spaces yet.
+  </template>
+</div>
+
+<script>
+  import "./api";
+</script>
