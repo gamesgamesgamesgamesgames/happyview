@@ -238,7 +238,7 @@ pub enum PluginSource {
 
 /// A plugin version installed from a registry: which project and version it
 /// is, and the CIDs its manifest and module were verified against.
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 pub struct RegistryInstall {
     /// The publisher's DID.
     pub did: String,

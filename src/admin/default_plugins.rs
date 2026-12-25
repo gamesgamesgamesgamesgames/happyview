@@ -14,7 +14,11 @@ use std::time::Duration;
 use crate::AppState;
 use crate::admin::settings::{put_setting, try_get_setting};
 
+use crate::plugin::publisher::Pick;
+use crate::plugin::reference::{LookupError, RegistryRef, resolve_actor};
+
 use super::plugins::{Consent, Install, Installed, Origin, install};
+use super::types::RegistryProjectRef;
 
 /// The `instance_settings` key holding the sources already applied, as a
 /// JSON list of strings.
@@ -64,12 +68,30 @@ pub async fn apply(state: &AppState) {
         if applied.contains(source) {
             continue;
         }
+        let project = match RegistryRef::parse(source) {
+            None => None,
+            Some(Ok(reference)) => match project_of(&reference).await {
+                Ok(project) => Some(project),
+                Err(e) => {
+                    tracing::warn!(source = %source, error = %e, "a default plugin's publisher did not resolve; retrying on the next boot");
+                    continue;
+                }
+            },
+            Some(Err(e)) => {
+                tracing::warn!(source = %source, error = %e, "a default plugin is not a URL or a registry reference; skipping it");
+                continue;
+            }
+        };
+        let origin = match &project {
+            Some(project) => Origin::Registry(project),
+            None => Origin::Url(source),
+        };
         let attempt = tokio::time::timeout(
             PER_SOURCE_TIMEOUT,
             install(
                 state,
                 Install {
-                    origin: Origin::Url(source),
+                    origin,
                     sha256: None,
                     preview_digest: None,
                     consent: Consent::Operator,
@@ -104,4 +126,18 @@ pub async fn apply(state: &AppState) {
             tracing::warn!(source = %source, error = %e, "a default plugin installed but was not recorded as applied");
         }
     }
+}
+
+async fn project_of(reference: &RegistryRef) -> Result<RegistryProjectRef, LookupError> {
+    let (channel, version) = match &reference.pick {
+        Pick::Channel(channel) => (Some(channel.clone()), None),
+        Pick::Version(version) => (None, Some(version.clone())),
+    };
+    Ok(RegistryProjectRef {
+        did: resolve_actor(&reference.actor).await?,
+        name: reference.name.clone(),
+        channel,
+        version,
+        expected_version: None,
+    })
 }

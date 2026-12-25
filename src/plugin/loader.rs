@@ -2,6 +2,8 @@ use crate::plugin::{LoadedPlugin, PluginInfo, PluginManifest, PluginSource, Regi
 use sha2::{Digest, Sha256};
 use std::path::Path;
 
+use crate::plugin::artifacts::ArtifactSources;
+use crate::plugin::reference::RegistryRef;
 use crate::plugin::registry_source::{
     MAX_MANIFEST_BYTES, MAX_PACKAGE_BYTES, ReadError, read_capped,
 };
@@ -29,10 +31,11 @@ pub enum LoadError {
     #[error("SHA256 mismatch: expected {expected}, got {actual}")]
     Sha256Mismatch { expected: String, actual: String },
     #[error(
-        "the registry served {what} bytes that do not match their CID: expected {expected}, got {actual}"
+        "{from} served {what} bytes that do not match their CID: expected {expected}, got {actual}"
     )]
     CidMismatch {
         what: &'static str,
+        from: &'static str,
         expected: String,
         actual: String,
     },
@@ -200,31 +203,38 @@ fn module_url(manifest_url: &str, wasm_file: &str) -> Result<String, LoadError> 
         .map_err(|e| LoadError::InvalidUrl(format!("{wasm_file} from {manifest_url}: {e}")))
 }
 
-/// Fetch a registry release's manifest and module from the URLs it names,
-/// refusing either unless its bytes hash to the blob CID the release
-/// declares. The registry is trusted to serve bytes, not to serve the right
-/// ones: the CIDs come from the publisher's signed records.
+/// Fetch a registry release's manifest and module, refusing either unless
+/// its bytes hash to the blob CID the release declares. The registry, the
+/// publisher's PDS and the local copy are trusted to serve bytes, not to
+/// serve the right ones: the CIDs come from the publisher's signed records.
 pub async fn fetch_registry_artifacts(
     client: &reqwest::Client,
+    sources: &ArtifactSources,
     install: &RegistryInstall,
 ) -> Result<PluginPreview, LoadError> {
-    let manifest_bytes = fetch_verified(
+    let mut fetch = VerifiedFetch {
         client,
-        "manifest",
-        MAX_MANIFEST_BYTES,
-        &install.manifest_url,
-        &install.manifest_blob_cid,
-    )
-    .await?;
+        sources,
+        did: &install.did,
+        pds: None,
+    };
+    let manifest_bytes = fetch
+        .get(
+            "manifest",
+            MAX_MANIFEST_BYTES,
+            &install.manifest_url,
+            &install.manifest_blob_cid,
+        )
+        .await?;
     let manifest: PluginManifest = serde_json::from_slice(&manifest_bytes)?;
-    let wasm_bytes = fetch_verified(
-        client,
-        "module",
-        MAX_PACKAGE_BYTES,
-        &install.package_url,
-        &install.package_cid,
-    )
-    .await?;
+    let wasm_bytes = fetch
+        .get(
+            "module",
+            MAX_PACKAGE_BYTES,
+            &install.package_url,
+            &install.package_cid,
+        )
+        .await?;
 
     Ok(PluginPreview {
         manifest,
@@ -248,26 +258,122 @@ async fn read_artifact(
     }
 }
 
+struct VerifiedFetch<'a> {
+    client: &'a reqwest::Client,
+    sources: &'a ArtifactSources,
+    did: &'a str,
+    /// The publisher's PDS, once resolved for a first fallback.
+    pds: Option<String>,
+}
+
+impl VerifiedFetch<'_> {
+    /// The bytes `expected_cid` names: the local copy when one is held,
+    /// else from `url`, else from the publisher's PDS.
+    async fn get(
+        &mut self,
+        what: &'static str,
+        limit: usize,
+        url: &str,
+        expected_cid: &str,
+    ) -> Result<Vec<u8>, LoadError> {
+        // Nothing hashes to an empty CID, so there is nothing to check
+        // against; refuse before fetching rather than serve unverified bytes.
+        if expected_cid.is_empty() {
+            return Err(LoadError::CidMismatch {
+                what,
+                from: "the registry",
+                expected: String::new(),
+                actual: "no CID to check against".to_string(),
+            });
+        }
+        let cache = self.sources.cache.as_ref();
+        if let Some(cache) = cache
+            && let Some(bytes) = cache.get(expected_cid).await
+        {
+            return Ok(bytes);
+        }
+        let bytes =
+            match fetch_verified(self.client, served_by(url), what, limit, url, expected_cid).await
+            {
+                Ok(bytes) => bytes,
+                Err(registry) => {
+                    self.publisher_fallback(what, limit, url, expected_cid, registry)
+                        .await?
+                }
+            };
+        if let Some(cache) = cache {
+            cache.put(expected_cid, &bytes).await;
+        }
+        Ok(bytes)
+    }
+
+    async fn publisher_fallback(
+        &mut self,
+        what: &'static str,
+        limit: usize,
+        url: &str,
+        expected_cid: &str,
+        registry: LoadError,
+    ) -> Result<Vec<u8>, LoadError> {
+        let Some(plc_url) = &self.sources.plc_url else {
+            return Err(registry);
+        };
+        let pds = match &self.pds {
+            Some(pds) => pds.clone(),
+            None => {
+                match crate::plugin::publisher::resolve_pds(self.client, plc_url, self.did).await {
+                    Ok(pds) => self.pds.insert(pds).clone(),
+                    Err(e) => {
+                        tracing::warn!(did = self.did, error = %e, "could not reach the publisher for a plugin {what} the registry did not serve");
+                        return Err(registry);
+                    }
+                }
+            }
+        };
+        let blob_url = crate::plugin::publisher::blob_url(&pds, self.did, expected_cid);
+        if blob_url == url {
+            return Err(registry);
+        }
+        tracing::warn!(did = self.did, cid = expected_cid, error = %registry, "the registry did not serve a plugin {what}; fetching it from the publisher's PDS");
+        match fetch_verified(
+            self.client,
+            "the publisher's PDS",
+            what,
+            limit,
+            &blob_url,
+            expected_cid,
+        )
+        .await
+        {
+            Ok(bytes) => Ok(bytes),
+            Err(publisher @ LoadError::CidMismatch { .. }) => Err(publisher),
+            Err(_) if matches!(registry, LoadError::CidMismatch { .. }) => Err(registry),
+            Err(publisher) => Err(publisher),
+        }
+    }
+}
+
+fn served_by(url: &str) -> &'static str {
+    if url.contains("/xrpc/com.atproto.sync.getBlob?") {
+        "the publisher's PDS"
+    } else {
+        "the registry"
+    }
+}
+
 async fn fetch_verified(
     client: &reqwest::Client,
+    from: &'static str,
     what: &'static str,
     limit: usize,
     url: &str,
     expected_cid: &str,
 ) -> Result<Vec<u8>, LoadError> {
-    // Nothing hashes to an empty CID, so there is nothing to check against;
-    // refuse before fetching rather than serve unverified bytes.
-    if expected_cid.is_empty() {
-        return Err(LoadError::CidMismatch {
-            what,
-            expected: String::new(),
-            actual: "no CID to check against".to_string(),
-        });
-    }
     let response = client.get(url).send().await?.error_for_status()?;
     let bytes = read_artifact(response, what, limit).await?;
     check_cid(
         what,
+        from,
         expected_cid,
         crate::cid_verify::raw_cid(&bytes).map(|cid| cid.to_string()),
     )?;
@@ -277,11 +383,17 @@ async fn fetch_verified(
 /// `actual` is `None` when the bytes could not be hashed. That is a
 /// mismatch, never a match: treating it as an empty CID would let an empty
 /// expected CID pass.
-fn check_cid(what: &'static str, expected: &str, actual: Option<String>) -> Result<(), LoadError> {
+fn check_cid(
+    what: &'static str,
+    from: &'static str,
+    expected: &str,
+    actual: Option<String>,
+) -> Result<(), LoadError> {
     match actual {
         Some(actual) if actual == expected => Ok(()),
         actual => Err(LoadError::CidMismatch {
             what,
+            from,
             expected: expected.to_string(),
             actual: actual.unwrap_or_else(|| "unhashable bytes".to_string()),
         }),
@@ -683,26 +795,68 @@ pub fn validate_secrets(
     Ok(())
 }
 
-/// Parse `PLUGIN_URLS`: `id|url|sha256:hash,id|url|sha256:hash,...`.
+/// One `PLUGIN_URLS` entry.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum BootPlugin {
+    Url {
+        id: String,
+        url: String,
+        sha256: Option<String>,
+    },
+    Registry {
+        id: String,
+        reference: RegistryRef,
+    },
+}
+
+impl BootPlugin {
+    pub fn id(&self) -> &str {
+        match self {
+            BootPlugin::Url { id, .. } | BootPlugin::Registry { id, .. } => id,
+        }
+    }
+}
+
+/// Parse `PLUGIN_URLS`, a comma-separated list of `id|url|sha256:hash`,
+/// `id|<registry reference>`, or a bare registry reference (see
+/// [`RegistryRef`]), whose id is its project name. An entry that can't be
+/// used is an error naming it.
 ///
 /// These plugins are loaded from the environment at every boot, so the
 /// operator's list wins over anything the owner changed. Plugins an instance
 /// should start with and then leave to its owner are
 /// `HAPPYVIEW_DEFAULT_PLUGINS` (`admin::default_plugins`), installed once.
-pub fn parse_plugin_urls(env_value: &str) -> Vec<(String, String, Option<String>)> {
+pub fn parse_plugin_urls(env_value: &str) -> Vec<Result<BootPlugin, String>> {
     env_value
         .split(',')
+        .map(str::trim)
+        .filter(|entry| !entry.is_empty())
         .filter_map(|entry| {
-            let parts: Vec<&str> = entry.trim().split('|').collect();
-            if parts.len() >= 2 {
-                let id = parts[0].to_string();
-                let url = parts[1].to_string();
-                let sha256 = parts
-                    .get(2)
-                    .and_then(|s| s.strip_prefix("sha256:").map(String::from));
-                Some((id, url, sha256))
-            } else {
-                None
+            let parts: Vec<&str> = entry.split('|').collect();
+            let (id, source, sha256) = match parts.as_slice() {
+                [source] => (None, *source, None),
+                [id, source, rest @ ..] => (
+                    Some(id.to_string()),
+                    *source,
+                    rest.first().and_then(|s| s.strip_prefix("sha256:").map(String::from)),
+                ),
+                [] => return None,
+            };
+            match (RegistryRef::parse(source), id) {
+                (Some(Err(e)), _) => Some(Err(e)),
+                (Some(Ok(_)), _) if sha256.is_some() => Some(Err(format!(
+                    "'{entry}': a registry plugin is checked against the CIDs its version names, not a sha256"
+                ))),
+                (Some(Ok(reference)), id) => Some(Ok(BootPlugin::Registry {
+                    id: id.unwrap_or_else(|| reference.name.clone()),
+                    reference,
+                })),
+                (None, Some(id)) => Some(Ok(BootPlugin::Url {
+                    id,
+                    url: source.to_string(),
+                    sha256,
+                })),
+                (None, None) => None,
             }
         })
         .collect()
@@ -738,19 +892,58 @@ mod tests {
             "steam|https://example.com/steam.wasm|sha256:abc123,gog|https://example.com/gog.wasm";
         let result = parse_plugin_urls(input);
 
+        assert_eq!(
+            result,
+            vec![
+                Ok(BootPlugin::Url {
+                    id: "steam".into(),
+                    url: "https://example.com/steam.wasm".into(),
+                    sha256: Some("abc123".into()),
+                }),
+                Ok(BootPlugin::Url {
+                    id: "gog".into(),
+                    url: "https://example.com/gog.wasm".into(),
+                    sha256: None,
+                }),
+            ]
+        );
+    }
+
+    #[test]
+    fn plugin_urls_take_registry_references() {
+        let result = parse_plugin_urls(
+            "did:plc:abc/lua@1.0.0, http|at://did:plc:abc/software.release.version/http:2.0.0",
+        );
+        let reference = |name: &str, version: &str| RegistryRef {
+            actor: "did:plc:abc".into(),
+            name: name.into(),
+            pick: crate::plugin::publisher::Pick::Version(version.into()),
+        };
+        assert_eq!(
+            result,
+            vec![
+                Ok(BootPlugin::Registry {
+                    id: "lua".into(),
+                    reference: reference("lua", "1.0.0"),
+                }),
+                Ok(BootPlugin::Registry {
+                    id: "http".into(),
+                    reference: reference("http", "2.0.0"),
+                }),
+            ]
+        );
+    }
+
+    #[test]
+    fn a_registry_reference_with_a_sha256_or_a_bad_shape_is_an_error() {
+        let result = parse_plugin_urls("lua|did:plc:abc/lua@1.0.0|sha256:abc,did:plc:abc/lua");
         assert_eq!(result.len(), 2);
-        assert_eq!(
-            result[0],
-            (
-                "steam".into(),
-                "https://example.com/steam.wasm".into(),
-                Some("abc123".into())
-            )
-        );
-        assert_eq!(
-            result[1],
-            ("gog".into(), "https://example.com/gog.wasm".into(), None)
-        );
+        assert!(result.iter().all(Result::is_err), "{result:?}");
+    }
+
+    #[test]
+    fn a_bare_url_without_an_id_is_dropped() {
+        assert!(parse_plugin_urls("https://example.com/p.wasm").is_empty());
     }
 
     #[test]
@@ -1446,9 +1639,13 @@ mod registry_tests {
             vec![b' '; MAX_MANIFEST_BYTES + 1],
         )
         .await;
-        let err = fetch_registry_artifacts(&reqwest::Client::new(), &install)
-            .await
-            .unwrap_err();
+        let err = fetch_registry_artifacts(
+            &reqwest::Client::new(),
+            &ArtifactSources::default(),
+            &install,
+        )
+        .await
+        .unwrap_err();
         assert!(
             matches!(err, LoadError::TooLarge { what: "manifest", limit } if limit == MAX_MANIFEST_BYTES),
             "{err:?}"
@@ -1463,9 +1660,13 @@ mod registry_tests {
             vec![0; MAX_PACKAGE_BYTES + 1],
         )
         .await;
-        let err = fetch_registry_artifacts(&reqwest::Client::new(), &install)
-            .await
-            .unwrap_err();
+        let err = fetch_registry_artifacts(
+            &reqwest::Client::new(),
+            &ArtifactSources::default(),
+            &install,
+        )
+        .await
+        .unwrap_err();
         assert!(
             matches!(err, LoadError::TooLarge { what: "module", limit } if limit == MAX_PACKAGE_BYTES),
             "{err:?}"
@@ -1477,9 +1678,13 @@ mod registry_tests {
         let server = MockServer::start().await;
         let install = serve_release(&server, "p").await;
 
-        let preview = fetch_registry_artifacts(&reqwest::Client::new(), &install)
-            .await
-            .unwrap();
+        let preview = fetch_registry_artifacts(
+            &reqwest::Client::new(),
+            &ArtifactSources::default(),
+            &install,
+        )
+        .await
+        .unwrap();
         assert_eq!(preview.manifest.id, "p");
         assert_eq!(preview.manifest_url, install.manifest_url);
         assert_eq!(preview.wasm_url, install.package_url);
@@ -1508,15 +1713,20 @@ mod registry_tests {
         serve(&server, &install.manifest_blob_cid, tampered.clone()).await;
         serve(&server, &install.package_cid, wasm_bytes()).await;
 
-        let err = fetch_registry_artifacts(&reqwest::Client::new(), &install)
-            .await
-            .unwrap_err();
+        let err = fetch_registry_artifacts(
+            &reqwest::Client::new(),
+            &ArtifactSources::default(),
+            &install,
+        )
+        .await
+        .unwrap_err();
         let actual = cid_of(&tampered);
         match &err {
             LoadError::CidMismatch {
                 what,
                 expected,
                 actual: got,
+                ..
             } => {
                 assert_eq!(*what, "manifest");
                 assert_eq!(expected, &install.manifest_blob_cid);
@@ -1537,14 +1747,18 @@ mod registry_tests {
         serve(&server, &install.manifest_blob_cid, manifest_bytes("p")).await;
         serve(&server, &install.package_cid, tampered.clone()).await;
 
-        let err = fetch_registry_artifacts(&reqwest::Client::new(), &install)
-            .await
-            .unwrap_err();
+        let err = fetch_registry_artifacts(
+            &reqwest::Client::new(),
+            &ArtifactSources::default(),
+            &install,
+        )
+        .await
+        .unwrap_err();
         let actual = cid_of(&tampered);
         assert!(
             matches!(
                 &err,
-                LoadError::CidMismatch { what: "module", expected, actual: got }
+                LoadError::CidMismatch { what: "module", from: "the registry", expected, actual: got }
                     if expected == &install.package_cid && got == &actual
             ),
             "{err:?}"
@@ -1557,13 +1771,13 @@ mod registry_tests {
     #[test]
     fn bytes_that_cannot_be_hashed_never_match_a_cid() {
         for expected in ["", "bafkreianything"] {
-            let err = check_cid("module", expected, None).unwrap_err();
+            let err = check_cid("module", "the registry", expected, None).unwrap_err();
             assert!(
                 matches!(&err, LoadError::CidMismatch { what: "module", .. }),
                 "{err:?}"
             );
         }
-        assert!(check_cid("module", "bafy", Some("bafy".into())).is_ok());
+        assert!(check_cid("module", "the registry", "bafy", Some("bafy".into())).is_ok());
     }
 
     #[tokio::test]
@@ -1574,9 +1788,13 @@ mod registry_tests {
         let mut install = install_for(&server, "p");
         install.manifest_blob_cid = String::new();
 
-        let err = fetch_registry_artifacts(&reqwest::Client::new(), &install)
-            .await
-            .unwrap_err();
+        let err = fetch_registry_artifacts(
+            &reqwest::Client::new(),
+            &ArtifactSources::default(),
+            &install,
+        )
+        .await
+        .unwrap_err();
         assert!(
             matches!(&err, LoadError::CidMismatch { what: "manifest", expected, .. } if expected.is_empty()),
             "{err:?}"
@@ -1587,15 +1805,202 @@ mod registry_tests {
         );
     }
 
+    mod fallback {
+        use super::super::registry_fixture::*;
+        use super::super::*;
+        use crate::plugin::artifacts::{ArtifactCache, DEFAULT_CACHE_MAX_BYTES};
+        use crate::plugin::publisher::fixture as publisher;
+        use wiremock::MockServer;
+
+        fn sources(plc: &MockServer, cache: Option<ArtifactCache>) -> ArtifactSources {
+            ArtifactSources {
+                plc_url: Some(plc.uri()),
+                cache,
+            }
+        }
+
+        /// The fixture's install, published by the publisher fixture's DID.
+        fn install(registry: &MockServer) -> RegistryInstall {
+            RegistryInstall {
+                did: publisher::DID.into(),
+                ..install_for(registry, "p")
+            }
+        }
+
+        async fn publish_blobs(pds: &MockServer, install: &RegistryInstall) {
+            publisher::blob(pds, &install.manifest_blob_cid, manifest_bytes("p")).await;
+            publisher::blob(pds, &install.package_cid, wasm_bytes()).await;
+        }
+
+        #[tokio::test]
+        async fn a_registry_that_is_down_falls_back_to_the_publishers_pds() {
+            let registry = MockServer::start().await;
+            let pds = publisher::start().await;
+            let install = install(&registry);
+            publish_blobs(&pds, &install).await;
+
+            let preview =
+                fetch_registry_artifacts(&reqwest::Client::new(), &sources(&pds, None), &install)
+                    .await
+                    .unwrap();
+            assert_eq!(preview.manifest.id, "p");
+            assert_eq!(preview.wasm_bytes.as_deref(), Some(&wasm_bytes()[..]));
+            // The install still names the registry, which may be back next time.
+            assert_eq!(preview.wasm_url, install.package_url);
+        }
+
+        #[tokio::test]
+        async fn bytes_from_the_pds_that_do_not_match_their_cid_are_refused() {
+            let registry = MockServer::start().await;
+            let pds = publisher::start().await;
+            let install = install(&registry);
+            publisher::blob(&pds, &install.manifest_blob_cid, manifest_bytes("q")).await;
+
+            let err =
+                fetch_registry_artifacts(&reqwest::Client::new(), &sources(&pds, None), &install)
+                    .await
+                    .unwrap_err();
+            assert!(
+                matches!(
+                    &err,
+                    LoadError::CidMismatch {
+                        what: "manifest",
+                        from: "the publisher's PDS",
+                        ..
+                    }
+                ),
+                "{err:?}"
+            );
+        }
+
+        #[tokio::test]
+        async fn a_mismatch_from_both_sources_is_refused() {
+            let registry = MockServer::start().await;
+            let pds = publisher::start().await;
+            let install = install(&registry);
+            serve(&registry, &install.manifest_blob_cid, manifest_bytes("q")).await;
+            publisher::blob(&pds, &install.manifest_blob_cid, manifest_bytes("r")).await;
+
+            let err =
+                fetch_registry_artifacts(&reqwest::Client::new(), &sources(&pds, None), &install)
+                    .await
+                    .unwrap_err();
+            assert!(
+                matches!(
+                    &err,
+                    LoadError::CidMismatch {
+                        what: "manifest",
+                        ..
+                    }
+                ),
+                "{err:?}"
+            );
+        }
+
+        #[tokio::test]
+        async fn a_registry_mismatch_with_the_pds_unreachable_is_reported_as_the_mismatch() {
+            let registry = MockServer::start().await;
+            let pds = publisher::start().await;
+            let install = install(&registry);
+            serve(&registry, &install.manifest_blob_cid, manifest_bytes("q")).await;
+
+            let err =
+                fetch_registry_artifacts(&reqwest::Client::new(), &sources(&pds, None), &install)
+                    .await
+                    .unwrap_err();
+            assert!(
+                matches!(
+                    &err,
+                    LoadError::CidMismatch {
+                        from: "the registry",
+                        ..
+                    }
+                ),
+                "{err:?}"
+            );
+        }
+
+        #[tokio::test]
+        async fn bytes_the_registry_mismatched_are_taken_from_the_pds() {
+            let registry = MockServer::start().await;
+            let pds = publisher::start().await;
+            let install = install(&registry);
+            serve(&registry, &install.manifest_blob_cid, manifest_bytes("q")).await;
+            serve(&registry, &install.package_cid, wasm_bytes()).await;
+            publisher::blob(&pds, &install.manifest_blob_cid, manifest_bytes("p")).await;
+
+            let preview =
+                fetch_registry_artifacts(&reqwest::Client::new(), &sources(&pds, None), &install)
+                    .await
+                    .unwrap();
+            assert_eq!(preview.manifest.id, "p");
+        }
+
+        #[tokio::test]
+        async fn a_cached_release_loads_without_the_network() {
+            let dir = tempfile::tempdir().unwrap();
+            let cache = || {
+                Some(ArtifactCache::new(
+                    dir.path().to_path_buf(),
+                    DEFAULT_CACHE_MAX_BYTES,
+                ))
+            };
+            let registry = MockServer::start().await;
+            let pds = publisher::start().await;
+            let install = install(&registry);
+            serve(&registry, &install.manifest_blob_cid, manifest_bytes("p")).await;
+            serve(&registry, &install.package_cid, wasm_bytes()).await;
+            fetch_registry_artifacts(&reqwest::Client::new(), &sources(&pds, cache()), &install)
+                .await
+                .unwrap();
+
+            let offline = MockServer::start().await;
+            let install = RegistryInstall {
+                did: publisher::DID.into(),
+                ..install_for(&offline, "p")
+            };
+            let preview = fetch_registry_artifacts(
+                &reqwest::Client::new(),
+                &sources(&offline, cache()),
+                &install,
+            )
+            .await
+            .unwrap();
+            assert_eq!(preview.wasm_bytes.as_deref(), Some(&wasm_bytes()[..]));
+            assert!(
+                offline.received_requests().await.unwrap().is_empty(),
+                "a cache hit should not touch the network"
+            );
+        }
+
+        #[tokio::test]
+        async fn without_a_fallback_the_registry_error_stands() {
+            let registry = MockServer::start().await;
+            let install = install(&registry);
+            let err = fetch_registry_artifacts(
+                &reqwest::Client::new(),
+                &ArtifactSources::default(),
+                &install,
+            )
+            .await
+            .unwrap_err();
+            assert!(matches!(err, LoadError::Download(_)), "{err:?}");
+        }
+    }
+
     #[tokio::test]
     async fn a_registry_that_cannot_serve_an_artifact_fails_the_fetch() {
         let server = MockServer::start().await;
         let install = install_for(&server, "p");
         serve(&server, &install.manifest_blob_cid, manifest_bytes("p")).await;
 
-        let err = fetch_registry_artifacts(&reqwest::Client::new(), &install)
-            .await
-            .unwrap_err();
+        let err = fetch_registry_artifacts(
+            &reqwest::Client::new(),
+            &ArtifactSources::default(),
+            &install,
+        )
+        .await
+        .unwrap_err();
         assert!(matches!(err, LoadError::Download(_)), "{err:?}");
     }
 }

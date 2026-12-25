@@ -1,3 +1,4 @@
+pub mod artifacts;
 pub mod attestation;
 pub mod caller;
 pub mod capabilities;
@@ -14,7 +15,9 @@ pub mod loader;
 pub mod memory;
 pub mod official_registry;
 pub mod prepared;
+pub mod publisher;
 pub mod records;
+pub mod reference;
 pub mod registry_source;
 mod runtime;
 pub mod secrets;
@@ -235,10 +238,11 @@ impl StoredPlugin {
 /// manifest whose CID was just checked.
 async fn load_registry_install(
     http: &reqwest::Client,
+    sources: &artifacts::ArtifactSources,
     mut install: RegistryInstall,
     sha256: Option<&str>,
 ) -> Result<LoadedPlugin, loader::LoadError> {
-    let mut preview = loader::fetch_registry_artifacts(http, &install).await?;
+    let mut preview = loader::fetch_registry_artifacts(http, sources, &install).await?;
     install.version = preview.manifest.version.clone();
     preview.registry = Some(install);
     loader::load_from_manifest(http, &preview, sha256).await
@@ -273,6 +277,8 @@ pub struct PluginRegistry {
     /// For a plugin loaded from its URL at boot, what the manifest there asks
     /// beyond the operator's consent, left out until a reload accepts it.
     beyond_consent: std::sync::RwLock<HashMap<String, Vec<String>>>,
+    /// Where registry releases' bytes are read from besides the registry.
+    artifacts: artifacts::ArtifactSources,
 }
 
 impl Default for PluginRegistry {
@@ -288,6 +294,7 @@ impl Default for PluginRegistry {
             interpreter_generation: tokio::sync::watch::channel(0).0,
             changes: tokio::sync::Mutex::new(()),
             beyond_consent: Default::default(),
+            artifacts: Default::default(),
         }
     }
 }
@@ -310,6 +317,7 @@ impl PluginRegistry {
             interpreter_generation: tokio::sync::watch::channel(0).0,
             changes: tokio::sync::Mutex::new(()),
             beyond_consent: Default::default(),
+            artifacts: Default::default(),
         }
     }
 
@@ -318,6 +326,16 @@ impl PluginRegistry {
     pub fn with_runtime(mut self, runtime: Arc<WasmRuntime>) -> Self {
         self.runtime = Some(runtime);
         self
+    }
+
+    /// Read registry releases from `sources` as well as the registry.
+    pub fn with_artifacts(mut self, sources: artifacts::ArtifactSources) -> Self {
+        self.artifacts = sources;
+        self
+    }
+
+    pub fn artifacts(&self) -> &artifacts::ArtifactSources {
+        &self.artifacts
     }
 
     fn evict_module(&self, id: &str) {
@@ -641,7 +659,9 @@ impl PluginRegistry {
 
             match (source.as_str(), registry) {
                 ("url", Some(install)) => {
-                    match load_registry_install(http, install, sha256.as_deref()).await {
+                    match load_registry_install(http, &self.artifacts, install, sha256.as_deref())
+                        .await
+                    {
                         Ok(plugin) => {
                             tracing::info!(plugin_id = %id, "Loaded plugin from DB (registry)");
                             plugins.push(plugin);
@@ -1328,7 +1348,7 @@ mod tests {
             let id = format!("reg-{}", uuid::Uuid::new_v4().simple());
             let install = serve_release(&server, &id).await;
 
-            let preview = loader::fetch_registry_artifacts(&http, &install)
+            let preview = loader::fetch_registry_artifacts(&http, &Default::default(), &install)
                 .await
                 .unwrap();
             let plugin = loader::load_from_manifest(&http, &preview, None)
@@ -1427,7 +1447,7 @@ mod tests {
         let pool = migrated_memory_pool().await;
         let server = wiremock::MockServer::start().await;
         let install = serve_release(&server, "p").await;
-        let preview = loader::fetch_registry_artifacts(&http, &install)
+        let preview = loader::fetch_registry_artifacts(&http, &Default::default(), &install)
             .await
             .unwrap();
         let registry = PluginRegistry::with_db(pool.clone(), DatabaseBackend::Sqlite);
