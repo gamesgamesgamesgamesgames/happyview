@@ -584,6 +584,34 @@ async fn an_install_by_version_is_pinned_and_a_bad_request_is_refused() {
     assert!(summary["registry"]["channel"].is_null());
 }
 
+/// A default plugin may be named by registry reference: a pinned version is
+/// installed from the registry and recorded as its project's.
+#[tokio::test]
+#[serial]
+async fn a_default_plugin_named_by_registry_reference_installs_from_the_registry() {
+    common::require_db!();
+    let mut registry = Registry::start().await;
+    registry
+        .project(OFFICIAL, "lua")
+        .publish("1.0.0")
+        .publish("1.1.0");
+    registry.serve().await;
+    let mut app = app_on(&registry).await;
+    app.state.config.default_plugins = vec![format!("{OFFICIAL}/lua@1.0.0")];
+
+    happyview::admin::default_plugins::apply(&app.state).await;
+
+    let row = row_of(&app, "lua")
+        .await
+        .expect("the default plugin installs");
+    assert_eq!(row["registry_did"].as_deref(), Some(OFFICIAL));
+    assert_eq!(row["registry_channel"], None);
+    assert_eq!(
+        row["version_uri"].as_deref(),
+        Some(version_uri(OFFICIAL, "lua", "1.0.0").as_str())
+    );
+}
+
 /// The registry serving module bytes whose CID is not the one the version
 /// names: the install is refused naming both CIDs, and nothing is written.
 #[tokio::test]

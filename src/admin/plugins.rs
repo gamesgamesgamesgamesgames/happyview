@@ -19,7 +19,9 @@ use crate::plugin::loader;
 use crate::plugin::official_registry::{
     CatalogueEntry, OFFICIAL_PUBLISHER_DID, OfficialRegistryState, ReleaseEntry,
 };
+use crate::plugin::publisher::Pick;
 use crate::plugin::records::HeldElsewhere;
+use crate::plugin::reference;
 use crate::plugin::registry_source::{LATEST, RegistrySource, TRACKS, VersionView};
 use crate::plugin::{LoadedPlugin, PluginSource, PluginType, RegistryInstall};
 
@@ -762,36 +764,29 @@ async fn resolve_release(
 ) -> Result<ResolvedRelease, AppError> {
     check_selector(selector)?;
     let source = registry_source(state)?;
-    let unreadable = |e| AppError::BadGateway(format!("the registry could not be read: {e}"));
-    let (view, channel) = match &selector.version {
-        Some(version) => (
-            source
-                .get_version(&state.http, did, name, version)
-                .await
-                .map_err(unreadable)?
-                .ok_or_else(|| {
-                    AppError::NotFound(format!(
-                        "{did} has published no version {version} of {name}"
-                    ))
-                })?,
-            None,
-        ),
-        None => {
-            let channel = selector.channel.as_deref().unwrap_or(LATEST);
-            (
-                source
-                    .resolve_channel(&state.http, did, name, channel)
-                    .await
-                    .map_err(unreadable)?
-                    .ok_or_else(|| {
-                        AppError::NotFound(format!(
-                            "{did} has published no {name} on the {channel} channel"
-                        ))
-                    })?,
-                Some(channel.to_string()),
-            )
-        }
+    let pick = match &selector.version {
+        Some(version) => Pick::Version(version.clone()),
+        None => Pick::Channel(selector.channel.as_deref().unwrap_or(LATEST).to_string()),
     };
+    let sources = state.plugin_registry.artifacts();
+    let found = reference::lookup(&state.http, sources, Some(source), did, name, &pick)
+        .await
+        .map_err(|e| AppError::BadGateway(e.to_string()))?
+        .ok_or_else(|| {
+            AppError::NotFound(match &pick {
+                Pick::Version(version) => {
+                    format!("{did} has published no version {version} of {name}")
+                }
+                Pick::Channel(channel) => {
+                    format!("{did} has published no {name} on the {channel} channel")
+                }
+            })
+        })?;
+    let reference::Found {
+        view,
+        channel,
+        install,
+    } = found;
     // The publisher recorded for the install is the registry's answer, so it
     // must be the project that was asked for.
     if view.did != did || view.name != name {
@@ -815,9 +810,7 @@ async fn resolve_release(
         return Err(AppError::BadRequest(why));
     }
 
-    let install =
-        crate::plugin::registry_source::registry_install_for(source, &view, channel.clone());
-    let preview = loader::fetch_registry_artifacts(&state.http, &install)
+    let preview = loader::fetch_registry_artifacts(&state.http, sources, &install)
         .await
         .map_err(|e| AppError::BadRequest(format!("Failed to fetch the plugin: {e}")))?;
     // The project name is the plugin's id; a manifest naming another plugin
@@ -1671,9 +1664,13 @@ pub(super) async fn reload(
             )));
         }
         (None, None, Some(installed_release)) => Reloaded::Registry(Box::new(
-            loader::fetch_registry_artifacts(&state.http, &installed_release)
-                .await
-                .map_err(|e| AppError::BadRequest(format!("Failed to reload plugin: {e}")))?,
+            loader::fetch_registry_artifacts(
+                &state.http,
+                state.plugin_registry.artifacts(),
+                &installed_release,
+            )
+            .await
+            .map_err(|e| AppError::BadRequest(format!("Failed to reload plugin: {e}")))?,
         )),
         (None, new_url, None) => {
             let installed_url = url.clone();
