@@ -1326,6 +1326,46 @@ mod tests {
         assert!(fresh.get(NET).await.is_none());
     }
 
+    /// Every `lexicon.deleted` event: actor, subject and parsed detail.
+    async fn lexicon_deleted_events(
+        state: &AppState,
+    ) -> Vec<(Option<String>, Option<String>, serde_json::Value)> {
+        let rows: Vec<(Option<String>, Option<String>, String)> = crate::db::query_as(
+            "SELECT actor_did, subject, detail FROM happyview_event_logs WHERE event_type = 'lexicon.deleted'",
+        )
+        .fetch_all(&state.db)
+        .await
+        .expect("read lexicon.deleted events");
+        rows.into_iter()
+            .map(|(actor, subject, detail)| {
+                (actor, subject, serde_json::from_str(&detail).unwrap())
+            })
+            .collect()
+    }
+
+    /// A network delete is logged once, with no actor: nobody here did it.
+    /// Jetstream delivers at least once, so the replay must not log again.
+    #[tokio::test]
+    async fn a_schema_delete_from_the_authority_is_logged_once() {
+        let state = network_state().await;
+        for _ in 0..2 {
+            let outcome =
+                handle_lexicon_schema_event(&state, AUTHORITY, &net_event("delete", None)).await;
+            assert_eq!(outcome, RecordOutcome::SchemaEvent);
+        }
+
+        let events = lexicon_deleted_events(&state).await;
+        assert_eq!(
+            events.len(),
+            1,
+            "a replayed delete logs nothing: {events:?}"
+        );
+        let (actor, subject, detail) = &events[0];
+        assert_eq!(actor, &None);
+        assert_eq!(subject.as_deref(), Some(NET));
+        assert_eq!(detail["source"], "network", "{detail}");
+    }
+
     /// The network row keeps refreshing under a file, so it is current when
     /// the file goes; every read meanwhile answers the file.
     #[tokio::test]

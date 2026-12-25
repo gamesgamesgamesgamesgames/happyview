@@ -1411,10 +1411,23 @@ pub(crate) async fn lexicon_schema_event(
             .await
         {
             Ok(true) => {
-                tracing::info!(nsid, "removed network lexicon from network delete event");
                 let _ = state
                     .collections_tx
                     .send_replace(lexicons.get_record_collections().await);
+                log_event(
+                    &state.db,
+                    EventLog {
+                        event_type: "lexicon.deleted".to_string(),
+                        severity: Severity::Info,
+                        actor_did: None,
+                        subject: Some(nsid.to_string()),
+                        detail: serde_json::json!({
+                            "source": "network"
+                        }),
+                    },
+                    state.db_backend,
+                )
+                .await;
             }
             Ok(false) => {}
             Err(e) => return failed(e),
