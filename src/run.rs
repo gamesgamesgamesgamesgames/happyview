@@ -656,6 +656,10 @@ async fn boot(
         tracing::error!(error = %e, "hpy cannot sign in to this instance");
     }
 
+    if let Err(e) = crate::auth::mcp_client::seed(&db_pool, db_backend).await {
+        tracing::error!(error = %e, "the HappyView MCP cannot sign in to this instance");
+    }
+
     // Seed and load per-instance default token costs from instance_settings.
     let defaults = seed_and_load_rate_limit_defaults(&db_pool, db_backend).await;
     let rate_limiter = RateLimiter::new(defaults);
