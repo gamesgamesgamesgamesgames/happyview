@@ -11,6 +11,7 @@ use crate::db::{adapt_sql, now_rfc3339};
 use crate::error::AppError;
 use crate::event_log::{EventLog, Severity, log_event};
 use crate::plugin::capabilities;
+use crate::plugin::compat;
 use crate::plugin::consent::{Accepted, Grants, PreviewDigest};
 use crate::plugin::encryption::encrypt;
 use crate::plugin::graph::GraphError;
@@ -267,7 +268,7 @@ fn compute_update_info(
     // The channel says whether its version may be installed, suspect
     // included; the release, when the catalogue lists it, carries its state.
     let release = entry.releases.iter().find(|r| r.version == head.version);
-    let installable = head.installable && release.is_none_or(|r| r.installable);
+    let installable = head.installable && release.is_none_or(|r| r.runs_here());
     let state = release.map_or_else(|| head.state.clone(), |r| r.state.clone());
 
     let pending_releases = match (followed, semver::Version::parse(installed_version)) {
@@ -276,7 +277,7 @@ fn compute_update_info(
             entry
                 .releases
                 .iter()
-                .filter(|r| r.installable)
+                .filter(|r| r.runs_here())
                 .filter(|r| {
                     semver::Version::parse(&r.version).is_ok_and(|v| {
                         v > installed
@@ -809,6 +810,9 @@ async fn resolve_release(
     if let Some(why) = not_installable_because(&view) {
         return Err(AppError::BadRequest(why));
     }
+    if let Err(e) = compat::check_here(view.artifact.happyview_requirement()) {
+        return Err(incompatible(format!("{name} {} {e}", view.version)));
+    }
 
     let preview = loader::fetch_registry_artifacts(&state.http, sources, &install)
         .await
@@ -826,6 +830,29 @@ async fn resolve_release(
         channel,
         preview,
     })
+}
+
+/// How a refusal for a plugin this HappyView can't run is coded, so a client
+/// can offer an upgrade without reading the message.
+const INCOMPATIBLE: &str = "IncompatibleHappyView";
+
+fn incompatible(message: String) -> AppError {
+    AppError::XrpcError {
+        status: StatusCode::BAD_REQUEST,
+        code: INCOMPATIBLE,
+        message,
+    }
+}
+
+/// A plugin that failed to load. One that calls a host function this
+/// HappyView lacks is refused as incompatible; anything else as a bad
+/// request, after `context` when there is one.
+fn load_failed(context: Option<&str>, e: loader::LoadError) -> AppError {
+    match (&e, context) {
+        (loader::LoadError::NeedsNewerHappyView { .. }, _) => incompatible(e.to_string()),
+        (_, Some(context)) => AppError::BadRequest(format!("{context}: {e}")),
+        (_, None) => AppError::BadRequest(e.to_string()),
+    }
 }
 
 /// A URL or a registry project, exactly one.
@@ -884,7 +911,7 @@ pub(super) async fn preview(
     // plugin cannot be installed.
     let plugin = loader::load_from_manifest(&state.http, &preview, None)
         .await
-        .map_err(|e| AppError::BadRequest(e.to_string()))?;
+        .map_err(|e| load_failed(None, e))?;
 
     let held = held_elsewhere(&state, &plugin);
     check_record_scripts_here(&plugin, &held)?;
@@ -1136,7 +1163,7 @@ pub(super) async fn install(state: &AppState, req: Install<'_>) -> Result<Instal
                 .map_err(|e| AppError::BadRequest(format!("Failed to fetch manifest: {}", e)))?;
             let plugin = loader::load_from_manifest(&state.http, &preview, sha256)
                 .await
-                .map_err(|e| AppError::BadRequest(format!("Failed to load plugin: {}", e)))?;
+                .map_err(|e| load_failed(Some("Failed to load plugin"), e))?;
             (preview, plugin, serde_json::json!({ "url": url }))
         }
         Origin::Registry(project) => {
@@ -1144,7 +1171,7 @@ pub(super) async fn install(state: &AppState, req: Install<'_>) -> Result<Instal
                 resolve_release(state, &project.did, &project.name, &project.selector()).await?;
             let plugin = loader::load_from_manifest(&state.http, &resolved.preview, None)
                 .await
-                .map_err(|e| AppError::BadRequest(format!("Failed to load plugin: {}", e)))?;
+                .map_err(|e| load_failed(Some("Failed to load plugin"), e))?;
             let detail = match &resolved.preview.registry {
                 Some(install) => serde_json::json!({ "registry": registry_detail(install) }),
                 None => serde_json::json!({}),
@@ -1738,7 +1765,7 @@ pub(super) async fn reload(
     };
     let plugin = loader::load_from_manifest(&state.http, preview, sha256.as_deref())
         .await
-        .map_err(|e| AppError::BadRequest(format!("Failed to reload plugin: {}", e)))?;
+        .map_err(|e| load_failed(Some("Failed to reload plugin"), e))?;
 
     // Same consent check `add` performs, so a reloaded version can't bring in
     // a capability the operator never agreed to. Checked before the old
@@ -2365,6 +2392,8 @@ mod tests {
             reason: None,
             suspect: false,
             installable: true,
+            happyview_requirement: None,
+            incompatible: None,
             availability: "available".into(),
             version_uri: format!("at://did:plc:x/software.release.version/steam.{version}"),
             manifest_cid: String::new(),
@@ -2441,6 +2470,23 @@ mod tests {
     /// A channel moved to a version that may not be installed: shown, with
     /// its state, and not offered. Releases in between that may be
     /// installed are still listed.
+    #[test]
+    fn a_version_this_happyview_cannot_run_is_not_offered() {
+        let mut cached = entry(&["1.2.0", "1.1.0", "1.0.0"]);
+        cached.releases[0].incompatible =
+            Some("needs HappyView 9.0.0 or later; this instance runs 3.0.0".into());
+
+        let info = latest("1.0.0", &unrecorded(), Some(&cached));
+        assert!(!info.update_available);
+        assert_eq!(info.latest_version_installable, Some(false));
+        let pending: Vec<&str> = info
+            .pending_releases
+            .iter()
+            .map(|r| r.version.as_str())
+            .collect();
+        assert_eq!(pending, vec!["1.1.0"]);
+    }
+
     #[test]
     fn a_channel_on_a_version_that_is_not_installable_is_not_offered() {
         for (state, availability, suspect) in [

@@ -85,6 +85,13 @@ pub enum LoadError {
     CapabilityMismatch(String),
     #[error("Unknown host import: {0}")]
     UnknownImport(String),
+    #[error(
+        "this plugin needs a newer HappyView: it calls the host function '{import}', which HappyView {running} doesn't have"
+    )]
+    NeedsNewerHappyView {
+        import: String,
+        running: &'static str,
+    },
     #[error("namespace '{0}' is reserved for built-in modules")]
     ReservedNamespace(String),
     #[error("interpreter '{id}' has an unusable language_id: {reason}")]
@@ -534,11 +541,17 @@ pub fn validate_capabilities(
     manifest: &PluginManifest,
     wasm_bytes: &[u8],
 ) -> Result<(), LoadError> {
-    use crate::plugin::capabilities::{analyze_imports, check_declared};
+    use crate::plugin::capabilities::{ImportError, analyze_imports, check_declared};
     if let Some(proposal) = crate::plugin::runtime::disabled_proposal(wasm_bytes) {
         return Err(LoadError::DisabledProposal(proposal));
     }
-    let requirements = analyze_imports(wasm_bytes).map_err(LoadError::UnknownImport)?;
+    let requirements = analyze_imports(wasm_bytes).map_err(|e| match e {
+        ImportError::UnknownHostFunction(import) => LoadError::NeedsNewerHappyView {
+            import,
+            running: crate::version::version(),
+        },
+        ImportError::Refused(message) => LoadError::UnknownImport(message),
+    })?;
     check_declared(&manifest.capabilities, &requirements).map_err(|missing| {
         let names: Vec<String> = missing
             .iter()
@@ -1283,6 +1296,24 @@ mod tests {
             ));
             assert!(validate_capabilities(&declared, &wasm).is_ok(), "{import}");
         }
+    }
+
+    #[test]
+    fn validate_capabilities_names_a_host_function_this_happyview_lacks() {
+        let m = manifest(
+            r#"{"id":"x","name":"X","version":"1.0.0","api_version":"2","plugin_type":"library",
+                "capabilities":[]}"#,
+        );
+        let wasm = wat::parse_str(
+            r#"(module (import "env" "host_from_the_future" (func)) (memory (export "memory") 1))"#,
+        )
+        .unwrap();
+        let err = validate_capabilities(&m, &wasm).unwrap_err();
+        assert!(
+            matches!(&err, LoadError::NeedsNewerHappyView { import, .. } if import == "host_from_the_future"),
+            "{err}"
+        );
+        assert!(err.to_string().contains("needs a newer HappyView"), "{err}");
     }
 
     /// A lifecycle import needs no capability; a filesystem import is

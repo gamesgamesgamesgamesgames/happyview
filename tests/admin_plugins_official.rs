@@ -1404,6 +1404,8 @@ async fn put_in_catalogue(app: &TestApp, id: &str, versions: &[&str]) {
                 reason: None,
                 suspect: false,
                 installable: true,
+                happyview_requirement: None,
+                incompatible: None,
                 availability: "available".into(),
                 version_uri: String::new(),
                 manifest_cid: String::new(),

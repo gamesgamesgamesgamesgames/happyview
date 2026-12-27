@@ -525,6 +525,19 @@ pub struct PluginArtifact {
     pub plugin_type: Option<String>,
     #[serde(default)]
     pub sections: PluginSections,
+    /// Each key is `env:<name>` or a project's at-uri; each value a Cargo
+    /// version requirement.
+    #[serde(default)]
+    pub requires: BTreeMap<String, String>,
+}
+
+impl PluginArtifact {
+    /// The HappyView releases this version runs on, when it says.
+    pub fn happyview_requirement(&self) -> Option<&str> {
+        self.requires
+            .get(super::compat::HAPPYVIEW)
+            .map(String::as_str)
+    }
 }
 
 /// A blob reference; only its CID is read.
@@ -895,6 +908,10 @@ fn build_entry(
             reason: v.lifecycle.reason.clone(),
             suspect: v.suspect,
             installable: v.installable(),
+            happyview_requirement: v.artifact.happyview_requirement().map(str::to_owned),
+            incompatible: super::compat::check_here(v.artifact.happyview_requirement())
+                .err()
+                .map(|e| e.to_string()),
             availability: v.availability.clone(),
             version_uri: v.uri.clone(),
             manifest_cid: v.manifest.cid.clone(),
@@ -1648,6 +1665,21 @@ mod tests {
         assert_eq!(r.manifest_blob_cid, "bafkreimanifest1.2.0");
         assert_eq!(r.published_at.as_deref(), Some("2026-10-01T00:00:00Z"));
         assert_eq!(r.body.as_deref(), Some("- 1.2.0 notes"));
+    }
+
+    #[test]
+    fn an_artifact_carries_its_happyview_requirement() {
+        let artifact: PluginArtifact = serde_json::from_value(serde_json::json!({
+            "$type": "at.happyproto.plugin.v1",
+            "requires": { "env:happyview": ">=3.0.0-beta.51" },
+        }))
+        .unwrap();
+        assert_eq!(artifact.happyview_requirement(), Some(">=3.0.0-beta.51"));
+
+        let bare: PluginArtifact =
+            serde_json::from_value(serde_json::json!({ "$type": "at.happyproto.plugin.v1" }))
+                .unwrap();
+        assert_eq!(bare.happyview_requirement(), None);
     }
 
     #[test]
