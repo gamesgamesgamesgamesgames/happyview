@@ -2467,9 +2467,6 @@ mod tests {
         assert!(info.pending_releases.is_empty());
     }
 
-    /// A channel moved to a version that may not be installed: shown, with
-    /// its state, and not offered. Releases in between that may be
-    /// installed are still listed.
     #[test]
     fn a_version_this_happyview_cannot_run_is_not_offered() {
         let mut cached = entry(&["1.2.0", "1.1.0", "1.0.0"]);
@@ -2487,6 +2484,9 @@ mod tests {
         assert_eq!(pending, vec!["1.1.0"]);
     }
 
+    /// A channel moved to a version that may not be installed: shown, with
+    /// its state, and not offered. Releases in between that may be
+    /// installed are still listed.
     #[test]
     fn a_channel_on_a_version_that_is_not_installable_is_not_offered() {
         for (state, availability, suspect) in [
