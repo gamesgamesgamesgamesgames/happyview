@@ -491,7 +491,8 @@ async fn check_registered_scopes_against_grant(
         dpop_key_id,
     )
     .await?;
-    let mut missing = client_auth::scopes_beyond_grant(registered, &granted, &state.lexicons).await;
+    let mut missing =
+        client_auth::scopes_beyond_grant(registered, &granted, did, &state.lexicons).await;
     // A PDS that doesn't support spaces can't grant `space:`. For the spaces
     // HappyView holds for such a user, a session may still register the
     // `space:` scopes its client declares, used only on the polyfill path
@@ -600,7 +601,7 @@ async fn register_session(
 
     // Validate scopes
     if let Err(e) =
-        client_auth::validate_scopes(&body.scopes, &client.scopes, &state.lexicons).await
+        client_auth::validate_scopes(&body.scopes, &client.scopes, &body.did, &state.lexicons).await
     {
         tracing::warn!(
             client_key = %client_key,
