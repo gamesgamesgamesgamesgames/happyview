@@ -3,7 +3,8 @@ name: Release artifacts
 # Everything a HappyView release publishes, for one tag (HAP-552):
 #
 #   native      release.yml: the dist binaries, uploaded into the release
-#   images      the multi-arch ghcr.io image, tagged with the version and
+#   images      one ghcr.io image per platform, pushed by digest only
+#   merge       the multi-arch ghcr.io image, tagged with the version and
 #               the commit only
 #   publish     the GitHub release, which semantic-release creates as a draft,
 #               made public once native and images have succeeded
@@ -164,8 +165,9 @@ jobs:
       tag: ${{ inputs.tag }}
 
   # ---------------------------------------------------------------------------
-  # Images: compile per platform, push by digest, and join the digests under
-  # the version's own tags. The moving tags wait for publish (tag-moving).
+  # Images: compile per platform and push by digest. merge-images then joins
+  # both digests under the version's own tags in one write, so the legs never
+  # race on a tag. The moving tags wait for publish (tag-moving).
   # ---------------------------------------------------------------------------
   images:
     needs: resolve
@@ -283,30 +285,85 @@ jobs:
       #     cache-from: type=gha,scope=build-${{ matrix.platform }}
       #     outputs: type=image,"name=${{ env.ATCR_IMAGE }}",push-by-digest=true,name-canonical=true,push=true
 
-      - name: Create GHCR manifest
+      - name: Export digest
         env:
-          META: ${{ steps.meta-ghcr.outputs.json }}
           DIGEST: ${{ steps.build.outputs.digest }}
         run: |
-          GHCR_TAGS=$(jq -cr '.tags | map("-t " + .) | join(" ")' <<< "$META")
-          # shellcheck disable=SC2086 # GHCR_TAGS is a list of -t flags
-          docker buildx imagetools create --append $GHCR_TAGS \
-            "${GHCR_IMAGE}@${DIGEST}" 2>/dev/null || \
-          docker buildx imagetools create $GHCR_TAGS \
-            "${GHCR_IMAGE}@${DIGEST}"
+          set -euo pipefail
+          [[ "$DIGEST" =~ ^sha256:[0-9a-f]{64}$ ]] || { echo "::error::bad digest: $DIGEST"; exit 1; }
+          mkdir -p "$RUNNER_TEMP/digests"
+          touch "$RUNNER_TEMP/digests/${DIGEST#sha256:}"
 
-      # TODO: Re-enable once ATCR rate limit issue is resolved
-      # - name: Create ATCR manifest
-      #   if: steps.build-atcr.outcome == 'success'
-      #   continue-on-error: true
-      #   run: |
-      #     ATCR_TAGS=$(jq -cr '.tags | map("-t " + .) | join(" ")' <<< '${{ steps.meta-atcr.outputs.json }}')
-      #     if [ -n "$ATCR_TAGS" ]; then
-      #       docker buildx imagetools create --append $ATCR_TAGS \
-      #         ${{ env.ATCR_IMAGE }}@${{ steps.build-atcr.outputs.digest }} 2>/dev/null || \
-      #       docker buildx imagetools create $ATCR_TAGS \
-      #         ${{ env.ATCR_IMAGE }}@${{ steps.build-atcr.outputs.digest }}
-      #     fi
+      - name: Upload digest
+        uses: actions/upload-artifact@v7
+        with:
+          name: digests-${{ matrix.arch }}
+          path: ${{ runner.temp }}/digests/*
+          if-no-files-found: error
+          overwrite: true
+          retention-days: 1
+
+  merge-images:
+    needs: [resolve, images]
+    runs-on: depot-ubuntu-24.04
+    permissions:
+      contents: read
+      packages: write
+    env:
+      GHCR_IMAGE: ghcr.io/${{ github.repository }}
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v7
+        with:
+          persist-credentials: false
+          ref: ${{ inputs.tag }}
+
+      - name: Download digests
+        uses: actions/download-artifact@v8
+        with:
+          pattern: digests-*
+          merge-multiple: true
+          path: ${{ runner.temp }}/digests
+
+      - name: Set up Docker Buildx
+        uses: docker/setup-buildx-action@v4
+
+      - name: Log in to GitHub Container Registry
+        uses: docker/login-action@v4
+        with:
+          registry: ghcr.io
+          username: ${{ github.actor }}
+          password: ${{ secrets.GITHUB_TOKEN }}
+
+      - name: Extract GHCR metadata
+        id: meta-ghcr
+        uses: docker/metadata-action@v6
+        with:
+          context: git
+          images: ${{ env.GHCR_IMAGE }}
+          tags: |
+            type=raw,value=${{ needs.resolve.outputs.version }}
+            type=sha
+
+      - name: Create GHCR manifest
+        working-directory: ${{ runner.temp }}/digests
+        env:
+          META: ${{ steps.meta-ghcr.outputs.json }}
+        run: |
+          set -euo pipefail
+          digests=(*)
+          [ "${#digests[@]}" -eq 2 ] || { echo "::error::expected 2 digests, got ${#digests[@]}: ${digests[*]}"; exit 1; }
+          mapfile -t tags < <(jq -r '.tags[]' <<<"$META")
+          args=()
+          for tag in "${tags[@]}"; do args+=(-t "$tag"); done
+          docker buildx imagetools create "${args[@]}" "${digests[@]/#/${GHCR_IMAGE}@sha256:}"
+          for tag in "${tags[@]}"; do
+            platforms="$(docker buildx imagetools inspect --raw "$tag" \
+              | jq -r '[.manifests[].platform | select(.os != "unknown") | "\(.os)/\(.architecture)"] | sort | unique | join(" ")')"
+            [ "$platforms" = "linux/amd64 linux/arm64" ] \
+              || { echo "::error::$tag has platforms '$platforms', expected linux/amd64 and linux/arm64"; exit 1; }
+            echo "$tag: $platforms"
+          done
 
   # ---------------------------------------------------------------------------
   # Publish: the release semantic-release created as a draft becomes public
@@ -318,12 +375,13 @@ jobs:
   # stops it.
   # ---------------------------------------------------------------------------
   publish:
-    needs: [resolve, native, images]
+    needs: [resolve, native, images, merge-images]
     if: >-
       always()
       && needs.resolve.result == 'success'
       && (needs.native.result == 'success' || needs.native.result == 'skipped')
       && (needs.images.result == 'success' || needs.images.result == 'skipped')
+      && (needs.merge-images.result == 'success' || needs.merge-images.result == 'skipped')
     runs-on: depot-ubuntu-24.04
     permissions:
       contents: write
@@ -352,20 +410,19 @@ jobs:
   # ---------------------------------------------------------------------------
   # Moving tags — retag the finished multi-arch manifest, once it is public.
   #
-  # Deliberately not part of `images`' tag set: those tags are applied per-arch
-  # with `imagetools create --append`, which would append this release's digests
-  # onto whatever index a moving tag already points at. Once `images` completes,
-  # the versioned manifest exists and each of these is a single atomic retag.
+  # Deliberately not part of merge-images' tag set, so they move only after
+  # publish. Once merge-images completes, the versioned manifest exists and
+  # each of these is a single atomic retag.
   #
   # Each follows the highest stable version of its line only, never a
   # prerelease and never an older version being rebuilt, and moves only after
   # `publish`, so nothing points at a release that is still a draft.
   # ---------------------------------------------------------------------------
   tag-moving:
-    needs: [resolve, images, publish]
+    needs: [resolve, merge-images, publish]
     if: >-
       always()
-      && needs.images.result == 'success'
+      && needs.merge-images.result == 'success'
       && needs.publish.result == 'success'
       && (needs.resolve.outputs.move-minor == 'true'
           || needs.resolve.outputs.move-major == 'true'
@@ -545,7 +602,7 @@ jobs:
   # On any failure, the summary says what state the release is in and how to
   # finish it. The run is already red from the failed job.
   rebuild-hint:
-    needs: [resolve, native, images, publish, tag-moving, plan-release-records, publish-release-records]
+    needs: [resolve, native, images, merge-images, publish, tag-moving, plan-release-records, publish-release-records]
     if: always() && (contains(needs.*.result, 'failure') || contains(needs.*.result, 'cancelled'))
     runs-on: depot-ubuntu-24.04
     permissions: {}
