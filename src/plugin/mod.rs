@@ -2,6 +2,7 @@ pub mod artifacts;
 pub mod attestation;
 pub mod caller;
 pub mod capabilities;
+pub mod compat;
 pub mod config;
 pub mod consent;
 pub mod encryption;

@@ -740,11 +740,27 @@ pub fn requirement_for_import(name: &str) -> Option<Requirement> {
         .find(|r| r.import == name)
 }
 
+#[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
+pub enum ImportError {
+    /// An `env` import this HappyView has no host function for, as a module
+    /// built for a newer HappyView has.
+    #[error("unknown host function import '{0}'")]
+    UnknownHostFunction(String),
+    #[error("{0}")]
+    Refused(String),
+}
+
+impl From<String> for ImportError {
+    fn from(message: String) -> Self {
+        Self::Refused(message)
+    }
+}
+
 /// Read the module's import section. Every `env.*` import must be a known
 /// host function and every `wasi_snapshot_preview1.*` import one of the few
 /// the host answers — an unknown one would trap at instantiation anyway, and
 /// refusing it here gives the author a message that names it.
-pub fn analyze_imports(wasm: &[u8]) -> Result<Vec<Requirement>, String> {
+pub fn analyze_imports(wasm: &[u8]) -> Result<Vec<Requirement>, ImportError> {
     use wasmparser::{Parser, Payload};
     let mut out: Vec<Requirement> = Vec::new();
     for payload in Parser::new(0).parse_all(wasm) {
@@ -761,22 +777,22 @@ pub fn analyze_imports(wasm: &[u8]) -> Result<Vec<Requirement>, String> {
                             continue;
                         }
                         requirement_for_import(name)
-                            .ok_or_else(|| format!("unknown host function import '{name}'"))?
+                            .ok_or_else(|| ImportError::UnknownHostFunction(name.to_owned()))?
                     }
                     WASI_MODULE => {
                         if is_free_wasi_import(name) {
                             continue;
                         }
                         requirement_for_wasi_import(name).ok_or_else(|| {
-                            format!(
+                            ImportError::Refused(format!(
                                 "unsupported WASI import '{name}': plugins get the clock, randomness and the plugin log, never files, sockets or input"
-                            )
+                            ))
                         })?
                     }
                     other => {
-                        return Err(format!(
+                        return Err(ImportError::Refused(format!(
                             "unsupported import module '{other}' (only 'env' host functions and '{WASI_MODULE}' are available)"
-                        ));
+                        )));
                     }
                 };
                 if !out.contains(&req) {
@@ -899,7 +915,7 @@ pub struct CapabilityReport {
 /// `plugin`'s capability report on an instance where `held` are another
 /// source's lexicons.
 pub fn report(plugin: &LoadedPlugin, held: &HeldElsewhere) -> Result<CapabilityReport, String> {
-    let requirements = analyze_imports(&plugin.wasm_bytes)?;
+    let requirements = analyze_imports(&plugin.wasm_bytes).map_err(|e| e.to_string())?;
     let declared = plugin.declared_capabilities();
     let required = minimal_set(&requirements);
     let undeclared = check_declared(declared, &requirements)
@@ -1123,7 +1139,10 @@ mod tests {
     fn analyze_imports_rejects_unknown_env_imports() {
         let wasm = module_importing(&["host_teleport"]);
         let err = analyze_imports(&wasm).unwrap_err();
-        assert!(err.contains("host_teleport"), "{err}");
+        assert_eq!(
+            err,
+            ImportError::UnknownHostFunction("host_teleport".into())
+        );
     }
 
     #[test]
@@ -1557,11 +1576,11 @@ mod tests {
         ] {
             assert!(!is_free_wasi_import(name), "{name}");
             let err = analyze_imports(&module_importing_wasi(&[name])).unwrap_err();
-            assert!(err.contains(name), "{name}: {err}");
+            assert!(err.to_string().contains(name), "{name}: {err}");
         }
         let err =
             analyze_imports(&module_importing_wasi(&["clock_time_get", "path_open"])).unwrap_err();
-        assert!(err.contains("path_open"), "{err}");
+        assert!(err.to_string().contains("path_open"), "{err}");
     }
 
     /// Any import module other than `env` and preview 1 is still refused.
@@ -1572,7 +1591,7 @@ mod tests {
         )
         .unwrap();
         let err = analyze_imports(&wasm).unwrap_err();
-        assert!(err.contains("wasi_snapshot_preview2"), "{err}");
+        assert!(err.to_string().contains("wasi_snapshot_preview2"), "{err}");
     }
 
     #[test]

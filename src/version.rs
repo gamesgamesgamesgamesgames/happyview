@@ -6,6 +6,14 @@ pub fn version() -> &'static str {
     }
 }
 
+/// The release this build was stamped with; `None` for an unstamped build,
+/// whose package version names no release.
+pub fn released() -> Option<&'static str> {
+    option_env!("HAPPYVIEW_VERSION")
+        .map(|v| v.trim().trim_start_matches('v'))
+        .filter(|v| !v.is_empty())
+}
+
 /// The `User-Agent` HappyView sends on outbound requests.
 pub fn user_agent() -> String {
     format!("HappyView/{}", version())
