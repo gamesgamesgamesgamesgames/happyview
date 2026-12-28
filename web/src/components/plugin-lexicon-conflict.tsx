@@ -2,6 +2,7 @@ import Link from "next/link";
 
 import { LifecycleNotice } from "@/components/plugin-lifecycle";
 import type { HeldLexicon } from "@/lib/api";
+import { changeText } from "@/lib/lexicon-changes";
 import { installedPluginHref } from "@/lib/plugin-routes";
 
 function lexiconHref(id: string): string {
@@ -65,6 +66,13 @@ export function LexiconConflictNotice({
           <li key={lexicon.id}>
             <code className="text-xs">{lexicon.id}</code>:{" "}
             <WayForward lexicon={lexicon} />
+            {lexicon.changes && lexicon.changes.length > 0 && (
+              <ul className="mt-1 text-xs text-muted-foreground">
+                {lexicon.changes.map((change) => (
+                  <li key={changeText(change)}>{changeText(change)}</li>
+                ))}
+              </ul>
+            )}
           </li>
         ))}
       </ul>

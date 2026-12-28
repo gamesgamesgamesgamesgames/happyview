@@ -1,5 +1,5 @@
 import type { LimitReached } from "@/types/limits";
-import type { LexiconHolder } from "@/types/plugins";
+import type { LexiconChange, LexiconHolder } from "@/types/plugins";
 import { LEXICON_CONFLICT, errorMessage } from "@/lib/error-message";
 import { parseLimitReached } from "@/lib/limits";
 import { sendsJson } from "@/lib/json-request";
@@ -193,6 +193,8 @@ const BASE_PATH = process.env.NEXT_PUBLIC_BASE_PATH || "";
 export type HeldLexicon = {
   id: string;
   held_by: LexiconHolder | null;
+  /** What the plugin's copy changes from the one held. */
+  changes?: LexiconChange[];
 };
 
 /** One thing wrong with an uploaded lexicon, and where in the document. */

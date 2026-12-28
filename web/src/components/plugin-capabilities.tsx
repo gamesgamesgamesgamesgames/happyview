@@ -1,5 +1,6 @@
 import { Badge } from "@/components/ui/badge";
 import { Checkbox } from "@/components/ui/checkbox";
+import { changeText } from "@/lib/lexicon-changes";
 import type {
   CapabilityEntry,
   CapabilityRisk,
@@ -143,6 +144,13 @@ export function PluginLexicons({ lexicons }: { lexicons: ShippedLexicon[] }) {
                 <Badge variant={lexicon.backfills ? "default" : "outline"}>
                   {badge}
                 </Badge>
+              )}
+              {lexicon.changes && lexicon.changes.length > 0 && (
+                <ul className="w-full text-xs text-muted-foreground">
+                  {lexicon.changes.map((change) => (
+                    <li key={changeText(change)}>{changeText(change)}</li>
+                  ))}
+                </ul>
               )}
             </li>
           );
