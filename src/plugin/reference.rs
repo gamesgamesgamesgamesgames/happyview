@@ -538,6 +538,44 @@ mod tests {
         }
 
         #[tokio::test]
+        async fn without_the_fallback_a_held_pinned_reference_loads_while_the_registry_is_down() {
+            use crate::plugin::artifacts::{ArtifactCache, DEFAULT_CACHE_MAX_BYTES};
+            use crate::plugin::loader::registry_fixture;
+
+            let registry_server = MockServer::start().await;
+            down(&registry_server).await;
+            let dir = tempfile::tempdir().unwrap();
+            let cache = ArtifactCache::new(dir.path().to_path_buf(), DEFAULT_CACHE_MAX_BYTES);
+            let install = registry_fixture::install_for(&registry_server, "p");
+            cache
+                .put(
+                    &install.manifest_blob_cid,
+                    &registry_fixture::manifest_bytes("p"),
+                )
+                .await;
+            cache
+                .put(&install.package_cid, &registry_fixture::wasm_bytes())
+                .await;
+            cache
+                .keep_resolved(&reference().to_string(), &install)
+                .await;
+            let sources = ArtifactSources {
+                plc_url: None,
+                cache: Some(cache),
+            };
+
+            let plugin = load(
+                &reqwest::Client::new(),
+                &sources,
+                Some(&registry(&registry_server)),
+                &reference(),
+            )
+            .await
+            .unwrap();
+            assert_eq!(plugin.wasm_bytes, registry_fixture::wasm_bytes());
+        }
+
+        #[tokio::test]
         async fn a_pinned_reference_loads_offline_from_its_last_resolution() {
             use crate::plugin::artifacts::{ArtifactCache, DEFAULT_CACHE_MAX_BYTES};
             use crate::plugin::loader::registry_fixture::{manifest_bytes, wasm_bytes};

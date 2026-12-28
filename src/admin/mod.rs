@@ -211,6 +211,7 @@ pub fn admin_routes(state: AppState) -> Router<AppState> {
         .route("/jobs/{id}/cancel", post(jobs::cancel_job))
         .route("/jobs/{id}/pause", post(jobs::pause_job))
         .route("/jobs/{id}/resume", post(jobs::resume_job))
+        .route("/jobs/{id}/retry", post(jobs::retry_job))
         .route("/jobs/{id}/logs", get(jobs::list_job_logs))
         .route("/job-schedules", get(job_schedules::list_schedules))
         .route(

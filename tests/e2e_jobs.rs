@@ -454,6 +454,154 @@ async fn resume_running_job_returns_409() {
 }
 
 // ---------------------------------------------------------------------------
+// Retry job
+// ---------------------------------------------------------------------------
+
+async fn fail_job(app: &TestApp, id: &str) {
+    let sql = adapt_sql(
+        "UPDATE happyview_jobs SET status = 'failed', error = 'boom', completed_at = ?, attempt = 1, retries = 2, max_retries = 2 WHERE id = ?",
+        app.state.db_backend,
+    );
+    happyview::db::query(&sql)
+        .bind(happyview::db::now_rfc3339())
+        .bind(id)
+        .execute(&app.state.db)
+        .await
+        .expect("fail_job failed");
+}
+
+async fn retry(app: &TestApp, id: &str) -> axum::response::Response {
+    app.router
+        .clone()
+        .oneshot(admin_post(
+            &format!("/admin/jobs/{id}/retry"),
+            app.admin_cookie(),
+            &json!({}),
+        ))
+        .await
+        .unwrap()
+}
+
+async fn get_job(app: &TestApp, id: &str) -> Value {
+    let resp = app
+        .router
+        .clone()
+        .oneshot(admin_get(&format!("/admin/jobs/{id}"), app.admin_cookie()))
+        .await
+        .unwrap();
+    json_body(resp).await
+}
+
+#[tokio::test]
+#[serial]
+async fn retry_failed_job_sets_pending_with_its_input() {
+    common::require_db!();
+    let app = TestApp::new().await;
+
+    let id = seed_job(&app, "test.export", "pending").await;
+    fail_job(&app, &id).await;
+
+    let resp = retry(&app, &id).await;
+    assert_eq!(resp.status(), StatusCode::OK);
+    assert_eq!(json_body(resp).await["status"], "pending");
+
+    let job = get_job(&app, &id).await;
+    assert_eq!(job["status"], "pending");
+    assert_eq!(job["input"], json!({"test": true}));
+    assert_eq!(job["error"], Value::Null);
+    assert_eq!(job["completed_at"], Value::Null);
+    assert_eq!(job["retries"], 0);
+    assert_eq!(job["max_retries"], 2);
+    assert_eq!(job["attempt"], 1);
+
+    let sql = adapt_sql(
+        "SELECT actor_did, subject, detail FROM happyview_event_logs WHERE event_type = 'job.retried' AND detail LIKE ?",
+        app.state.db_backend,
+    );
+    let (actor, subject, detail): (Option<String>, Option<String>, String) =
+        happyview::db::query_as(&sql)
+            .bind(format!("%{id}%"))
+            .fetch_one(&app.state.db)
+            .await
+            .expect("a job.retried event");
+    assert_eq!(actor.as_deref(), Some(app.admin_did.as_str()));
+    assert_eq!(subject.as_deref(), Some("test.export"));
+    let detail: Value = serde_json::from_str(&detail).unwrap();
+    assert_eq!(detail["job_id"], id.as_str());
+    assert_eq!(detail["error"], "boom");
+}
+
+#[tokio::test]
+#[serial]
+async fn retry_job_that_has_not_failed_returns_409() {
+    common::require_db!();
+    let app = TestApp::new().await;
+
+    for status in ["pending", "running", "paused", "completed", "cancelled"] {
+        let id = seed_job(&app, "test.export", status).await;
+        let resp = retry(&app, &id).await;
+        assert_eq!(resp.status(), StatusCode::CONFLICT, "{status}");
+        let body = json_body(resp).await;
+        assert!(
+            body.to_string().contains("only a failed job"),
+            "{status}: {body}"
+        );
+        assert_eq!(get_job(&app, &id).await["status"], status);
+    }
+}
+
+#[tokio::test]
+#[serial]
+async fn retry_missing_job_returns_404() {
+    common::require_db!();
+    let app = TestApp::new().await;
+
+    let resp = retry(&app, &Uuid::new_v4().to_string()).await;
+    assert_eq!(resp.status(), StatusCode::NOT_FOUND);
+}
+
+#[tokio::test]
+#[serial]
+async fn retry_job_without_jobs_manage_returns_403() {
+    common::require_db!();
+    let app = TestApp::new().await;
+
+    let id = seed_job(&app, "test.export", "pending").await;
+    fail_job(&app, &id).await;
+    let created = app
+        .post_json(
+            "/admin/api-keys",
+            json!({ "name": "jobs-read", "permissions": ["jobs:read"] }),
+        )
+        .await;
+    let key = created["key"].as_str().expect("a key");
+
+    let req = Request::builder()
+        .method("POST")
+        .uri(format!("/admin/jobs/{id}/retry"))
+        .header("authorization", format!("Bearer {key}"))
+        .body(Body::empty())
+        .unwrap();
+    let resp = app.router.clone().oneshot(req).await.unwrap();
+    assert_eq!(resp.status(), StatusCode::FORBIDDEN);
+    assert_eq!(get_job(&app, &id).await["status"], "failed");
+}
+
+#[tokio::test]
+#[serial]
+async fn a_space_hand_off_cant_be_retried_as_a_job() {
+    common::require_db!();
+    let app = TestApp::new().await;
+
+    let id = seed_job(&app, "happyview.handoff-space-did", "pending").await;
+    fail_job(&app, &id).await;
+
+    let resp = retry(&app, &id).await;
+    assert_eq!(resp.status(), StatusCode::CONFLICT);
+    assert_eq!(get_job(&app, &id).await["status"], "failed");
+}
+
+// ---------------------------------------------------------------------------
 // Worker: claim → execute → complete
 //
 // This is the only coverage that exercises `claim_next_job`, whose

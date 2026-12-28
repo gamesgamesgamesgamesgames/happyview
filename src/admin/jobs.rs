@@ -4,6 +4,7 @@ use serde::Deserialize;
 
 use crate::AppState;
 use crate::error::AppError;
+use crate::event_log::{EventLog, Severity, log_event};
 use crate::jobs;
 use happyview_provider::JobHookStats;
 
@@ -333,6 +334,58 @@ pub async fn resume_job(
     if !jobs::db::change_status(&state, &id, "paused", "pending").await? {
         return Err(moved_on());
     }
+    Ok(Json(serde_json::json!({ "status": "pending" })))
+}
+
+pub async fn retry_job(
+    State(state): State<AppState>,
+    auth: UserAuth,
+    Path(id): Path<String>,
+) -> Result<Json<serde_json::Value>, AppError> {
+    auth.require(Permission::JobsManage).await?;
+
+    let job = jobs::db::get_job(&state, &id)
+        .await?
+        .ok_or_else(|| AppError::NotFound("job not found".into()))?;
+
+    if job.job_type == crate::spaces::handoff::job::JOB_TYPE {
+        return Err(AppError::Conflict(
+            "a space hand-off can't be retried as a job; start the hand-off again".into(),
+        ));
+    }
+    if job.status != "failed" {
+        return Err(AppError::Conflict(format!(
+            "only a failed job can be retried; this one is {}",
+            job.status
+        )));
+    }
+
+    match jobs::db::retry_failed_job(&state, &id).await? {
+        jobs::db::Retried::Queued => {}
+        jobs::db::Retried::MovedOn => return Err(moved_on()),
+        jobs::db::Retried::AlreadyActive(other) => {
+            return Err(AppError::Conflict(format!(
+                "job {other} does the same work and is already queued or running"
+            )));
+        }
+    }
+
+    log_event(
+        &state.db,
+        EventLog {
+            event_type: "job.retried".to_string(),
+            severity: Severity::Info,
+            actor_did: Some(auth.did.clone()),
+            subject: Some(job.job_type.clone()),
+            detail: serde_json::json!({
+                "job_id": job.id,
+                "error": job.error,
+            }),
+        },
+        state.db_backend,
+    )
+    .await;
+
     Ok(Json(serde_json::json!({ "status": "pending" })))
 }
 

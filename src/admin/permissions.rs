@@ -510,7 +510,7 @@ impl Permission {
             Self::JobsManage => PermissionInfo {
                 key: "jobs:manage",
                 name: "Manage Jobs",
-                description: "Cancel, pause, and resume background jobs",
+                description: "Cancel, pause, resume, and retry background jobs",
                 category: "Jobs",
             },
             Self::LinkedReposRead => PermissionInfo {

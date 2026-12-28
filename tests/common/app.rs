@@ -162,6 +162,7 @@ impl TestApp {
             telemetry_collector_url: String::new(),
             telemetry_managed_by: None,
             plugin_cache_dir: None,
+            plugin_pds_fallback: happyview::config::PdsFallback::Off,
             platform_api_key_hash: None,
             caller_assertions: None,
             management_tickets: None,

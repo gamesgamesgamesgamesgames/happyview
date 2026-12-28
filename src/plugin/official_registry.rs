@@ -33,6 +33,12 @@ pub struct ReleaseEntry {
     /// registry holds its bytes and it isn't suspect. A version that may not
     /// is still listed, so an operator can see it exists.
     pub installable: bool,
+    /// The HappyView requirement the version declares.
+    #[serde(default)]
+    pub happyview_requirement: Option<String>,
+    /// Why this instance's HappyView can't run the version, when it can't.
+    #[serde(default)]
+    pub incompatible: Option<String>,
     /// Whether the registry holds the bytes: `pending`, `available` or
     /// `deletedAtSource`.
     pub availability: String,
@@ -45,6 +51,13 @@ pub struct ReleaseEntry {
     pub package_cid: String,
     /// The plugin manifest file's blob CID.
     pub manifest_blob_cid: String,
+}
+
+impl ReleaseEntry {
+    /// Installable, and this instance's HappyView can run it.
+    pub fn runs_here(&self) -> bool {
+        self.installable && self.incompatible.is_none()
+    }
 }
 
 /// Where one of a project's channels points.

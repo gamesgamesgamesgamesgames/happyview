@@ -175,9 +175,11 @@ pub async fn resolve_client_by_key(
 ///   update and delete is not satisfied by a client registered for create alone
 /// - `include:X` client scopes expand to the permissions declared by permission
 ///   set lexicon `X`, subject to that set's authority containment
+/// - a `space:` authority of `self`, in either list, is `user_did`
 pub async fn validate_scopes(
     token_scopes: &str,
     client_scopes: &str,
+    user_did: &str,
     lexicons: &crate::catalog::LexiconCatalog,
 ) -> Result<(), AppError> {
     let token_list = happyview_scopes::parse_scope_list(token_scopes);
@@ -199,7 +201,7 @@ pub async fn validate_scopes(
     let client = happyview_scopes::ScopePermissions::from_scopes(effective);
 
     for scope in &token_list {
-        if !client.covers_scope(scope) {
+        if !client.covers_scope_for_user(user_did, scope) {
             return Err(AppError::BadRequest(format!(
                 "scope '{scope}' is not allowed for this client"
             )));
@@ -218,9 +220,13 @@ pub async fn validate_scopes(
 /// every permission it expands to is. HappyView expands it with its own copy
 /// of the set; one it cannot resolve proves nothing about the grant, so it is
 /// not covered unless the server granted the `include:` itself.
+///
+/// A `space:` authority of `self` is `user_did` on both sides: a PDS writes
+/// the user's DID in its place when it expands a set.
 pub async fn scopes_beyond_grant(
     registered: &str,
     granted: &str,
+    user_did: &str,
     lexicons: &crate::catalog::LexiconCatalog,
 ) -> Vec<String> {
     let mut held: Vec<String> = Vec::new();
@@ -234,13 +240,17 @@ pub async fn scopes_beyond_grant(
 
     let mut missing = Vec::new();
     for scope in happyview_scopes::parse_scope_list(registered) {
-        if held.covers_scope(&scope) {
+        if held.covers_scope_for_user(user_did, &scope) {
             continue;
         }
         if scope.starts_with("include:") {
             let mut expanded = Vec::new();
             expand_permission_set(&scope, lexicons, &mut expanded).await;
-            if !expanded.is_empty() && expanded.iter().all(|p| held.covers_scope(p)) {
+            if !expanded.is_empty()
+                && expanded
+                    .iter()
+                    .all(|p| held.covers_scope_for_user(user_did, p))
+            {
                 continue;
             }
         }
@@ -388,6 +398,8 @@ pub fn verify_pkce(challenge: &str, verifier: &str) -> bool {
 mod tests {
     use super::*;
 
+    const USER: &str = "did:plc:user";
+
     fn empty_registry() -> crate::catalog::LexiconCatalog {
         crate::catalog::LexiconCatalog::detached()
     }
@@ -395,15 +407,20 @@ mod tests {
     #[tokio::test]
     async fn validate_scopes_requires_atproto() {
         let reg = empty_registry();
-        let result =
-            validate_scopes("transition:generic", "atproto transition:generic", &reg).await;
+        let result = validate_scopes(
+            "transition:generic",
+            "atproto transition:generic",
+            USER,
+            &reg,
+        )
+        .await;
         assert!(result.is_err());
     }
 
     #[tokio::test]
     async fn validate_scopes_atproto_only_always_passes() {
         let reg = empty_registry();
-        let result = validate_scopes("atproto", "com.example.whatever", &reg).await;
+        let result = validate_scopes("atproto", "com.example.whatever", USER, &reg).await;
         assert!(result.is_ok());
     }
 
@@ -413,6 +430,7 @@ mod tests {
         let result = validate_scopes(
             "atproto com.example.basic",
             "atproto com.example.basic com.example.advanced",
+            USER,
             &reg,
         )
         .await;
@@ -425,6 +443,7 @@ mod tests {
         let result = validate_scopes(
             "atproto com.example.basic com.example.advanced",
             "atproto com.example.basic",
+            USER,
             &reg,
         )
         .await;
@@ -434,12 +453,13 @@ mod tests {
     #[tokio::test]
     async fn validate_scopes_transition_generic_requires_registration() {
         let reg = empty_registry();
-        let result = validate_scopes("atproto transition:generic", "atproto", &reg).await;
+        let result = validate_scopes("atproto transition:generic", "atproto", USER, &reg).await;
         assert!(result.is_err());
 
         let result = validate_scopes(
             "atproto transition:generic",
             "atproto transition:generic",
+            USER,
             &reg,
         )
         .await;
@@ -454,6 +474,7 @@ mod tests {
             scopes_beyond_grant(
                 &format!("atproto {space}"),
                 &format!("atproto {space}"),
+                USER,
                 &reg
             )
             .await
@@ -464,6 +485,7 @@ mod tests {
             scopes_beyond_grant(
                 "atproto repo:com.example.post?action=create",
                 "atproto repo:com.example.post",
+                USER,
                 &reg,
             )
             .await
@@ -478,6 +500,7 @@ mod tests {
         let missing = scopes_beyond_grant(
             &format!("atproto repo:com.example.post {space}"),
             "atproto repo:com.example.post",
+            USER,
             &reg,
         )
         .await;
@@ -487,6 +510,7 @@ mod tests {
         let missing = scopes_beyond_grant(
             "atproto repo:com.example.post?action=create&action=delete",
             "atproto repo:com.example.post?action=create",
+            USER,
             &reg,
         )
         .await;
@@ -511,14 +535,20 @@ mod tests {
         let expanded = "atproto repo:com.example.profile?action=create \
                         repo:com.example.profile?action=update repo:com.example.profile?action=delete";
         assert!(
-            scopes_beyond_grant("atproto include:com.example.authBasic", expanded, &reg)
-                .await
-                .is_empty()
+            scopes_beyond_grant(
+                "atproto include:com.example.authBasic",
+                expanded,
+                USER,
+                &reg
+            )
+            .await
+            .is_empty()
         );
         assert_eq!(
             scopes_beyond_grant(
                 "atproto include:com.example.authBasic",
                 "atproto repo:com.example.profile?action=create",
+                USER,
                 &reg,
             )
             .await,
@@ -526,11 +556,130 @@ mod tests {
         );
     }
 
+    async fn groups_registry() -> crate::catalog::LexiconCatalog {
+        let reg = empty_registry();
+        let raw = serde_json::json!({
+            "lexicon": 1,
+            "id": "com.example.authGroups",
+            "defs": { "main": { "type": "permission-set", "permissions": [
+                { "type": "permission", "resource": "space", "spaceType": "com.example.meta",
+                  "authority": "*", "skey": "self", "action": ["read"] },
+                { "type": "permission", "resource": "space", "spaceType": "com.example.members",
+                  "authority": "*", "skey": "self", "action": ["read", "create", "update", "delete"],
+                  "collection": ["com.example.confirmation"] },
+                { "type": "permission", "resource": "space", "spaceType": "com.example.inbox",
+                  "authority": "self", "skey": "self", "action": ["read"], "manage": ["create"] },
+                { "type": "permission", "resource": "rpc", "aud": "*", "lxm": ["com.example.requestJoin"] }
+            ] } }
+        });
+        reg.upsert(crate::lexicon::ParsedLexicon::parse(raw, 1, None).unwrap())
+            .await;
+        reg
+    }
+
+    const GROUPS_SHARED: &str = "space:com.example.meta?authority=*&skey=self&action=read \
+        space:com.example.members?authority=*&skey=self&collection=com.example.confirmation&action=read&action=create&action=update&action=delete \
+        rpc:com.example.requestJoin?aud=*";
+
+    /// The set as a PDS that writes the user's DID for `self` grants it.
+    fn groups_grant_with_did(user: &str) -> String {
+        format!(
+            "atproto {GROUPS_SHARED} space:com.example.inbox?authority={user}&skey=self&action=read&manage=create"
+        )
+    }
+
+    /// The same, percent-encoded and with the space type's collections on the
+    /// bare grant, as a PDS that fills those in answers.
+    fn groups_grant_encoded(user: &str) -> String {
+        format!(
+            "atproto {GROUPS_SHARED} space:com.example.inbox?authority={}&skey=self&collection=com.example.invite&action=read&manage=create",
+            urlencoding::encode(user)
+        )
+    }
+
+    #[tokio::test]
+    async fn a_client_include_covers_its_set_granted_with_the_users_did() {
+        let reg = groups_registry().await;
+        let client = "atproto include:com.example.authGroups";
+        for grant in [groups_grant_with_did(USER), groups_grant_encoded(USER)] {
+            assert!(
+                validate_scopes(&grant, client, USER, &reg).await.is_ok(),
+                "{grant}"
+            );
+            assert!(
+                validate_scopes(&grant, client, "did:plc:other", &reg)
+                    .await
+                    .is_err(),
+                "a grant naming another user's inbox: {grant}"
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn a_registered_include_is_covered_by_its_set_granted_with_the_users_did() {
+        let reg = groups_registry().await;
+        for grant in [groups_grant_with_did(USER), groups_grant_encoded(USER)] {
+            assert!(
+                scopes_beyond_grant("atproto include:com.example.authGroups", &grant, USER, &reg)
+                    .await
+                    .is_empty(),
+                "{grant}"
+            );
+            assert!(
+                scopes_beyond_grant(&grant, &grant, USER, &reg)
+                    .await
+                    .is_empty(),
+                "{grant}"
+            );
+            assert_eq!(
+                scopes_beyond_grant(
+                    "atproto include:com.example.authGroups",
+                    &grant,
+                    "did:plc:other",
+                    &reg
+                )
+                .await,
+                vec!["include:com.example.authGroups".to_string()],
+                "{grant}"
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn a_self_authority_and_the_users_did_cover_each_other() {
+        let reg = empty_registry();
+        let named = format!("atproto space:com.example.inbox?authority={USER}&action=read");
+        let implied = "atproto space:com.example.inbox?action=read";
+        assert!(
+            scopes_beyond_grant(&named, implied, USER, &reg)
+                .await
+                .is_empty()
+        );
+        assert!(
+            scopes_beyond_grant(implied, &named, USER, &reg)
+                .await
+                .is_empty()
+        );
+        assert!(validate_scopes(&named, implied, USER, &reg).await.is_ok());
+        assert_eq!(
+            scopes_beyond_grant(&named, implied, "did:plc:other", &reg).await,
+            vec![format!(
+                "space:com.example.inbox?authority={USER}&action=read"
+            )]
+        );
+    }
+
     #[tokio::test]
     async fn an_include_this_instance_cannot_resolve_is_not_covered() {
         let reg = empty_registry();
         assert_eq!(
-            scopes_beyond_grant("atproto include:com.attacker.unknownSet", "atproto", &reg).await,
+            scopes_beyond_grant(
+                "atproto include:com.attacker.unknownSet",
+                "atproto",
+                USER,
+                &reg
+            )
+            .await,
             vec!["include:com.attacker.unknownSet".to_string()]
         );
         // Granted as the `include:` itself, it is covered without expanding.
@@ -538,6 +687,7 @@ mod tests {
             scopes_beyond_grant(
                 "atproto include:com.attacker.unknownSet",
                 "atproto include:com.attacker.unknownSet",
+                USER,
                 &reg,
             )
             .await
@@ -562,6 +712,7 @@ mod tests {
             scopes_beyond_grant(
                 "atproto repo:com.example.profile?action=create",
                 "atproto include:com.example.authBasic",
+                USER,
                 &reg,
             )
             .await
@@ -571,6 +722,7 @@ mod tests {
             scopes_beyond_grant(
                 "atproto repo:com.example.other?action=create",
                 "atproto include:com.example.authBasic",
+                USER,
                 &reg,
             )
             .await,
@@ -609,6 +761,7 @@ mod tests {
         let result = validate_scopes(
             "atproto rpc:com.example.getProfile?aud=* repo:com.example.profile?action=create",
             "atproto include:com.example.authBasic",
+            USER,
             &reg,
         )
         .await;
@@ -617,6 +770,7 @@ mod tests {
         let result = validate_scopes(
             "atproto rpc:com.example.notAllowed?aud=*",
             "atproto include:com.example.authBasic",
+            USER,
             &reg,
         )
         .await;
@@ -660,6 +814,7 @@ mod tests {
             validate_scopes(
                 "atproto repo:com.example.profile?action=create",
                 "atproto include:com.example.authBasic",
+                USER,
                 &reg,
             )
             .await
@@ -671,6 +826,7 @@ mod tests {
             validate_scopes(
                 "atproto repo:app.bsky.feed.post?action=create",
                 "atproto include:com.example.authBasic",
+                USER,
                 &reg,
             )
             .await
@@ -708,7 +864,7 @@ mod tests {
             "atproto repo:app.bsky.feed.post?action=create",
         ] {
             assert!(
-                validate_scopes(scope, "atproto include:com.example.authBasic", &reg)
+                validate_scopes(scope, "atproto include:com.example.authBasic", USER, &reg)
                     .await
                     .is_err(),
                 "{scope} should not be granted by a mixed-authority entry"
@@ -746,6 +902,7 @@ mod tests {
             validate_scopes(
                 "atproto rpc:com.example.getProfile?aud=*",
                 "atproto include:com.example.authBasic",
+                USER,
                 &reg,
             )
             .await
@@ -763,6 +920,7 @@ mod tests {
             validate_scopes(
                 "atproto repo:com.example.post?action=create",
                 "atproto repo:com.example.post?action=create&action=update",
+                USER,
                 &reg,
             )
             .await
@@ -774,6 +932,7 @@ mod tests {
             validate_scopes(
                 "atproto repo:com.example.post",
                 "atproto repo:com.example.post?action=create",
+                USER,
                 &reg,
             )
             .await
@@ -787,6 +946,7 @@ mod tests {
         let result = validate_scopes(
             "atproto transition:generic repo?collection=com.example.profile&collection=com.example.post",
             "atproto transition:generic",
+            USER,
             &reg,
         )
         .await;
@@ -818,6 +978,7 @@ mod tests {
         let result = validate_scopes(
             "atproto repo?collection=com.example.profile&collection=com.example.post",
             "atproto include:com.example.authBasic",
+            USER,
             &reg,
         )
         .await;
@@ -830,6 +991,7 @@ mod tests {
         let result = validate_scopes(
             "atproto repo?collection=com.example.profile",
             "atproto",
+            USER,
             &reg,
         )
         .await;
@@ -861,6 +1023,7 @@ mod tests {
         let result = validate_scopes(
             "atproto repo?collection=com.example.profile&collection=com.example.secret",
             "atproto include:com.example.authBasic",
+            USER,
             &reg,
         )
         .await;
@@ -892,6 +1055,7 @@ mod tests {
         let result = validate_scopes(
             "atproto repo:com.example.profile",
             "atproto include:com.example.authBasic",
+            USER,
             &reg,
         )
         .await;
@@ -901,7 +1065,8 @@ mod tests {
     #[tokio::test]
     async fn validate_scopes_bare_repo_collection_rejected_without_permission() {
         let reg = empty_registry();
-        let result = validate_scopes("atproto repo:com.example.secret", "atproto", &reg).await;
+        let result =
+            validate_scopes("atproto repo:com.example.secret", "atproto", USER, &reg).await;
         assert!(result.is_err());
     }
 
