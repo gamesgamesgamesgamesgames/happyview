@@ -213,18 +213,22 @@ export class ApiError extends Error {
    * on every other error.
    */
   limitReached?: LimitReached;
+  /** The XRPC error name, when the body carries one beside a message. */
+  code?: string;
   constructor(
     status: number,
     message: string,
     removedGlobals?: string[],
     lexiconIssues?: LexiconIssue[],
     limitReached?: LimitReached,
+    code?: string,
   ) {
     super(message);
     this.status = status;
     this.removedGlobals = removedGlobals;
     this.lexiconIssues = lexiconIssues;
     this.limitReached = limitReached;
+    this.code = code;
   }
 }
 
@@ -249,9 +253,16 @@ async function apiFetch<T = unknown>(
     let removedGlobals: string[] | undefined;
     let lexiconIssues: LexiconIssue[] | undefined;
     let limitReached: LimitReached | undefined;
+    let code: string | undefined;
     try {
       const parsed = JSON.parse(text);
       message = errorMessage(parsed) ?? message;
+      if (
+        typeof parsed.error === "string" &&
+        typeof parsed.message === "string"
+      ) {
+        code = parsed.error;
+      }
       // A refused project change names each file it would break.
       if (
         parsed.error === "InvalidProject" &&
@@ -286,6 +297,7 @@ async function apiFetch<T = unknown>(
       removedGlobals,
       lexiconIssues,
       limitReached,
+      code,
     );
   }
   if (res.status === 204) return null as T;

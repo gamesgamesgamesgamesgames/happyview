@@ -5,6 +5,7 @@ import Link from "next/link";
 import { usePathname, useRouter, useSearchParams } from "next/navigation";
 
 import { useOfficialPlugins } from "@/hooks/use-official-plugins";
+import { NOT_INSTALLABLE_HERE } from "@/lib/error-message";
 import {
   ApiError,
   addPlugin,
@@ -43,6 +44,7 @@ type Reading = {
   key: string;
   preview: PluginPreview | null;
   error: string | null;
+  refused: boolean;
 };
 
 export default function CataloguePlugin() {
@@ -102,13 +104,16 @@ export default function CataloguePlugin() {
     const origin = JSON.parse(originKey) as PluginOrigin;
     const controller = new AbortController();
     void previewPlugin(origin, controller.signal)
-      .then((preview) => setReading({ key: originKey, preview, error: null }))
+      .then((preview) =>
+        setReading({ key: originKey, preview, error: null, refused: false }),
+      )
       .catch((e: unknown) => {
         if (controller.signal.aborted) return;
         setReading({
           key: originKey,
           preview: null,
           error: e instanceof Error ? e.message : String(e),
+          refused: e instanceof ApiError && e.code === NOT_INSTALLABLE_HERE,
         });
       });
     return () => controller.abort();
@@ -325,11 +330,13 @@ export default function CataloguePlugin() {
         ) : !view ? (
           <div className="flex flex-col items-start gap-3 rounded-lg border border-dashed p-8">
             <p className="text-sm font-medium">
-              {pastedUrl
-                ? "Couldn't read that manifest"
-                : entry
-                  ? "Couldn't read this plugin from the registry"
-                  : "The registry doesn't list that plugin"}
+              {current?.refused
+                ? "This plugin can't be installed here"
+                : pastedUrl
+                  ? "Couldn't read that manifest"
+                  : entry
+                    ? "Couldn't read this plugin from the registry"
+                    : "The registry doesn't list that plugin"}
             </p>
             <Button variant="outline" size="sm" asChild>
               <Link href="/dashboard/settings/plugins/add">Find a plugin</Link>
