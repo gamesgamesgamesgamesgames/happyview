@@ -22,6 +22,16 @@ pub struct PluginOrigin {
     pub publisher_did: Option<String>,
 }
 
+/// Who answers for a lexicon id here.
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize)]
+#[serde(tag = "kind", rename_all = "snake_case")]
+pub enum LexiconHolder {
+    Project,
+    Manual,
+    Network,
+    Plugin { id: String },
+}
+
 /// A stored row's parsed copy. A row is manual or network, never both: the
 /// table is keyed by id.
 #[derive(Debug, Clone)]
@@ -445,6 +455,32 @@ impl LexiconCatalog {
             .iter()
             .filter_map(|(id, s)| s.plugin_id.clone().map(|plugin| (id.clone(), plugin)))
             .collect()
+    }
+
+    /// Who answers for `id`: the project file, else its stored row.
+    pub fn holder(&self, id: &str) -> Option<LexiconHolder> {
+        if self.project.load().lexicons.contains_key(id) {
+            return Some(LexiconHolder::Project);
+        }
+        let stored = self.stored();
+        let s = stored.get(id)?;
+        Some(match (&s.plugin_id, s.layer) {
+            (Some(plugin), _) => LexiconHolder::Plugin { id: plugin.clone() },
+            (None, Layer::Network) => LexiconHolder::Network,
+            (None, _) => LexiconHolder::Manual,
+        })
+    }
+
+    /// Whether the copy of `id` that answers here is `lexicon`, key order
+    /// aside.
+    pub fn holds_same(&self, id: &str, lexicon: &Value) -> bool {
+        match self.project.load().lexicons.get(id) {
+            Some(project) => project.parsed.raw == *lexicon,
+            None => self
+                .stored()
+                .get(id)
+                .is_some_and(|s| s.parsed.raw == *lexicon),
+        }
     }
 
     /// Whether `plugin`'s uninstall kept `id`, untouched since.

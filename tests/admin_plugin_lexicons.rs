@@ -21,6 +21,12 @@ fn query() -> Value {
     json!({"lexicon": 1, "id": QUERY, "defs": {"main": {"type": "query"}}})
 }
 
+/// `lexicon` as an operator's own, different copy.
+fn mine(mut lexicon: Value) -> Value {
+    lexicon["description"] = json!("mine");
+    lexicon
+}
+
 /// Serves a library at `/<id>/manifest.json` shipping `RECORD` and `QUERY`,
 /// with `extra` merged into its manifest and `exports` added to its module.
 async fn serve(app: &TestApp, id: &str, extra: Value, exports: &str) -> String {
@@ -426,7 +432,7 @@ async fn a_preview_shows_each_lexicon_and_what_installing_it_does() {
     common::require_db!();
     let app = TestApp::new().await;
     let (status, body) = app
-        .post_json_status("/admin/lexicons", json!({ "lexicon_json": query() }))
+        .post_json_status("/admin/lexicons", json!({ "lexicon_json": mine(query()) }))
         .await;
     assert_eq!(status, 201, "{body}");
 
@@ -443,7 +449,7 @@ async fn a_preview_shows_each_lexicon_and_what_installing_it_does() {
             },
             {
                 "id": QUERY, "lexicon_type": "query", "status": "held_elsewhere",
-                "indexes": false, "backfills": false,
+                "indexes": false, "backfills": false, "held_by": { "kind": "manual" },
             },
         ])
     );
@@ -472,7 +478,7 @@ async fn a_script_for_a_lexicon_the_operator_holds_is_a_named_one() {
     common::require_db!();
     let app = TestApp::new().await;
     let (status, body) = app
-        .post_json_status("/admin/lexicons", json!({ "lexicon_json": record() }))
+        .post_json_status("/admin/lexicons", json!({ "lexicon_json": mine(record()) }))
         .await;
     assert_eq!(status, 201, "{body}");
 
@@ -1191,10 +1197,16 @@ async fn another_plugin_does_not_reclaim_what_an_uninstall_kept() {
     let (status, body) = app.delete_json(&keep).await;
     assert_eq!(status, 200, "{body}");
 
-    let url = serve(&app, "q", shipped, HANDLER).await;
+    let mut differs = shipped;
+    differs["lexicons"] = json!([mine(record()), query()]);
+    let url = serve(&app, "q", differs, HANDLER).await;
     let (status, body) = preview_status(&app, &url).await;
     assert_eq!(status, 400, "{body}");
-    assert_eq!(body["error"], "NotInstallableHere", "{body}");
+    assert_eq!(body["error"], "LexiconConflict", "{body}");
+    assert_eq!(
+        body["lexicons"],
+        json!([{ "id": RECORD, "held_by": { "kind": "manual" } }])
+    );
     assert!(
         body["message"]
             .as_str()
@@ -1228,5 +1240,50 @@ async fn an_operators_edit_makes_a_kept_lexicon_theirs() {
 
     let (status, body) = preview_status(&app, &url).await;
     assert_eq!(status, 400, "{body}");
+    assert_eq!(body["error"], "LexiconConflict", "{body}");
     assert!(body.to_string().contains("record_scripts:named"), "{body}");
+}
+
+#[tokio::test]
+#[serial]
+async fn an_identical_lexicon_already_here_is_shared() {
+    common::require_db!();
+    let app = TestApp::new().await;
+    let (status, body) = app
+        .post_json_status("/admin/lexicons", json!({ "lexicon_json": record() }))
+        .await;
+    assert_eq!(status, 201, "{body}");
+    let shipped = json!({
+        "record_scripts": [RECORD], "capabilities": ["record_scripts:shipped"],
+    });
+    let url = serve(&app, "p", shipped.clone(), HANDLER).await;
+    let (status, preview) = preview_status(&app, &url).await;
+    assert_eq!(status, 200, "{preview}");
+    assert_eq!(preview["lexicons"][0]["status"], "shared");
+    assert_eq!(
+        preview["lexicons"][0]["held_by"],
+        json!({ "kind": "manual" })
+    );
+    let (status, body) = app
+        .post_json_status("/admin/plugins", acceptance(&url, &preview))
+        .await;
+    assert_eq!(status, 200, "{body}");
+    assert_eq!(body["record_scripts"], json!([RECORD]));
+    assert_eq!(
+        app.get_json(&format!("/admin/lexicons/{RECORD}")).await["layer"],
+        "manual"
+    );
+
+    let url = serve(&app, "q", shipped, HANDLER).await;
+    let (status, preview) = preview_status(&app, &url).await;
+    assert_eq!(status, 200, "{preview}");
+    assert_eq!(preview["lexicons"][1]["status"], "shared");
+    assert_eq!(
+        preview["lexicons"][1]["held_by"],
+        json!({ "kind": "plugin", "id": "p" })
+    );
+    let (status, body) = app
+        .post_json_status("/admin/plugins", acceptance(&url, &preview))
+        .await;
+    assert_eq!(status, 200, "{body}");
 }

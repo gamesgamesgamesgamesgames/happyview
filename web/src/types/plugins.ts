@@ -16,20 +16,31 @@ export interface CapabilityEntry {
   hosts?: string[];
 }
 
+/** Who answers for a lexicon id on this instance. */
+export type LexiconHolder =
+  | { kind: "project" }
+  | { kind: "manual" }
+  | { kind: "network" }
+  | { kind: "plugin"; id: string };
+
 /** A lexicon a plugin ships, and what installing it does here. */
 export interface ShippedLexicon {
   id: string;
   /** The main definition's type, such as `record` or `query`. */
   lexicon_type: string | null;
   /** `adds`: the install adds it, owned by the plugin. `owned`: the plugin
-   * already owns it. `held_elsewhere`: another source here keeps it. */
-  status: "adds" | "owned" | "held_elsewhere";
+   * already owns it. `shared`: another source here holds an identical copy
+   * the plugin uses. `held_elsewhere`: another source here keeps a different
+   * copy. */
+  status: "adds" | "owned" | "shared" | "held_elsewhere";
   /** A record lexicon that is indexed: one the install adds, or one the
    * plugin owns that is indexed now. */
   indexes: boolean;
   /** One the install adds that it also backfills from the network. Never set
    * on one the plugin already owns. */
   backfills: boolean;
+  /** Who holds it, for `shared` and `held_elsewhere`. */
+  held_by?: LexiconHolder | null;
 }
 
 export interface CapabilityReport {

@@ -3,6 +3,7 @@ import { Checkbox } from "@/components/ui/checkbox";
 import type {
   CapabilityEntry,
   CapabilityRisk,
+  LexiconHolder,
   ShippedLexicon,
 } from "@/types/plugins";
 
@@ -89,10 +90,27 @@ function HostList({ hosts }: { hosts?: string[] }) {
   );
 }
 
+function sharedBadge(holder: LexiconHolder | null | undefined): string {
+  switch (holder?.kind) {
+    case "plugin":
+      return `Shared with ${holder.id}`;
+    case "manual":
+      return "Shared, added by hand";
+    case "network":
+      return "Shared, from the network";
+    case "project":
+      return "Shared, from the project";
+    default:
+      return "Shared";
+  }
+}
+
 function lexiconBadge(lexicon: ShippedLexicon): string | null {
   switch (lexicon.status) {
     case "held_elsewhere":
       return "Already on this instance";
+    case "shared":
+      return sharedBadge(lexicon.held_by);
     case "owned":
       return lexicon.indexes ? "Installed and indexed" : "Installed";
     case "adds":

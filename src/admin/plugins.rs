@@ -9,7 +9,7 @@ use std::collections::{HashMap, HashSet};
 use crate::AppState;
 use crate::catalog::PluginOrigin;
 use crate::db::{adapt_sql, now_rfc3339};
-use crate::error::AppError;
+use crate::error::{AppError, HeldLexicon};
 use crate::event_log::{EventLog, Severity, log_event};
 use crate::plugin::capabilities;
 use crate::plugin::compat;
@@ -22,7 +22,7 @@ use crate::plugin::official_registry::{
     CatalogueEntry, OFFICIAL_PUBLISHER_DID, OfficialRegistryState, ReleaseEntry,
 };
 use crate::plugin::publisher::Pick;
-use crate::plugin::records::HeldElsewhere;
+use crate::plugin::records::{HeldElsewhere, RecordScriptsError};
 use crate::plugin::reference;
 use crate::plugin::registry_source::{LATEST, RegistrySource, TRACKS, VersionView};
 use crate::plugin::{LoadedPlugin, PluginSource, PluginType, RegistryInstall};
@@ -594,13 +594,19 @@ fn shipped_lexicons(
                 || state.lexicons.kept_from(id, &origin)
             {
                 ShippedStatus::Owned
+            } else if state.lexicons.held_by_other_than(id, &origin) {
+                ShippedStatus::Shared
             } else {
                 ShippedStatus::Adds
+            };
+            let held_by = match status {
+                ShippedStatus::Shared | ShippedStatus::HeldElsewhere => state.lexicons.holder(id),
+                ShippedStatus::Adds | ShippedStatus::Owned => None,
             };
             let record = lexicon_type.as_deref() == Some("record");
             let indexes = match status {
                 ShippedStatus::Adds => record,
-                ShippedStatus::Owned => state.lexicons.is_indexed(id),
+                ShippedStatus::Owned | ShippedStatus::Shared => state.lexicons.is_indexed(id),
                 ShippedStatus::HeldElsewhere => false,
             };
             Some(ShippedLexicon {
@@ -609,6 +615,7 @@ fn shipped_lexicons(
                 status,
                 indexes,
                 backfills: status == ShippedStatus::Adds && indexes && backfills,
+                held_by,
             })
         })
         .collect()
@@ -918,7 +925,7 @@ pub(super) async fn preview(
         .map_err(|e| load_failed(None, e))?;
 
     let held = held_elsewhere(&state, &plugin);
-    check_record_scripts_here(&plugin, &held)?;
+    check_record_scripts_here(&state, &plugin, &held)?;
     let cap_fields = capability_fields(&plugin, &held);
     let pres = presentation_fields(&plugin);
     let sha256 = hex::encode(Sha256::digest(&plugin.wasm_bytes));
@@ -1007,19 +1014,38 @@ fn check_previewed(
 const PREVIEW_CHANGED: &str =
     "the plugin changed since it was previewed; preview it again and review what it asks for";
 
-/// A record script for a lexicon another source here holds is a named one,
-/// so it needs `record_scripts:named` whatever the manifest ships.
-fn check_record_scripts_here(plugin: &LoadedPlugin, held: &HeldElsewhere) -> Result<(), AppError> {
-    match plugin.manifest.as_ref() {
-        Some(manifest) => crate::plugin::records::validate(manifest, held).map_err(|message| {
-            AppError::XrpcError {
-                status: StatusCode::BAD_REQUEST,
-                code: NOT_INSTALLABLE_HERE,
-                message,
-            }
-        }),
-        None => Ok(()),
-    }
+/// A record script for a lexicon another source here holds a different copy
+/// of is a named one, so it needs `record_scripts:named` whatever the
+/// manifest ships.
+fn check_record_scripts_here(
+    state: &AppState,
+    plugin: &LoadedPlugin,
+    held: &HeldElsewhere,
+) -> Result<(), AppError> {
+    let Some(manifest) = plugin.manifest.as_ref() else {
+        return Ok(());
+    };
+    let Err(e) = crate::plugin::records::validate(manifest, held) else {
+        return Ok(());
+    };
+    let message = e.to_string();
+    Err(match e {
+        RecordScriptsError::Invalid(_) => AppError::XrpcError {
+            status: StatusCode::BAD_REQUEST,
+            code: NOT_INSTALLABLE_HERE,
+            message,
+        },
+        RecordScriptsError::HeldElsewhere(ids) => AppError::LexiconConflict {
+            message,
+            lexicons: ids
+                .into_iter()
+                .map(|id| HeldLexicon {
+                    held_by: state.lexicons.holder(&id),
+                    id,
+                })
+                .collect(),
+        },
+    })
 }
 
 /// How a refusal for a plugin read fine that this instance won't install is
@@ -1201,7 +1227,7 @@ pub(super) async fn install(state: &AppState, req: Install<'_>) -> Result<Instal
     // operator's consent is to everything the manifest declares and ships.
     let held = held_elsewhere(state, &plugin);
     check_previewed(preview_digest, &preview, &plugin, &held)?;
-    check_record_scripts_here(&plugin, &held)?;
+    check_record_scripts_here(state, &plugin, &held)?;
     let grants = match consent {
         Consent::Accepted(accepted) => check_consent(&plugin, &held, accepted)?,
         Consent::Operator => {
@@ -1826,7 +1852,7 @@ pub(super) async fn reload(
     }
     let held = held_elsewhere(&state, &plugin);
     check_previewed(preview_digest.as_ref(), preview, &plugin, &held)?;
-    check_record_scripts_here(&plugin, &held)?;
+    check_record_scripts_here(&state, &plugin, &held)?;
     let grants = check_consent(&plugin, &held, &accepted)?;
     refuse_a_bad_surface(&state, &plugin).await?;
     let registry_publisher = registry_install_of(&plugin).map(|r| r.did.clone());
