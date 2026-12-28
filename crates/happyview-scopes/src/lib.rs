@@ -202,6 +202,34 @@ impl ScopePermissions {
     /// A wildcard in `scope` asks for the wildcard specifically: the matchers
     /// compare `*` literally, so only a held `*` answers it.
     pub fn covers_scope(&self, scope: &str) -> bool {
+        self.covers(scope, None)
+    }
+
+    /// [`Self::covers_scope`] for a session held by `user_did`, reading a
+    /// `self` authority as that user in both `scope` and the held grants.
+    ///
+    /// A PDS that expands an `include:` writes the user's DID where the set
+    /// says `self`, while HappyView's own expansion of the same set keeps
+    /// `self`; the two only compare once both name the user.
+    pub fn covers_scope_for_user(&self, user_did: &str, scope: &str) -> bool {
+        self.covers(scope, Some(user_did))
+    }
+
+    fn allows_space_as(
+        &self,
+        user_did: Option<&str>,
+        space_type: &str,
+        authority: &str,
+        skey: &str,
+        target: SpaceTarget<'_>,
+    ) -> bool {
+        match user_did {
+            Some(did) => self.allows_space_for_user(did, space_type, authority, skey, target),
+            None => self.allows_space(space_type, authority, skey, target),
+        }
+    }
+
+    fn covers(&self, scope: &str, user_did: Option<&str>) -> bool {
         if scope == "atproto" || self.has(scope) {
             return true;
         }
@@ -227,43 +255,50 @@ impl ScopePermissions {
             "identity" => {
                 IdentityPermission::parse(scope).is_some_and(|p| self.allows_identity(&p.attr))
             }
-            "space" => SpacePermission::parse(scope).is_some_and(|p| {
-                // Covered only when every grant it makes is covered: reads,
-                // each write against each collection, and each manage op.
-                let reads = p.action.iter().all(|action| {
-                    let target = match action {
-                        SpaceAction::Read => SpaceTarget::Read,
-                        SpaceAction::ReadSelf => SpaceTarget::ReadSelf,
-                        _ => return true,
-                    };
-                    self.allows_space(&p.space_type, &p.authority, &p.skey, target)
-                });
-                let writes = p.action.iter().all(|action| {
-                    if matches!(action, SpaceAction::Read | SpaceAction::ReadSelf) {
-                        return true;
-                    }
-                    p.collection.iter().all(|collection| {
-                        self.allows_space(
+            "space" => SpacePermission::parse(scope)
+                .map(|p| match user_did {
+                    Some(did) => p.with_resolved_authority(did),
+                    None => p,
+                })
+                .is_some_and(|p| {
+                    // Covered only when every grant it makes is covered: reads,
+                    // each write against each collection, and each manage op.
+                    let reads = p.action.iter().all(|action| {
+                        let target = match action {
+                            SpaceAction::Read => SpaceTarget::Read,
+                            SpaceAction::ReadSelf => SpaceTarget::ReadSelf,
+                            _ => return true,
+                        };
+                        self.allows_space_as(user_did, &p.space_type, &p.authority, &p.skey, target)
+                    });
+                    let writes = p.action.iter().all(|action| {
+                        if matches!(action, SpaceAction::Read | SpaceAction::ReadSelf) {
+                            return true;
+                        }
+                        p.collection.iter().all(|collection| {
+                            self.allows_space_as(
+                                user_did,
+                                &p.space_type,
+                                &p.authority,
+                                &p.skey,
+                                SpaceTarget::Write {
+                                    action: *action,
+                                    collection,
+                                },
+                            )
+                        })
+                    });
+                    let manages = p.manage.iter().all(|op| {
+                        self.allows_space_as(
+                            user_did,
                             &p.space_type,
                             &p.authority,
                             &p.skey,
-                            SpaceTarget::Write {
-                                action: *action,
-                                collection,
-                            },
+                            SpaceTarget::Manage(*op),
                         )
-                    })
-                });
-                let manages = p.manage.iter().all(|op| {
-                    self.allows_space(
-                        &p.space_type,
-                        &p.authority,
-                        &p.skey,
-                        SpaceTarget::Manage(*op),
-                    )
-                });
-                reads && writes && manages
-            }),
+                    });
+                    reads && writes && manages
+                }),
             "account" => AccountPermission::parse(scope).is_some_and(|p| {
                 p.action
                     .iter()
@@ -399,6 +434,25 @@ mod space_scope_set_tests {
     fn transition_generic_does_not_confer_space_access() {
         let perms = ScopePermissions::parse("transition:generic");
         assert!(!perms.allows_space("com.example.forum", DID, "main", SpaceTarget::Read));
+    }
+
+    #[test]
+    fn covers_scope_for_user_reads_self_as_the_user_on_both_sides() {
+        const DID: &str = "did:plc:user";
+        let implied = ScopePermissions::parse("space:com.example.inbox?action=read&manage=create");
+        let named = format!("space:com.example.inbox?authority={DID}&action=read&manage=create");
+        assert!(!implied.covers_scope(&named));
+        assert!(implied.covers_scope_for_user(DID, &named));
+        assert!(!implied.covers_scope_for_user("did:plc:other", &named));
+
+        let held = ScopePermissions::parse(&named);
+        assert!(held.covers_scope_for_user(DID, "space:com.example.inbox?action=read"));
+        assert!(
+            !held.covers_scope_for_user("did:plc:other", "space:com.example.inbox?action=read")
+        );
+        assert!(
+            !held.covers_scope_for_user(DID, "space:com.example.inbox?authority=*&action=read")
+        );
     }
 
     #[test]
