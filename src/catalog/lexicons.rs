@@ -22,6 +22,17 @@ pub struct PluginOrigin {
     pub publisher_did: Option<String>,
 }
 
+/// Whether two lexicon documents are the same, ignoring the `$type` a copy
+/// fetched as a `com.atproto.lexicon.schema` record carries.
+fn same_document(a: &Value, b: &Value) -> bool {
+    let (Some(a), Some(b)) = (a.as_object(), b.as_object()) else {
+        return a == b;
+    };
+    let own = |(k, _): &(&String, &Value)| k.as_str() != "$type";
+    a.iter().filter(own).count() == b.iter().filter(own).count()
+        && a.iter().filter(own).all(|(k, v)| b.get(k) == Some(v))
+}
+
 /// Who answers for a lexicon id here.
 #[derive(Debug, Clone, PartialEq, Eq, serde::Serialize)]
 #[serde(tag = "kind", rename_all = "snake_case")]
@@ -472,14 +483,14 @@ impl LexiconCatalog {
     }
 
     /// Whether the copy of `id` that answers here is `lexicon`, key order
-    /// aside.
+    /// and a schema record's `$type` aside.
     pub fn holds_same(&self, id: &str, lexicon: &Value) -> bool {
         match self.project.load().lexicons.get(id) {
-            Some(project) => project.parsed.raw == *lexicon,
+            Some(project) => same_document(&project.parsed.raw, lexicon),
             None => self
                 .stored()
                 .get(id)
-                .is_some_and(|s| s.parsed.raw == *lexicon),
+                .is_some_and(|s| same_document(&s.parsed.raw, lexicon)),
         }
     }
 
@@ -923,6 +934,16 @@ mod tests {
     use crate::project::{ProjectLexicon, ProjectSnapshot, shared_empty};
     use std::path::PathBuf;
     use std::sync::Arc;
+
+    #[test]
+    fn a_schema_records_type_does_not_make_a_copy_differ() {
+        let shipped = json!({"lexicon": 1, "id": "a.b.c", "defs": {}});
+        let fetched =
+            json!({"$type": "com.atproto.lexicon.schema", "defs": {}, "id": "a.b.c", "lexicon": 1});
+        assert!(same_document(&shipped, &fetched));
+        let changed = json!({"lexicon": 1, "id": "a.b.c", "defs": {}, "description": "x"});
+        assert!(!same_document(&shipped, &changed));
+    }
 
     use crate::catalog::CatalogError;
 
