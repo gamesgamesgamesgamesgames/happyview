@@ -189,13 +189,13 @@ export type {
 
 const BASE_PATH = process.env.NEXT_PUBLIC_BASE_PATH || "";
 
-/** One thing wrong with an uploaded lexicon, and where in the document. */
 /** A lexicon another source holds, as a `LexiconConflict` names it. */
 export type HeldLexicon = {
   id: string;
   held_by: LexiconHolder | null;
 };
 
+/** One thing wrong with an uploaded lexicon, and where in the document. */
 export type LexiconIssue = {
   /** A dotted path, e.g. `defs.main.record.properties.title`. */
   path: string;

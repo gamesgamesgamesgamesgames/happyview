@@ -18,14 +18,15 @@ function WayForward({ lexicon }: { lexicon: HeldLexicon }) {
           <Link className="underline" href={installedPluginHref(holder.id)}>
             {holder.id}
           </Link>{" "}
-          installed a different version. Uninstall it, then install this one.
+          installed it. Uninstall that plugin and choose to remove this lexicon,
+          then install this one.
         </>
       );
     case "project":
       return (
         <>
-          The deployed project declares a different version. Remove it from
-          happyview.toml, then install this plugin.
+          The deployed project declares it. Remove it from happyview.toml, then
+          install this plugin.
         </>
       );
     case "manual":
@@ -33,11 +34,12 @@ function WayForward({ lexicon }: { lexicon: HeldLexicon }) {
     default:
       return (
         <>
-          This instance has a different version.{" "}
+          This instance already has it.{" "}
           <Link className="underline" href={lexiconHref(lexicon.id)}>
             Delete it
-          </Link>{" "}
-          (its records stay), then install this plugin.
+          </Link>
+          , leaving its indexed records unticked so they stay, then install this
+          plugin.
         </>
       );
   }
