@@ -860,6 +860,26 @@ async fn admin_stats_answer_503_while_claimed_storage_is_down() {
     assert_eq!(body["total_records"], 1);
 }
 
+/// The admin stats count each claimed collection once, and answer 503 when
+/// the storage cancels its count, as a store bounding it with a statement
+/// timeout does.
+#[tokio::test]
+async fn admin_stats_count_claimed_collections_once_and_answer_503_on_a_cancelled_count() {
+    let storage = Arc::new(FakeStorage::claiming(&[CLAIMED]).await);
+    storage
+        .seed(&[prepared(CLAIMED, "g1", json!({"text": "elsewhere"}))])
+        .await;
+    let state = instance(Some(storage.clone())).await;
+    let (status, body) = admin_get(&state, "/admin/stats").await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    assert_eq!(body["total_records"], 1);
+    assert_eq!(storage.counts.load(Ordering::SeqCst), 1);
+
+    storage.counts_canceled.store(true, Ordering::SeqCst);
+    let (status, body) = admin_get(&state, "/admin/stats").await;
+    assert_storage_unavailable(status, &body);
+}
+
 /// A failure of the instance's own record tables is a 500 on the admin
 /// stats, as on a local read, even with an external storage configured
 /// and reachable.

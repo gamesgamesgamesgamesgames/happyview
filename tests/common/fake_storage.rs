@@ -12,7 +12,7 @@
 
 use std::collections::{HashMap, HashSet};
 use std::sync::Mutex;
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 
 use happyview::db::DatabaseBackend;
 use happyview::record_store::{PreparedRecord, RecordStore};
@@ -25,6 +25,9 @@ pub struct FakeStorage {
     /// the storage is `down`.
     closed: sqlx::AnyPool,
     pub down: AtomicBool,
+    /// Whether `count` fails as a store's statement timeout does.
+    pub counts_canceled: AtomicBool,
+    pub counts: AtomicUsize,
     /// Whether `raw_route` offers the pool to raw SQL.
     raw: bool,
     pub deltas: Mutex<Vec<(RecordKey, Delta, Option<String>)>>,
@@ -49,6 +52,8 @@ impl FakeStorage {
             pool: happyview::test_support::migrated_memory_pool().await,
             closed,
             down: AtomicBool::new(false),
+            counts_canceled: AtomicBool::new(false),
+            counts: AtomicUsize::new(0),
             raw: false,
             deltas: Mutex::new(Vec::new()),
             forgotten: Mutex::new(Vec::new()),
@@ -302,9 +307,50 @@ impl RecordStorage for FakeStorage {
             .await
     }
 
+    async fn count(&self, _collection: &str) -> Result<Option<i64>, sqlx::Error> {
+        self.counts.fetch_add(1, Ordering::SeqCst);
+        if self.counts_canceled.load(Ordering::SeqCst) {
+            return Err(sqlx::Error::Database(Box::new(StatementTimeout)));
+        }
+        Ok(None)
+    }
+
     fn claimed(&self) -> Vec<String> {
         let mut claimed: Vec<String> = self.claimed.iter().cloned().collect();
         claimed.sort();
         claimed
+    }
+}
+
+/// Postgres `57014`, as a statement timeout ends a query.
+#[derive(Debug)]
+struct StatementTimeout;
+
+impl std::fmt::Display for StatementTimeout {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("canceling statement due to statement timeout")
+    }
+}
+
+impl std::error::Error for StatementTimeout {}
+
+impl sqlx::error::DatabaseError for StatementTimeout {
+    fn message(&self) -> &str {
+        "canceling statement due to statement timeout"
+    }
+    fn code(&self) -> Option<std::borrow::Cow<'_, str>> {
+        Some("57014".into())
+    }
+    fn as_error(&self) -> &(dyn std::error::Error + Send + Sync + 'static) {
+        self
+    }
+    fn as_error_mut(&mut self) -> &mut (dyn std::error::Error + Send + Sync + 'static) {
+        self
+    }
+    fn into_error(self: Box<Self>) -> Box<dyn std::error::Error + Send + Sync + 'static> {
+        self
+    }
+    fn kind(&self) -> sqlx::error::ErrorKind {
+        sqlx::error::ErrorKind::Other
     }
 }
