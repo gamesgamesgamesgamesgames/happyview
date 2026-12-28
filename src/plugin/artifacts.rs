@@ -22,7 +22,10 @@ pub struct ArtifactSources {
 impl ArtifactSources {
     pub fn for_config(config: &crate::config::Config) -> Self {
         Self {
-            plc_url: Some(config.plc_url.clone()),
+            plc_url: config
+                .plugin_pds_fallback
+                .is_on()
+                .then(|| config.plc_url.clone()),
             cache: config
                 .plugin_cache_dir
                 .as_ref()
@@ -199,6 +202,25 @@ mod tests {
 
     fn cid_of(bytes: &[u8]) -> String {
         crate::cid_verify::raw_cid(bytes).unwrap().to_string()
+    }
+
+    #[test]
+    fn the_publisher_fallback_follows_the_config() {
+        use crate::config::PdsFallback;
+        let mut config = crate::test_support::test_config(crate::db::DatabaseBackend::Sqlite);
+        config.plc_url = "https://plc.example".into();
+        for (fallback, plc_url) in [
+            (PdsFallback::Off, None),
+            (PdsFallback::InvalidValue, None),
+            (PdsFallback::On, Some("https://plc.example")),
+        ] {
+            config.plugin_pds_fallback = fallback;
+            assert_eq!(
+                ArtifactSources::for_config(&config).plc_url.as_deref(),
+                plc_url,
+                "{fallback:?}"
+            );
+        }
     }
 
     #[tokio::test]

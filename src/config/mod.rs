@@ -187,6 +187,35 @@ impl Ingest {
     }
 }
 
+/// Whether registry plugins may be read from their publisher's PDS, from
+/// `PLUGIN_PDS_FALLBACK`.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum PdsFallback {
+    #[default]
+    Off,
+    On,
+    /// `PLUGIN_PDS_FALLBACK` held a value other than `true` or `false`.
+    InvalidValue,
+}
+
+impl PdsFallback {
+    pub fn is_on(self) -> bool {
+        self == PdsFallback::On
+    }
+}
+
+const INVALID_PLUGIN_PDS_FALLBACK: &str = "PLUGIN_PDS_FALLBACK must be `true` or `false`";
+
+/// Parse `PLUGIN_PDS_FALLBACK`: `true` turns the fallback on; unset, empty
+/// or `false` leaves it off.
+pub fn parse_plugin_pds_fallback(raw: Option<&str>) -> Result<PdsFallback, String> {
+    match raw.map(str::trim) {
+        None | Some("") | Some("false") => Ok(PdsFallback::Off),
+        Some("true") => Ok(PdsFallback::On),
+        Some(other) => Err(format!("{INVALID_PLUGIN_PDS_FALLBACK}, got {other:?}")),
+    }
+}
+
 const INVALID_INGEST_PAUSED: &str = "INGEST_PAUSED must be `true` or `false`";
 
 /// Parse `INGEST_PAUSED`: `true` pauses ingest; unset, empty or `false`
@@ -340,6 +369,9 @@ pub struct Config {
     /// Where compiled plugin modules are kept between restarts, when there
     /// is a directory this instance owns. `None` keeps the cache in memory.
     pub plugin_cache_dir: Option<PathBuf>,
+    /// From `PLUGIN_PDS_FALLBACK`: whether a registry plugin is read from its
+    /// publisher's PDS when the registry can't serve it. Off by default.
+    pub plugin_pds_fallback: PdsFallback,
     /// Hex SHA-256 of the managed-hosting platform key. `None` disables the
     /// platform principal entirely.
     pub platform_api_key_hash: Option<String>,
@@ -565,6 +597,17 @@ impl Config {
             host: var("HOST").unwrap_or_else(|| "0.0.0.0".into()),
             port: var("PORT").and_then(|p| p.parse().ok()).unwrap_or(3000),
             plugin_cache_dir: plugin_cache_dir(var("PLUGIN_CACHE_DIR"), &database_url),
+            plugin_pds_fallback: match parse_plugin_pds_fallback(
+                var("PLUGIN_PDS_FALLBACK").as_deref(),
+            ) {
+                Ok(fallback) => fallback,
+                Err(reason) => {
+                    tracing::error!(
+                        "{reason}. The publisher PDS fallback is OFF until it is fixed."
+                    );
+                    PdsFallback::InvalidValue
+                }
+            },
             database_url,
             database_backend,
             sqlite_journal_size_limit: crate::db::journal_size_limit_bytes(),
@@ -712,6 +755,11 @@ impl Config {
                 "{INVALID_INGEST_PAUSED}. Ingest is paused until it is fixed."
             ));
         }
+        if self.plugin_pds_fallback == PdsFallback::InvalidValue {
+            errors.push(format!(
+                "{INVALID_PLUGIN_PDS_FALLBACK}. The publisher PDS fallback is off until it is fixed."
+            ));
+        }
         errors
     }
 
@@ -797,6 +845,7 @@ mod tests {
             "HAPPYVIEW_SCRIPT_ENV_FILE",
             "HAPPYVIEW_DEV_BACKFILL",
             "HAPPYVIEW_DEFAULT_PLUGINS",
+            "PLUGIN_PDS_FALLBACK",
         ] {
             unsafe {
                 env::remove_var(key);
@@ -975,6 +1024,7 @@ mod tests {
             telemetry_collector_url: String::new(),
             telemetry_managed_by: None,
             plugin_cache_dir: None,
+            plugin_pds_fallback: PdsFallback::Off,
             platform_api_key_hash: None,
             caller_assertions: None,
             management_tickets: None,
@@ -1438,6 +1488,7 @@ mod tests {
             telemetry_collector_url: String::new(),
             telemetry_managed_by: None,
             plugin_cache_dir: None,
+            plugin_pds_fallback: PdsFallback::Off,
             platform_api_key_hash: None,
             caller_assertions: None,
             management_tickets: None,
@@ -1484,6 +1535,7 @@ mod tests {
             telemetry_collector_url: String::new(),
             telemetry_managed_by: None,
             plugin_cache_dir: None,
+            plugin_pds_fallback: PdsFallback::Off,
             platform_api_key_hash: None,
             caller_assertions: None,
             management_tickets: None,
@@ -1530,6 +1582,7 @@ mod tests {
             telemetry_collector_url: String::new(),
             telemetry_managed_by: None,
             plugin_cache_dir: None,
+            plugin_pds_fallback: PdsFallback::Off,
             platform_api_key_hash: None,
             caller_assertions: None,
             management_tickets: None,
@@ -1576,6 +1629,7 @@ mod tests {
             telemetry_collector_url: String::new(),
             telemetry_managed_by: None,
             plugin_cache_dir: None,
+            plugin_pds_fallback: PdsFallback::Off,
             platform_api_key_hash: None,
             caller_assertions: None,
             management_tickets: None,
@@ -1652,6 +1706,7 @@ mod tests {
             telemetry_collector_url: String::new(),
             telemetry_managed_by: None,
             plugin_cache_dir: None,
+            plugin_pds_fallback: PdsFallback::Off,
             platform_api_key_hash: None,
             caller_assertions: None,
             management_tickets: None,
@@ -1769,6 +1824,52 @@ mod tests {
                     .any(|e| e.contains("INGEST_PAUSED")),
                 reported,
                 "INGEST_PAUSED={raw}"
+            );
+        }
+    }
+
+    #[test]
+    fn plugin_pds_fallback_takes_true_or_false() {
+        assert_eq!(parse_plugin_pds_fallback(None), Ok(PdsFallback::Off));
+        assert_eq!(parse_plugin_pds_fallback(Some("")), Ok(PdsFallback::Off));
+        assert_eq!(
+            parse_plugin_pds_fallback(Some("false")),
+            Ok(PdsFallback::Off)
+        );
+        assert_eq!(
+            parse_plugin_pds_fallback(Some(" true ")),
+            Ok(PdsFallback::On)
+        );
+        assert!(parse_plugin_pds_fallback(Some("1")).is_err());
+        assert!(parse_plugin_pds_fallback(Some("TRUE")).is_err());
+    }
+
+    #[test]
+    #[serial]
+    fn from_env_leaves_the_pds_fallback_off_unless_it_is_true() {
+        for (raw, fallback, reported) in [
+            (None, PdsFallback::Off, false),
+            (Some("false"), PdsFallback::Off, false),
+            (Some("true"), PdsFallback::On, false),
+            (Some("yes"), PdsFallback::InvalidValue, true),
+        ] {
+            unsafe {
+                clear_env();
+                set_required_env();
+                if let Some(raw) = raw {
+                    env::set_var("PLUGIN_PDS_FALLBACK", raw);
+                }
+            }
+            let config = Config::from_env();
+            assert_eq!(config.plugin_pds_fallback, fallback, "{raw:?}");
+            assert_eq!(fallback.is_on(), raw == Some("true"), "{raw:?}");
+            assert_eq!(
+                config
+                    .config_errors()
+                    .iter()
+                    .any(|e| e.contains("PLUGIN_PDS_FALLBACK")),
+                reported,
+                "{raw:?}"
             );
         }
     }

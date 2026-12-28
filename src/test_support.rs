@@ -302,6 +302,7 @@ pub fn test_config(backend: crate::db::DatabaseBackend) -> Config {
         telemetry_collector_url: String::new(),
         telemetry_managed_by: None,
         plugin_cache_dir: None,
+        plugin_pds_fallback: crate::config::PdsFallback::Off,
         platform_api_key_hash: None,
         caller_assertions: None,
         management_tickets: None,
