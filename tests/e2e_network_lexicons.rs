@@ -164,6 +164,82 @@ async fn network_lexicon_delete_not_found() {
         .unwrap();
 
     assert_eq!(resp.status(), StatusCode::NOT_FOUND);
+    // Nothing was removed, so nothing is logged.
+    assert!(
+        lexicon_events(&app, "lexicon.deleted", "nonexistent.lexicon")
+            .await
+            .is_empty()
+    );
+}
+
+/// The event log's entries of `event_type` for `nsid`, newest first.
+async fn lexicon_events(app: &TestApp, event_type: &str, nsid: &str) -> Vec<Value> {
+    let listed = app
+        .get_json(&format!(
+            "/admin/events?event_type={event_type}&subject={nsid}"
+        ))
+        .await;
+    listed["events"].as_array().cloned().unwrap_or_default()
+}
+
+#[tokio::test]
+#[serial]
+async fn network_lexicon_delete_is_logged() {
+    common::require_db!();
+    let app = TestApp::new().await;
+
+    let nsid = "games.gamesgamesgamesgames.game";
+    seed_network_lexicon(&app, nsid, "did:plc:authority").await;
+
+    let (status, body) = app
+        .delete_json(&format!("/admin/network-lexicons/{nsid}"))
+        .await;
+    assert_eq!(status, 204, "{body}");
+
+    let events = lexicon_events(&app, "lexicon.deleted", nsid).await;
+    assert_eq!(events.len(), 1, "{events:?}");
+    assert_eq!(events[0]["actor_did"], app.admin_did.as_str());
+    assert_eq!(events[0]["detail"]["source"], "network", "{:?}", events[0]);
+    assert!(
+        events[0]["detail"].get("delete_records_job").is_none(),
+        "a plain delete starts no job: {:?}",
+        events[0]
+    );
+}
+
+#[tokio::test]
+#[serial]
+async fn network_lexicon_delete_with_records_logs_the_job() {
+    common::require_db!();
+    let app = TestApp::new().await;
+
+    let nsid = "games.gamesgamesgamesgames.game";
+    seed_network_lexicon(&app, nsid, "did:plc:authority").await;
+    // `delete_records` reads the lexicon's type from the catalog's memory,
+    // which the seed bypasses by writing straight to the table.
+    app.state
+        .lexicons
+        .load_from_db(&app.state.db)
+        .await
+        .expect("reload the catalog");
+
+    let (status, body) = app
+        .delete_json(&format!(
+            "/admin/network-lexicons/{nsid}?delete_records=true"
+        ))
+        .await;
+    assert_eq!(status, 202, "{body}");
+    let job_id = body["job_id"].as_str().expect("a job id");
+
+    let events = lexicon_events(&app, "lexicon.deleted", nsid).await;
+    assert_eq!(events.len(), 1, "{events:?}");
+    let detail = &events[0]["detail"];
+    assert_eq!(detail["source"], "network", "{detail}");
+    assert_eq!(detail["delete_records_job"], job_id, "{detail}");
+    assert_eq!(
+        detail["records_at_delete"], 0,
+        "an empty collection: {detail}"
+    );
 }
 
 #[tokio::test]
