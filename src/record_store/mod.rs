@@ -1560,6 +1560,17 @@ impl RecordStore {
         )
     }
 
+    /// The total and [`Self::count_by_collection`] together, counting each
+    /// claimed collection once.
+    pub async fn count_with_total(&self) -> Result<(i64, Vec<(String, i64)>), CountError> {
+        let counts = self.count_by_collection().await?;
+        let total = match self.external {
+            Some(_) => counts.iter().map(|(_, n)| n).sum(),
+            None => self.count_all().await?,
+        };
+        Ok((total, counts))
+    }
+
     /// Records per collection, largest first. A claimed collection is
     /// counted in the external storage, in place of any local rows; like a
     /// local one, it is listed only when it holds records.

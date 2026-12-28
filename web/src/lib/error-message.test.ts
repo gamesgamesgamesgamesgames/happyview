@@ -29,4 +29,13 @@ describe("errorMessage", () => {
     );
     expect(errorMessage({ message: "no name" })).toBeUndefined();
   });
+
+  it("shows an internal error's correlation id", () => {
+    expect(
+      errorMessage({
+        error: "Internal server error",
+        correlationId: "00c0ffee00c0ffee",
+      }),
+    ).toBe("Internal server error (00c0ffee00c0ffee)");
+  });
 });

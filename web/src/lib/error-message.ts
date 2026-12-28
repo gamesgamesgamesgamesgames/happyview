@@ -8,10 +8,12 @@ const SHOWN_BY_MESSAGE: ReadonlySet<string> = new Set([
   NOT_INSTALLABLE_HERE,
 ]);
 
-/** The text to show for an error body. */
+/** The text to show for an error body. An internal error carries the id its
+ * log line is under. */
 export function errorMessage(body: {
   error?: unknown;
   message?: unknown;
+  correlationId?: unknown;
 }): string | undefined {
   if (
     typeof body.error === "string" &&
@@ -20,5 +22,8 @@ export function errorMessage(body: {
   ) {
     return body.message;
   }
-  return typeof body.error === "string" ? body.error : undefined;
+  if (typeof body.error !== "string") return undefined;
+  return typeof body.correlationId === "string"
+    ? `${body.error} (${body.correlationId})`
+    : body.error;
 }
