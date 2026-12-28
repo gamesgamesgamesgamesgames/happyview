@@ -18,21 +18,14 @@ pub(super) async fn stats(
     AllowPlatform(auth): AllowPlatform,
 ) -> Result<Json<StatsResponse>, AppError> {
     auth.require(Permission::StatsRead).await?;
-    let total = state
-        .records
-        .count_all()
-        .await
-        .map_err(|e| count_error(&state, "count records", e))?;
-
     // Counted per collection and merged here rather than joined in SQL, so
     // the collection list is the catalog's: every layer, not only stored rows.
-    let counts: HashMap<String, i64> = state
+    let (total, counts) = state
         .records
-        .count_by_collection()
+        .count_with_total()
         .await
-        .map_err(|e| count_error(&state, "count by collection", e))?
-        .into_iter()
-        .collect();
+        .map_err(|e| count_error(&state, "count records", e))?;
+    let counts: HashMap<String, i64> = counts.into_iter().collect();
     let collections: Vec<CollectionStat> = state
         .lexicons
         .get_record_lexicon_ids()
@@ -101,17 +94,28 @@ pub(super) async fn ingest(
 }
 
 /// A failed count: 503 when it was a claimed collection's count and the
-/// storage that claims it is unreachable, as a read of it answers; a
-/// failure of this instance's own tables stays a 500.
+/// storage that claims it is unreachable, as a read of it answers, or
+/// cancelled it, as a store bounding its count does; a failure of this
+/// instance's own tables stays a 500.
 pub(super) fn count_error(state: &AppState, what: &str, e: CountError) -> AppError {
-    let storage_down = e
-        .claimed
-        .as_deref()
-        .and_then(|collection| state.records.external_route(collection))
+    let Some(collection) = e.claimed.as_deref() else {
+        return AppError::Internal(format!("failed to {what}: {e}"));
+    };
+    let storage_down = state
+        .records
+        .external_route(collection)
         .is_some_and(|ext| ext.unavailable(&e.error));
-    if storage_down {
+    if storage_down || is_canceled(&e.error) {
+        tracing::warn!(collection, "failed to {what}: {}", e.error);
         crate::error::storage_unavailable()
     } else {
         AppError::Internal(format!("failed to {what}: {e}"))
     }
+}
+
+/// Postgres `57014`: a statement timeout or cancel.
+fn is_canceled(e: &sqlx::Error) -> bool {
+    e.as_database_error()
+        .and_then(|db| db.code())
+        .is_some_and(|code| code == "57014")
 }
