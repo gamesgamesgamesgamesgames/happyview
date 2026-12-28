@@ -588,7 +588,7 @@ fn shipped_lexicons(
                 .pointer("/defs/main/type")
                 .and_then(serde_json::Value::as_str)
                 .map(str::to_string);
-            let status = if held.contains(id) {
+            let status = if held.differs(id) {
                 ShippedStatus::HeldElsewhere
             } else if state.lexicons.plugin_owner(id).as_deref() == Some(p.info.id.as_str())
                 || state.lexicons.kept_from(id, &origin)
@@ -1014,8 +1014,7 @@ fn check_previewed(
 const PREVIEW_CHANGED: &str =
     "the plugin changed since it was previewed; preview it again and review what it asks for";
 
-/// A record script for a lexicon another source here holds a different copy
-/// of is a named one, so it needs `record_scripts:named` whatever the
+/// A record script for a lexicon another source here holds is a named one, so it needs `record_scripts:named` whatever the
 /// manifest ships.
 fn check_record_scripts_here(
     state: &AppState,
@@ -1449,11 +1448,10 @@ pub(super) async fn remove(
 
     let mut outcome = ReleaseOutcome::default();
     for id in &removed {
-        let origin = match origins.remove(id) {
-            Some(origin) => origin,
-            None => origin_of(&state, id).await?,
+        let Some(origin) = origins.remove(id) else {
+            continue;
         };
-        let released = plugin_lexicons::release(&state, &origin, &disposals).await?;
+        let released = plugin_lexicons::release(&state, &origin, &disposals, &removed).await?;
         outcome.add(&state, &auth, released).await?;
     }
     let ReleaseOutcome {
@@ -1509,7 +1507,7 @@ pub(super) async fn remove(
         .await;
     }
 
-    if removed == [plugin_id] && !touched_lexicons {
+    if removed == [plugin_id] && !touched_lexicons && warnings.is_empty() {
         Ok(StatusCode::NO_CONTENT.into_response())
     } else {
         Ok((
@@ -1616,6 +1614,12 @@ impl ReleaseOutcome {
     ) -> Result<(), AppError> {
         self.kept.extend(released.kept);
         self.removed.extend(released.removed);
+        for handed in released.handed {
+            self.warnings.push(format!(
+                "'{}' stays, because the plugin '{}' ships the same lexicon, and is now that plugin's",
+                handed.id, handed.plugin
+            ));
+        }
         for collection in released.collections {
             if let Some(reason) = super::lexicons::records_not_locally_deletable(state, &collection)
             {

@@ -231,20 +231,82 @@ pub struct Released {
     /// Removed record lexicons no other layer defines, whose records are
     /// still to be deleted.
     pub collections: Vec<String>,
+    /// Removed lexicons another installed plugin ships the same copy of,
+    /// which that plugin now owns.
+    pub handed: Vec<Handed>,
+}
+
+/// A lexicon handed to another installed plugin that ships the same copy.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+pub struct Handed {
+    pub id: String,
+    pub plugin: String,
+}
+
+/// Installed plugins, other than those in `except`, that ship the copy of
+/// `id` this instance holds, each with its copy, in id order.
+pub async fn sharers(
+    state: &AppState,
+    id: &str,
+    except: &[String],
+) -> Result<Vec<(PluginOrigin, Value)>, CatalogError> {
+    let unloaded = state
+        .plugin_registry
+        .unloaded()
+        .await
+        .map_err(CatalogError::Invalid)?;
+    let loaded = state.plugin_registry.list().await;
+    let mut found: Vec<(PluginOrigin, Value)> = loaded
+        .iter()
+        .map(|p| p.as_ref())
+        .chain(unloaded.iter().map(|(_, p)| p))
+        .filter(|p| !except.contains(&p.info.id))
+        .filter_map(|p| {
+            let lexicon = p.lexicons().iter().find(|l| id_of(l) == Some(id))?;
+            state
+                .lexicons
+                .holds_same(id, lexicon)
+                .then(|| (p.origin(), lexicon.clone()))
+        })
+        .collect();
+    found.sort_by(|a, b| a.0.plugin_id.cmp(&b.0.plugin_id));
+    Ok(found)
+}
+
+/// Gives `id` to the first of `sharers` once its holder has let it go.
+pub async fn hand_to_sharer(
+    state: &AppState,
+    sharers: Vec<(PluginOrigin, Value)>,
+) -> Result<Option<String>, CatalogError> {
+    let (db, backend) = (&state.db, state.db_backend);
+    for (origin, lexicon) in sharers {
+        if state
+            .lexicons
+            .put_plugin(db, backend, &origin, lexicon)
+            .await?
+            .is_some()
+        {
+            notify_collections(state).await;
+            return Ok(Some(origin.plugin_id));
+        }
+    }
+    Ok(None)
 }
 
 /// Keep or remove each lexicon `plugin` owns, as `disposals` says. One it
 /// does not mention is kept.
+/// `leaving` are the plugins going with it, which take nothing over.
 pub async fn release(
     state: &AppState,
     plugin: &PluginOrigin,
     disposals: &Disposals,
+    leaving: &[String],
 ) -> Result<Released, CatalogError> {
     let owned = state
         .lexicons
         .owned_by_plugin(&state.db, state.db_backend, &plugin.plugin_id)
         .await?;
-    release_ids(state, plugin, owned, disposals).await
+    release_ids(state, plugin, owned, disposals, leaving).await
 }
 
 /// Keep or remove the dropped lexicons `disposals` names, leaving the rest
@@ -263,7 +325,14 @@ pub async fn release_dropped(
         )));
     }
     let ids = disposals.keys().cloned().collect();
-    release_ids(state, plugin, ids, disposals).await
+    release_ids(
+        state,
+        plugin,
+        ids,
+        disposals,
+        std::slice::from_ref(&plugin.plugin_id),
+    )
+    .await
 }
 
 async fn release_ids(
@@ -271,6 +340,7 @@ async fn release_ids(
     plugin: &PluginOrigin,
     ids: Vec<String>,
     disposals: &Disposals,
+    leaving: &[String],
 ) -> Result<Released, CatalogError> {
     let (db, backend) = (&state.db, state.db_backend);
     let mut released = Released::default();
@@ -286,6 +356,18 @@ async fn release_ids(
                 }
             }
             Disposal::Remove => {
+                if let Some((to, lexicon)) = sharers(state, &id, leaving).await?.into_iter().next()
+                    && state
+                        .lexicons
+                        .hand_plugin(db, backend, &id, &plugin.plugin_id, &to.plugin_id, lexicon)
+                        .await?
+                {
+                    released.handed.push(Handed {
+                        id,
+                        plugin: to.plugin_id,
+                    });
+                    continue;
+                }
                 let is_record = state
                     .lexicons
                     .stored_json(&id)
@@ -501,7 +583,7 @@ mod tests {
             (QUERY.to_string(), Disposal::Keep),
             (RECORD.to_string(), Disposal::Remove),
         ]);
-        let released = release(&state, &origin("p", None), &disposals)
+        let released = release(&state, &origin("p", None), &disposals, &[])
             .await
             .unwrap();
         assert_eq!(released.kept, vec![QUERY.to_string()]);
@@ -532,7 +614,9 @@ mod tests {
             (RECORD.to_string(), Disposal::Keep),
             (QUERY.to_string(), Disposal::Keep),
         ]);
-        release(&state, &origin("p", None), &keep).await.unwrap();
+        release(&state, &origin("p", None), &keep, &[])
+            .await
+            .unwrap();
         state.lexicons.load_from_db(&state.db).await.unwrap();
         assert!(state.lexicons.kept_from(RECORD, &origin("p", None)));
 
@@ -605,7 +689,9 @@ mod tests {
         let state = state().await;
         sync(&state, &plugin(vec![record("a")])).await.unwrap();
         let keep = Disposals::from([(RECORD.to_string(), Disposal::Keep)]);
-        release(&state, &origin("p", None), &keep).await.unwrap();
+        release(&state, &origin("p", None), &keep, &[])
+            .await
+            .unwrap();
         state
             .lexicons
             .put_manual(

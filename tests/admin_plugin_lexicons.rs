@@ -1253,8 +1253,23 @@ async fn an_identical_lexicon_already_here_is_shared() {
         .post_json_status("/admin/lexicons", json!({ "lexicon_json": record() }))
         .await;
     assert_eq!(status, 201, "{body}");
+    let url = serve(
+        &app,
+        "s",
+        json!({ "record_scripts": [RECORD], "capabilities": ["record_scripts:shipped"] }),
+        HANDLER,
+    )
+    .await;
+    let (status, body) = preview_status(&app, &url).await;
+    assert_eq!(status, 400, "{body}");
+    assert_eq!(body["error"], "LexiconConflict", "{body}");
+    assert_eq!(
+        body["lexicons"],
+        json!([{ "id": RECORD, "held_by": { "kind": "manual" } }])
+    );
+
     let shipped = json!({
-        "record_scripts": [RECORD], "capabilities": ["record_scripts:shipped"],
+        "record_scripts": [RECORD], "capabilities": ["record_scripts:named"],
     });
     let url = serve(&app, "p", shipped.clone(), HANDLER).await;
     let (status, preview) = preview_status(&app, &url).await;
@@ -1286,4 +1301,89 @@ async fn an_identical_lexicon_already_here_is_shared() {
         .post_json_status("/admin/plugins", acceptance(&url, &preview))
         .await;
     assert_eq!(status, 200, "{body}");
+}
+
+#[tokio::test]
+#[serial]
+async fn uninstalling_hands_a_shared_lexicon_to_the_plugin_sharing_it() {
+    common::require_db!();
+    let app = TestApp::new().await;
+    let url = serve(&app, "p", json!({}), "").await;
+    install_accepting(&app, &url).await;
+    let url = serve(&app, "q", json!({}), "").await;
+    let (status, preview) = preview_status(&app, &url).await;
+    assert_eq!(status, 200, "{preview}");
+    assert_eq!(preview["lexicons"][0]["status"], "shared");
+    install_accepting(&app, &url).await;
+
+    let remove = format!("/admin/plugins/p?remove_lexicons={RECORD},{QUERY}");
+    let (status, body) = app.delete_json(&remove).await;
+    assert_eq!(status, 200, "{body}");
+    assert_eq!(body["delete_records_jobs"], json!([]), "{body}");
+    assert!(body["warnings"].to_string().contains("'q'"), "{body}");
+    for id in [RECORD, QUERY] {
+        let lexicon = app.get_json(&format!("/admin/lexicons/{id}")).await;
+        assert_eq!(lexicon["layer"], "plugin", "{id}");
+        assert_eq!(lexicon["plugin_id"], "q", "{id}");
+    }
+}
+
+#[tokio::test]
+#[serial]
+async fn deleting_a_lexicon_a_plugin_shares_hands_it_to_that_plugin() {
+    common::require_db!();
+    let app = TestApp::new().await;
+    let (status, body) = app
+        .post_json_status("/admin/lexicons", json!({ "lexicon_json": record() }))
+        .await;
+    assert_eq!(status, 201, "{body}");
+    let url = serve(&app, "q", json!({}), "").await;
+    install_accepting(&app, &url).await;
+
+    let (status, body) = app
+        .delete_json(&format!("/admin/lexicons/{RECORD}?delete_records=true"))
+        .await;
+    assert_eq!(status, 400, "{body}");
+    assert!(body.to_string().contains("'q'"), "{body}");
+    assert_eq!(
+        app.get_json(&format!("/admin/lexicons/{RECORD}")).await["layer"],
+        "manual"
+    );
+
+    let (status, body) = app.delete_json(&format!("/admin/lexicons/{RECORD}")).await;
+    assert_eq!(status, 200, "{body}");
+    assert!(body["warnings"].to_string().contains("'q'"), "{body}");
+    let lexicon = app.get_json(&format!("/admin/lexicons/{RECORD}")).await;
+    assert_eq!(lexicon["layer"], "plugin");
+    assert_eq!(lexicon["plugin_id"], "q");
+}
+
+#[tokio::test]
+#[serial]
+async fn a_lexicons_settings_survive_a_reclaim() {
+    common::require_db!();
+    let app = TestApp::new().await;
+    let url = serve(&app, "p", json!({}), "").await;
+    install_accepting(&app, &url).await;
+    for (lexicon, settings) in [
+        (record(), json!({ "indexed": false })),
+        (query(), json!({ "token_cost": 7, "rate_limited": false })),
+    ] {
+        let mut body = settings;
+        body["lexicon_json"] = lexicon;
+        let (status, body) = app.post_json_status("/admin/lexicons", body).await;
+        assert!(status == 200 || status == 201, "{status}: {body}");
+    }
+    let keep = format!("/admin/plugins/p?keep_lexicons={RECORD},{QUERY}");
+    let (status, body) = app.delete_json(&keep).await;
+    assert_eq!(status, 200, "{body}");
+    install_accepting(&app, &url).await;
+
+    let record = app.get_json(&format!("/admin/lexicons/{RECORD}")).await;
+    assert_eq!(record["plugin_id"], "p");
+    assert_eq!(record["indexed"], false, "{record}");
+    let query = app.get_json(&format!("/admin/lexicons/{QUERY}")).await;
+    assert_eq!(query["plugin_id"], "p");
+    assert_eq!(query["token_cost"], 7, "{query}");
+    assert_eq!(query["rate_limited"], false, "{query}");
 }

@@ -40,36 +40,52 @@ pub enum RecordScope {
 }
 
 /// The lexicons a plugin ships that another source on this instance already
-/// holds a different copy of. Those stay where they are, so the plugin's
-/// script for one is a named one, not a shipped one. An identical copy is
-/// shared, and one the plugin's own uninstall kept is taken back.
+/// holds. Those stay where they are, so the plugin's script for one is a
+/// named one, not a shipped one. One the plugin's own uninstall kept is taken
+/// back.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
-pub struct HeldElsewhere(HashSet<String>);
+pub struct HeldElsewhere {
+    held: HashSet<String>,
+    differs: HashSet<String>,
+}
 
 impl HeldElsewhere {
     pub fn of(state: &AppState, plugin: &PluginOrigin, manifest: Option<&PluginManifest>) -> Self {
-        Self(
-            manifest
-                .into_iter()
-                .flat_map(|m| m.lexicons.iter())
-                .filter_map(|lexicon| Some((lexicon.get("id")?.as_str()?, lexicon)))
-                .filter(|(id, lexicon)| {
-                    state.lexicons.held_by_other_than(id, plugin)
-                        && !state.lexicons.holds_same(id, lexicon)
-                })
-                .map(|(id, _)| id.to_string())
-                .collect(),
-        )
+        let mut this = Self::default();
+        let shipped = manifest
+            .into_iter()
+            .flat_map(|m| m.lexicons.iter())
+            .filter_map(|lexicon| Some((lexicon.get("id")?.as_str()?, lexicon)));
+        for (id, lexicon) in shipped {
+            if !state.lexicons.held_by_other_than(id, plugin) {
+                continue;
+            }
+            if !state.lexicons.holds_same(id, lexicon) {
+                this.differs.insert(id.to_string());
+            }
+            this.held.insert(id.to_string());
+        }
+        this
     }
 
+    /// Whether another source holds `id`, the same copy or not.
     pub fn contains(&self, id: &str) -> bool {
-        self.0.contains(id)
+        self.held.contains(id)
+    }
+
+    /// Whether another source holds a different copy of `id`.
+    pub fn differs(&self, id: &str) -> bool {
+        self.differs.contains(id)
     }
 }
 
 impl FromIterator<String> for HeldElsewhere {
     fn from_iter<I: IntoIterator<Item = String>>(iter: I) -> Self {
-        Self(iter.into_iter().collect())
+        let held: HashSet<String> = iter.into_iter().collect();
+        Self {
+            differs: held.clone(),
+            held,
+        }
     }
 }
 
@@ -127,8 +143,7 @@ pub fn covers(record_scripts: &[String], collection: &str) -> bool {
 pub enum RecordScriptsError {
     /// Wrong whatever this instance holds.
     Invalid(String),
-    /// Entries for lexicons another source here holds a different copy of,
-    /// which need `record_scripts:named` the plugin doesn't declare.
+    /// Entries for lexicons another source here holds, which need `record_scripts:named` the plugin doesn't declare.
     HeldElsewhere(Vec<String>),
 }
 
@@ -142,14 +157,14 @@ impl std::fmt::Display for RecordScriptsError {
                     .map(|e| format!("'{e}'"))
                     .collect::<Vec<_>>()
                     .join(", ");
-                let (noun, has) = if entries.len() == 1 {
-                    ("entry", "has a different copy of it")
+                let (noun, needs, has) = if entries.len() == 1 {
+                    ("entry", "needs", "has it")
                 } else {
-                    ("entries", "has a different copy of each")
+                    ("entries", "need", "has each")
                 };
                 write!(
                     f,
-                    "record_scripts {noun} {quoted} needs the capability '{}', because this \
+                    "record_scripts {noun} {quoted} {needs} the capability '{}', because this \
                      instance already {has} from another source",
                     PluginCapability::RecordScriptsNamed.as_str()
                 )

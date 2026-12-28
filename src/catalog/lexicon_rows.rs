@@ -289,10 +289,18 @@ pub(crate) async fn upsert_plugin(
     id: &str,
     lexicon_json: &Value,
     plugin: &PluginOrigin,
+    reclaim: bool,
 ) -> Result<Option<i32>, sqlx::Error> {
     let publisher = match &plugin.publisher_did {
         Some(_) => "happyview_lexicons.kept_from_publisher = ?",
         None => "happyview_lexicons.kept_from_publisher IS NULL",
+    };
+    let reclaims = if reclaim {
+        format!(
+            "OR (happyview_lexicons.source = 'manual' AND happyview_lexicons.kept_from_plugin = EXCLUDED.plugin_id AND {publisher})"
+        )
+    } else {
+        String::new()
     };
     let sql = adapt_sql(
         &format!(
@@ -309,7 +317,7 @@ pub(crate) async fn upsert_plugin(
             revision = happyview_lexicons.revision + 1,
             updated_at = ?
         WHERE (happyview_lexicons.source = 'plugin' AND happyview_lexicons.plugin_id = EXCLUDED.plugin_id)
-            OR (happyview_lexicons.source = 'manual' AND happyview_lexicons.kept_from_plugin = EXCLUDED.plugin_id AND {publisher})
+            {reclaims}
         RETURNING revision
         "#
         ),
@@ -322,7 +330,7 @@ pub(crate) async fn upsert_plugin(
         .bind(&plugin.plugin_id)
         .bind(&now)
         .bind(&now);
-    if let Some(did) = &plugin.publisher_did {
+    if let (true, Some(did)) = (reclaim, &plugin.publisher_did) {
         query = query.bind(did);
     }
     let row: Option<(i32,)> = query.fetch_optional(db).await?;
@@ -387,6 +395,31 @@ pub(crate) async fn adopt_plugin(
         .await?
         .rows_affected()
         > 0)
+}
+
+/// Hands `from`'s row to `to`, with `to`'s document and the row's settings.
+/// `None` when `from` does not own `id`.
+pub(crate) async fn hand_plugin(
+    db: &AnyPool,
+    backend: DatabaseBackend,
+    id: &str,
+    from: &str,
+    to: &str,
+    lexicon_json: &Value,
+) -> Result<Option<i32>, sqlx::Error> {
+    let sql = adapt_sql(
+        "UPDATE happyview_lexicons SET plugin_id = ?, lexicon_json = ?, plugin_dropped_at = NULL, revision = revision + 1, updated_at = ? WHERE id = ? AND source = 'plugin' AND plugin_id = ? RETURNING revision",
+        backend,
+    );
+    let row: Option<(i32,)> = crate::db::query_as(&sql)
+        .bind(to)
+        .bind(serde_json::to_string(lexicon_json).unwrap_or_default())
+        .bind(now_rfc3339())
+        .bind(id)
+        .bind(from)
+        .fetch_optional(db)
+        .await?;
+    Ok(row.map(|r| r.0))
 }
 
 pub(crate) async fn delete_plugin(

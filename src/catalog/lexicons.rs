@@ -532,8 +532,10 @@ impl LexiconCatalog {
         let id = lexicon.id()?;
         let mut parsed = lexicon.parse(1)?;
         let _gate = self.write_gate.lock().await;
+        let reclaim = !self.project.load().lexicons.contains_key(&id);
         let Some(revision) =
-            lexicon_rows::upsert_plugin(db, backend, &id, &lexicon.lexicon_json, plugin).await?
+            lexicon_rows::upsert_plugin(db, backend, &id, &lexicon.lexicon_json, plugin, reclaim)
+                .await?
         else {
             return Ok(None);
         };
@@ -618,6 +620,36 @@ impl LexiconCatalog {
             stored.kept_from = Some(plugin.clone());
         }
         Ok(adopted)
+    }
+
+    /// Hands `from`'s row for `id` to `to`, with `to`'s copy of the lexicon
+    /// and the row's settings. `false` when `from` does not own `id`.
+    pub async fn hand_plugin(
+        &self,
+        db: &AnyPool,
+        backend: DatabaseBackend,
+        id: &str,
+        from: &str,
+        to: &str,
+        lexicon_json: Value,
+    ) -> Result<bool, CatalogError> {
+        let mut parsed = ParsedLexicon::parse(lexicon_json.clone(), 1, None)
+            .map_err(|e| CatalogError::Invalid(format!("failed to parse lexicon: {e}")))?;
+        let _gate = self.write_gate.lock().await;
+        let Some(revision) =
+            lexicon_rows::hand_plugin(db, backend, id, from, to, &lexicon_json).await?
+        else {
+            return Ok(false);
+        };
+        if let Some(stored) = self.stored_mut().get_mut(id) {
+            parsed.revision = revision;
+            parsed.token_cost = stored.parsed.token_cost;
+            parsed.rate_limited = stored.parsed.rate_limited;
+            stored.parsed = parsed;
+            stored.plugin_id = Some(to.to_string());
+            stored.plugin_dropped = false;
+        }
+        Ok(true)
     }
 
     /// Marks `plugin_id`'s row for `id` as one the plugin no longer ships.
