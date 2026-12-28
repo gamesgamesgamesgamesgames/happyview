@@ -402,6 +402,12 @@ pub(super) struct PluginSummary {
     pub(super) registry: Option<PluginRegistryStatus>,
     pub(super) plugin_type: String,
     pub(super) namespace: Option<String>,
+    /// An interpreter's language, as scripts name it.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(super) language_id: Option<String>,
+    /// The file extensions an interpreter runs. Empty for any other plugin.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub(super) extensions: Vec<String>,
     #[serde(default)]
     pub(super) dependencies: Vec<crate::plugin::PluginDependency>,
     #[serde(default)]
@@ -494,6 +500,14 @@ pub(super) struct OfficialPluginSummary {
     /// The publisher's long-form prose, as published. Empty for a
     /// GitHub-sourced entry, which has no profile record behind it.
     pub(super) sections: crate::plugin::official_registry::PluginSections,
+    /// The latest version's licence, as an SPDX expression.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub(super) license: Option<String>,
+    /// The name a library plugin is required by, from the latest version.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub(super) namespace: Option<String>,
+    pub(super) keywords: Vec<String>,
+    pub(super) authors: Vec<crate::plugin::official_registry::CatalogueAuthor>,
 }
 
 #[derive(Serialize)]
@@ -615,6 +629,12 @@ pub(super) struct PluginPreviewResponse {
     pub(super) wasm_url: String,
     pub(super) plugin_type: String,
     pub(super) namespace: Option<String>,
+    /// An interpreter's language, as scripts name it.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(super) language_id: Option<String>,
+    /// The file extensions an interpreter runs. Empty for any other plugin.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub(super) extensions: Vec<String>,
     #[serde(default)]
     pub(super) dependencies: Vec<crate::plugin::PluginDependency>,
     #[serde(default)]

@@ -371,11 +371,13 @@ use super::types::{
     UpdatePluginSettingsBody,
 };
 
-/// The type/namespace/dependency/host/capability fields shared by every
+/// The type/namespace/language/dependency/host/capability fields shared by every
 /// `PluginSummary` and `PluginPreviewResponse` response.
 struct CapabilityFields {
     plugin_type: String,
     namespace: Option<String>,
+    language_id: Option<String>,
+    extensions: Vec<String>,
     dependencies: Vec<crate::plugin::PluginDependency>,
     allowed_hosts: Vec<String>,
     capabilities: capabilities::CapabilityReport,
@@ -410,6 +412,8 @@ fn capability_fields(p: &LoadedPlugin, held: &HeldElsewhere) -> CapabilityFields
     CapabilityFields {
         plugin_type: p.plugin_type().as_str().to_string(),
         namespace: p.namespace().map(String::from),
+        language_id: p.language_id().map(String::from),
+        extensions: p.extensions().into_iter().map(String::from).collect(),
         dependencies: p.dependencies().to_vec(),
         allowed_hosts: p.allowed_hosts().to_vec(),
         capabilities: report,
@@ -518,6 +522,8 @@ fn summarize(
         registry: registry_status(row, &p.info.version, entry),
         plugin_type: cap_fields.plugin_type,
         namespace: cap_fields.namespace,
+        language_id: cap_fields.language_id,
+        extensions: cap_fields.extensions,
         dependencies: cap_fields.dependencies,
         allowed_hosts: cap_fields.allowed_hosts,
         capabilities: cap_fields.capabilities,
@@ -944,6 +950,8 @@ pub(super) async fn preview(
         wasm_url: preview.wasm_url,
         plugin_type: cap_fields.plugin_type,
         namespace: cap_fields.namespace,
+        language_id: cap_fields.language_id,
+        extensions: cap_fields.extensions,
         dependencies: cap_fields.dependencies,
         allowed_hosts: cap_fields.allowed_hosts,
         capabilities: cap_fields.capabilities,
@@ -2293,6 +2301,10 @@ pub(super) async fn list_official(
             banner_url: p.banner_url.clone(),
             releases: p.releases.clone(),
             sections: p.sections.clone(),
+            license: p.license.clone(),
+            namespace: p.namespace.clone(),
+            keywords: p.keywords.clone(),
+            authors: p.authors.clone(),
         })
         .collect::<Vec<_>>();
 
@@ -2429,6 +2441,10 @@ mod tests {
             fingerprint: String::new(),
             releases: versions.iter().map(|v| release(v)).collect(),
             sections: Default::default(),
+            license: None,
+            namespace: None,
+            keywords: Vec::new(),
+            authors: Vec::new(),
             banner_url: None,
         }
     }

@@ -1272,3 +1272,21 @@ async fn validation_cannot_resolve_a_module() {
         .unwrap();
     assert_eq!(out.errors[0].message, "UNSUPPORTED", "{:?}", out.errors);
 }
+
+#[tokio::test]
+async fn the_plugin_list_names_an_interpreters_language_and_extensions() {
+    common::require_db!();
+    require_fixture!("interpreter_echo", "wasm32-unknown-unknown");
+    let app = TestApp::new().await;
+    let id = interpreter(&app).await;
+
+    let body = app.get_json("/admin/plugins").await;
+    let echo = body["plugins"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|p| p["id"] == id)
+        .expect("the interpreter is listed");
+    assert_eq!(echo["language_id"], "echo");
+    assert_eq!(echo["extensions"], json!(["echo"]));
+}
