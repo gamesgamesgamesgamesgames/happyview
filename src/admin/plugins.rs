@@ -7,6 +7,7 @@ use sha2::{Digest, Sha256};
 use std::collections::{HashMap, HashSet};
 
 use crate::AppState;
+use crate::catalog::PluginOrigin;
 use crate::db::{adapt_sql, now_rfc3339};
 use crate::error::AppError;
 use crate::event_log::{EventLog, Severity, log_event};
@@ -548,7 +549,7 @@ async fn summary_of(
 
 /// The lexicons `p` ships that another source here already holds.
 fn held_elsewhere(state: &AppState, p: &LoadedPlugin) -> HeldElsewhere {
-    HeldElsewhere::of(state, &p.info.id, p.manifest.as_ref())
+    HeldElsewhere::of(state, &p.origin(), p.manifest.as_ref())
 }
 
 /// What `summary` says about `p` on this instance: its lexicons, and what its
@@ -578,6 +579,7 @@ fn shipped_lexicons(
     held: &HeldElsewhere,
     backfills: bool,
 ) -> Vec<ShippedLexicon> {
+    let origin = p.origin();
     p.lexicons()
         .iter()
         .filter_map(|l| {
@@ -588,7 +590,9 @@ fn shipped_lexicons(
                 .map(str::to_string);
             let status = if held.contains(id) {
                 ShippedStatus::HeldElsewhere
-            } else if state.lexicons.plugin_owner(id).as_deref() == Some(p.info.id.as_str()) {
+            } else if state.lexicons.plugin_owner(id).as_deref() == Some(p.info.id.as_str())
+                || state.lexicons.kept_from(id, &origin)
+            {
                 ShippedStatus::Owned
             } else {
                 ShippedStatus::Adds
@@ -1007,12 +1011,20 @@ const PREVIEW_CHANGED: &str =
 /// so it needs `record_scripts:named` whatever the manifest ships.
 fn check_record_scripts_here(plugin: &LoadedPlugin, held: &HeldElsewhere) -> Result<(), AppError> {
     match plugin.manifest.as_ref() {
-        Some(manifest) => {
-            crate::plugin::records::validate(manifest, held).map_err(AppError::BadRequest)
-        }
+        Some(manifest) => crate::plugin::records::validate(manifest, held).map_err(|message| {
+            AppError::XrpcError {
+                status: StatusCode::BAD_REQUEST,
+                code: NOT_INSTALLABLE_HERE,
+                message,
+            }
+        }),
         None => Ok(()),
     }
 }
+
+/// How a refusal for a plugin read fine that this instance won't install is
+/// coded, so a client doesn't say it couldn't read the plugin.
+const NOT_INSTALLABLE_HERE: &str = "NotInstallableHere";
 
 /// What the event log records of what an install granted.
 fn log_grants(detail: &mut serde_json::Value, grants: &Grants) {
@@ -1392,6 +1404,10 @@ pub(super) async fn remove(
             .into_response());
     }
     require_disposal_permissions(&auth, &disposals).await?;
+    let mut origins = HashMap::new();
+    for id in &order {
+        origins.insert(id.clone(), origin_of(&state, id).await?);
+    }
 
     // Unloaded first, so nothing runs as the plugins while their lexicons
     // go. Should a release fail after this, the rows stay, and the plugins
@@ -1407,7 +1423,11 @@ pub(super) async fn remove(
 
     let mut outcome = ReleaseOutcome::default();
     for id in &removed {
-        let released = plugin_lexicons::release(&state, id, &disposals).await?;
+        let origin = match origins.remove(id) {
+            Some(origin) => origin,
+            None => origin_of(&state, id).await?,
+        };
+        let released = plugin_lexicons::release(&state, &origin, &disposals).await?;
         outcome.add(&state, &auth, released).await?;
     }
     let ReleaseOutcome {
@@ -1476,6 +1496,22 @@ pub(super) async fn remove(
             })),
         )
             .into_response())
+    }
+}
+
+/// Who `plugin_id` is, as the lexicons it ships remember it: loaded, or as
+/// its row has it.
+async fn origin_of(state: &AppState, plugin_id: &str) -> Result<PluginOrigin, AppError> {
+    if let Some(plugin) = state.plugin_registry.get(plugin_id).await {
+        return Ok(plugin.origin());
+    }
+    match unloaded_plugin(state, plugin_id).await {
+        Ok(plugin) => Ok(plugin.origin()),
+        Err(AppError::NotFound(_)) => Ok(PluginOrigin {
+            plugin_id: plugin_id.to_string(),
+            publisher_did: None,
+        }),
+        Err(e) => Err(e),
     }
 }
 
@@ -1601,7 +1637,8 @@ pub(super) async fn release_dropped(
         )));
     }
     require_disposal_permissions(&auth, &disposals).await?;
-    let released = plugin_lexicons::release_dropped(&state, &plugin_id, &disposals).await?;
+    let origin = origin_of(&state, &plugin_id).await?;
+    let released = plugin_lexicons::release_dropped(&state, &origin, &disposals).await?;
     let mut outcome = ReleaseOutcome::default();
     outcome.add(&state, &auth, released).await?;
     log_event(

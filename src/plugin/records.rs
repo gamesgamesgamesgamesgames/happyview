@@ -15,6 +15,7 @@ use happyview_plugin_sdk::wire::{RecordAction, RecordDecision, RecordScriptEvent
 use serde_json::Value;
 
 use crate::AppState;
+use crate::catalog::PluginOrigin;
 use crate::lua::scripts::{
     DeadLetterEntry, DeadLetterSource, RecordEventPayload, RecordHookOutcome,
 };
@@ -40,18 +41,19 @@ pub enum RecordScope {
 
 /// The lexicons a plugin ships that another source on this instance already
 /// holds. Those stay where they are, so the plugin's script for one is a
-/// named one, not a shipped one.
+/// named one, not a shipped one. One the plugin's own uninstall kept is not
+/// another source's: installing it again takes it back.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct HeldElsewhere(HashSet<String>);
 
 impl HeldElsewhere {
-    pub fn of(state: &AppState, plugin_id: &str, manifest: Option<&PluginManifest>) -> Self {
+    pub fn of(state: &AppState, plugin: &PluginOrigin, manifest: Option<&PluginManifest>) -> Self {
         Self(
             manifest
                 .into_iter()
                 .flat_map(|m| m.lexicons.iter())
                 .filter_map(|lexicon| lexicon.get("id").and_then(Value::as_str))
-                .filter(|id| state.lexicons.held_by_other_than(id, plugin_id))
+                .filter(|id| state.lexicons.held_by_other_than(id, plugin))
                 .map(str::to_string)
                 .collect(),
         )

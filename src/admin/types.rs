@@ -650,7 +650,8 @@ pub(super) struct ShippedLexicon {
 pub(super) enum ShippedStatus {
     /// The install adds it, owned by the plugin.
     Adds,
-    /// The plugin already owns it.
+    /// The plugin already owns it, or its uninstall kept it and installing
+    /// it again takes it back.
     Owned,
     /// Another source here holds it, and keeps it.
     HeldElsewhere,

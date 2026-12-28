@@ -1,7 +1,9 @@
 //! Lexicons a plugin ships. Installing the plugin stores them, indexed, as
 //! rows the plugin owns; uninstalling it keeps or removes each one, as the
 //! operator chooses. One an update stops shipping stays in use, still the
-//! plugin's, until the operator keeps or removes it the same way.
+//! plugin's, until the operator keeps or removes it the same way. Installing
+//! the same plugin again takes back what it kept, unless the operator has
+//! changed it since.
 
 use std::collections::{BTreeMap, HashSet};
 
@@ -9,7 +11,7 @@ use serde::{Deserialize, Serialize};
 use serde_json::Value;
 
 use crate::AppState;
-use crate::catalog::CatalogError;
+use crate::catalog::{CatalogError, PluginOrigin};
 use crate::event_log::{EventLog, Severity as EventSeverity, log_event};
 use crate::lexicon::validate::Severity;
 use crate::plugin::{LoadedPlugin, PluginManifest};
@@ -52,6 +54,8 @@ fn id_of(lexicon: &Value) -> Option<&str> {
 pub struct Synced {
     pub added: Vec<String>,
     pub updated: Vec<String>,
+    /// Ids an earlier install of the plugin kept, now the plugin's again.
+    pub reclaimed: Vec<String>,
     /// Ids the plugin ships that another source already holds. Those stay
     /// as they are.
     pub held_elsewhere: Vec<String>,
@@ -62,14 +66,15 @@ pub struct Synced {
 
 impl Synced {
     pub fn changed(&self) -> bool {
-        !(self.added.is_empty() && self.updated.is_empty())
+        !(self.added.is_empty() && self.updated.is_empty() && self.reclaimed.is_empty())
     }
 }
 
 /// Store `plugin`'s lexicons as it ships them now. One it owned and no
 /// longer ships is marked dropped and otherwise left as it is.
 pub async fn sync(state: &AppState, plugin: &LoadedPlugin) -> Result<Synced, CatalogError> {
-    let plugin_id = plugin.info.id.as_str();
+    let origin = plugin.origin();
+    let plugin_id = origin.plugin_id.as_str();
     let (db, backend) = (&state.db, state.db_backend);
     let owned: HashSet<String> = state
         .lexicons
@@ -88,12 +93,14 @@ pub async fn sync(state: &AppState, plugin: &LoadedPlugin) -> Result<Synced, Cat
         {
             continue;
         }
+        let kept = state.lexicons.kept_from(id, &origin);
         match state
             .lexicons
-            .put_plugin(db, backend, plugin_id, lexicon.clone())
+            .put_plugin(db, backend, &origin, lexicon.clone())
             .await?
         {
             Some(_) if owned.contains(id) => synced.updated.push(id.to_string()),
+            Some(_) if kept => synced.reclaimed.push(id.to_string()),
             Some(_) => synced.added.push(id.to_string()),
             None => synced.held_elsewhere.push(id.to_string()),
         }
@@ -161,9 +168,13 @@ async fn adopt_orphans(state: &AppState) {
         if installed.contains(&plugin) {
             continue;
         }
+        let origin = PluginOrigin {
+            plugin_id: plugin.clone(),
+            publisher_did: None,
+        };
         match state
             .lexicons
-            .adopt_plugin(&state.db, state.db_backend, &id, &plugin)
+            .adopt_plugin(&state.db, state.db_backend, &id, &origin)
             .await
         {
             Ok(true) => tracing::warn!(
@@ -222,41 +233,42 @@ pub struct Released {
     pub collections: Vec<String>,
 }
 
-/// Keep or remove each lexicon `plugin_id` owns, as `disposals` says. One
-/// it does not mention is kept.
+/// Keep or remove each lexicon `plugin` owns, as `disposals` says. One it
+/// does not mention is kept.
 pub async fn release(
     state: &AppState,
-    plugin_id: &str,
+    plugin: &PluginOrigin,
     disposals: &Disposals,
 ) -> Result<Released, CatalogError> {
     let owned = state
         .lexicons
-        .owned_by_plugin(&state.db, state.db_backend, plugin_id)
+        .owned_by_plugin(&state.db, state.db_backend, &plugin.plugin_id)
         .await?;
-    release_ids(state, plugin_id, owned, disposals).await
+    release_ids(state, plugin, owned, disposals).await
 }
 
 /// Keep or remove the dropped lexicons `disposals` names, leaving the rest
-/// waiting. An id that is not one of `plugin_id`'s dropped lexicons is
-/// refused before anything changes.
+/// waiting. An id that is not one of `plugin`'s dropped lexicons is refused
+/// before anything changes.
 pub async fn release_dropped(
     state: &AppState,
-    plugin_id: &str,
+    plugin: &PluginOrigin,
     disposals: &Disposals,
 ) -> Result<Released, CatalogError> {
-    let dropped = dropped(state, plugin_id);
+    let dropped = dropped(state, &plugin.plugin_id);
     if let Some(id) = disposals.keys().find(|id| !dropped.contains(id)) {
         return Err(CatalogError::Invalid(format!(
-            "'{id}' is not a lexicon the plugin '{plugin_id}' stopped shipping"
+            "'{id}' is not a lexicon the plugin '{}' stopped shipping",
+            plugin.plugin_id
         )));
     }
     let ids = disposals.keys().cloned().collect();
-    release_ids(state, plugin_id, ids, disposals).await
+    release_ids(state, plugin, ids, disposals).await
 }
 
 async fn release_ids(
     state: &AppState,
-    plugin_id: &str,
+    plugin: &PluginOrigin,
     ids: Vec<String>,
     disposals: &Disposals,
 ) -> Result<Released, CatalogError> {
@@ -267,7 +279,7 @@ async fn release_ids(
             Disposal::Keep => {
                 if state
                     .lexicons
-                    .adopt_plugin(db, backend, &id, plugin_id)
+                    .adopt_plugin(db, backend, &id, plugin)
                     .await?
                 {
                     released.kept.push(id);
@@ -280,7 +292,7 @@ async fn release_ids(
                     .is_some_and(|l| l.pointer("/defs/main/type") == Some(&"record".into()));
                 if !state
                     .lexicons
-                    .remove_plugin(db, backend, &id, plugin_id)
+                    .remove_plugin(db, backend, &id, &plugin.plugin_id)
                     .await?
                 {
                     continue;
@@ -342,6 +354,13 @@ mod tests {
 
     async fn state() -> AppState {
         test_state_with_pool(migrated_memory_pool().await)
+    }
+
+    fn origin(plugin_id: &str, publisher_did: Option<&str>) -> PluginOrigin {
+        PluginOrigin {
+            plugin_id: plugin_id.to_string(),
+            publisher_did: publisher_did.map(str::to_string),
+        }
     }
 
     #[test]
@@ -443,9 +462,10 @@ mod tests {
         assert!(again.dropped.is_empty());
 
         let not_dropped = Disposals::from([(QUERY.to_string(), Disposal::Keep)]);
-        assert!(release_dropped(&state, "p", &not_dropped).await.is_err());
+        let p = origin("p", None);
+        assert!(release_dropped(&state, &p, &not_dropped).await.is_err());
         let keep = Disposals::from([(RECORD.to_string(), Disposal::Keep)]);
-        let released = release_dropped(&state, "p", &keep).await.unwrap();
+        let released = release_dropped(&state, &p, &keep).await.unwrap();
         assert_eq!(released.kept, vec![RECORD.to_string()]);
         assert_eq!(
             state.lexicons.get_entry(RECORD).await.unwrap().layer,
@@ -481,7 +501,9 @@ mod tests {
             (QUERY.to_string(), Disposal::Keep),
             (RECORD.to_string(), Disposal::Remove),
         ]);
-        let released = release(&state, "p", &disposals).await.unwrap();
+        let released = release(&state, &origin("p", None), &disposals)
+            .await
+            .unwrap();
         assert_eq!(released.kept, vec![QUERY.to_string()]);
         assert_eq!(released.removed, vec![RECORD.to_string()]);
         assert_eq!(released.collections, vec![RECORD.to_string()]);
@@ -498,5 +520,114 @@ mod tests {
                 .unwrap()
                 .is_empty()
         );
+    }
+
+    #[tokio::test]
+    async fn a_reinstall_takes_back_what_its_uninstall_kept() {
+        let state = state().await;
+        sync(&state, &plugin(vec![record("a"), query()]))
+            .await
+            .unwrap();
+        let keep = Disposals::from([
+            (RECORD.to_string(), Disposal::Keep),
+            (QUERY.to_string(), Disposal::Keep),
+        ]);
+        release(&state, &origin("p", None), &keep).await.unwrap();
+        state.lexicons.load_from_db(&state.db).await.unwrap();
+        assert!(state.lexicons.kept_from(RECORD, &origin("p", None)));
+
+        let synced = sync(&state, &plugin(vec![record("b"), query()]))
+            .await
+            .unwrap();
+        assert_eq!(
+            synced.reclaimed,
+            vec![RECORD.to_string(), QUERY.to_string()]
+        );
+        assert!(synced.added.is_empty() && synced.held_elsewhere.is_empty());
+        let entry = state.lexicons.get_entry(RECORD).await.unwrap();
+        assert_eq!(entry.layer, Layer::Plugin);
+        assert_eq!(entry.value.raw["description"], "b");
+        assert_eq!(state.lexicons.plugin_owner(RECORD).as_deref(), Some("p"));
+        assert!(!state.lexicons.kept_from(RECORD, &origin("p", None)));
+    }
+
+    #[tokio::test]
+    async fn only_the_same_plugin_from_the_same_publisher_takes_a_kept_lexicon_back() {
+        let state = state().await;
+        let (db, backend) = (&state.db, state.db_backend);
+        let ours = origin("p", Some("did:plc:ours"));
+        state
+            .lexicons
+            .put_plugin(db, backend, &ours, record("a"))
+            .await
+            .unwrap();
+        assert!(
+            state
+                .lexicons
+                .adopt_plugin(db, backend, RECORD, &ours)
+                .await
+                .unwrap()
+        );
+
+        for other in [
+            origin("p", Some("did:plc:theirs")),
+            origin("p", None),
+            origin("q", Some("did:plc:ours")),
+        ] {
+            assert!(
+                state.lexicons.held_by_other_than(RECORD, &other),
+                "{other:?}"
+            );
+            let put = state
+                .lexicons
+                .put_plugin(db, backend, &other, record("theirs"))
+                .await
+                .unwrap();
+            assert!(put.is_none(), "{other:?}");
+        }
+        assert_eq!(
+            state.lexicons.get_entry(RECORD).await.unwrap().layer,
+            Layer::Manual
+        );
+
+        assert!(!state.lexicons.held_by_other_than(RECORD, &ours));
+        let put = state
+            .lexicons
+            .put_plugin(db, backend, &ours, record("b"))
+            .await
+            .unwrap();
+        assert!(put.is_some());
+        assert_eq!(state.lexicons.plugin_owner(RECORD).as_deref(), Some("p"));
+    }
+
+    #[tokio::test]
+    async fn an_operators_write_makes_a_kept_lexicon_theirs() {
+        let state = state().await;
+        sync(&state, &plugin(vec![record("a")])).await.unwrap();
+        let keep = Disposals::from([(RECORD.to_string(), Disposal::Keep)]);
+        release(&state, &origin("p", None), &keep).await.unwrap();
+        state
+            .lexicons
+            .put_manual(
+                &state.db,
+                state.db_backend,
+                LexiconWrite {
+                    lexicon_json: record("mine"),
+                    backfill: false,
+                    token_cost: None,
+                    authority_did: None,
+                    indexed: true,
+                    rate_limited: true,
+                },
+            )
+            .await
+            .unwrap();
+        assert!(!state.lexicons.kept_from(RECORD, &origin("p", None)));
+
+        let synced = sync(&state, &plugin(vec![record("a")])).await.unwrap();
+        assert_eq!(synced.held_elsewhere, vec![RECORD.to_string()]);
+        let entry = state.lexicons.get_entry(RECORD).await.unwrap();
+        assert_eq!(entry.layer, Layer::Manual);
+        assert_eq!(entry.value.raw["description"], "mine");
     }
 }
