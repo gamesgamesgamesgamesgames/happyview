@@ -674,6 +674,13 @@ impl LexiconCatalog {
         id: &str,
         lexicon_json: Value,
     ) -> Result<Option<i32>, NetworkWriteError> {
+        let declared = lexicon_json.get("id").and_then(Value::as_str);
+        if declared != Some(id) {
+            return Err(NetworkWriteError::Invalid(format!(
+                "the lexicon for '{id}' declares the id {}",
+                declared.map_or("nothing".to_string(), |d| format!("'{d}'"))
+            )));
+        }
         let _gate = self.write_gate.lock().await;
         let current = match self.get_network(id).await {
             Some(current) => current,
@@ -1406,6 +1413,15 @@ mod tests {
             );
             assert!(!catalog.remove_network(&db, backend, &man_id).await.unwrap());
             assert!(catalog.get(&man_id).await.is_some());
+
+            let other = catalog
+                .refresh_network(&db, backend, &net_id, record_json(&man_id))
+                .await;
+            assert!(matches!(other, Err(NetworkWriteError::Invalid(_))));
+            assert_eq!(
+                catalog.get_network(&net_id).await.unwrap().parsed.revision,
+                2
+            );
 
             catalog.remove(&db, backend, &net_id).await.unwrap();
             catalog.remove(&db, backend, &man_id).await.unwrap();

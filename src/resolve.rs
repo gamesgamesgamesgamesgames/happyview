@@ -84,14 +84,51 @@ pub async fn fetch_lexicon_from_pds(
         .await
         .map_err(|e| AppError::Internal(format!("invalid PDS response: {e}")))?;
 
-    body.get("value")
+    let value = body
+        .get("value")
         .cloned()
-        .ok_or_else(|| AppError::Internal("PDS response missing 'value' field".into()))
+        .ok_or_else(|| AppError::Internal("PDS response missing 'value' field".into()))?;
+    match value.get("id").and_then(serde_json::Value::as_str) {
+        Some(id) if id == nsid => Ok(value),
+        Some(id) => Err(AppError::BadRequest(format!(
+            "the lexicon record for {nsid} in {did}'s repo declares the id '{id}'"
+        ))),
+        None => Err(AppError::BadRequest(format!(
+            "the lexicon record for {nsid} in {did}'s repo has no id"
+        ))),
+    }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[tokio::test]
+    async fn a_lexicon_record_must_declare_the_nsid_it_was_fetched_as() {
+        use wiremock::matchers::{method, path};
+        use wiremock::{Mock, MockServer, ResponseTemplate};
+
+        let pds = MockServer::start().await;
+        Mock::given(method("GET"))
+            .and(path("/xrpc/com.atproto.repo.getRecord"))
+            .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({
+                "value": { "lexicon": 1, "id": "com.example.other", "defs": {} },
+            })))
+            .mount(&pds)
+            .await;
+        let http = reqwest::Client::new();
+        let fetched =
+            fetch_lexicon_from_pds(&http, &pds.uri(), "did:plc:authority", "com.example.thing")
+                .await;
+        assert!(
+            matches!(fetched, Err(AppError::BadRequest(_))),
+            "{fetched:?}"
+        );
+        let fetched =
+            fetch_lexicon_from_pds(&http, &pds.uri(), "did:plc:authority", "com.example.other")
+                .await;
+        assert!(fetched.is_ok(), "{fetched:?}");
+    }
 
     #[test]
     fn nsid_too_few_segments_is_error() {

@@ -1293,6 +1293,22 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn a_schema_event_whose_document_names_another_id_changes_nothing() {
+        let state = network_state().await;
+        let mut other = net_json("v2");
+        other["id"] = "com.example.elsewhere".into();
+        let outcome =
+            handle_lexicon_schema_event(&state, AUTHORITY, &net_event("update", Some(other))).await;
+        assert_eq!(outcome, RecordOutcome::Invalid);
+        let net = state.lexicons.get_network(NET).await.unwrap();
+        assert_eq!(
+            (net.parsed.revision, net.parsed.raw["id"].clone()),
+            (1, NET.into())
+        );
+        assert!(state.lexicons.get("com.example.elsewhere").await.is_none());
+    }
+
+    #[tokio::test]
     async fn a_schema_event_from_another_did_changes_nothing() {
         let state = network_state().await;
         let outcome = handle_lexicon_schema_event(
