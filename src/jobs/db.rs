@@ -650,6 +650,56 @@ pub async fn change_status(
     Ok(changed.rows_affected() > 0)
 }
 
+/// What [`retry_failed_job`] did.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum Retried {
+    Queued,
+    /// The job was no longer failed.
+    MovedOn,
+    /// A job with the same type and dedupe key is active, so the failed one
+    /// stays failed. Carries its id.
+    AlreadyActive(String),
+}
+
+/// Queue failed job `id` again with its input and progress, as a fresh run
+/// under its retry policy. `attempt` keeps counting, so a lease from an
+/// earlier run still can't write to it.
+pub async fn retry_failed_job(state: &AppState, id: &str) -> Result<Retried, AppError> {
+    let sql = adapt_sql(
+        "UPDATE happyview_jobs SET status = 'pending', error = NULL, result = NULL, \
+                started_at = NULL, completed_at = NULL, not_before = NULL, retries = 0, \
+                lost_leases = 0, claimed_by = NULL, lease_until = NULL \
+          WHERE id = ? AND status = 'failed' AND NOT EXISTS ( \
+                SELECT 1 FROM happyview_jobs other \
+                 WHERE other.job_type = happyview_jobs.job_type \
+                   AND other.dedupe_key = happyview_jobs.dedupe_key \
+                   AND other.status IN ('pending', 'running', 'pausing', 'paused', 'cancelling'))",
+        state.db_backend,
+    );
+    match crate::db::query(&sql).bind(id).execute(&state.db).await {
+        Ok(done) if done.rows_affected() > 0 => return Ok(Retried::Queued),
+        Ok(_) => {}
+        Err(e)
+            if e.as_database_error()
+                .is_some_and(|d| d.is_unique_violation()) => {}
+        Err(e) => return Err(AppError::Internal(format!("failed to retry job: {e}"))),
+    }
+    let active = adapt_sql(
+        "SELECT other.id FROM happyview_jobs other \
+           JOIN happyview_jobs failed ON failed.job_type = other.job_type \
+                                     AND failed.dedupe_key = other.dedupe_key \
+          WHERE failed.id = ? AND failed.status = 'failed' \
+            AND other.status IN ('pending', 'running', 'pausing', 'paused', 'cancelling')",
+        state.db_backend,
+    );
+    let existing: Option<(String,)> = crate::db::query_as(&active)
+        .bind(id)
+        .fetch_optional(&state.db)
+        .await
+        .map_err(|e| AppError::Internal(format!("failed to read active job: {e}")))?;
+    Ok(existing.map_or(Retried::MovedOn, |(other,)| Retried::AlreadyActive(other)))
+}
+
 /// Settle every job whose worker's lease ran out: its worker stopped, by a
 /// restart, a crash or a hang. A `cancelling` or `pausing` job is finalised
 /// as its request asked. A `running` one is queued again, unless it has now
@@ -1735,6 +1785,81 @@ mod lease_tests {
         assert_eq!(done.status, "completed");
         assert_eq!(done.result, Some(result));
         assert!(done.completed_at.is_some());
+    }
+
+    async fn fail(state: &AppState, owner: &str, id: &str) -> Lease {
+        let run = hold_job(state, id, owner).await.unwrap().unwrap();
+        let held = lease(owner, &run);
+        assert!(
+            finish(state, id, &held, Finish::Failed("boom"))
+                .await
+                .unwrap()
+        );
+        held
+    }
+
+    #[tokio::test]
+    async fn a_retried_job_runs_again_and_its_failed_run_cannot_write_to_it() {
+        let dbs = Databases::open().await;
+        for (a, _) in dbs.instances() {
+            let id = new_job(&a).await;
+            let failed_run = fail(&a, "a", &id).await;
+
+            assert_eq!(retry_failed_job(&a, &id).await.unwrap(), Retried::Queued);
+            let queued = job(&a, &id).await;
+            assert_eq!(queued.status, "pending", "{:?}", a.db_backend);
+            assert_eq!(queued.error, None);
+            assert_eq!(queued.completed_at, None);
+            assert_eq!(queued.retries, 0);
+            assert_eq!(queued.attempt, 1);
+
+            let stale = serde_json::json!({ "from": "failed run" });
+            assert!(
+                !finish(&a, &id, &failed_run, Finish::Completed(&stale))
+                    .await
+                    .unwrap()
+            );
+            let rerun = hold_job(&a, &id, "a").await.unwrap().unwrap();
+            assert_eq!(rerun.attempt, 2);
+        }
+        dbs.finish().await;
+    }
+
+    #[tokio::test]
+    async fn only_a_failed_job_is_retried() {
+        let dbs = Databases::open().await;
+        for (a, _) in dbs.instances() {
+            let id = new_job(&a).await;
+            assert_eq!(retry_failed_job(&a, &id).await.unwrap(), Retried::MovedOn);
+            assert_eq!(job(&a, &id).await.status, "pending", "{:?}", a.db_backend);
+        }
+        dbs.finish().await;
+    }
+
+    #[tokio::test]
+    async fn a_failed_job_stays_failed_while_one_with_its_dedupe_key_is_active() {
+        let dbs = Databases::open().await;
+        for (a, _) in dbs.instances() {
+            let input = serde_json::json!({});
+            let once =
+                || create_job_once(&a, "test.once", "key", &input, "did:plc:lease", None, None);
+            let CreatedOnce::Created(failed) = once().await.unwrap() else {
+                panic!("the first job is created");
+            };
+            fail(&a, "a", &failed).await;
+            let CreatedOnce::Created(active) = once().await.unwrap() else {
+                panic!("a second job is created once the first failed");
+            };
+
+            assert_eq!(
+                retry_failed_job(&a, &failed).await.unwrap(),
+                Retried::AlreadyActive(active),
+                "{:?}",
+                a.db_backend
+            );
+            assert_eq!(job(&a, &failed).await.status, "failed");
+        }
+        dbs.finish().await;
     }
 }
 
