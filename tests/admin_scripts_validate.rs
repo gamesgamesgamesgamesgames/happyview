@@ -226,8 +226,11 @@ async fn every_editor_template_saves() {
         return;
     }
 
-    let dir = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
-        .join("dashboard/src/core/screens/scripts/starters/lua");
+    let Some(dir) =
+        happyview::test_support::dashboard_path("src/core/screens/scripts/starters/lua")
+    else {
+        return;
+    };
     let mut templates: Vec<std::path::PathBuf> = std::fs::read_dir(&dir)
         .unwrap_or_else(|e| panic!("{}: {e}", dir.display()))
         .map(|entry| entry.unwrap().path())

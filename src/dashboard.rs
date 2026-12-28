@@ -109,7 +109,7 @@ pub enum Source {
 
 /// `STATIC_DIR` always wins, so the Docker image and a customised dashboard
 /// keep working. Unset, a build with the dashboard serves its own copy, and a
-/// headless build, or one compiled before `dashboard/` was built, serves none.
+/// headless build, or one compiled before the dashboard was fetched, serves none.
 pub fn source(static_dir: Option<&str>) -> Source {
     source_with(static_dir, embedded::holds_dashboard())
 }
@@ -461,10 +461,10 @@ mod embedded {
 
     use super::Assets;
 
-    /// A checkout without a build compiles with nothing in it, and serves
-    /// the root page's 404 until `dashboard/` is built.
+    /// A checkout that hasn't fetched the dashboard compiles with nothing in
+    /// it, and serves the root page's 404 until it has.
     #[derive(rust_embed::Embed)]
-    #[folder = "dashboard/dist/"]
+    #[folder = "dashboard/package/dist/embedded/"]
     #[allow_missing = true]
     pub(super) struct Build;
 
@@ -809,7 +809,7 @@ mod tests {
     /// one compiles too, and this is what notices.
     #[cfg(feature = "embedded-dashboard")]
     #[test]
-    #[ignore = "needs dashboard/dist; CI's frontend job runs it"]
+    #[ignore = "needs scripts/fetch-dashboard.sh; CI's frontend job runs it"]
     fn the_embedded_copy_holds_the_dashboard() {
         use embedded::{Build, RustEmbedAssets};
 
@@ -821,7 +821,7 @@ mod tests {
         });
         assert!(
             has_sentinel,
-            "dashboard/dist was not built with the base path sentinel"
+            "the embedded dashboard was not built with the base path sentinel"
         );
         assert!(RustEmbedAssets.get("index.html").is_some());
         assert!(RustEmbedAssets.get("lexicons/_/index.html").is_some());

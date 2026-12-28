@@ -188,9 +188,9 @@ default = ["embedded-dashboard"]
 # the only path a script run can take.
 lua-reference = ["dep:mlua"]
 # The dashboard compiled into the binary, served under /dashboard when
-# STATIC_DIR is unset. It embeds whatever `bun run build` in dashboard/ left
-# in dashboard/dist, and nothing when there is none. A build without it and
-# without STATIC_DIR is headless: it serves no dashboard.
+# STATIC_DIR is unset. It embeds what `scripts/fetch-dashboard.sh` left in
+# dashboard/package/dist/embedded, and nothing when there is none. A build
+# without it and without STATIC_DIR is headless: it serves no dashboard.
 embedded-dashboard = ["dep:rust-embed"]
 # `happyview::testkit`'s `ProviderApp` and the provider conformance cases,
 # with the contract crate's `ScriptedSource`, for a record provider's tests.

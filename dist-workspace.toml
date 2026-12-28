@@ -21,7 +21,7 @@ targets = [
 # uploads into that release, and release-artifacts.yml publishes it.
 dispatch-releases = true
 create-release = false
-# Builds the dashboard and stamps the tag's version before each local build.
+# Fetches the dashboard and stamps the tag's version before each local build.
 github-build-setup = "../build-setup.yml"
 # release.yml carries hand-added version-stamp steps in the plan, global and
 # host jobs; `dist generate` would drop them, so it is told not to own the file.

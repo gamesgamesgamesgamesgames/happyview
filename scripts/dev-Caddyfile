@@ -34,18 +34,6 @@
 		reverse_proxy happyview:3000
 	}
 
-	# The dashboard's generated files come from HappyView, the rest of it
-	# from the Astro dev server.
-	handle /dashboard/dashboard.json {
-		reverse_proxy happyview:3000
-	}
-	handle /dashboard/client-metadata.json {
-		reverse_proxy happyview:3000
-	}
-	handle /dashboard* {
-		reverse_proxy dashboard:3001
-	}
-
 	# Everything else → HappyView
 	handle {
 		reverse_proxy happyview:3000

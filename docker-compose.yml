@@ -61,7 +61,6 @@ services:
       - "3080:80"
     depends_on:
       - happyview
-      - dashboard
 
   tunnel:
     image: alpine:latest
@@ -81,21 +80,10 @@ services:
         restart: true
     restart: unless-stopped
 
-  dashboard:
-    image: oven/bun:1.4-alpine
-    working_dir: /app
-    command: sh -c "bun install && bun run dev --host 0.0.0.0 --port 3001 --allowed-hosts"
-    ports:
-      - "3001:3001"
-    volumes:
-      - ./dashboard:/app
-      - dashboard-node-modules:/app/node_modules
-
 volumes:
   # Uncomment if using Postgres:
   # pgdata:
   cargo-registry:
   cargo-git:
   cargo-target:
-  dashboard-node-modules:
   tunnel-url:

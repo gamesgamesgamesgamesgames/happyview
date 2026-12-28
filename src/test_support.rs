@@ -483,6 +483,24 @@ pub fn unavailable(what: &str) {
 pub const NO_DATABASE: &str =
     "TEST_DATABASE_URL is not set (e.g. sqlite:///tmp/happyview-test.db?mode=rwc)";
 
+/// The message for a test that reads the dashboard's source.
+pub const NO_DASHBOARD: &str =
+    "dashboard/package is not here: fetch it with `bash scripts/fetch-dashboard.sh`";
+
+/// `rel` in the dashboard `scripts/fetch-dashboard.sh` fetched, or `None`
+/// once [`unavailable`] lets the test skip.
+#[track_caller]
+pub fn dashboard_path(rel: &str) -> Option<std::path::PathBuf> {
+    let path = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+        .join("dashboard/package")
+        .join(rel);
+    if path.exists() {
+        return Some(path);
+    }
+    unavailable(NO_DASHBOARD);
+    None
+}
+
 /// A fixed P-256 public key as a DID document's multikey: a `#atproto_kem`
 /// key for an account that tests treat as ready to receive its space repos.
 pub fn kem_multikey() -> String {

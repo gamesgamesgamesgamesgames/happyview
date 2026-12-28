@@ -1,10 +1,10 @@
-FROM oven/bun:1.4-alpine AS frontend
+FROM alpine:3.22 AS dashboard
 
-WORKDIR /app/dashboard
-COPY dashboard/package.json dashboard/bun.lock ./
-RUN bun install --frozen-lockfile
-COPY dashboard/ .
-RUN bun run build
+RUN apk add --no-cache bash curl openssl tar
+WORKDIR /app
+COPY dashboard.lock ./
+COPY scripts/fetch-dashboard.sh scripts/
+RUN bash scripts/fetch-dashboard.sh
 
 FROM rust:1.97.1-bookworm AS builder
 
@@ -88,7 +88,7 @@ COPY --from=builder /app/target/release/happyview /usr/local/bin/happyview
 COPY --from=builder /app/target/release/happyview-codemod /usr/local/bin/happyview-codemod
 # CI hands these in as downloaded artifacts, which keep no file modes.
 RUN chmod +x /usr/local/bin/happyview /usr/local/bin/happyview-codemod
-COPY --from=frontend /app/dashboard/dist /srv/static
+COPY --from=dashboard /app/dashboard/package/dist/embedded /srv/static
 COPY entrypoint.sh /entrypoint.sh
 RUN chmod +x /entrypoint.sh
 

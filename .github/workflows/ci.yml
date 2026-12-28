@@ -151,7 +151,7 @@ jobs:
           filters: |
             server:
               - 'src/**'
-              - 'dashboard/**'
+              - 'dashboard.lock'
               - 'migrations/**'
               - 'tests/**'
               - 'Cargo.*'
@@ -261,6 +261,9 @@ jobs:
       - name: Checkout repository
         uses: actions/checkout@v7
 
+      - name: Fetch the dashboard
+        run: bash scripts/fetch-dashboard.sh
+
       - name: Cache cargo
         uses: Swatinem/rust-cache@v2
         with:
@@ -339,6 +342,9 @@ jobs:
     steps:
       - name: Checkout repository
         uses: actions/checkout@v7
+
+      - name: Fetch the dashboard
+        run: bash scripts/fetch-dashboard.sh
 
       # Instrumented for coverage, so these shards keep their own cache rather
       # than evicting the plain `test` one.
@@ -550,6 +556,9 @@ jobs:
       - name: Checkout repository
         uses: actions/checkout@v7
 
+      - name: Fetch the dashboard
+        run: bash scripts/fetch-dashboard.sh
+
       - name: Cache cargo
         uses: Swatinem/rust-cache@v2
         with:
@@ -678,6 +687,9 @@ jobs:
       - name: Checkout repository
         uses: actions/checkout@v7
 
+      - name: Fetch the dashboard
+        run: bash scripts/fetch-dashboard.sh
+
       # Its own key: the feature set differs from every other test build, so
       # sharing `test` would trade one cache's contents for the other's.
       - name: Cache cargo
@@ -790,28 +802,8 @@ jobs:
       - name: Checkout repository
         uses: actions/checkout@v7
 
-      - name: Setup Bun
-        uses: oven-sh/setup-bun@v2
-
-      - name: Install dependencies
-        working-directory: dashboard
-        run: bun install --frozen-lockfile
-
-      - name: Typecheck
-        working-directory: dashboard
-        run: bun run typecheck
-
-      - name: Lint
-        working-directory: dashboard
-        run: bun run lint
-
-      - name: Unit tests
-        working-directory: dashboard
-        run: bun test
-
-      - name: Build the dashboard
-        working-directory: dashboard
-        run: bun run build
+      - name: Fetch the dashboard
+        run: bash scripts/fetch-dashboard.sh
 
       - name: Cache cargo
         uses: Swatinem/rust-cache@v2
@@ -831,9 +823,9 @@ jobs:
             echo "no lib test binary was built (got '$bin')" >&2
             exit 1
           fi
-          mv dashboard/dist dashboard/dist.aside
+          mv dashboard/package dashboard/package.aside
           "$bin" dashboard:: --include-ignored
-          mv dashboard/dist.aside dashboard/dist
+          mv dashboard/package.aside dashboard/package
 
   lint:
     concurrency:
@@ -979,15 +971,32 @@ jobs:
       - name: Checkout repository
         uses: actions/checkout@v7
 
+      - name: Read the dashboard pin
+        id: pin
+        run: echo "version=$(sed -n 's/^version[[:space:]]*=[[:space:]]*"\([^"]*\)".*/\1/p' dashboard.lock)" >> "$GITHUB_OUTPUT"
+
+      # The suite and its stack live with the dashboard, at the release this
+      # build serves.
+      - name: Checkout the dashboard's suite
+        uses: actions/checkout@v7
+        with:
+          repository: happyproto/happyview-dashboard
+          ref: v${{ steps.pin.outputs.version }}
+          path: dashboard-suite
+          persist-credentials: false
+
+      - name: Fetch the dashboard
+        run: bash scripts/fetch-dashboard.sh
+
       - name: Setup Bun
         uses: oven-sh/setup-bun@v2
 
-      - name: Install dashboard dependencies
-        working-directory: dashboard
+      - name: Install the suite's dependencies
+        working-directory: dashboard-suite
         run: bun install --frozen-lockfile
 
       - name: Install Playwright browsers
-        working-directory: dashboard
+        working-directory: dashboard-suite
         run: bun x playwright install chromium --with-deps
 
       - name: Download server binary
@@ -996,24 +1005,28 @@ jobs:
           name: happyview-server
           path: .builder-override/app/target/release
 
-      - name: Log in to GitHub Container Registry
-        uses: docker/login-action@v4
-        with:
-          registry: ghcr.io
-          username: ${{ github.actor }}
-          password: ${{ secrets.GITHUB_TOKEN }}
+      - name: Set up Docker Buildx
+        uses: docker/setup-buildx-action@v4
 
-      # The stack's `lua` interpreter is the published plugin, bind-mounted by
-      # docker-compose.e2e.yml, and saving a script asks the interpreter its
-      # language names whether the body is one it can run. The directory is
-      # gitignored, so without this step Docker binds an empty one, every save
-      # is refused and `globalSetup` stops the run. Same pinned version as
-      # `e2e-tests`, since the script is the one place it is written down.
+      # The image as release builds it, around the binary build-server made.
+      - name: Build the image
+        uses: docker/build-push-action@v7
+        with:
+          context: .
+          build-contexts: builder=.builder-override
+          load: true
+          tags: happyview:e2e
+
       - name: Fetch the stack's interpreter
+        working-directory: dashboard-suite
         run: bash scripts/fetch-lua-plugin.sh
 
       - name: Start E2E services
-        run: docker compose -f docker-compose.e2e.yml -f docker-compose.e2e.ci.yml up -d --build --wait
+        working-directory: dashboard-suite
+        env:
+          HAPPYVIEW_IMAGE: happyview:e2e
+          DASHBOARD_DIST: ${{ github.workspace }}/dashboard/package/dist/embedded
+        run: docker compose -f e2e/stack/compose.yml up -d --wait
         timeout-minutes: 10
 
       - name: Log resolved Tranquil PDS image
@@ -1022,24 +1035,30 @@ jobs:
             --format 'tranquil-pds resolved to {{.RepoTags}} digest {{.RepoDigests}}'
 
       - name: Run Playwright tests
-        working-directory: dashboard
+        working-directory: dashboard-suite
         run: bun x playwright test
 
       - name: Dump container logs
         if: failure()
-        run: docker compose -f docker-compose.e2e.yml -f docker-compose.e2e.ci.yml logs
+        working-directory: dashboard-suite
+        env:
+          HAPPYVIEW_IMAGE: happyview:e2e
+        run: docker compose -f e2e/stack/compose.yml logs
 
       - name: Upload Playwright report
         if: failure()
         uses: actions/upload-artifact@v7
         with:
           name: playwright-report
-          path: dashboard/playwright-report/
+          path: dashboard-suite/playwright-report/
           retention-days: 14
 
       - name: Stop E2E services
         if: always()
-        run: docker compose -f docker-compose.e2e.yml -f docker-compose.e2e.ci.yml down -v
+        working-directory: dashboard-suite
+        env:
+          HAPPYVIEW_IMAGE: happyview:e2e
+        run: docker compose -f e2e/stack/compose.yml down -v
 
   # ---------------------------------------------------------------------------
   # PR builds — compile + Docker on every PR push so reviewers can test

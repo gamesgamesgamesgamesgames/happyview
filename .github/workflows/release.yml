@@ -192,10 +192,8 @@ jobs:
         shell: "bash"
         env:
           "TAG": "${{ inputs.tag }}"
-      - name: "Setup Bun"
-        uses: "oven-sh/setup-bun@v2"
-      - name: "Build the dashboard"
-        run: "cd dashboard && bun install --frozen-lockfile && bun run build"
+      - name: "Fetch the dashboard"
+        run: "bash scripts/fetch-dashboard.sh"
         shell: "bash"
       - name: Install dist
         run: ${{ matrix.install_dist.run }}
