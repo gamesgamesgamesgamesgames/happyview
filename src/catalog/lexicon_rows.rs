@@ -178,7 +178,7 @@ pub(crate) async fn update_manual_document(
     lexicon_json: &Value,
 ) -> Result<Option<i32>, sqlx::Error> {
     let sql = adapt_sql(
-        "UPDATE happyview_lexicons SET lexicon_json = ?, revision = revision + 1, updated_at = ? WHERE id = ? AND source = 'manual' AND revision = ? RETURNING revision",
+        "UPDATE happyview_lexicons SET lexicon_json = ?, kept_from_plugin = NULL, kept_from_publisher = NULL, revision = revision + 1, updated_at = ? WHERE id = ? AND source = 'manual' AND revision = ? RETURNING revision",
         backend,
     );
     let row: Option<(i32,)> = crate::db::query_as(&sql)
