@@ -61,7 +61,6 @@ services:
       - "3080:80"
     depends_on:
       - happyview
-      - web
 
   tunnel:
     image: alpine:latest
@@ -81,24 +80,10 @@ services:
         restart: true
     restart: unless-stopped
 
-  web:
-    image: node:24-alpine
-    working_dir: /app
-    command: sh -c "npm install && npm run dev"
-    ports:
-      - "3001:3001"
-    volumes:
-      - ./web:/app
-      - web-node-modules:/app/node_modules
-    environment:
-      HOSTNAME: ${WEB_HOSTNAME}
-      API_URL: ${API_URL}
-
 volumes:
   # Uncomment if using Postgres:
   # pgdata:
   cargo-registry:
   cargo-git:
   cargo-target:
-  web-node-modules:
   tunnel-url:

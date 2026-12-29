@@ -1,11 +1,10 @@
-FROM node:22-alpine AS frontend
+FROM alpine:3.22 AS dashboard
 
-WORKDIR /app/web
-COPY web/package.json web/package-lock.json ./
-RUN npm ci
-COPY web/ .
-ENV NEXT_PUBLIC_BASE_PATH=/__HAPPYVIEW_BP__
-RUN npm run build
+RUN apk add --no-cache bash curl openssl tar
+WORKDIR /app
+COPY dashboard.lock ./
+COPY scripts/fetch-dashboard.sh scripts/
+RUN bash scripts/fetch-dashboard.sh
 
 FROM rust:1.97.1-bookworm AS builder
 
@@ -89,9 +88,9 @@ COPY --from=builder /app/target/release/happyview /usr/local/bin/happyview
 COPY --from=builder /app/target/release/happyview-codemod /usr/local/bin/happyview-codemod
 # CI hands these in as downloaded artifacts, which keep no file modes.
 RUN chmod +x /usr/local/bin/happyview /usr/local/bin/happyview-codemod
-COPY --from=frontend /app/web/out /srv/static
+COPY --from=dashboard /app/dashboard/package/dist/embedded /srv/static
 COPY entrypoint.sh /entrypoint.sh
-RUN chmod +x /entrypoint.sh && touch /srv/static/.base-path-pending
+RUN chmod +x /entrypoint.sh
 
 ENV STATIC_DIR=/srv/static
 

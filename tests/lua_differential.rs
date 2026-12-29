@@ -150,11 +150,12 @@ fn corpus() -> Vec<(String, String)> {
     let mut out = Vec::new();
     // The codemod's directory holds its inputs beside its outputs, and only
     // the outputs are v3 scripts.
+    let starters = happyview::test_support::dashboard_path("src/core/screens/scripts/starters/lua");
     for (dir, suffix) in [
-        ("tests/codemod/cases", ".expected.lua"),
-        ("web/src/lib/lua-templates", ".lua"),
+        (Some(root.join("tests/codemod/cases")), ".expected.lua"),
+        (starters, ".lua"),
     ] {
-        let dir = root.join(dir);
+        let Some(dir) = dir else { continue };
         let mut paths: Vec<_> = std::fs::read_dir(&dir)
             .unwrap_or_else(|e| panic!("{}: {e}", dir.display()))
             .map(|entry| entry.unwrap().path())
