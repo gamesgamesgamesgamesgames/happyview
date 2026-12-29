@@ -1923,6 +1923,17 @@ async fn a_reinstall_takes_back_kept_lexicons_only_from_the_same_publisher() {
 
     install(&app, STRANGER, &preview(&app, STRANGER).await).await;
     let (status, body) = app
+        .post_json_status(
+            "/admin/lexicons",
+            json!({
+                "lexicon_json": app.get_json(&format!("/admin/lexicons/{KEPT}")).await["lexicon_json"],
+                "indexed": false,
+                "token_cost": 7,
+            }),
+        )
+        .await;
+    assert!(status == 200 || status == 201, "{status}: {body}");
+    let (status, body) = app
         .delete_json(&format!("/admin/plugins/kept?keep_lexicons={KEPT}"))
         .await;
     assert_eq!(status, 200, "{body}");
@@ -1939,5 +1950,8 @@ async fn a_reinstall_takes_back_kept_lexicons_only_from_the_same_publisher() {
     let same = preview(&app, STRANGER).await;
     assert_eq!(same["lexicons"][0]["status"], "owned", "{same}");
     install(&app, STRANGER, &same).await;
-    assert_eq!(layer(&app).await, "plugin");
+    let reclaimed = app.get_json(&format!("/admin/lexicons/{KEPT}")).await;
+    assert_eq!(reclaimed["layer"], "plugin");
+    assert_eq!(reclaimed["indexed"], false, "{reclaimed}");
+    assert_eq!(reclaimed["token_cost"], 7, "{reclaimed}");
 }

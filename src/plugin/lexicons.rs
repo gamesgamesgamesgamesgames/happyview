@@ -94,7 +94,7 @@ pub async fn sync(state: &AppState, plugin: &LoadedPlugin) -> Result<Synced, Cat
         {
             continue;
         }
-        let kept = state.lexicons.kept_from(id, &origin);
+        let kept = state.lexicons.reclaims(id, &origin, lexicon);
         match state
             .lexicons
             .put_plugin(db, backend, &origin, lexicon.clone())
@@ -232,16 +232,45 @@ pub struct Released {
     /// Removed record lexicons no other layer defines, whose records are
     /// still to be deleted.
     pub collections: Vec<String>,
-    /// Removed lexicons another installed plugin ships the same copy of,
+    /// Removed lexicons another installed plugin ships a compatible copy of,
     /// which that plugin now owns.
     pub handed: Vec<Handed>,
 }
 
-/// A lexicon handed to another installed plugin that ships the same copy.
+/// A lexicon handed to another installed plugin that ships a compatible copy.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize)]
 pub struct Handed {
     pub id: String,
     pub plugin: String,
+    /// Sharers whose copies differ from the one handed over, when no
+    /// sharer's copy covers the others.
+    pub differing: Vec<String>,
+}
+
+impl Handed {
+    /// What an operator is told about this hand-off.
+    pub fn warnings(&self) -> Vec<String> {
+        let mut warnings = vec![format!(
+            "'{}' stays, because the plugin '{}' ships a compatible copy, and is now that plugin's",
+            self.id, self.plugin
+        )];
+        if !self.differing.is_empty() {
+            warnings.push(differing(&self.id, &self.differing));
+        }
+        warnings
+    }
+}
+
+/// No sharer's copy covers the others', so the one held is kept.
+pub fn differing(id: &str, plugins: &[String]) -> String {
+    let names = plugins
+        .iter()
+        .map(|p| format!("'{p}'"))
+        .collect::<Vec<_>>()
+        .join(", ");
+    format!(
+        "no plugin's copy of '{id}' covers the others', so this instance keeps the copy it had; the plugins {names} ship copies that differ from it"
+    )
 }
 
 /// Installed plugins, other than those in `except`, that ship a copy of `id`
@@ -252,6 +281,15 @@ pub async fn sharers(
     id: &str,
     except: &[String],
 ) -> Result<Vec<(PluginOrigin, Value)>, CatalogError> {
+    Ok(ranked(state, id, except).await?.0)
+}
+
+/// [`sharers`], and whether the first one's copy covers every other's.
+async fn ranked(
+    state: &AppState,
+    id: &str,
+    except: &[String],
+) -> Result<(Vec<(PluginOrigin, Value)>, bool), CatalogError> {
     let unloaded = state
         .plugin_registry
         .unloaded()
@@ -282,17 +320,66 @@ pub async fn sharers(
             )
         })
     };
-    if let Some(i) = found.iter().position(|(_, copy)| covers(copy)) {
-        let superset = found.remove(i);
-        found.insert(0, superset);
+    let covered = match found.iter().position(|(_, copy)| covers(copy)) {
+        Some(i) => {
+            let superset = found.remove(i);
+            found.insert(0, superset);
+            true
+        }
+        None => false,
+    };
+    Ok((found, covered))
+}
+
+/// Who takes `id` over, and with which copy: the covering sharer's, else
+/// the one held here, which every sharer's is compatible with.
+struct Successor {
+    origin: PluginOrigin,
+    lexicon: Value,
+    differing: Vec<String>,
+}
+
+async fn successor(
+    state: &AppState,
+    id: &str,
+    except: &[String],
+) -> Result<Option<Successor>, CatalogError> {
+    let (sharers, covered) = ranked(state, id, except).await?;
+    let Some((origin, copy)) = sharers.first().cloned() else {
+        return Ok(None);
+    };
+    if covered {
+        return Ok(Some(Successor {
+            origin,
+            lexicon: copy,
+            differing: Vec::new(),
+        }));
     }
-    Ok(found)
+    let Some(here) = state.lexicons.held_document(id) else {
+        return Ok(None);
+    };
+    let differing = sharers
+        .iter()
+        .filter(|(_, copy)| {
+            !matches!(
+                compat::compare(&here, copy),
+                LexiconMatch::Compatible(Compatibility::Identical | Compatibility::Equivalent)
+            )
+        })
+        .map(|(o, _)| o.plugin_id.clone())
+        .collect();
+    Ok(Some(Successor {
+        origin,
+        lexicon: here,
+        differing,
+    }))
 }
 
 /// Who takes `id` over once its holder lets it go, and the settings it
 /// carries across, read while it is still here.
 pub struct Handoff {
     pub sharers: Vec<(PluginOrigin, Value)>,
+    successor: Option<Successor>,
     settings: Option<Settings>,
 }
 
@@ -303,15 +390,22 @@ struct Settings {
     rate_limited: bool,
 }
 
+impl Handoff {
+    pub fn is_empty(&self) -> bool {
+        self.successor.is_none()
+    }
+}
+
 pub async fn handoff(
     state: &AppState,
     id: &str,
     except: &[String],
 ) -> Result<Handoff, CatalogError> {
     let sharers = sharers(state, id, except).await?;
-    let settings = match sharers.is_empty() {
-        true => None,
-        false => state
+    let successor = successor(state, id, except).await?;
+    let settings = match successor {
+        None => None,
+        Some(_) => state
             .lexicons
             .get_listing(&state.db, state.db_backend, id)
             .await?
@@ -322,47 +416,99 @@ pub async fn handoff(
                 rate_limited: l.rate_limited,
             }),
     };
-    Ok(Handoff { sharers, settings })
+    Ok(Handoff {
+        sharers,
+        successor,
+        settings,
+    })
 }
 
-/// Gives the lexicon to the first of `handoff`'s sharers once its holder has
-/// let it go, with the settings it had.
+/// Gives the stored row for `id` to `handoff`'s successor in place, keeping
+/// its settings, instead of removing it. Only a row of `from` when given.
+/// `None` when there is no successor or no such row.
+pub async fn hand_row(
+    state: &AppState,
+    id: &str,
+    from: Option<crate::catalog::Layer>,
+    handoff: Handoff,
+) -> Result<Option<Handed>, CatalogError> {
+    let Some(successor) = handoff.successor else {
+        return Ok(None);
+    };
+    if !state
+        .lexicons
+        .hand_row(
+            &state.db,
+            state.db_backend,
+            id,
+            from,
+            &successor.origin,
+            successor.lexicon,
+        )
+        .await?
+    {
+        return Ok(None);
+    }
+    notify_collections(state).await;
+    Ok(Some(Handed {
+        id: id.to_string(),
+        plugin: successor.origin.plugin_id,
+        differing: successor.differing,
+    }))
+}
+
+/// Gives `id` to `handoff`'s successor once its holder, which kept no row,
+/// has let it go, with the settings it had, in one write.
 pub async fn hand_to_sharer(
     state: &AppState,
+    id: &str,
     handoff: Handoff,
-) -> Result<Option<String>, CatalogError> {
-    let (db, backend) = (&state.db, state.db_backend);
-    for (origin, lexicon) in handoff.sharers {
-        if state
-            .lexicons
-            .put_plugin(db, backend, &origin, lexicon.clone())
-            .await?
-            .is_none()
-        {
-            continue;
-        }
-        if let Some(s) = &handoff.settings {
-            state
-                .lexicons
-                .put_plugin_settings(
-                    db,
-                    backend,
-                    &origin.plugin_id,
-                    crate::catalog::LexiconWrite {
-                        lexicon_json: lexicon,
-                        backfill: s.backfill,
-                        token_cost: s.token_cost,
-                        authority_did: None,
-                        indexed: s.indexed,
-                        rate_limited: s.rate_limited,
-                    },
-                )
-                .await?;
-        }
-        notify_collections(state).await;
-        return Ok(Some(origin.plugin_id));
+) -> Result<Option<Handed>, CatalogError> {
+    let Some(successor) = handoff.successor else {
+        return Ok(None);
+    };
+    let settings = handoff.settings.unwrap_or(Settings {
+        backfill: true,
+        token_cost: None,
+        indexed: true,
+        rate_limited: true,
+    });
+    let write = crate::catalog::LexiconWrite {
+        lexicon_json: successor.lexicon,
+        backfill: settings.backfill,
+        token_cost: settings.token_cost,
+        authority_did: None,
+        indexed: settings.indexed,
+        rate_limited: settings.rate_limited,
+    };
+    if state
+        .lexicons
+        .insert_plugin(&state.db, state.db_backend, &successor.origin, write)
+        .await?
+        .is_none()
+    {
+        return Ok(None);
     }
-    Ok(None)
+    notify_collections(state).await;
+    Ok(Some(Handed {
+        id: id.to_string(),
+        plugin: successor.origin.plugin_id,
+        differing: successor.differing,
+    }))
+}
+
+/// Replaces the operator's own copy of `id` with `lexicon`, keeping its
+/// settings, while it is still at `revision`. `false` when it changed.
+pub async fn update_operator_copy(
+    state: &AppState,
+    id: &str,
+    revision: i32,
+    lexicon: Value,
+) -> Result<bool, CatalogError> {
+    state
+        .lexicons
+        .update_manual_document(&state.db, state.db_backend, id, revision, lexicon)
+        .await
 }
 
 /// Keep or remove each lexicon `plugin` owns, as `disposals` says. One it
@@ -428,15 +574,23 @@ async fn release_ids(
                 }
             }
             Disposal::Remove => {
-                if let Some((to, lexicon)) = sharers(state, &id, leaving).await?.into_iter().next()
+                if let Some(to) = successor(state, &id, leaving).await?
                     && state
                         .lexicons
-                        .hand_plugin(db, backend, &id, &plugin.plugin_id, &to.plugin_id, lexicon)
+                        .hand_plugin(
+                            db,
+                            backend,
+                            &id,
+                            &plugin.plugin_id,
+                            &to.origin.plugin_id,
+                            to.lexicon,
+                        )
                         .await?
                 {
                     released.handed.push(Handed {
                         id,
-                        plugin: to.plugin_id,
+                        plugin: to.origin.plugin_id,
+                        differing: to.differing,
                     });
                     continue;
                 }
@@ -505,6 +659,31 @@ mod tests {
             manifest: Some(manifest),
         }
     }
+
+    /// [`plugin`], installed from the registry of `did:plc:pub`.
+    fn from_registry(lexicons: Vec<Value>) -> LoadedPlugin {
+        LoadedPlugin {
+            source: PluginSource::Url {
+                url: "https://registry.test/p".into(),
+                sha256: None,
+                registry: Some(Box::new(crate::plugin::RegistryInstall {
+                    did: PUBLISHER.into(),
+                    name: "p".into(),
+                    channel: None,
+                    version: "1.0.0".into(),
+                    version_uri: None,
+                    manifest_cid: None,
+                    manifest_url: String::new(),
+                    manifest_blob_cid: String::new(),
+                    package_url: String::new(),
+                    package_cid: String::new(),
+                })),
+            },
+            ..plugin(lexicons)
+        }
+    }
+
+    const PUBLISHER: &str = "did:plc:pub";
 
     async fn state() -> AppState {
         test_state_with_pool(migrated_memory_pool().await)
@@ -679,20 +858,19 @@ mod tests {
     #[tokio::test]
     async fn a_reinstall_takes_back_what_its_uninstall_kept() {
         let state = state().await;
-        sync(&state, &plugin(vec![record("a"), query()]))
+        let p = origin("p", Some(PUBLISHER));
+        sync(&state, &from_registry(vec![record("a"), query()]))
             .await
             .unwrap();
         let keep = Disposals::from([
             (RECORD.to_string(), Disposal::Keep),
             (QUERY.to_string(), Disposal::Keep),
         ]);
-        release(&state, &origin("p", None), &keep, &[])
-            .await
-            .unwrap();
+        release(&state, &p, &keep, &[]).await.unwrap();
         state.lexicons.load_from_db(&state.db).await.unwrap();
-        assert!(state.lexicons.kept_from(RECORD, &origin("p", None)));
+        assert!(state.lexicons.kept_from(RECORD, &p));
 
-        let synced = sync(&state, &plugin(vec![record("b"), query()]))
+        let synced = sync(&state, &from_registry(vec![record("b"), query()]))
             .await
             .unwrap();
         assert_eq!(
@@ -704,7 +882,66 @@ mod tests {
         assert_eq!(entry.layer, Layer::Plugin);
         assert_eq!(entry.value.raw["description"], "b");
         assert_eq!(state.lexicons.plugin_owner(RECORD).as_deref(), Some("p"));
-        assert!(!state.lexicons.kept_from(RECORD, &origin("p", None)));
+        assert!(!state.lexicons.kept_from(RECORD, &p));
+    }
+
+    #[tokio::test]
+    async fn a_reinstall_from_a_url_leaves_what_its_uninstall_kept() {
+        let state = state().await;
+        sync(&state, &plugin(vec![record("a")])).await.unwrap();
+        let keep = Disposals::from([(RECORD.to_string(), Disposal::Keep)]);
+        release(&state, &origin("p", None), &keep, &[])
+            .await
+            .unwrap();
+
+        let synced = sync(&state, &plugin(vec![record("a")])).await.unwrap();
+        assert_eq!(synced.held_elsewhere, vec![RECORD.to_string()]);
+        assert_eq!(
+            state.lexicons.get_entry(RECORD).await.unwrap().layer,
+            Layer::Manual
+        );
+    }
+
+    #[tokio::test]
+    async fn a_reinstall_takes_back_only_a_copy_that_is_the_kept_one_or_extends_it() {
+        let wider = serde_json::json!({
+            "lexicon": 1, "id": RECORD,
+            "defs": {"main": {"type": "record", "key": "tid", "record": {
+                "type": "object", "properties": {"extra": {"type": "string"}},
+            }}},
+        });
+        let narrower = record("a");
+        let other_key = serde_json::json!({
+            "lexicon": 1, "id": RECORD,
+            "defs": {"main": {"type": "record", "key": "any", "record": {"type": "object", "properties": {}}}},
+        });
+        for (kept, shipped, reclaims) in [
+            (narrower.clone(), narrower.clone(), true),
+            (narrower.clone(), wider.clone(), true),
+            (wider.clone(), narrower.clone(), false),
+            (narrower.clone(), other_key, false),
+        ] {
+            let state = state().await;
+            let p = origin("p", Some(PUBLISHER));
+            sync(&state, &from_registry(vec![kept])).await.unwrap();
+            let keep = Disposals::from([(RECORD.to_string(), Disposal::Keep)]);
+            release(&state, &p, &keep, &[]).await.unwrap();
+
+            assert_eq!(
+                state.lexicons.reclaims(RECORD, &p, &shipped),
+                reclaims,
+                "{shipped}"
+            );
+            let synced = sync(&state, &from_registry(vec![shipped.clone()]))
+                .await
+                .unwrap();
+            assert_eq!(synced.reclaimed.len(), usize::from(reclaims), "{shipped}");
+            assert_eq!(
+                synced.held_elsewhere.len(),
+                usize::from(!reclaims),
+                "{shipped}"
+            );
+        }
     }
 
     #[tokio::test]
@@ -731,7 +968,9 @@ mod tests {
             origin("q", Some("did:plc:ours")),
         ] {
             assert!(
-                state.lexicons.held_by_other_than(RECORD, &other),
+                state
+                    .lexicons
+                    .held_by_other_than(RECORD, &other, &record("theirs")),
                 "{other:?}"
             );
             let put = state
@@ -746,7 +985,11 @@ mod tests {
             Layer::Manual
         );
 
-        assert!(!state.lexicons.held_by_other_than(RECORD, &ours));
+        assert!(
+            !state
+                .lexicons
+                .held_by_other_than(RECORD, &ours, &record("b"))
+        );
         let put = state
             .lexicons
             .put_plugin(db, backend, &ours, record("b"))

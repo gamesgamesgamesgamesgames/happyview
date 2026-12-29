@@ -10,6 +10,7 @@ use tracing::{info, warn};
 
 use super::{CatalogError, Entry, Layer, lexicon_rows};
 use crate::db::DatabaseBackend;
+use crate::lexicon::compat::{self, Compatibility, LexiconMatch};
 use crate::lexicon::{LexiconType, ParsedLexicon};
 use crate::project::{ProjectLexicon, SharedSnapshot, shared_empty};
 
@@ -515,6 +516,14 @@ impl LexiconCatalog {
         }
     }
 
+    /// The revision of the operator's own copy of `id`.
+    pub fn manual_revision(&self, id: &str) -> Option<i32> {
+        self.stored()
+            .get(id)
+            .filter(|s| s.layer == Layer::Manual)
+            .map(|s| s.parsed.revision)
+    }
+
     /// Whether `plugin`'s uninstall kept `id`, untouched since.
     pub fn kept_from(&self, id: &str, plugin: &PluginOrigin) -> bool {
         self.stored()
@@ -522,14 +531,36 @@ impl LexiconCatalog {
             .is_some_and(|s| s.kept_from.as_ref() == Some(plugin))
     }
 
-    /// Whether a source other than `plugin` holds `id`: a project file, a
-    /// stored row its uninstall did not keep, or another plugin.
-    pub fn held_by_other_than(&self, id: &str, plugin: &PluginOrigin) -> bool {
-        self.project.load().lexicons.contains_key(id)
-            || self.stored().get(id).is_some_and(|s| {
-                s.plugin_id.as_ref() != Some(&plugin.plugin_id)
-                    && s.kept_from.as_ref() != Some(plugin)
+    /// Whether installing `plugin` with its copy `lexicon` takes back the row
+    /// its uninstall kept: only from a registry, and only when that copy is
+    /// the kept one or extends it.
+    pub fn reclaims(&self, id: &str, plugin: &PluginOrigin, lexicon: &Value) -> bool {
+        plugin.publisher_did.is_some()
+            && !self.project.load().lexicons.contains_key(id)
+            && self.stored().get(id).is_some_and(|s| {
+                s.kept_from.as_ref() == Some(plugin)
+                    && matches!(
+                        compat::compare(&s.parsed.raw, lexicon),
+                        LexiconMatch::Compatible(
+                            Compatibility::Identical
+                                | Compatibility::Equivalent
+                                | Compatibility::Extends
+                        )
+                    )
             })
+    }
+
+    /// Whether a source other than `plugin` holds `id`: a project file, a
+    /// stored row it can't take back with `lexicon`, or another plugin.
+    pub fn held_by_other_than(&self, id: &str, plugin: &PluginOrigin, lexicon: &Value) -> bool {
+        if self.project.load().lexicons.contains_key(id) {
+            return true;
+        }
+        let other = self
+            .stored()
+            .get(id)
+            .is_some_and(|s| s.plugin_id.as_ref() != Some(&plugin.plugin_id));
+        other && !self.reclaims(id, plugin, lexicon)
     }
 
     /// Stores `plugin`'s copy of a lexicon it ships, indexed unless the
@@ -553,7 +584,7 @@ impl LexiconCatalog {
         let id = lexicon.id()?;
         let mut parsed = lexicon.parse(1)?;
         let _gate = self.write_gate.lock().await;
-        let reclaim = !self.project.load().lexicons.contains_key(&id);
+        let reclaim = self.reclaims(&id, plugin, &lexicon.lexicon_json);
         let Some(revision) =
             lexicon_rows::upsert_plugin(db, backend, &id, &lexicon.lexicon_json, plugin, reclaim)
                 .await?
@@ -673,6 +704,81 @@ impl LexiconCatalog {
         Ok(true)
     }
 
+    /// Gives the stored row for `id` to `to` in place, with `lexicon_json`
+    /// and the row's settings, so its collection stays tracked throughout.
+    /// Only a manual or network row, or one of `from` when given; `false`
+    /// when there is none.
+    pub async fn hand_row(
+        &self,
+        db: &AnyPool,
+        backend: DatabaseBackend,
+        id: &str,
+        from: Option<Layer>,
+        to: &PluginOrigin,
+        lexicon_json: Value,
+    ) -> Result<bool, CatalogError> {
+        let mut parsed = ParsedLexicon::parse(lexicon_json.clone(), 1, None)
+            .map_err(|e| CatalogError::Invalid(format!("failed to parse lexicon: {e}")))?;
+        let _gate = self.write_gate.lock().await;
+        let Some(revision) = lexicon_rows::hand_row(
+            db,
+            backend,
+            id,
+            from.map(Layer::as_str),
+            &to.plugin_id,
+            &lexicon_json,
+        )
+        .await?
+        else {
+            return Ok(false);
+        };
+        if let Some(stored) = self.stored_mut().get_mut(id) {
+            parsed.revision = revision;
+            parsed.token_cost = stored.parsed.token_cost;
+            parsed.rate_limited = stored.parsed.rate_limited;
+            stored.parsed = parsed;
+            stored.layer = Layer::Plugin;
+            stored.authority_did = None;
+            stored.plugin_id = Some(to.plugin_id.clone());
+            stored.plugin_dropped = false;
+            stored.kept_from = None;
+        }
+        Ok(true)
+    }
+
+    /// Stores `plugin`'s row for an id no row holds, with `lexicon`'s
+    /// settings, in one write. `None` when a row already holds it.
+    pub async fn insert_plugin(
+        &self,
+        db: &AnyPool,
+        backend: DatabaseBackend,
+        plugin: &PluginOrigin,
+        lexicon: LexiconWrite,
+    ) -> Result<Option<i32>, CatalogError> {
+        let id = lexicon.id()?;
+        let mut parsed = lexicon.parse(1)?;
+        let _gate = self.write_gate.lock().await;
+        let Some(revision) =
+            lexicon_rows::insert_plugin(db, backend, &id, &plugin.plugin_id, &lexicon).await?
+        else {
+            return Ok(None);
+        };
+        parsed.revision = revision;
+        self.stored_mut().insert(
+            id,
+            StoredLexicon {
+                parsed,
+                layer: Layer::Plugin,
+                authority_did: None,
+                indexed: lexicon.indexed,
+                plugin_id: Some(plugin.plugin_id.clone()),
+                plugin_dropped: false,
+                kept_from: None,
+            },
+        );
+        Ok(Some(revision))
+    }
+
     /// Marks `plugin_id`'s row for `id` as one the plugin no longer ships.
     /// It stays the plugin's, and in use, until the operator keeps or
     /// removes it.
@@ -758,6 +864,45 @@ impl LexiconCatalog {
             },
         );
         Ok(revision)
+    }
+
+    /// Replaces the document of the operator's own copy of `id`, keeping its
+    /// settings, while it is still at `revision`. `false` when it isn't.
+    pub async fn update_manual_document(
+        &self,
+        db: &AnyPool,
+        backend: DatabaseBackend,
+        id: &str,
+        revision: i32,
+        lexicon_json: Value,
+    ) -> Result<bool, CatalogError> {
+        let _gate = self.write_gate.lock().await;
+        let Some(old) = self
+            .stored()
+            .get(id)
+            .filter(|s| s.layer == Layer::Manual)
+            .map(|s| (s.parsed.token_cost, s.parsed.rate_limited))
+        else {
+            return Ok(false);
+        };
+        let mut parsed = ParsedLexicon::parse(lexicon_json.clone(), revision, old.0)
+            .map_err(|e| CatalogError::Invalid(format!("failed to parse lexicon: {e}")))?;
+        parsed.rate_limited = old.1;
+        let Some(revision) =
+            lexicon_rows::update_manual_document(db, backend, id, revision, &lexicon_json).await?
+        else {
+            return Ok(false);
+        };
+        parsed.revision = revision;
+        if let Some(stored) = self
+            .stored_mut()
+            .get_mut(id)
+            .filter(|s| s.layer == Layer::Manual)
+        {
+            stored.parsed = parsed;
+            stored.kept_from = None;
+        }
+        Ok(true)
     }
 
     pub async fn put_network(

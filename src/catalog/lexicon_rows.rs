@@ -168,6 +168,29 @@ pub(crate) async fn get_full(
     Ok(row.map(full))
 }
 
+/// Replaces the document of the manual row for `id` while it is still at
+/// `revision`, keeping its settings. `None` when it isn't.
+pub(crate) async fn update_manual_document(
+    db: &AnyPool,
+    backend: DatabaseBackend,
+    id: &str,
+    revision: i32,
+    lexicon_json: &Value,
+) -> Result<Option<i32>, sqlx::Error> {
+    let sql = adapt_sql(
+        "UPDATE happyview_lexicons SET lexicon_json = ?, kept_from_plugin = NULL, kept_from_publisher = NULL, revision = revision + 1, updated_at = ? WHERE id = ? AND source = 'manual' AND revision = ? RETURNING revision",
+        backend,
+    );
+    let row: Option<(i32,)> = crate::db::query_as(&sql)
+        .bind(lexicon_json.to_string())
+        .bind(now_rfc3339())
+        .bind(id)
+        .bind(revision)
+        .fetch_optional(db)
+        .await?;
+    Ok(row.map(|(r,)| r))
+}
+
 pub(crate) async fn upsert_manual(
     db: &AnyPool,
     backend: DatabaseBackend,
@@ -438,6 +461,71 @@ pub(crate) async fn hand_plugin(
         .bind(now_rfc3339())
         .bind(id)
         .bind(from)
+        .fetch_optional(db)
+        .await?;
+    Ok(row.map(|r| r.0))
+}
+
+/// Gives the row for `id` to `to` in place, with `lexicon_json` and the
+/// row's settings. Only a manual or network row, or one of `source` when
+/// given. `None` when there is none.
+pub(crate) async fn hand_row(
+    db: &AnyPool,
+    backend: DatabaseBackend,
+    id: &str,
+    source: Option<&str>,
+    to: &str,
+    lexicon_json: &Value,
+) -> Result<Option<i32>, sqlx::Error> {
+    let only = match source {
+        Some(_) => "source = ?",
+        None => "source IN ('manual', 'network')",
+    };
+    let sql = adapt_sql(
+        &format!(
+            "UPDATE happyview_lexicons SET source = 'plugin', plugin_id = ?, lexicon_json = ?, authority_did = NULL, plugin_dropped_at = NULL, kept_from_plugin = NULL, kept_from_publisher = NULL, revision = revision + 1, updated_at = ? WHERE id = ? AND {only} RETURNING revision"
+        ),
+        backend,
+    );
+    let mut query = crate::db::query_as(&sql)
+        .bind(to)
+        .bind(serde_json::to_string(lexicon_json).unwrap_or_default())
+        .bind(now_rfc3339())
+        .bind(id);
+    if let Some(source) = source {
+        query = query.bind(source);
+    }
+    let row: Option<(i32,)> = query.fetch_optional(db).await?;
+    Ok(row.map(|r| r.0))
+}
+
+/// Inserts `plugin`'s row for `id` with `lexicon`'s settings. `None` when a
+/// row already holds `id`.
+pub(crate) async fn insert_plugin(
+    db: &AnyPool,
+    backend: DatabaseBackend,
+    id: &str,
+    plugin_id: &str,
+    lexicon: &LexiconWrite,
+) -> Result<Option<i32>, sqlx::Error> {
+    let sql = adapt_sql(
+        r#"
+        INSERT INTO happyview_lexicons (id, lexicon_json, backfill, token_cost, indexed, rate_limited, source, plugin_id, created_at)
+        VALUES (?, ?, ?, ?, ?, ?, 'plugin', ?, ?)
+        ON CONFLICT (id) DO NOTHING
+        RETURNING revision
+        "#,
+        backend,
+    );
+    let row: Option<(i32,)> = crate::db::query_as(&sql)
+        .bind(id)
+        .bind(serde_json::to_string(&lexicon.lexicon_json).unwrap_or_default())
+        .bind(if lexicon.backfill { 1_i32 } else { 0_i32 })
+        .bind(lexicon.token_cost)
+        .bind(if lexicon.indexed { 1_i32 } else { 0_i32 })
+        .bind(if lexicon.rate_limited { 1_i32 } else { 0_i32 })
+        .bind(plugin_id)
+        .bind(now_rfc3339())
         .fetch_optional(db)
         .await?;
     Ok(row.map(|r| r.0))

@@ -564,10 +564,6 @@ pub(super) fn shared_records(id: &str, sharers: &[(PluginOrigin, Value)]) -> Str
     )
 }
 
-pub(super) fn handed_to(id: &str, plugin: &str) -> String {
-    format!("the plugin '{plugin}' ships the same '{id}', so it stays, now that plugin's")
-}
-
 /// Why a lexicon has no records of its own to delete. A query or procedure
 /// is an endpoint, and the records its script reads or writes belong to a
 /// record lexicon nobody asked about.
@@ -614,8 +610,10 @@ pub(super) async fn delete_lexicon(
     // still exists: its type, and whether this caller may delete records at
     // all. Removing it first and then refusing would leave the lexicon gone
     // and the records orphaned, which is the state this route exists to stop.
+    // Held to the hand-off, so the plugin chosen can't be uninstalled first.
+    let _changes = state.plugin_registry.lock_changes().await;
     let handoff = crate::plugin::lexicons::handoff(&state, &id, &[]).await?;
-    if params.delete_records && !handoff.sharers.is_empty() {
+    if params.delete_records && !handoff.is_empty() {
         return Err(AppError::BadRequest(shared_records(&id, &handoff.sharers)));
     }
     let mut counted: Option<i64> = None;
@@ -663,14 +661,18 @@ pub(super) async fn delete_lexicon(
     if !edits.is_empty() {
         super::project_edits::edit(&state, ProjectEdit::All(edits), &auth).await?;
     }
-    if owner != super::project_edits::Owner::Project
-        && !state.lexicons.remove(&state.db, backend, &id).await?
-        && !declared
-    {
-        return Err(AppError::NotFound(format!("lexicon '{id}' not found")));
-    }
-    if let Some(plugin) = crate::plugin::lexicons::hand_to_sharer(&state, handoff).await? {
-        warnings.push(handed_to(&id, &plugin));
+    let handed = if owner == super::project_edits::Owner::Project {
+        crate::plugin::lexicons::hand_to_sharer(&state, &id, handoff).await?
+    } else {
+        state.lexicons.check_writable(&id)?;
+        match crate::plugin::lexicons::hand_row(&state, &id, None, handoff).await? {
+            Some(handed) => Some(handed),
+            None if state.lexicons.remove(&state.db, backend, &id).await? || declared => None,
+            None => return Err(AppError::NotFound(format!("lexicon '{id}' not found"))),
+        }
+    };
+    if let Some(handed) = handed {
+        warnings.extend(handed.warnings());
     }
     // Before the job: this stops live indexing, so the delete is not racing
     // Jetstream putting the same collection's records back as it runs.

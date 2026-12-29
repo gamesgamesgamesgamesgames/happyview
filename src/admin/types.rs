@@ -382,6 +382,13 @@ pub(super) struct PluginSummary {
     pub(super) dropped_lexicons: Vec<String>,
     /// Every lexicon the plugin ships, and where each stands here.
     pub(super) shipped_lexicons: Vec<ShippedLexicon>,
+    /// On an install, the operator's own lexicons updated to the plugin's
+    /// copy as `update_lexicons` asked.
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub(super) updated_lexicons: Vec<String>,
+    /// Those `update_lexicons` asked for that weren't updated, and why.
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub(super) not_updated_lexicons: Vec<serde_json::Value>,
     /// What the manifest at the plugin's URL asked beyond the operator's
     /// consent when it loaded, left out until a reload accepts it.
     pub(super) beyond_consent: Vec<String>,
@@ -594,6 +601,10 @@ pub(super) struct AddPluginBody {
     pub(super) preview_digest: Option<crate::plugin::consent::PreviewDigest>,
     #[serde(flatten)]
     pub(super) accepted: crate::plugin::consent::Accepted,
+    /// Operator lexicons to update to the plugin's copy, each one the
+    /// preview marked `updatable`.
+    #[serde(default)]
+    pub(super) update_lexicons: Vec<String>,
 }
 
 #[derive(Deserialize)]
@@ -682,6 +693,11 @@ pub(super) struct ShippedLexicon {
     /// here.
     #[serde(skip_serializing_if = "Vec::is_empty")]
     pub(super) changes: Vec<crate::lexicon::compat::Change>,
+    /// For `shared`: the operator's own copy, which the plugin's extends.
+    /// Naming it in an install's `update_lexicons` updates it to the
+    /// plugin's copy.
+    #[serde(skip_serializing_if = "std::ops::Not::not")]
+    pub(super) updatable: bool,
 }
 
 #[derive(Serialize, Debug, Clone, Copy, PartialEq, Eq)]
