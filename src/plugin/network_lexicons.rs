@@ -33,14 +33,15 @@ pub struct Resolution {
 
 /// Fetches `nsid` from its authority and computes its record's CID.
 pub async fn resolve(state: &AppState, nsid: &str) -> Result<Resolved, String> {
-    let (authority_did, pds) = state
+    let authority = state
         .lexicon_authorities
         .lookup(&state.http, &state.config.plc_url, nsid)
         .await
         .map_err(|e| AppError::from(e).to_string())?;
-    let lexicon = crate::resolve::fetch_lexicon_from_pds(&state.http, &pds, &authority_did, nsid)
+    let lexicon = crate::resolve::fetch_lexicon_from_pds(&state.http, &authority, nsid)
         .await
         .map_err(|e| e.to_string())?;
+    let authority_did = authority.did;
     let cid = crate::cid_verify::compute_record_cid(&lexicon)
         .ok_or_else(|| format!("the record for '{nsid}' can't be encoded to compute its CID"))?
         .to_string();

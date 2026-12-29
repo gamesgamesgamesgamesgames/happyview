@@ -1737,7 +1737,29 @@ async fn network_record(app: &TestApp) {
 
 const AUTHORITY: &str = "did:plc:authority";
 
+/// A schema event from `AUTHORITY`, whose repo then proves `body` for
+/// `RECORD`, or proves it holds nothing there.
 async fn schema_event(app: &TestApp, action: &str, body: Option<Value>) {
+    let signer = happyview::record_proof::fixture::Signer::new(4);
+    app.state.lexicon_authorities.fix(
+        &format!("{AUTHORITY}/{RECORD}"),
+        signer.authority(AUTHORITY, &app.mock_server.uri()),
+    );
+    let car = match &body {
+        Some(body) => signer.record_car(AUTHORITY, "com.atproto.lexicon.schema", RECORD, body),
+        None => signer.record_car(
+            AUTHORITY,
+            "com.atproto.lexicon.schema",
+            "com.example.zzz",
+            &json!({}),
+        ),
+    };
+    wiremock::Mock::given(wiremock::matchers::path("/xrpc/com.atproto.sync.getRecord"))
+        .and(wiremock::matchers::query_param("did", AUTHORITY))
+        .respond_with(wiremock::ResponseTemplate::new(200).set_body_bytes(car))
+        .up_to_n_times(1)
+        .mount(&app.mock_server)
+        .await;
     let event = happyview::record_handler::RecordEvent {
         did: AUTHORITY.into(),
         collection: "com.atproto.lexicon.schema".into(),
@@ -2021,9 +2043,11 @@ async fn a_held_authority_change_is_applied_only_when_accepted() {
     assert!(lexicon.get("pending_update").is_none());
 
     hold_new_authority(&app, Some(extended())).await;
-    app.state
-        .lexicon_authorities
-        .fix(RECORD, NEW_AUTHORITY, &app.mock_server.uri());
+    app.state.lexicon_authorities.fix(
+        RECORD,
+        happyview::record_proof::fixture::Signer::new(4)
+            .authority(NEW_AUTHORITY, &app.mock_server.uri()),
+    );
     let (status, body) = app
         .post_json_status(&pending, json!({ "accept": true }))
         .await;
@@ -2043,9 +2067,11 @@ async fn a_held_authority_change_isnt_accepted_once_the_nsid_resolves_elsewhere(
     let url = serve(&app, "p", json!({ "lexicons": [record()] }), "").await;
     install_accepting(&app, &url).await;
     hold_new_authority(&app, Some(extended())).await;
-    app.state
-        .lexicon_authorities
-        .fix(RECORD, AUTHORITY, &app.mock_server.uri());
+    app.state.lexicon_authorities.fix(
+        RECORD,
+        happyview::record_proof::fixture::Signer::new(4)
+            .authority(AUTHORITY, &app.mock_server.uri()),
+    );
 
     let pending = format!("/admin/network-lexicons/{RECORD}/pending");
     let (status, body) = app

@@ -8,8 +8,9 @@ use crate::catalog::LexiconCatalog;
 use crate::config::Config;
 use crate::db;
 use crate::dns::NativeDnsResolver;
+use crate::error::AppError;
 use crate::rate_limit::{RateLimitDefaults, RateLimiter};
-use crate::resolve::lookup_nsid_authority;
+use crate::resolve::{AuthorityLookup, lookup_nsid_authority};
 use crate::{AppState, labeler, server};
 use happyview_provider::{RecordSource, RecordStorage};
 use sqlx::Row;
@@ -521,7 +522,16 @@ async fn boot(
     };
     for nsid in &network {
         let nsid = nsid.as_str();
-        let resolved = lookup_nsid_authority(&http, &config.plc_url, nsid).await;
+        let resolved = tokio::time::timeout(
+            crate::resolve::LEXICON_FETCH_LIMIT,
+            lookup_nsid_authority(&http, &config.plc_url, nsid),
+        )
+        .await
+        .unwrap_or_else(|_| {
+            Err(AuthorityLookup::Failed(AppError::BadGateway(
+                "resolving the authority took too long".into(),
+            )))
+        });
         let claims = crate::plugin::claims::claims_in(&installed, nsid);
         let declarers = crate::plugin::claims::declarers_in(&installed, nsid);
         crate::admin::network_lexicons::refresh_resolved(

@@ -53,6 +53,7 @@ pub mod proxy_config;
 pub mod rate_limit;
 pub mod raw_sql_guard;
 pub mod record_handler;
+pub mod record_proof;
 pub mod record_refs;
 pub mod record_store;
 pub mod repo;

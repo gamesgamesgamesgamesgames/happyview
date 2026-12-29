@@ -443,7 +443,7 @@ fn regex(cell: &'static OnceLock<Regex>, pattern: &str) -> &'static Regex {
     cell.get_or_init(|| Regex::new(pattern).expect("a valid pattern"))
 }
 
-fn is_did(s: &str) -> bool {
+pub(crate) fn is_did(s: &str) -> bool {
     static DID: OnceLock<Regex> = OnceLock::new();
     s.len() <= 2048 && regex(&DID, r"^did:[a-z]+:[a-zA-Z0-9._:%-]*[a-zA-Z0-9._-]$").is_match(s)
 }
