@@ -1081,8 +1081,8 @@ impl LexiconCatalog {
                 declared.unwrap_or_default()
             )));
         }
-        let value =
-            serde_json::to_value(pending).map_err(|e| NetworkWriteError::Invalid(e.to_string()))?;
+        let value = serde_json::to_string(pending)
+            .map_err(|e| NetworkWriteError::Invalid(e.to_string()))?;
         Ok(lexicon_rows::set_pending(db, backend, id, Some(&value)).await?)
     }
 
@@ -1108,8 +1108,8 @@ impl LexiconCatalog {
         Ok(lexicon_rows::set_pending(db, backend, id, None).await?)
     }
 
-    /// Replaces a network row's document, keeping its other settings. `None`
-    /// when no network row has this id. A row memory could not load is read
+    /// Replaces a network row's document, keeping its other settings and an
+    /// authority change held on it. `None` when no network row has this id. A row memory could not load is read
     /// from the table, so refreshing it repairs it.
     pub async fn refresh_network(
         &self,

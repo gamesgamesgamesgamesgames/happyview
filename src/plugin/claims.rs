@@ -251,15 +251,12 @@ pub async fn update_network(
         .filter(|c| !uses(&next, &c.copy, true))
         .map(|c| c.origin.plugin_id.clone())
         .collect();
-    let waiting = authority_waiting(db, backend, nsid).await?;
     if broken.is_empty() {
-        let applied = lexicons.refresh_network(db, backend, nsid, next).await?;
-        if let Some(waiting) = &waiting {
-            lexicons.hold_network(db, backend, nsid, waiting).await?;
-        }
-        return Ok(NetworkUpdate::Applied(applied));
+        return Ok(NetworkUpdate::Applied(
+            lexicons.refresh_network(db, backend, nsid, next).await?,
+        ));
     }
-    if waiting.is_some() {
+    if authority_waiting(db, backend, nsid).await?.is_some() {
         return Ok(NetworkUpdate::Deferred);
     }
     let pending = PendingUpdate::Update {
