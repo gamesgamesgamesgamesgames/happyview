@@ -12,7 +12,7 @@ use crate::catalog::{CatalogError, LexiconCatalog, LexiconWrite};
 use crate::db::DatabaseBackend;
 use crate::error::AppError;
 use crate::lexicon::LexiconType;
-use crate::resolve::{fetch_lexicon_from_pds, resolve_nsid_authority};
+use crate::resolve::{AuthorityLookup, fetch_lexicon_from_pds, resolve_nsid_authority};
 
 use super::auth::UserAuth;
 use super::permissions::Permission;
@@ -92,6 +92,7 @@ pub(crate) async fn track_network_lexicon(
         .put_network(
             db,
             backend,
+            nsid,
             LexiconWrite {
                 lexicon_json,
                 backfill,
@@ -113,6 +114,70 @@ pub(crate) async fn track_network_lexicon(
         is_record,
         indexed,
     })
+}
+
+/// One network lexicon's refresh at boot, given how its NSID resolved. An
+/// NSID that no longer has an authority keeps its document, but no schema
+/// event applies to it until it resolves again.
+pub(crate) async fn refresh_resolved(
+    http: &reqwest::Client,
+    db: &AnyPool,
+    backend: DatabaseBackend,
+    lexicons: &LexiconCatalog,
+    nsid: &str,
+    resolved: Result<(String, String), AuthorityLookup>,
+) {
+    let (did, pds_endpoint) = match resolved {
+        Ok(resolved) => resolved,
+        Err(AuthorityLookup::Missing(reason)) => {
+            match lexicons.clear_network_authority(db, backend, nsid).await {
+                Ok(Some(old)) => warn!(
+                    nsid,
+                    old_authority = %old,
+                    "network lexicon has no authority any more ({reason}); its schema events no longer apply"
+                ),
+                Ok(None) => warn!(nsid, "network lexicon has no authority: {reason}"),
+                Err(e) => warn!(nsid, "failed to clear network lexicon authority: {e}"),
+            }
+            return;
+        }
+        Err(AuthorityLookup::Failed(e)) => {
+            warn!(nsid, "failed to resolve network lexicon authority: {e}");
+            return;
+        }
+    };
+    let changed = match lexicons
+        .align_network_authority(db, backend, nsid, &did)
+        .await
+    {
+        Ok(changed) => changed,
+        Err(e) => {
+            warn!(nsid, "failed to update network lexicon authority: {e}");
+            false
+        }
+    };
+    let lexicon_json = match fetch_lexicon_from_pds(http, &pds_endpoint, &did, nsid).await {
+        Ok(lexicon_json) => lexicon_json,
+        Err(e) if changed => {
+            warn!(
+                nsid,
+                "network lexicon authority changed and refresh failed; stored document kept: {e}"
+            );
+            return;
+        }
+        Err(e) => {
+            warn!(nsid, "failed to fetch network lexicon from PDS: {e}");
+            return;
+        }
+    };
+    match lexicons
+        .refresh_network(db, backend, nsid, lexicon_json)
+        .await
+    {
+        Ok(Some(_)) => info!(nsid, "refreshed network lexicon"),
+        Ok(None) => info!(nsid, "network lexicon was removed before it was refreshed"),
+        Err(e) => warn!(nsid, "failed to refresh network lexicon: {e}"),
+    }
 }
 
 /// POST /admin/network-lexicons — add a network lexicon to watch.
@@ -400,6 +465,111 @@ mod tests {
 
     fn ids(items: &[&str]) -> Vec<String> {
         items.iter().map(|s| s.to_string()).collect()
+    }
+
+    const NET: &str = "com.example.net.thing";
+    const OLD: &str = "did:plc:oldauthority";
+
+    async fn tracked() -> (AnyPool, LexiconCatalog) {
+        let db = migrated_memory_pool().await;
+        let lexicons = LexiconCatalog::detached();
+        lexicons
+            .put_network(
+                &db,
+                DatabaseBackend::Sqlite,
+                NET,
+                LexiconWrite {
+                    lexicon_json: serde_json::json!({
+                        "lexicon": 1, "id": NET,
+                        "defs": { "main": { "type": "record", "key": "tid" } },
+                    }),
+                    backfill: false,
+                    token_cost: None,
+                    authority_did: Some(OLD.into()),
+                    indexed: true,
+                    rate_limited: true,
+                },
+            )
+            .await
+            .unwrap();
+        (db, lexicons)
+    }
+
+    async fn stored_authority(db: &AnyPool) -> Option<String> {
+        let fresh = LexiconCatalog::detached();
+        fresh.load_from_db(db).await.unwrap();
+        fresh.get_network(NET).await.unwrap().authority_did
+    }
+
+    #[tokio::test]
+    async fn an_nsid_with_no_authority_any_more_loses_its_stored_one() {
+        let (db, lexicons) = tracked().await;
+        let missing = Err(AuthorityLookup::Missing("no did= TXT record".into()));
+        refresh_resolved(
+            &reqwest::Client::new(),
+            &db,
+            DatabaseBackend::Sqlite,
+            &lexicons,
+            NET,
+            missing,
+        )
+        .await;
+        assert_eq!(lexicons.get_network(NET).await.unwrap().authority_did, None);
+        assert_eq!(stored_authority(&db).await, None);
+    }
+
+    #[tokio::test]
+    async fn a_lookup_that_failed_keeps_the_stored_authority() {
+        let (db, lexicons) = tracked().await;
+        let failed = Err(AuthorityLookup::Failed(AppError::Internal(
+            "timed out".into(),
+        )));
+        refresh_resolved(
+            &reqwest::Client::new(),
+            &db,
+            DatabaseBackend::Sqlite,
+            &lexicons,
+            NET,
+            failed,
+        )
+        .await;
+        assert_eq!(
+            lexicons
+                .get_network(NET)
+                .await
+                .unwrap()
+                .authority_did
+                .as_deref(),
+            Some(OLD)
+        );
+        assert_eq!(stored_authority(&db).await.as_deref(), Some(OLD));
+    }
+
+    #[tokio::test]
+    async fn a_new_authority_is_followed_even_when_its_fetch_fails() {
+        use wiremock::{Mock, MockServer, ResponseTemplate, matchers::method};
+        let pds = MockServer::start().await;
+        Mock::given(method("GET"))
+            .respond_with(ResponseTemplate::new(500))
+            .mount(&pds)
+            .await;
+        let (db, lexicons) = tracked().await;
+        let new = "did:plc:newauthority";
+        refresh_resolved(
+            &reqwest::Client::new(),
+            &db,
+            DatabaseBackend::Sqlite,
+            &lexicons,
+            NET,
+            Ok((new.into(), pds.uri())),
+        )
+        .await;
+        let net = lexicons.get_network(NET).await.unwrap();
+        assert_eq!(
+            (net.authority_did.as_deref(), net.parsed.revision),
+            (Some(new), 1)
+        );
+        assert_eq!(stored_authority(&db).await.as_deref(), Some(new));
     }
 
     #[test]

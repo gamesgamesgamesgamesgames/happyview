@@ -548,6 +548,7 @@ async fn publish_refuses_a_network_lexicon_even_when_a_rule_matches() {
         .put_network(
             &s.db,
             s.db_backend,
+            nsid,
             happyview::catalog::LexiconWrite {
                 lexicon_json: record_lexicon(nsid),
                 backfill: false,
@@ -938,6 +939,7 @@ async fn overview_lists_a_manual_lexicon_with_no_rule_and_omits_network_ones() {
         .put_network(
             &s.db,
             s.db_backend,
+            "com.other.theirs",
             happyview::catalog::LexiconWrite {
                 lexicon_json: record_lexicon("com.other.theirs"),
                 backfill: false,

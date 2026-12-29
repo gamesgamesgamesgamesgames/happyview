@@ -245,6 +245,27 @@ pub(crate) async fn upsert_network(
     Ok(row.0)
 }
 
+/// Sets a network row's authority to `did`, or clears it. `None` when there
+/// is no network row for `id`.
+pub(crate) async fn set_network_authority(
+    db: &AnyPool,
+    backend: DatabaseBackend,
+    id: &str,
+    did: Option<&str>,
+) -> Result<Option<()>, sqlx::Error> {
+    let sql = adapt_sql(
+        "UPDATE happyview_lexicons SET authority_did = ?, updated_at = ? WHERE id = ? AND source = 'network' RETURNING id",
+        backend,
+    );
+    let row: Option<(String,)> = crate::db::query_as(&sql)
+        .bind(did)
+        .bind(now_rfc3339())
+        .bind(id)
+        .fetch_optional(db)
+        .await?;
+    Ok(row.map(|_| ()))
+}
+
 /// `None` when no network row has this id.
 pub(crate) async fn refresh_network(
     db: &AnyPool,
