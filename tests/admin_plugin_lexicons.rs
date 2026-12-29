@@ -1485,6 +1485,7 @@ async fn a_copy_extending_a_network_lexicon_is_held_elsewhere() {
         .put_network(
             &app.state.db,
             app.state.db_backend,
+            RECORD,
             happyview::catalog::LexiconWrite {
                 lexicon_json: record(),
                 backfill: false,
