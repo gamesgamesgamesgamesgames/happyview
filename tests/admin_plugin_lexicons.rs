@@ -2021,6 +2021,9 @@ async fn a_held_authority_change_is_applied_only_when_accepted() {
     assert!(lexicon.get("pending_update").is_none());
 
     hold_new_authority(&app, Some(extended())).await;
+    app.state
+        .lexicon_authorities
+        .fix(RECORD, NEW_AUTHORITY, &app.mock_server.uri());
     let (status, body) = app
         .post_json_status(&pending, json!({ "accept": true }))
         .await;
@@ -2029,6 +2032,35 @@ async fn a_held_authority_change_is_applied_only_when_accepted() {
     assert_eq!(lexicon["authority_did"], NEW_AUTHORITY, "{lexicon}");
     assert_eq!(lexicon["lexicon_json"], extended());
     assert!(lexicon.get("pending_update").is_none());
+}
+
+#[tokio::test]
+#[serial]
+async fn a_held_authority_change_isnt_accepted_once_the_nsid_resolves_elsewhere() {
+    common::require_db!();
+    let app = TestApp::new().await;
+    network_record(&app).await;
+    let url = serve(&app, "p", json!({ "lexicons": [record()] }), "").await;
+    install_accepting(&app, &url).await;
+    hold_new_authority(&app, Some(extended())).await;
+    app.state
+        .lexicon_authorities
+        .fix(RECORD, AUTHORITY, &app.mock_server.uri());
+
+    let pending = format!("/admin/network-lexicons/{RECORD}/pending");
+    let (status, body) = app
+        .post_json_status(&pending, json!({ "accept": true }))
+        .await;
+    assert_eq!(status, 409, "{body}");
+    let lexicon = app.get_json(&format!("/admin/lexicons/{RECORD}")).await;
+    assert_eq!(lexicon["authority_did"], AUTHORITY, "{lexicon}");
+    assert_eq!(lexicon["lexicon_json"], record());
+    assert_eq!(lexicon["pending_update"]["kind"], "authority");
+
+    let (status, body) = app
+        .post_json_status(&pending, json!({ "accept": false }))
+        .await;
+    assert_eq!(status, 204, "{body}");
 }
 
 #[tokio::test]

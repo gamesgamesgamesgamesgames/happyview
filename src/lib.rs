@@ -115,7 +115,7 @@ pub type HappyViewOAuthSession = atrium_oauth::OAuthSession<
 pub struct AppState {
     pub config: Config,
     pub http: reqwest::Client,
-    /// Where a plugin's declared network lexicons find their authorities.
+    /// Where NSIDs find their authorities.
     pub lexicon_authorities: Arc<resolve::LexiconAuthorities>,
     pub db: sqlx::AnyPool,
     pub backfill_db: sqlx::AnyPool,
