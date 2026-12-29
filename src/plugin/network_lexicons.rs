@@ -395,7 +395,9 @@ pub async fn upgrade_fallbacks(state: &AppState) {
                 continue;
             }
             let _changes = state.plugin_registry.lock_changes().await;
-            if !holds_own_fallback(state, nsid, &origin) {
+            if !holds_own_fallback(state, nsid, &origin)
+                || !still_pinned_to(state, &origin, nsid, &found.cid).await
+            {
                 continue;
             }
             let claims = match claims::claims(state, nsid).await {
@@ -431,6 +433,21 @@ pub async fn upgrade_fallbacks(state: &AppState) {
             }
         }
     }
+}
+
+/// Whether the plugin installed as `origin` still declares `nsid`, pinned
+/// to `cid` or to nothing.
+async fn still_pinned_to(state: &AppState, origin: &PluginOrigin, nsid: &str, cid: &str) -> bool {
+    let Some(plugin) = state.plugin_registry.get(&origin.plugin_id).await else {
+        return false;
+    };
+    plugin.origin() == *origin
+        && plugin
+            .manifest
+            .iter()
+            .flat_map(|m| &m.network_lexicons)
+            .find(|d| d.nsid == nsid)
+            .is_some_and(|d| d.cid.as_deref().is_none_or(|pinned| pinned == cid))
 }
 
 fn holds_own_fallback(state: &AppState, nsid: &str, origin: &PluginOrigin) -> bool {

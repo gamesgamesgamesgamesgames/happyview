@@ -525,3 +525,61 @@ async fn a_record_script_for_a_lexicon_its_declaration_tracked_stays_shipped() {
     assert_eq!(status, 400, "{body}");
     assert!(body.to_string().contains("record_scripts:named"), "{body}");
 }
+
+#[tokio::test]
+#[serial]
+async fn a_record_script_is_named_again_once_its_declaring_plugin_is_reinstalled() {
+    common::require_db!();
+    let app = TestApp::new().await;
+    publish(&app, net()).await;
+    let url = serve(&app, "p", scripted(), HANDLE_RECORD).await;
+    let (status, body) = install(&app, &url).await;
+    assert_eq!(status, 200, "{body}");
+
+    let (status, body) = app.delete_json("/admin/plugins/p").await;
+    assert_eq!(status, 200, "{body}");
+    assert_eq!(body["network_lexicons_tracked"], json!([NET]));
+    assert_eq!(app.state.lexicons.declared_by(NET), None);
+    let fresh = happyview::catalog::LexiconCatalog::detached();
+    fresh.load_from_db(&app.state.db).await.unwrap();
+    assert_eq!(fresh.declared_by(NET), None, "cleared in the table too");
+
+    let (status, body) = app
+        .post_json_status("/admin/plugins/preview", json!({ "url": url }))
+        .await;
+    assert_eq!(status, 400, "{body}");
+    assert!(body.to_string().contains("record_scripts:named"), "{body}");
+}
+
+#[tokio::test]
+#[serial]
+async fn a_preview_no_longer_holds_once_the_authority_publishes_another_document() {
+    common::require_db!();
+    let app = TestApp::new().await;
+    publish(&app, net()).await;
+    let url = serve(
+        &app,
+        "p",
+        json!({ "network_lexicons": [{ "nsid": NET }] }),
+        "",
+    )
+    .await;
+    let preview = preview(&app, &url).await;
+
+    Mock::given(method("GET"))
+        .and(path("/xrpc/com.atproto.repo.getRecord"))
+        .and(query_param("rkey", NET))
+        .respond_with(ResponseTemplate::new(200).set_body_json(json!({
+            "uri": format!("at://{AUTHORITY}/com.atproto.lexicon.schema/{NET}"),
+            "cid": cid_of(&wider()),
+            "value": record_of(&wider()),
+        })))
+        .with_priority(1)
+        .mount(&app.mock_server)
+        .await;
+    let mut body = acceptance(&url, &preview);
+    body["preview_digest"] = preview["preview_digest"].clone();
+    let (status, body) = app.post_json_status("/admin/plugins", body).await;
+    assert_eq!(status, 409, "{body}");
+    assert!(app.state.lexicons.get_network(NET).await.is_none());
+}
