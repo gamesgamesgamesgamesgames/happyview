@@ -1410,6 +1410,12 @@ pub(crate) async fn lexicon_schema_event(
                         "network lexicon update held: installed plugins rely on the copy here"
                     );
                 }
+                Ok(crate::plugin::claims::NetworkUpdate::Deferred) => {
+                    tracing::warn!(
+                        nsid,
+                        "network lexicon update not applied: an authority change waits for the operator"
+                    );
+                }
                 Ok(crate::plugin::claims::NetworkUpdate::Applied(Some(_))) => {
                     tracing::info!(nsid, "updated network lexicon from network event");
                     if lexicons
@@ -1445,6 +1451,24 @@ pub(crate) async fn lexicon_schema_event(
             plugins.sort();
             plugins.dedup();
             if !plugins.is_empty() {
+                match crate::plugin::claims::authority_waiting(
+                    &state.db,
+                    state.db_backend,
+                    lexicons,
+                    nsid,
+                )
+                .await
+                {
+                    Ok(Some(_)) => {
+                        tracing::warn!(
+                            nsid,
+                            "network lexicon delete not applied: an authority change waits for the operator"
+                        );
+                        return IngestOutcome::SchemaEvent;
+                    }
+                    Ok(None) => {}
+                    Err(e) => return failed(e),
+                }
                 let pending = crate::plugin::claims::PendingUpdate::Delete { plugins };
                 return match lexicons
                     .hold_network(&state.db, state.db_backend, nsid, &pending)
