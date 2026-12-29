@@ -992,9 +992,9 @@ pub(crate) async fn create_record_at(
     record: serde_json::Value,
 ) -> Result<(String, String), AppError> {
     publish::refuse_direct_write(collection)?;
-    check_record_key(state, did, collection, rkey).await?;
     let space = resolve_space(state, space_ref).await?;
     require_membership(state, &space, did, true, space_credential).await?;
+    check_record_key(state, did, collection, rkey).await?;
 
     let space_uri = format!(
         "at://{}/space/{}/{}",
@@ -1101,9 +1101,9 @@ pub(crate) async fn put_record(
     swap_cid: Option<String>,
 ) -> Result<(String, String), AppError> {
     publish::refuse_direct_write(collection)?;
-    check_record_key(state, did, collection, Some(rkey)).await?;
     let space = resolve_space(state, space_ref).await?;
     require_membership(state, &space, did, true, space_credential).await?;
+    check_record_key(state, did, collection, Some(rkey)).await?;
 
     let space_uri = format!(
         "at://{}/space/{}/{}",

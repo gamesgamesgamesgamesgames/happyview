@@ -117,7 +117,11 @@ pub async fn check(
         return Ok(());
     }
     let refused = verdict == KeyVerdict::Refused;
-    let shown = rkey.unwrap_or("(chosen by the PDS)");
+    let shown = match rkey {
+        Some(rkey) if crate::xrpc::validate::is_record_key(rkey) => rkey,
+        Some(_) => "(not a valid record key)",
+        None => "(chosen by the PDS)",
+    };
     if let Some(count) = state.key_mismatches.note(collection, Instant::now()) {
         tracing::warn!(
             collection,
@@ -133,10 +137,13 @@ pub async fn check(
                 event_type: "record.key_mismatch".to_string(),
                 severity: Severity::Warn,
                 actor_did: None,
-                subject: Some(format!("at://{did}/{collection}/{shown}")),
+                subject: Some(match did {
+                    "" => format!("{collection}/{shown}"),
+                    did => format!("at://{did}/{collection}/{shown}"),
+                }),
                 detail: serde_json::json!({
                     "collection": collection,
-                    "rkey": rkey,
+                    "rkey": shown,
                     "expected": rule.name(),
                     "count": count,
                     "refused": refused,
