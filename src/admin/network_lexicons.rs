@@ -13,7 +13,7 @@ use crate::db::DatabaseBackend;
 use crate::error::AppError;
 use crate::lexicon::LexiconType;
 use crate::plugin::claims::NetworkUpdate;
-use crate::resolve::{AuthorityLookup, fetch_lexicon_from_pds, resolve_nsid_authority};
+use crate::resolve::{Authority, AuthorityLookup, fetch_lexicon_from_pds, resolve_nsid_authority};
 
 use super::auth::UserAuth;
 use super::permissions::Permission;
@@ -35,11 +35,8 @@ pub(super) async fn resolve(
 ) -> Result<Json<Value>, AppError> {
     auth.require(Permission::LexiconsRead).await?;
 
-    let (authority_did, pds_endpoint) =
-        resolve_nsid_authority(&state.http, &state.config.plc_url, &nsid).await?;
-
-    let lexicon_json =
-        fetch_lexicon_from_pds(&state.http, &pds_endpoint, &authority_did, &nsid).await?;
+    let authority = resolve_nsid_authority(&state.http, &state.config.plc_url, &nsid).await?;
+    let lexicon_json = fetch_lexicon_from_pds(&state.http, &authority, &nsid).await?;
 
     let main_type = lexicon_json
         .get("defs")
@@ -49,7 +46,7 @@ pub(super) async fn resolve(
 
     Ok(Json(serde_json::json!({
         "nsid": nsid,
-        "authority_did": authority_did,
+        "authority_did": authority.did,
         "type": main_type,
         "lexicon_json": lexicon_json,
     })))
@@ -102,10 +99,10 @@ pub(crate) async fn fetch_network_lexicon(
     if lexicons.plugin_owner(nsid).is_none() {
         lexicons.check_writable(nsid)?;
     }
-    let (authority_did, pds_endpoint) = resolve_nsid_authority(http, plc_url, nsid).await?;
-    let lexicon_json = fetch_lexicon_from_pds(http, &pds_endpoint, &authority_did, nsid).await?;
+    let authority = resolve_nsid_authority(http, plc_url, nsid).await?;
+    let lexicon_json = fetch_lexicon_from_pds(http, &authority, nsid).await?;
     Ok(Fetched {
-        authority_did,
+        authority_did: authority.did,
         lexicon_json,
     })
 }
@@ -190,12 +187,12 @@ pub(crate) async fn refresh_resolved(
     backend: DatabaseBackend,
     lexicons: &LexiconCatalog,
     nsid: &str,
-    resolved: Result<(String, String), AuthorityLookup>,
+    resolved: Result<Authority, AuthorityLookup>,
     claims: &[crate::plugin::claims::Claim],
     declarers: &[crate::catalog::PluginOrigin],
 ) {
-    let (did, pds_endpoint) = match resolved {
-        Ok(resolved) => resolved,
+    let authority = match resolved {
+        Ok(authority) => authority,
         Err(AuthorityLookup::Missing(reason)) => {
             match lexicons.clear_network_authority(db, backend, nsid).await {
                 Ok(Some(old)) => warn!(
@@ -217,13 +214,14 @@ pub(crate) async fn refresh_resolved(
         .get_network(nsid)
         .await
         .and_then(|l| l.authority_did);
+    let did = authority.did.clone();
     let moved = before.as_deref() != Some(did.as_str());
     let mut relying = crate::plugin::claims::relying_on(lexicons, nsid, claims);
     relying.extend(declarers.iter().map(|d| d.plugin_id.clone()));
     relying.sort();
     relying.dedup();
     if moved && !relying.is_empty() {
-        let lexicon = match fetch_lexicon_from_pds(http, &pds_endpoint, &did, nsid).await {
+        let lexicon = match fetch_lexicon_from_pds(http, &authority, nsid).await {
             Ok(lexicon) => Some(lexicon),
             Err(e) => {
                 warn!(
@@ -259,7 +257,7 @@ pub(crate) async fn refresh_resolved(
             false
         }
     };
-    let lexicon_json = match fetch_lexicon_from_pds(http, &pds_endpoint, &did, nsid).await {
+    let lexicon_json = match fetch_lexicon_from_pds(http, &authority, nsid).await {
         Ok(lexicon_json) => lexicon_json,
         Err(e) if changed => {
             warn!(
@@ -804,13 +802,28 @@ mod tests {
         })
     }
 
+    fn signer() -> crate::record_proof::fixture::Signer {
+        crate::record_proof::fixture::Signer::new(5)
+    }
+
+    fn authority(did: &str, pds: &str) -> Authority {
+        signer().authority(did, pds)
+    }
+
+    /// A PDS answering for any repo with `copy`, as that repo signs it.
     async fn serving(copy: Value) -> wiremock::MockServer {
-        use wiremock::{Mock, MockServer, ResponseTemplate, matchers::method};
+        use wiremock::{Mock, MockServer, Request, ResponseTemplate, matchers::method};
         let pds = MockServer::start().await;
         Mock::given(method("GET"))
-            .respond_with(ResponseTemplate::new(200).set_body_json(
-                serde_json::json!({ "uri": "at://x", "cid": "bafy", "value": copy }),
-            ))
+            .respond_with(move |request: &Request| {
+                let did = request
+                    .url
+                    .query_pairs()
+                    .find(|(k, _)| k == "did")
+                    .map(|(_, v)| v.into_owned())
+                    .unwrap_or_default();
+                ResponseTemplate::new(200).set_body_bytes(signer().lexicon_car(&did, &copy))
+            })
             .mount(&pds)
             .await;
         pds
@@ -826,7 +839,7 @@ mod tests {
             DatabaseBackend::Sqlite,
             &lexicons,
             NET,
-            Ok((OLD.into(), pds.uri())),
+            Ok(authority(OLD, &pds.uri())),
             &[claim(net("tid"))],
             &[],
         )
@@ -845,7 +858,7 @@ mod tests {
     async fn refresh_as(
         db: &AnyPool,
         lexicons: &LexiconCatalog,
-        authority: &str,
+        did: &str,
         pds: &str,
         claims: &[crate::plugin::claims::Claim],
     ) {
@@ -855,7 +868,7 @@ mod tests {
             DatabaseBackend::Sqlite,
             lexicons,
             NET,
-            Ok((authority.into(), pds.into())),
+            Ok(authority(did, pds)),
             claims,
             &[],
         )
@@ -903,7 +916,7 @@ mod tests {
             DatabaseBackend::Sqlite,
             &lexicons,
             NET,
-            Ok((new.into(), pds.uri())),
+            Ok(authority(new, &pds.uri())),
             &[],
             &[declarer],
         )
@@ -1004,7 +1017,7 @@ mod tests {
             DatabaseBackend::Sqlite,
             &lexicons,
             NET,
-            Ok((new.into(), pds.uri())),
+            Ok(authority(new, &pds.uri())),
             &[],
             &[],
         )

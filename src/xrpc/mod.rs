@@ -288,13 +288,13 @@ pub(crate) async fn proxy_to_authority(
     query_string: &str,
     body: Option<&serde_json::Value>,
 ) -> Result<Response, AppError> {
-    let (_did, pds_endpoint) = resolve_nsid_authority(&state.http, &state.config.plc_url, method)
+    let authority = resolve_nsid_authority(&state.http, &state.config.plc_url, method)
         .await
         .map_err(|e| {
             AppError::BadGateway(format!("failed to resolve authority for {method}: {e}"))
         })?;
 
-    relay_from(state, &pds_endpoint, method, query_string, body).await
+    relay_from(state, &authority.pds, method, query_string, body).await
 }
 
 /// Call `method` on `pds_endpoint` and relay its answer, with the headers

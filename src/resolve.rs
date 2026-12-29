@@ -2,7 +2,20 @@ use hickory_resolver::Resolver;
 use hickory_resolver::proto::rr::RData;
 
 use crate::error::AppError;
-use crate::profile::resolve_pds_endpoint;
+use crate::profile::{find_service_endpoint, resolve_did_document};
+use crate::record_proof::RepoKey;
+
+/// The most a lexicon record's proof may weigh.
+const MAX_PROOF_BYTES: usize = 2 * 1024 * 1024;
+
+/// An NSID's authority: its DID, the PDS hosting its repo, and the key its
+/// repo is signed with, when its DID document has a usable one.
+#[derive(Debug, Clone)]
+pub struct Authority {
+    pub did: String,
+    pub pds: String,
+    pub key: Option<RepoKey>,
+}
 
 /// Why an NSID's authority couldn't be resolved.
 #[derive(Debug)]
@@ -28,12 +41,12 @@ impl From<AuthorityLookup> for AppError {
 /// 1. Extract the authority from the NSID (all segments except the last).
 /// 2. Reverse the authority segments to form a domain name.
 /// 3. Look up `_lexicon.{domain}` TXT record for a `did=<DID>` value.
-/// 4. Resolve the DID → PDS endpoint via the PLC directory.
+/// 4. Resolve the DID's document for its PDS endpoint and signing key.
 pub async fn resolve_nsid_authority(
     http: &reqwest::Client,
     plc_url: &str,
     nsid: &str,
-) -> Result<(String, String), AppError> {
+) -> Result<Authority, AppError> {
     Ok(lookup_nsid_authority(http, plc_url, nsid).await?)
 }
 
@@ -43,7 +56,7 @@ pub async fn lookup_nsid_authority(
     http: &reqwest::Client,
     plc_url: &str,
     nsid: &str,
-) -> Result<(String, String), AuthorityLookup> {
+) -> Result<Authority, AuthorityLookup> {
     let failed = AuthorityLookup::Failed;
     let domain = happyview_nsid::nsid_authority(nsid)
         .map_err(|e| failed(AppError::BadRequest(e.to_string())))?;
@@ -90,27 +103,32 @@ pub async fn lookup_nsid_authority(
         })?
         .to_string();
 
-    let pds_endpoint = resolve_pds_endpoint(http, plc_url, &did)
+    let doc = resolve_did_document(http, plc_url, &did)
         .await
         .map_err(failed)?;
+    let pds = find_service_endpoint(&doc, "atproto_pds")
+        .ok_or_else(|| failed(AppError::NotFound("no PDS endpoint in DID document".into())))?;
+    let key = RepoKey::of(&doc, &did)
+        .inspect_err(|e| tracing::debug!(did, "no usable repo key: {e}"))
+        .ok();
 
-    Ok((did, pds_endpoint))
+    Ok(Authority { did, pds, key })
 }
 
 /// Looks up NSID authorities through DNS, unless one has been given a fixed
 /// answer, as tests do.
 #[derive(Debug, Default)]
 pub struct LexiconAuthorities {
-    fixed: std::sync::RwLock<std::collections::HashMap<String, (String, String)>>,
+    fixed: std::sync::RwLock<std::collections::HashMap<String, Authority>>,
 }
 
 impl LexiconAuthorities {
-    /// Answers `nsid` with `did` and `pds` from now on.
-    pub fn fix(&self, nsid: &str, did: &str, pds: &str) {
+    /// Answers `nsid` with `authority` from now on.
+    pub fn fix(&self, nsid: &str, authority: Authority) {
         self.fixed
             .write()
             .unwrap_or_else(std::sync::PoisonError::into_inner)
-            .insert(nsid.to_string(), (did.to_string(), pds.to_string()));
+            .insert(nsid.to_string(), authority);
     }
 
     pub async fn lookup(
@@ -118,7 +136,7 @@ impl LexiconAuthorities {
         http: &reqwest::Client,
         plc_url: &str,
         nsid: &str,
-    ) -> Result<(String, String), AuthorityLookup> {
+    ) -> Result<Authority, AuthorityLookup> {
         let fixed = self
             .fixed
             .read()
@@ -132,21 +150,25 @@ impl LexiconAuthorities {
     }
 }
 
-/// Fetch a lexicon record from a PDS.
+/// Fetch a lexicon record from its authority's repo.
 ///
-/// Calls `com.atproto.repo.getRecord` with collection `com.atproto.lexicon.schema`
-/// and the NSID as the rkey. Returns the `value` field (the raw lexicon JSON).
+/// Calls `com.atproto.sync.getRecord` with collection
+/// `com.atproto.lexicon.schema` and the NSID as the rkey, and returns the
+/// record only once its proof checks out against the authority's key.
 pub async fn fetch_lexicon_from_pds(
     http: &reqwest::Client,
-    pds_endpoint: &str,
-    did: &str,
+    authority: &Authority,
     nsid: &str,
 ) -> Result<serde_json::Value, AppError> {
+    let Authority { did, pds, key } = authority;
+    let key = key.as_ref().ok_or_else(|| {
+        AppError::BadRequest(format!(
+            "{did}'s DID document has no usable #atproto key to check the lexicon record for {nsid} against"
+        ))
+    })?;
     let url = format!(
-        "{}/xrpc/com.atproto.repo.getRecord?repo={}&collection=com.atproto.lexicon.schema&rkey={}",
-        pds_endpoint.trim_end_matches('/'),
-        did,
-        nsid,
+        "{}/xrpc/com.atproto.sync.getRecord?did={did}&collection={SCHEMA_COLLECTION}&rkey={nsid}",
+        pds.trim_end_matches('/'),
     );
 
     let resp = http
@@ -161,15 +183,15 @@ pub async fn fetch_lexicon_from_pds(
         )));
     }
 
-    let body: serde_json::Value = resp
-        .json()
+    let car = crate::http_retry::read_limited(resp, MAX_PROOF_BYTES)
         .await
-        .map_err(|e| AppError::Internal(format!("invalid PDS response: {e}")))?;
-
-    let value = body
-        .get("value")
-        .cloned()
-        .ok_or_else(|| AppError::Internal("PDS response missing 'value' field".into()))?;
+        .map_err(|e| AppError::BadRequest(format!("the lexicon record for {nsid}: {e}")))?;
+    let value = crate::record_proof::verify_record(&car, did, key, SCHEMA_COLLECTION, nsid)
+        .map_err(|e| {
+            AppError::BadRequest(format!(
+                "the lexicon record for {nsid} in {did}'s repo couldn't be verified: {e}"
+            ))
+        })?;
     match value.get("id").and_then(serde_json::Value::as_str) {
         Some(id) if id == nsid => Ok(value),
         Some(id) => Err(AppError::BadRequest(format!(
@@ -181,6 +203,8 @@ pub async fn fetch_lexicon_from_pds(
     }
 }
 
+const SCHEMA_COLLECTION: &str = "com.atproto.lexicon.schema";
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -190,26 +214,74 @@ mod tests {
         use wiremock::matchers::{method, path};
         use wiremock::{Mock, MockServer, ResponseTemplate};
 
+        let signer = crate::record_proof::fixture::Signer::new(3);
+        let did = "did:plc:authority";
         let pds = MockServer::start().await;
+        let other = serde_json::json!({ "lexicon": 1, "id": "com.example.other", "defs": {} });
+        let car = signer.lexicon_car(did, &other);
+        let misfiled = signer.record_car(did, SCHEMA_COLLECTION, "com.example.thing", &other);
         Mock::given(method("GET"))
-            .and(path("/xrpc/com.atproto.repo.getRecord"))
-            .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({
-                "value": { "lexicon": 1, "id": "com.example.other", "defs": {} },
-            })))
+            .and(path("/xrpc/com.atproto.sync.getRecord"))
+            .and(wiremock::matchers::query_param("rkey", "com.example.thing"))
+            .respond_with(ResponseTemplate::new(200).set_body_bytes(misfiled))
+            .mount(&pds)
+            .await;
+        Mock::given(method("GET"))
+            .and(path("/xrpc/com.atproto.sync.getRecord"))
+            .and(wiremock::matchers::query_param("rkey", "com.example.other"))
+            .respond_with(ResponseTemplate::new(200).set_body_bytes(car))
             .mount(&pds)
             .await;
         let http = reqwest::Client::new();
-        let fetched =
-            fetch_lexicon_from_pds(&http, &pds.uri(), "did:plc:authority", "com.example.thing")
-                .await;
+        let authority = signer.authority(did, &pds.uri());
+        let fetched = fetch_lexicon_from_pds(&http, &authority, "com.example.thing").await;
         assert!(
             matches!(fetched, Err(AppError::BadRequest(_))),
             "{fetched:?}"
         );
-        let fetched =
-            fetch_lexicon_from_pds(&http, &pds.uri(), "did:plc:authority", "com.example.other")
-                .await;
+        let fetched = fetch_lexicon_from_pds(&http, &authority, "com.example.other").await;
         assert!(fetched.is_ok(), "{fetched:?}");
+    }
+
+    #[tokio::test]
+    async fn a_lexicon_record_is_used_only_when_its_proof_verifies() {
+        use crate::record_proof::fixture::Signer;
+        use wiremock::matchers::{method, path};
+        use wiremock::{Mock, MockServer, ResponseTemplate};
+
+        let did = "did:plc:authority";
+        let lexicon = serde_json::json!({ "lexicon": 1, "id": "com.example.thing", "defs": {} });
+        let pds = MockServer::start().await;
+        Mock::given(method("GET"))
+            .and(path("/xrpc/com.atproto.sync.getRecord"))
+            .respond_with(
+                ResponseTemplate::new(200)
+                    .set_body_bytes(Signer::new(4).lexicon_car(did, &lexicon)),
+            )
+            .mount(&pds)
+            .await;
+        let http = reqwest::Client::new();
+
+        let signed_by_another = Signer::new(3).authority(did, &pds.uri());
+        let fetched = fetch_lexicon_from_pds(&http, &signed_by_another, "com.example.thing").await;
+        assert!(
+            matches!(&fetched, Err(AppError::BadRequest(m)) if m.contains("couldn't be verified")),
+            "{fetched:?}"
+        );
+
+        let keyless = Authority {
+            key: None,
+            ..signed_by_another
+        };
+        let fetched = fetch_lexicon_from_pds(&http, &keyless, "com.example.thing").await;
+        assert!(
+            matches!(fetched, Err(AppError::BadRequest(_))),
+            "{fetched:?}"
+        );
+
+        let signer = Signer::new(4).authority(did, &pds.uri());
+        let fetched = fetch_lexicon_from_pds(&http, &signer, "com.example.thing").await;
+        assert_eq!(fetched.unwrap()["id"], "com.example.thing");
     }
 
     #[test]

@@ -6,6 +6,7 @@ use wiremock::matchers::{method, path, query_param};
 use wiremock::{Mock, ResponseTemplate};
 
 use common::app::TestApp;
+use happyview::record_proof::fixture::Signer;
 
 const NET: &str = "com.example.net.thing";
 const AUTHORITY: &str = "did:plc:netauthority";
@@ -38,30 +39,37 @@ fn cid_of(lexicon: &Value) -> String {
         .to_string()
 }
 
-/// Has the mock server answer for `NET`'s authority, publishing `lexicon`.
-async fn publish(app: &TestApp, lexicon: Value) {
+fn signer() -> Signer {
+    Signer::new(9)
+}
+
+fn answer_for_authority(app: &TestApp) {
     app.state
         .lexicon_authorities
-        .fix(NET, AUTHORITY, &app.mock_server.uri());
+        .fix(NET, signer().authority(AUTHORITY, &app.mock_server.uri()));
+}
+
+/// `NET`'s record as its authority publishes `lexicon`, with its proof.
+fn proven(lexicon: &Value) -> ResponseTemplate {
+    ResponseTemplate::new(200).set_body_bytes(signer().lexicon_car(AUTHORITY, &record_of(lexicon)))
+}
+
+/// Has the mock server answer for `NET`'s authority, publishing `lexicon`.
+async fn publish(app: &TestApp, lexicon: Value) {
+    answer_for_authority(app);
     Mock::given(method("GET"))
-        .and(path("/xrpc/com.atproto.repo.getRecord"))
+        .and(path("/xrpc/com.atproto.sync.getRecord"))
         .and(query_param("rkey", NET))
-        .respond_with(ResponseTemplate::new(200).set_body_json(json!({
-            "uri": format!("at://{AUTHORITY}/com.atproto.lexicon.schema/{NET}"),
-            "cid": cid_of(&lexicon),
-            "value": record_of(&lexicon),
-        })))
+        .respond_with(proven(&lexicon))
         .mount(&app.mock_server)
         .await;
 }
 
 /// Has `NET`'s authority answer, but its record can't be fetched.
 async fn unreachable(app: &TestApp) {
-    app.state
-        .lexicon_authorities
-        .fix(NET, AUTHORITY, &app.mock_server.uri());
+    answer_for_authority(app);
     Mock::given(method("GET"))
-        .and(path("/xrpc/com.atproto.repo.getRecord"))
+        .and(path("/xrpc/com.atproto.sync.getRecord"))
         .respond_with(ResponseTemplate::new(502))
         .mount(&app.mock_server)
         .await;
@@ -411,13 +419,9 @@ async fn a_fallback_follows_the_authority_once_it_can_be_reached() {
     );
 
     Mock::given(method("GET"))
-        .and(path("/xrpc/com.atproto.repo.getRecord"))
+        .and(path("/xrpc/com.atproto.sync.getRecord"))
         .and(query_param("rkey", NET))
-        .respond_with(ResponseTemplate::new(200).set_body_json(json!({
-            "uri": format!("at://{AUTHORITY}/com.atproto.lexicon.schema/{NET}"),
-            "cid": cid_of(&net()),
-            "value": record_of(&net()),
-        })))
+        .respond_with(proven(&net()))
         .with_priority(1)
         .mount(&app.mock_server)
         .await;
@@ -425,4 +429,32 @@ async fn a_fallback_follows_the_authority_once_it_can_be_reached() {
     let lexicon = app.get_json(&format!("/admin/lexicons/{NET}")).await;
     assert_eq!(lexicon["layer"], "network", "{lexicon}");
     assert_eq!(lexicon["authority_did"], AUTHORITY);
+}
+
+#[tokio::test]
+#[serial]
+async fn a_declared_record_another_key_signed_is_not_installed() {
+    common::require_db!();
+    let app = TestApp::new().await;
+    answer_for_authority(&app);
+    Mock::given(method("GET"))
+        .and(path("/xrpc/com.atproto.sync.getRecord"))
+        .respond_with(
+            ResponseTemplate::new(200)
+                .set_body_bytes(Signer::new(10).lexicon_car(AUTHORITY, &record_of(&net()))),
+        )
+        .mount(&app.mock_server)
+        .await;
+    let url = serve(
+        &app,
+        "p",
+        json!({ "network_lexicons": [{ "nsid": NET }] }),
+        "",
+    )
+    .await;
+    let (status, body) = install(&app, &url).await;
+    assert_eq!(status, 400, "{body}");
+    assert!(body.to_string().contains("couldn't be verified"), "{body}");
+    let (status, _) = app.get_json_status(&format!("/admin/lexicons/{NET}")).await;
+    assert_eq!(status, 404);
 }
