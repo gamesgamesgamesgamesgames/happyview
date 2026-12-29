@@ -435,6 +435,7 @@ pub(super) async fn decide_pending(
         .await?
         .ok_or_else(|| AppError::NotFound(format!("no update is held for '{nsid}'")))?;
     if !body.accept {
+        let _changes = state.plugin_registry.lock_changes().await;
         state
             .lexicons
             .clear_pending_network(db, backend, &nsid)
@@ -461,6 +462,17 @@ pub(super) async fn decide_pending(
         }
     }
     let _changes = state.plugin_registry.lock_changes().await;
+    if state
+        .lexicons
+        .pending_network(db, backend, &nsid)
+        .await?
+        .as_ref()
+        != Some(&pending)
+    {
+        return Err(AppError::Conflict(format!(
+            "the change held for '{nsid}' changed while it was being accepted; look at it again"
+        )));
+    }
     let claims = crate::plugin::claims::claims(&state, &nsid).await?;
     match pending {
         PendingUpdate::Update { lexicon, .. } => {
@@ -983,6 +995,35 @@ mod tests {
         )
         .await;
         assert_eq!(held(db.clone(), lexicons.clone()).await, None);
+    }
+
+    #[tokio::test]
+    async fn a_held_authority_change_follows_the_nsid_to_a_third_authority() {
+        let (db, lexicons) = tracked().await;
+        let pds = serving(net("tid")).await;
+        let third = "did:plc:thirdauthority";
+        refresh_as(
+            &db,
+            &lexicons,
+            "did:plc:newauthority",
+            &pds.uri(),
+            &[claim(net("tid"))],
+        )
+        .await;
+        refresh_as(&db, &lexicons, third, &pds.uri(), &[claim(net("tid"))]).await;
+        let pending = lexicons
+            .pending_network(&db, DatabaseBackend::Sqlite, NET)
+            .await
+            .unwrap();
+        assert!(
+            matches!(
+                &pending,
+                Some(crate::plugin::claims::PendingUpdate::Authority { authority, authority_changed_from: Some(old), .. })
+                    if authority == third && old == OLD
+            ),
+            "{pending:?}"
+        );
+        assert_eq!(stored_authority(&db).await.as_deref(), Some(OLD));
     }
 
     #[tokio::test]
