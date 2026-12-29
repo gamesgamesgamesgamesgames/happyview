@@ -638,9 +638,15 @@ impl LexiconCatalog {
         &self,
         db: &AnyPool,
         backend: DatabaseBackend,
+        expected_id: &str,
         lexicon: LexiconWrite,
     ) -> Result<i32, CatalogError> {
         let id = lexicon.id()?;
+        if id != expected_id {
+            return Err(CatalogError::Invalid(format!(
+                "the lexicon for '{expected_id}' declares the id '{id}'"
+            )));
+        }
         self.check_writable(&id)?;
         let authority_did = lexicon.authority_did.clone().ok_or_else(|| {
             CatalogError::Invalid("a network lexicon needs the DID its NSID resolved to".into())
@@ -713,6 +719,46 @@ impl LexiconCatalog {
             },
         );
         Ok(Some(revision))
+    }
+
+    /// Points a network row at `resolved`, the DID its NSID resolves to now,
+    /// when it names another. `true` when it changed.
+    pub async fn align_network_authority(
+        &self,
+        db: &AnyPool,
+        backend: DatabaseBackend,
+        id: &str,
+        resolved: &str,
+    ) -> Result<bool, NetworkWriteError> {
+        let _gate = self.write_gate.lock().await;
+        let stored = match self.get_network(id).await {
+            Some(current) => current.authority_did,
+            None => match self.unloaded_network_row(db, backend, id).await? {
+                Some(current) => current.authority_did,
+                None => return Ok(false),
+            },
+        };
+        if stored.as_deref() == Some(resolved) {
+            return Ok(false);
+        }
+        if crate::db::retry_on_busy(|| {
+            lexicon_rows::set_network_authority(db, backend, id, resolved)
+        })
+        .await?
+        .is_none()
+        {
+            return Ok(false);
+        }
+        tracing::warn!(
+            nsid = id,
+            stored = stored.as_deref().unwrap_or("none"),
+            resolved,
+            "network lexicon authority changed; following the DID its NSID resolves to"
+        );
+        if let Some(row) = self.stored_mut().get_mut(id) {
+            row.authority_did = Some(resolved.to_string());
+        }
+        Ok(true)
     }
 
     /// The settings of a network row that is in the table but not in memory,
@@ -1363,12 +1409,28 @@ mod tests {
 
             assert!(matches!(
                 catalog
-                    .put_network(&db, backend, manual(record_json(&id)))
+                    .put_network(&db, backend, &id, manual(record_json(&id)))
+                    .await,
+                Err(CatalogError::Invalid(_))
+            ));
+            assert!(matches!(
+                catalog
+                    .put_network(
+                        &db,
+                        backend,
+                        "com.example.elsewhere",
+                        network(record_json(&id), "did:plc:authority")
+                    )
                     .await,
                 Err(CatalogError::Invalid(_))
             ));
             catalog
-                .put_network(&db, backend, network(record_json(&id), "did:plc:authority"))
+                .put_network(
+                    &db,
+                    backend,
+                    &id,
+                    network(record_json(&id), "did:plc:authority"),
+                )
                 .await
                 .unwrap();
             let net = catalog.get_network(&id).await.unwrap();
@@ -1385,7 +1447,10 @@ mod tests {
             let net_id = unique("net");
             let man_id = unique("man");
             let write = network(record_json(&net_id), "did:plc:authority");
-            catalog.put_network(&db, backend, write).await.unwrap();
+            catalog
+                .put_network(&db, backend, &net_id, write)
+                .await
+                .unwrap();
             catalog
                 .put_manual(&db, backend, manual(record_json(&man_id)))
                 .await
@@ -1473,7 +1538,7 @@ mod tests {
             let id = unique("net");
             let mut write = network(record_json(&id), "did:plc:authority");
             write.indexed = false;
-            catalog.put_network(&db, backend, write).await.unwrap();
+            catalog.put_network(&db, backend, &id, write).await.unwrap();
 
             let mut changed = record_json(&id);
             changed["description"] = json!("v2");
@@ -1629,6 +1694,7 @@ mod tests {
                 .put_network(
                     &db,
                     backend,
+                    &net_id,
                     network(record_json(&net_id), "did:plc:authority"),
                 )
                 .await
@@ -1673,7 +1739,12 @@ mod tests {
             let catalog = LexiconCatalog::detached();
             let id = unique("convert");
             catalog
-                .put_network(&db, backend, network(record_json(&id), "did:plc:authority"))
+                .put_network(
+                    &db,
+                    backend,
+                    &id,
+                    network(record_json(&id), "did:plc:authority"),
+                )
                 .await
                 .unwrap();
             catalog
@@ -1715,7 +1786,12 @@ mod tests {
             let catalog = LexiconCatalog::detached();
             let id = unique("race");
             catalog
-                .put_network(&db, backend, network(record_json(&id), "did:plc:authority"))
+                .put_network(
+                    &db,
+                    backend,
+                    &id,
+                    network(record_json(&id), "did:plc:authority"),
+                )
                 .await
                 .unwrap();
 
@@ -1725,6 +1801,7 @@ mod tests {
                     catalog.put_network(
                         &db,
                         backend,
+                        &id,
                         network(described(&id, &format!("n{round}")), "did:plc:authority")
                     ),
                     catalog.refresh_network(
@@ -1769,7 +1846,12 @@ mod tests {
             let catalog = LexiconCatalog::detached();
             let id = unique("corrupt");
             catalog
-                .put_network(&db, backend, network(record_json(&id), "did:plc:authority"))
+                .put_network(
+                    &db,
+                    backend,
+                    &id,
+                    network(record_json(&id), "did:plc:authority"),
+                )
                 .await
                 .unwrap();
             lexicon_rows::corrupt_for_test(&db, backend, &id).await;

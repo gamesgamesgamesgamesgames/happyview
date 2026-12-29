@@ -92,6 +92,7 @@ pub(crate) async fn track_network_lexicon(
         .put_network(
             db,
             backend,
+            nsid,
             LexiconWrite {
                 lexicon_json,
                 backfill,

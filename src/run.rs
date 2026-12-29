@@ -511,6 +511,12 @@ async fn boot(
         let nsid = nsid.as_str();
         match resolve_nsid_authority(&http, &config.plc_url, nsid).await {
             Ok((did, pds_endpoint)) => {
+                if let Err(e) = lexicons
+                    .align_network_authority(&db_pool, db_backend, nsid, &did)
+                    .await
+                {
+                    warn!(nsid, "failed to update network lexicon authority: {e}");
+                }
                 match fetch_lexicon_from_pds(&http, &pds_endpoint, &did, nsid).await {
                     Ok(lexicon_json) => {
                         match lexicons
