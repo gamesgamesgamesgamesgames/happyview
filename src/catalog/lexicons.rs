@@ -730,35 +730,65 @@ impl LexiconCatalog {
         id: &str,
         resolved: &str,
     ) -> Result<bool, NetworkWriteError> {
+        let changed = self
+            .set_network_authority(db, backend, id, Some(resolved))
+            .await?;
+        if let Some(stored) = &changed {
+            tracing::warn!(
+                nsid = id,
+                stored = stored.as_deref().unwrap_or("none"),
+                resolved,
+                "network lexicon authority changed; following the DID its NSID resolves to"
+            );
+        }
+        Ok(changed.is_some())
+    }
+
+    /// Clears a network row's authority, for an NSID that no longer resolves
+    /// to one, so no schema event applies to it. The DID it had, when it had
+    /// one.
+    pub async fn clear_network_authority(
+        &self,
+        db: &AnyPool,
+        backend: DatabaseBackend,
+        id: &str,
+    ) -> Result<Option<String>, NetworkWriteError> {
+        Ok(self
+            .set_network_authority(db, backend, id, None)
+            .await?
+            .flatten())
+    }
+
+    /// Sets a network row's authority to `did` when it differs. The one it
+    /// replaced, when it changed.
+    async fn set_network_authority(
+        &self,
+        db: &AnyPool,
+        backend: DatabaseBackend,
+        id: &str,
+        did: Option<&str>,
+    ) -> Result<Option<Option<String>>, NetworkWriteError> {
         let _gate = self.write_gate.lock().await;
         let stored = match self.get_network(id).await {
             Some(current) => current.authority_did,
             None => match self.unloaded_network_row(db, backend, id).await? {
                 Some(current) => current.authority_did,
-                None => return Ok(false),
+                None => return Ok(None),
             },
         };
-        if stored.as_deref() == Some(resolved) {
-            return Ok(false);
+        if stored.as_deref() == did {
+            return Ok(None);
         }
-        if crate::db::retry_on_busy(|| {
-            lexicon_rows::set_network_authority(db, backend, id, resolved)
-        })
-        .await?
-        .is_none()
+        if crate::db::retry_on_busy(|| lexicon_rows::set_network_authority(db, backend, id, did))
+            .await?
+            .is_none()
         {
-            return Ok(false);
+            return Ok(None);
         }
-        tracing::warn!(
-            nsid = id,
-            stored = stored.as_deref().unwrap_or("none"),
-            resolved,
-            "network lexicon authority changed; following the DID its NSID resolves to"
-        );
         if let Some(row) = self.stored_mut().get_mut(id) {
-            row.authority_did = Some(resolved.to_string());
+            row.authority_did = did.map(str::to_string);
         }
-        Ok(true)
+        Ok(Some(stored))
     }
 
     /// The settings of a network row that is in the table but not in memory,

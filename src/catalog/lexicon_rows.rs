@@ -245,14 +245,13 @@ pub(crate) async fn upsert_network(
     Ok(row.0)
 }
 
-/// `None` when no network row has this id.
-/// Sets a network row's authority to `did`. `None` when there is no network
-/// row for `id`.
+/// Sets a network row's authority to `did`, or clears it. `None` when there
+/// is no network row for `id`.
 pub(crate) async fn set_network_authority(
     db: &AnyPool,
     backend: DatabaseBackend,
     id: &str,
-    did: &str,
+    did: Option<&str>,
 ) -> Result<Option<()>, sqlx::Error> {
     let sql = adapt_sql(
         "UPDATE happyview_lexicons SET authority_did = ?, updated_at = ? WHERE id = ? AND source = 'network' RETURNING id",
@@ -267,6 +266,7 @@ pub(crate) async fn set_network_authority(
     Ok(row.map(|_| ()))
 }
 
+/// `None` when no network row has this id.
 pub(crate) async fn refresh_network(
     db: &AnyPool,
     backend: DatabaseBackend,

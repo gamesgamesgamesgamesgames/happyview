@@ -9,7 +9,7 @@ use crate::config::Config;
 use crate::db;
 use crate::dns::NativeDnsResolver;
 use crate::rate_limit::{RateLimitDefaults, RateLimiter};
-use crate::resolve::{fetch_lexicon_from_pds, resolve_nsid_authority};
+use crate::resolve::lookup_nsid_authority;
 use crate::{AppState, labeler, server};
 use happyview_provider::{RecordSource, RecordStorage};
 use sqlx::Row;
@@ -509,32 +509,11 @@ async fn boot(
     };
     for nsid in &network {
         let nsid = nsid.as_str();
-        match resolve_nsid_authority(&http, &config.plc_url, nsid).await {
-            Ok((did, pds_endpoint)) => {
-                if let Err(e) = lexicons
-                    .align_network_authority(&db_pool, db_backend, nsid, &did)
-                    .await
-                {
-                    warn!(nsid, "failed to update network lexicon authority: {e}");
-                }
-                match fetch_lexicon_from_pds(&http, &pds_endpoint, &did, nsid).await {
-                    Ok(lexicon_json) => {
-                        match lexicons
-                            .refresh_network(&db_pool, db_backend, nsid, lexicon_json)
-                            .await
-                        {
-                            Ok(Some(_)) => info!(nsid, "refreshed network lexicon"),
-                            Ok(None) => {
-                                info!(nsid, "network lexicon was removed before it was refreshed")
-                            }
-                            Err(e) => warn!(nsid, "failed to refresh network lexicon: {e}"),
-                        }
-                    }
-                    Err(e) => warn!(nsid, "failed to fetch network lexicon from PDS: {e}"),
-                }
-            }
-            Err(e) => warn!(nsid, "failed to resolve network lexicon authority: {e}"),
-        }
+        let resolved = lookup_nsid_authority(&http, &config.plc_url, nsid).await;
+        crate::admin::network_lexicons::refresh_resolved(
+            &http, &db_pool, db_backend, &lexicons, nsid, resolved,
+        )
+        .await;
     }
 
     if !network.is_empty() {
