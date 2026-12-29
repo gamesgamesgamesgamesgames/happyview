@@ -22,6 +22,7 @@ pub(crate) struct LoadedRow {
     pub plugin_id: Option<String>,
     pub plugin_dropped: bool,
     pub kept_from: Option<PluginOrigin>,
+    pub declared_by: Option<String>,
 }
 
 #[allow(clippy::type_complexity)]
@@ -39,8 +40,9 @@ pub(crate) async fn load_all(db: &AnyPool) -> Result<Vec<LoadedRow>, sqlx::Error
         Option<String>,
         Option<String>,
         Option<String>,
+        Option<String>,
     )> = crate::db::query_as(
-        "SELECT id, lexicon_json, revision, token_cost, source, authority_did, indexed, rate_limited, plugin_id, plugin_dropped_at, kept_from_plugin, kept_from_publisher FROM happyview_lexicons",
+        "SELECT id, lexicon_json, revision, token_cost, source, authority_did, indexed, rate_limited, plugin_id, plugin_dropped_at, kept_from_plugin, kept_from_publisher, declared_by FROM happyview_lexicons",
     )
     .fetch_all(db)
     .await?;
@@ -60,6 +62,7 @@ pub(crate) async fn load_all(db: &AnyPool) -> Result<Vec<LoadedRow>, sqlx::Error
                 plugin_dropped_at,
                 kept_from_plugin,
                 kept_from_publisher,
+                declared_by,
             )| LoadedRow {
                 id,
                 lexicon_json,
@@ -75,6 +78,7 @@ pub(crate) async fn load_all(db: &AnyPool) -> Result<Vec<LoadedRow>, sqlx::Error
                     plugin_id,
                     publisher_did: kept_from_publisher,
                 }),
+                declared_by,
             },
         )
         .collect())
@@ -258,6 +262,7 @@ pub(crate) async fn upsert_network(
             kept_from_publisher = NULL,
             authority_did = EXCLUDED.authority_did,
             pending_update = NULL,
+            declared_by = CASE WHEN happyview_lexicons.source = 'network' THEN happyview_lexicons.declared_by END,
             last_fetched_at = ?,
             revision = happyview_lexicons.revision + 1,
             updated_at = ?
@@ -280,6 +285,92 @@ pub(crate) async fn upsert_network(
         .fetch_one(db)
         .await?;
     Ok(row.0)
+}
+
+/// Inserts the network row for `id` when no row has the id. `None` when one
+/// does.
+pub(crate) async fn insert_network(
+    db: &AnyPool,
+    backend: DatabaseBackend,
+    id: &str,
+    lexicon: &LexiconWrite,
+    authority_did: &str,
+    declared_by: &str,
+) -> Result<Option<i32>, sqlx::Error> {
+    let sql = adapt_sql(
+        r#"
+        INSERT INTO happyview_lexicons (id, lexicon_json, backfill, indexed, rate_limited, source, authority_did, declared_by, last_fetched_at, created_at)
+        VALUES (?, ?, ?, ?, ?, 'network', ?, ?, ?, ?)
+        ON CONFLICT (id) DO NOTHING
+        RETURNING revision
+        "#,
+        backend,
+    );
+    let now = now_rfc3339();
+    let row: Option<(i32,)> = crate::db::query_as(&sql)
+        .bind(id)
+        .bind(serde_json::to_string(&lexicon.lexicon_json).unwrap_or_default())
+        .bind(if lexicon.backfill { 1_i32 } else { 0_i32 })
+        .bind(if lexicon.indexed { 1_i32 } else { 0_i32 })
+        .bind(if lexicon.rate_limited { 1_i32 } else { 0_i32 })
+        .bind(authority_did)
+        .bind(declared_by)
+        .bind(&now)
+        .bind(&now)
+        .fetch_optional(db)
+        .await?;
+    Ok(row.map(|r| r.0))
+}
+
+/// Turns `plugin_id`'s row for `id` into the network's. `None` when no row
+/// for `id` is that plugin's.
+pub(crate) async fn network_over_plugin(
+    db: &AnyPool,
+    backend: DatabaseBackend,
+    id: &str,
+    lexicon: &LexiconWrite,
+    authority_did: &str,
+    plugin_id: &str,
+    declared_by: Option<&str>,
+) -> Result<Option<i32>, sqlx::Error> {
+    let sql = adapt_sql(
+        r#"
+        UPDATE happyview_lexicons SET
+            lexicon_json = ?,
+            backfill = ?,
+            indexed = ?,
+            rate_limited = ?,
+            source = 'network',
+            plugin_id = NULL,
+            plugin_dropped_at = NULL,
+            kept_from_plugin = NULL,
+            kept_from_publisher = NULL,
+            authority_did = ?,
+            pending_update = NULL,
+            declared_by = ?,
+            last_fetched_at = ?,
+            revision = revision + 1,
+            updated_at = ?
+        WHERE id = ? AND source = 'plugin' AND plugin_id = ?
+        RETURNING revision
+        "#,
+        backend,
+    );
+    let now = now_rfc3339();
+    let row: Option<(i32,)> = crate::db::query_as(&sql)
+        .bind(serde_json::to_string(&lexicon.lexicon_json).unwrap_or_default())
+        .bind(if lexicon.backfill { 1_i32 } else { 0_i32 })
+        .bind(if lexicon.indexed { 1_i32 } else { 0_i32 })
+        .bind(if lexicon.rate_limited { 1_i32 } else { 0_i32 })
+        .bind(authority_did)
+        .bind(declared_by)
+        .bind(&now)
+        .bind(&now)
+        .bind(id)
+        .bind(plugin_id)
+        .fetch_optional(db)
+        .await?;
+    Ok(row.map(|r| r.0))
 }
 
 /// Sets a network row's authority to `did`, or clears it. `None` when there

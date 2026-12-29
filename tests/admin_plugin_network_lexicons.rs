@@ -426,3 +426,102 @@ async fn a_fallback_follows_the_authority_once_it_can_be_reached() {
     assert_eq!(lexicon["layer"], "network", "{lexicon}");
     assert_eq!(lexicon["authority_did"], AUTHORITY);
 }
+
+#[tokio::test]
+#[serial]
+async fn a_fallback_keeps_its_place_when_the_authority_publishes_another_than_the_pin() {
+    common::require_db!();
+    let app = TestApp::new().await;
+    unreachable(&app).await;
+    let url = serve(
+        &app,
+        "p",
+        json!({ "network_lexicons": [{ "nsid": NET, "cid": cid_of(&net()) }], "lexicons": [net()] }),
+        "",
+    )
+    .await;
+    let (status, body) = install(&app, &url).await;
+    assert_eq!(status, 200, "{body}");
+
+    Mock::given(method("GET"))
+        .and(path("/xrpc/com.atproto.repo.getRecord"))
+        .and(query_param("rkey", NET))
+        .respond_with(ResponseTemplate::new(200).set_body_json(json!({
+            "uri": format!("at://{AUTHORITY}/com.atproto.lexicon.schema/{NET}"),
+            "cid": cid_of(&wider()),
+            "value": record_of(&wider()),
+        })))
+        .with_priority(1)
+        .mount(&app.mock_server)
+        .await;
+    happyview::plugin::network_lexicons::upgrade_fallbacks(&app.state).await;
+    let lexicon = app.get_json(&format!("/admin/lexicons/{NET}")).await;
+    assert_eq!(lexicon["layer"], "plugin", "{lexicon}");
+}
+
+fn scripted() -> Value {
+    json!({
+        "network_lexicons": [{ "nsid": NET }],
+        "record_scripts": [NET],
+        "capabilities": ["record_scripts:shipped"],
+    })
+}
+
+const HANDLE_RECORD: &str =
+    "(func (export \"handle_record\") (param i32 i32) (result i64) i64.const 0)";
+
+#[tokio::test]
+#[serial]
+async fn a_record_script_for_a_lexicon_already_tracked_here_is_a_named_one() {
+    common::require_db!();
+    let app = TestApp::new().await;
+    publish(&app, net()).await;
+    app.state
+        .lexicons
+        .put_network(
+            &app.state.db,
+            app.state.db_backend,
+            NET,
+            happyview::catalog::LexiconWrite {
+                lexicon_json: record_of(&net()),
+                backfill: false,
+                token_cost: None,
+                authority_did: Some(AUTHORITY.into()),
+                indexed: true,
+                rate_limited: true,
+            },
+        )
+        .await
+        .unwrap();
+    let url = serve(&app, "p", scripted(), HANDLE_RECORD).await;
+    let (status, body) = app
+        .post_json_status("/admin/plugins/preview", json!({ "url": url }))
+        .await;
+    assert_eq!(status, 400, "{body}");
+    assert!(body.to_string().contains("record_scripts:named"), "{body}");
+}
+
+#[tokio::test]
+#[serial]
+async fn a_record_script_for_a_lexicon_its_declaration_tracked_stays_shipped() {
+    common::require_db!();
+    let app = TestApp::new().await;
+    publish(&app, net()).await;
+    let url = serve(&app, "p", scripted(), HANDLE_RECORD).await;
+    let (status, body) = install(&app, &url).await;
+    assert_eq!(status, 200, "{body}");
+    assert_eq!(app.state.lexicons.declared_by(NET).as_deref(), Some("p"));
+
+    let preview = preview(&app, &url).await;
+    let (status, body) = app
+        .post_json_status("/admin/plugins/p/reload", acceptance(&url, &preview))
+        .await;
+    assert_eq!(status, 200, "{body}");
+
+    let other = serve(&app, "q", scripted(), HANDLE_RECORD).await;
+    let (status, body) = app
+        .post_json_status("/admin/plugins/preview", json!({ "url": other }))
+        .await;
+    assert_eq!(status, 400, "{body}");
+    assert!(body.to_string().contains("record_scripts:named"), "{body}");
+}

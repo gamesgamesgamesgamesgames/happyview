@@ -130,8 +130,8 @@ pub(crate) async fn store_network_lexicon(
     // A file the project owns is never the network's. A plugin's row becomes
     // the network's only when the plugins relying on it can use the
     // network's copy, which needs their claims.
-    let over_plugin = lexicons.plugin_owner(nsid).is_some() && !claims.is_empty();
-    if !over_plugin {
+    let owner = lexicons.plugin_owner(nsid).filter(|_| !claims.is_empty());
+    if owner.is_none() {
         lexicons.check_writable(nsid)?;
     }
 
@@ -160,10 +160,15 @@ pub(crate) async fn store_network_lexicon(
         indexed,
         rate_limited,
     };
-    let revision = if over_plugin {
+    let revision = if let Some(owner) = owner {
         lexicons
-            .put_network_over_plugin(db, backend, nsid, write)
+            .put_network_over_plugin(db, backend, nsid, write, &owner, None)
             .await?
+            .ok_or_else(|| {
+                AppError::Conflict(format!(
+                    "'{nsid}' changed hands while it was being added; try again"
+                ))
+            })?
     } else {
         lexicons.put_network(db, backend, nsid, write).await?
     };

@@ -23,6 +23,9 @@ pub const MAX_LEXICONS: usize = 64;
 /// Namespaces HappyView serves itself, which no plugin may declare.
 const SERVED_HERE: &[&str] = &["com.atproto.", "dev.happyview."];
 
+const DAG_CBOR: u64 = 0x71;
+const SHA2_256: u64 = 0x12;
+
 /// Check a manifest's lexicons: each a valid document with an id, none twice,
 /// and each network lexicon an exact NSID, with a CIDv1 when it pins one.
 pub fn validate(manifest: &PluginManifest) -> Result<(), String> {
@@ -43,7 +46,10 @@ pub fn validate(manifest: &PluginManifest) -> Result<(), String> {
         }
         happyview_nsid::validate_nsid(nsid)
             .map_err(|e| format!("network lexicon '{nsid}': {e}"))?;
-        if SERVED_HERE.iter().any(|ns| nsid.starts_with(ns)) {
+        if SERVED_HERE
+            .iter()
+            .any(|ns| nsid.to_ascii_lowercase().starts_with(ns))
+        {
             return Err(format!(
                 "network lexicon '{nsid}' is one HappyView serves itself"
             ));
@@ -53,7 +59,13 @@ pub fn validate(manifest: &PluginManifest) -> Result<(), String> {
         }
         if let Some(cid) = &network.cid {
             match cid::Cid::try_from(cid.as_str()) {
-                Ok(parsed) if parsed.version() == cid::Version::V1 => {}
+                Ok(parsed) if parsed.version() == cid::Version::V1 => {
+                    if parsed.codec() != DAG_CBOR || parsed.hash().code() != SHA2_256 {
+                        return Err(format!(
+                            "network lexicon '{nsid}': '{cid}' isn't a dag-cbor, sha2-256 CID, as a record's is"
+                        ));
+                    }
+                }
                 _ => {
                     return Err(format!("network lexicon '{nsid}': '{cid}' isn't a CIDv1"));
                 }
@@ -745,6 +757,7 @@ mod tests {
         let cid = crate::cid_verify::compute_record_cid(&serde_json::json!({"a": 1}))
             .unwrap()
             .to_string();
+        let raw = crate::cid_verify::raw_cid(b"a").unwrap().to_string();
         assert!(
             declaring(
                 serde_json::json!([{"nsid": "com.example.net.a", "cid": cid}]),
@@ -775,12 +788,20 @@ mod tests {
                 "serves itself",
             ),
             (
+                serde_json::json!([{"nsid": "Com.Atproto.repo.strongRef"}]),
+                "serves itself",
+            ),
+            (
                 serde_json::json!([{"nsid": "com.example.net.a"}, {"nsid": "com.example.net.a"}]),
                 "twice",
             ),
             (
                 serde_json::json!([{"nsid": "com.example.net.a", "cid": "bafy-not-a-cid"}]),
                 "CIDv1",
+            ),
+            (
+                serde_json::json!([{"nsid": "com.example.net.a", "cid": raw}]),
+                "dag-cbor",
             ),
         ];
         for (network, why) in refused {
