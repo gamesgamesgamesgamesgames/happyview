@@ -50,15 +50,16 @@ pub async fn resolve_nsid_authority(
     plc_url: &str,
     nsid: &str,
 ) -> Result<Authority, AppError> {
-    Ok(lookup_nsid_authority(http, plc_url, nsid).await?)
+    Ok(lookup_nsid_authority(http, plc_url, nsid, LEXICON_FETCH_LIMIT).await?)
 }
 
 /// [`resolve_nsid_authority`], telling an NSID with no authority apart from
-/// a lookup that failed.
+/// a lookup that failed, with `limit` on fetching the DID document.
 pub async fn lookup_nsid_authority(
     http: &reqwest::Client,
     plc_url: &str,
     nsid: &str,
+    limit: std::time::Duration,
 ) -> Result<Authority, AuthorityLookup> {
     let failed = AuthorityLookup::Failed;
     let domain = happyview_nsid::nsid_authority(nsid)
@@ -111,16 +112,24 @@ pub async fn lookup_nsid_authority(
         )));
     }
 
-    authority_of(http, plc_url, did).await.map_err(failed)
+    authority_of(http, plc_url, did, limit)
+        .await
+        .map_err(failed)
 }
 
-/// `did` as an authority: its PDS and repo key, from its DID document.
+/// `did` as an authority: its PDS and repo key, from its DID document, which
+/// must arrive within `limit`.
 pub async fn authority_of(
     http: &reqwest::Client,
     plc_url: &str,
     did: String,
+    limit: std::time::Duration,
 ) -> Result<Authority, AppError> {
-    let doc = resolve_did_document(http, plc_url, &did).await?;
+    let doc = tokio::time::timeout(limit, resolve_did_document(http, plc_url, &did))
+        .await
+        .map_err(|_| {
+            AppError::BadGateway(format!("{did}'s DID document took too long to fetch"))
+        })??;
     let pds = find_service_endpoint(&doc, "atproto_pds")
         .ok_or_else(|| AppError::NotFound("no PDS endpoint in DID document".into()))?;
     let key = RepoKey::of(&doc, &did)
@@ -134,6 +143,7 @@ pub async fn authority_of(
 #[derive(Debug, Default)]
 pub struct LexiconAuthorities {
     fixed: std::sync::RwLock<std::collections::HashMap<String, Authority>>,
+    fixed_dids: std::sync::RwLock<std::collections::HashMap<String, String>>,
     limit: std::sync::RwLock<Option<std::time::Duration>>,
 }
 
@@ -162,6 +172,15 @@ impl LexiconAuthorities {
             .insert(nsid.to_string(), authority);
     }
 
+    /// Answers `nsid`'s DNS lookup with `did` from now on; its DID document
+    /// is still fetched.
+    pub fn fix_did(&self, nsid: &str, did: &str) {
+        self.fixed_dids
+            .write()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .insert(nsid.to_string(), did.to_string());
+    }
+
     pub async fn lookup(
         &self,
         http: &reqwest::Client,
@@ -174,9 +193,20 @@ impl LexiconAuthorities {
             .unwrap_or_else(std::sync::PoisonError::into_inner)
             .get(nsid)
             .cloned();
-        match fixed {
-            Some(answer) => Ok(answer),
-            None => lookup_nsid_authority(http, plc_url, nsid).await,
+        if let Some(answer) = fixed {
+            return Ok(answer);
+        }
+        let fixed_did = self
+            .fixed_dids
+            .read()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .get(nsid)
+            .cloned();
+        match fixed_did {
+            Some(did) => authority_of(http, plc_url, did, self.fetch_limit())
+                .await
+                .map_err(AuthorityLookup::Failed),
+            None => lookup_nsid_authority(http, plc_url, nsid, self.fetch_limit()).await,
         }
     }
 
@@ -197,7 +227,7 @@ impl LexiconAuthorities {
             .cloned();
         match fixed {
             Some(answer) => Ok(answer),
-            None => authority_of(http, plc_url, did.to_string()).await,
+            None => authority_of(http, plc_url, did.to_string(), self.fetch_limit()).await,
         }
     }
 }
@@ -288,7 +318,7 @@ pub async fn fetch_lexicon_state(
     match value.get("id").and_then(serde_json::Value::as_str) {
         Some(id) if id == nsid => Ok(Some(value)),
         Some(id) => Err(AppError::BadRequest(format!(
-            "the lexicon record for {nsid} in {did}'s repo declares the id '{id}'"
+            "the lexicon record for {nsid} in {did}'s repo declares the id {id:?}"
         ))),
         None => Err(AppError::BadRequest(format!(
             "the lexicon record for {nsid} in {did}'s repo has no id"

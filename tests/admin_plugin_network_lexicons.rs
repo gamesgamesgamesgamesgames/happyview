@@ -615,3 +615,33 @@ async fn a_preview_no_longer_holds_once_the_authority_publishes_another_document
     assert_eq!(status, 409, "{body}");
     assert!(app.state.lexicons.get_network(NET).await.is_none());
 }
+
+#[tokio::test]
+#[serial]
+async fn an_authority_whose_did_document_is_slow_is_given_up_on() {
+    common::require_db!();
+    let app = TestApp::new().await;
+    let slow = "did:plc:slowauthority";
+    app.state.lexicon_authorities.fix_did(NET, slow);
+    app.state
+        .lexicon_authorities
+        .limit_fetches(std::time::Duration::from_millis(200));
+    Mock::given(method("GET"))
+        .and(path(format!("/{slow}")))
+        .respond_with(
+            ResponseTemplate::new(200)
+                .set_body_json(json!({ "id": slow }))
+                .set_delay(std::time::Duration::from_secs(5)),
+        )
+        .mount(&app.mock_server)
+        .await;
+
+    let started = std::time::Instant::now();
+    let (status, body) = app
+        .post_json_status("/admin/network-lexicons", json!({ "nsid": NET }))
+        .await;
+    assert_eq!(status, 502, "{body}");
+    assert!(body.to_string().contains("took too long"), "{body}");
+    assert!(started.elapsed() < std::time::Duration::from_secs(2));
+    assert!(app.state.lexicons.get_network(NET).await.is_none());
+}
