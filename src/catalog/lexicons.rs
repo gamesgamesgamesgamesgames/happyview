@@ -860,6 +860,39 @@ impl LexiconCatalog {
             )));
         }
         self.check_writable(&id)?;
+        self.write_network(db, backend, id, lexicon).await
+    }
+
+    /// [`Self::put_network`] over a plugin's row, once the plugins relying on
+    /// it are known to be able to use the network's copy.
+    pub async fn put_network_over_plugin(
+        &self,
+        db: &AnyPool,
+        backend: DatabaseBackend,
+        expected_id: &str,
+        lexicon: LexiconWrite,
+    ) -> Result<i32, CatalogError> {
+        let id = lexicon.id()?;
+        if id != expected_id {
+            return Err(CatalogError::Invalid(format!(
+                "the lexicon for '{expected_id}' declares the id '{id}'"
+            )));
+        }
+        if let Some(lex) = self.project.load().lexicons.get(&id) {
+            return Err(CatalogError::ProjectOwned {
+                path: lex.path.clone(),
+            });
+        }
+        self.write_network(db, backend, id, lexicon).await
+    }
+
+    async fn write_network(
+        &self,
+        db: &AnyPool,
+        backend: DatabaseBackend,
+        id: String,
+        lexicon: LexiconWrite,
+    ) -> Result<i32, CatalogError> {
         let authority_did = lexicon.authority_did.clone().ok_or_else(|| {
             CatalogError::Invalid("a network lexicon needs the DID its NSID resolved to".into())
         })?;
@@ -881,6 +914,41 @@ impl LexiconCatalog {
             },
         );
         Ok(revision)
+    }
+
+    /// Holds `pending` on the network row for `id` instead of applying it.
+    pub async fn hold_network(
+        &self,
+        db: &AnyPool,
+        backend: DatabaseBackend,
+        id: &str,
+        pending: &crate::plugin::claims::PendingUpdate,
+    ) -> Result<bool, NetworkWriteError> {
+        let value =
+            serde_json::to_value(pending).map_err(|e| NetworkWriteError::Invalid(e.to_string()))?;
+        Ok(lexicon_rows::set_pending(db, backend, id, Some(&value)).await?)
+    }
+
+    /// The update held on the network row for `id`.
+    pub async fn pending_network(
+        &self,
+        db: &AnyPool,
+        backend: DatabaseBackend,
+        id: &str,
+    ) -> Result<Option<crate::plugin::claims::PendingUpdate>, CatalogError> {
+        Ok(lexicon_rows::pending(db, backend, id)
+            .await?
+            .and_then(|p| serde_json::from_value(p).ok()))
+    }
+
+    /// Drops the update held on the network row for `id`.
+    pub async fn clear_pending_network(
+        &self,
+        db: &AnyPool,
+        backend: DatabaseBackend,
+        id: &str,
+    ) -> Result<bool, CatalogError> {
+        Ok(lexicon_rows::set_pending(db, backend, id, None).await?)
     }
 
     /// Replaces a network row's document, keeping its other settings. `None`

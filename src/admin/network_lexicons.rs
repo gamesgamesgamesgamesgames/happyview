@@ -12,6 +12,7 @@ use crate::catalog::{CatalogError, LexiconCatalog, LexiconWrite};
 use crate::db::DatabaseBackend;
 use crate::error::AppError;
 use crate::lexicon::LexiconType;
+use crate::plugin::claims::NetworkUpdate;
 use crate::resolve::{AuthorityLookup, fetch_lexicon_from_pds, resolve_nsid_authority};
 
 use super::auth::UserAuth;
@@ -76,9 +77,15 @@ pub(crate) async fn track_network_lexicon(
     nsid: &str,
     backfill: bool,
     indexed: Option<bool>,
+    claims: &[crate::plugin::claims::Claim],
 ) -> Result<TrackedNetworkLexicon, AppError> {
-    // Ahead of resolution: a file the project owns is never the network's.
-    lexicons.check_writable(nsid)?;
+    // Ahead of resolution: a file the project owns is never the network's. A
+    // plugin's row becomes the network's only when the plugins relying on it
+    // can use the network's copy, which needs their claims.
+    let over_plugin = lexicons.plugin_owner(nsid).is_some() && !claims.is_empty();
+    if !over_plugin {
+        lexicons.check_writable(nsid)?;
+    }
 
     let existing = lexicons.get_listing(db, backend, nsid).await?;
     let indexed = indexed.unwrap_or_else(|| existing.as_ref().is_none_or(|l| l.indexed));
@@ -88,21 +95,33 @@ pub(crate) async fn track_network_lexicon(
     let (authority_did, pds_endpoint) = resolve_nsid_authority(http, plc_url, nsid).await?;
     let lexicon_json = fetch_lexicon_from_pds(http, &pds_endpoint, &authority_did, nsid).await?;
 
-    let revision = lexicons
-        .put_network(
-            db,
-            backend,
-            nsid,
-            LexiconWrite {
-                lexicon_json,
-                backfill,
-                token_cost: None,
-                authority_did: Some(authority_did.clone()),
-                indexed,
-                rate_limited,
-            },
-        )
-        .await?;
+    let current = lexicons.held_document(nsid);
+    let network = lexicons.holder(nsid) == Some(crate::catalog::LexiconHolder::Network);
+    crate::plugin::claims::refuse(
+        nsid,
+        crate::plugin::claims::broken_by(
+            claims,
+            current.as_ref().map(|c| (c, network)),
+            &lexicon_json,
+            true,
+        ),
+    )?;
+
+    let write = LexiconWrite {
+        lexicon_json,
+        backfill,
+        token_cost: None,
+        authority_did: Some(authority_did.clone()),
+        indexed,
+        rate_limited,
+    };
+    let revision = if over_plugin {
+        lexicons
+            .put_network_over_plugin(db, backend, nsid, write)
+            .await?
+    } else {
+        lexicons.put_network(db, backend, nsid, write).await?
+    };
     let is_record = lexicons
         .get(nsid)
         .await
@@ -126,6 +145,7 @@ pub(crate) async fn refresh_resolved(
     lexicons: &LexiconCatalog,
     nsid: &str,
     resolved: Result<(String, String), AuthorityLookup>,
+    claims: &[crate::plugin::claims::Claim],
 ) {
     let (did, pds_endpoint) = match resolved {
         Ok(resolved) => resolved,
@@ -146,6 +166,10 @@ pub(crate) async fn refresh_resolved(
             return;
         }
     };
+    let before = lexicons
+        .get_network(nsid)
+        .await
+        .and_then(|l| l.authority_did);
     let changed = match lexicons
         .align_network_authority(db, backend, nsid, &did)
         .await
@@ -170,12 +194,27 @@ pub(crate) async fn refresh_resolved(
             return;
         }
     };
-    match lexicons
-        .refresh_network(db, backend, nsid, lexicon_json)
-        .await
+    let changed_from = before.filter(|_| changed);
+    match crate::plugin::claims::update_network(
+        db,
+        backend,
+        lexicons,
+        nsid,
+        lexicon_json,
+        claims,
+        changed_from,
+    )
+    .await
     {
-        Ok(Some(_)) => info!(nsid, "refreshed network lexicon"),
-        Ok(None) => info!(nsid, "network lexicon was removed before it was refreshed"),
+        Ok(NetworkUpdate::Applied(Some(_))) => info!(nsid, "refreshed network lexicon"),
+        Ok(NetworkUpdate::Applied(None)) => {
+            info!(nsid, "network lexicon was removed before it was refreshed")
+        }
+        Ok(NetworkUpdate::Held(pending)) => warn!(
+            nsid,
+            ?pending,
+            "network lexicon update held: installed plugins rely on the copy here"
+        ),
         Err(e) => warn!(nsid, "failed to refresh network lexicon: {e}"),
     }
 }
@@ -188,6 +227,7 @@ pub(super) async fn add(
 ) -> Result<(StatusCode, Json<Value>), AppError> {
     auth.require(Permission::LexiconsCreate).await?;
     let nsid = &body.nsid;
+    let claims = crate::plugin::claims::claims(&state, nsid).await?;
 
     let tracked = track_network_lexicon(
         &state.http,
@@ -198,6 +238,7 @@ pub(super) async fn add(
         nsid,
         body.backfill,
         body.indexed,
+        &claims,
     )
     .await?;
 
@@ -238,6 +279,83 @@ pub(super) async fn add(
             "backfill_deferred": wants_backfill && state.config.ingest.is_paused(),
         })),
     ))
+}
+
+#[derive(Debug, serde::Deserialize)]
+pub(super) struct PendingDecision {
+    accept: bool,
+}
+
+/// POST /admin/network-lexicons/{nsid}/pending — accept or reject the update
+/// held on a network lexicon. Accepting a new copy installed plugins still
+/// can't use is refused; accepting a delete hands the lexicon to a plugin
+/// relying on it, as deleting it here would.
+pub(super) async fn decide_pending(
+    State(state): State<AppState>,
+    auth: UserAuth,
+    Path(nsid): Path<String>,
+    Json(body): Json<PendingDecision>,
+) -> Result<axum::response::Response, AppError> {
+    use crate::plugin::claims::PendingUpdate;
+    use axum::response::IntoResponse;
+
+    auth.require(Permission::LexiconsCreate).await?;
+    let (db, backend) = (&state.db, state.db_backend);
+    let pending = state
+        .lexicons
+        .pending_network(db, backend, &nsid)
+        .await?
+        .ok_or_else(|| AppError::NotFound(format!("no update is held for '{nsid}'")))?;
+    if !body.accept {
+        state
+            .lexicons
+            .clear_pending_network(db, backend, &nsid)
+            .await?;
+        return Ok(StatusCode::NO_CONTENT.into_response());
+    }
+    let claims = crate::plugin::claims::claims(&state, &nsid).await?;
+    match pending {
+        PendingUpdate::Update { lexicon, .. } => {
+            let current = state.lexicons.held_document(&nsid);
+            crate::plugin::claims::refuse(
+                &nsid,
+                crate::plugin::claims::broken_by(
+                    &claims,
+                    current.as_ref().map(|c| (c, true)),
+                    &lexicon,
+                    true,
+                ),
+            )?;
+            state
+                .lexicons
+                .refresh_network(db, backend, &nsid, lexicon)
+                .await?;
+            notify_collections(&state).await;
+            Ok(StatusCode::NO_CONTENT.into_response())
+        }
+        PendingUpdate::Delete { .. } => {
+            let handoff = crate::plugin::lexicons::handoff(&state, &nsid, &[]).await?;
+            let handed = crate::plugin::lexicons::hand_row(
+                &state,
+                &nsid,
+                Some(crate::catalog::Layer::Network),
+                handoff,
+            )
+            .await?;
+            if handed.is_none() {
+                state.lexicons.remove_network(db, backend, &nsid).await?;
+            }
+            notify_collections(&state).await;
+            match handed {
+                Some(handed) => Ok((
+                    StatusCode::OK,
+                    Json(serde_json::json!({ "warnings": handed.warnings() })),
+                )
+                    .into_response()),
+                None => Ok(StatusCode::NO_CONTENT.into_response()),
+            }
+        }
+    }
 }
 
 /// GET /admin/network-lexicons — list tracked network lexicons.
@@ -534,10 +652,91 @@ mod tests {
             &lexicons,
             NET,
             missing,
+            &[],
         )
         .await;
         assert_eq!(lexicons.get_network(NET).await.unwrap().authority_did, None);
         assert_eq!(stored_authority(&db).await, None);
+    }
+
+    fn claim(copy: Value) -> crate::plugin::claims::Claim {
+        crate::plugin::claims::Claim {
+            origin: crate::catalog::PluginOrigin {
+                plugin_id: "p".into(),
+                publisher_did: None,
+            },
+            copy,
+        }
+    }
+
+    fn net(key: &str) -> Value {
+        serde_json::json!({
+            "lexicon": 1, "id": NET,
+            "defs": { "main": { "type": "record", "key": key } },
+        })
+    }
+
+    async fn serving(copy: Value) -> wiremock::MockServer {
+        use wiremock::{Mock, MockServer, ResponseTemplate, matchers::method};
+        let pds = MockServer::start().await;
+        Mock::given(method("GET"))
+            .respond_with(ResponseTemplate::new(200).set_body_json(
+                serde_json::json!({ "uri": "at://x", "cid": "bafy", "value": copy }),
+            ))
+            .mount(&pds)
+            .await;
+        pds
+    }
+
+    #[tokio::test]
+    async fn a_refresh_a_plugin_cant_use_is_held() {
+        let (db, lexicons) = tracked().await;
+        let pds = serving(net("any")).await;
+        refresh_resolved(
+            &reqwest::Client::new(),
+            &db,
+            DatabaseBackend::Sqlite,
+            &lexicons,
+            NET,
+            Ok((OLD.into(), pds.uri())),
+            &[claim(net("tid"))],
+        )
+        .await;
+        assert_eq!(lexicons.held_document(NET), Some(net("tid")));
+        let pending = lexicons
+            .pending_network(&db, DatabaseBackend::Sqlite, NET)
+            .await
+            .unwrap();
+        assert!(
+            matches!(&pending, Some(crate::plugin::claims::PendingUpdate::Update { plugins, authority_changed_from: None, .. }) if plugins == &["p"]),
+            "{pending:?}"
+        );
+    }
+
+    #[tokio::test]
+    async fn a_new_authoritys_copy_waits_while_plugins_rely_on_the_lexicon() {
+        let (db, lexicons) = tracked().await;
+        let pds = serving(net("tid")).await;
+        let new = "did:plc:newauthority";
+        refresh_resolved(
+            &reqwest::Client::new(),
+            &db,
+            DatabaseBackend::Sqlite,
+            &lexicons,
+            NET,
+            Ok((new.into(), pds.uri())),
+            &[claim(net("tid"))],
+        )
+        .await;
+        let pending = lexicons
+            .pending_network(&db, DatabaseBackend::Sqlite, NET)
+            .await
+            .unwrap();
+        assert!(
+            matches!(&pending, Some(crate::plugin::claims::PendingUpdate::Update { authority_changed_from: Some(old), .. }) if old == OLD),
+            "{pending:?}"
+        );
+        assert_eq!(lexicons.get_network(NET).await.unwrap().parsed.revision, 1);
     }
 
     #[tokio::test]
@@ -553,6 +752,7 @@ mod tests {
             &lexicons,
             NET,
             failed,
+            &[],
         )
         .await;
         assert_eq!(
@@ -584,6 +784,7 @@ mod tests {
             &lexicons,
             NET,
             Ok((new.into(), pds.uri())),
+            &[],
         )
         .await;
         let net = lexicons.get_network(NET).await.unwrap();

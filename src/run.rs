@@ -507,11 +507,24 @@ async fn boot(
             Vec::new()
         }
     };
+    // Plugins aren't loaded yet; their stored manifests say which network
+    // lexicons they rely on.
+    let installed = if network.is_empty() {
+        Vec::new()
+    } else {
+        crate::plugin::stored_plugins(&db_pool, db_backend)
+            .await
+            .unwrap_or_else(|e| {
+                warn!("failed to read installed plugins for the network refresh: {e}");
+                Vec::new()
+            })
+    };
     for nsid in &network {
         let nsid = nsid.as_str();
         let resolved = lookup_nsid_authority(&http, &config.plc_url, nsid).await;
+        let claims = crate::plugin::claims::claims_in(&installed, nsid);
         crate::admin::network_lexicons::refresh_resolved(
-            &http, &db_pool, db_backend, &lexicons, nsid, resolved,
+            &http, &db_pool, db_backend, &lexicons, nsid, resolved, &claims,
         )
         .await;
     }

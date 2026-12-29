@@ -2,6 +2,7 @@ pub mod artifacts;
 pub mod attestation;
 pub mod caller;
 pub mod capabilities;
+pub mod claims;
 pub mod compat;
 pub mod config;
 pub mod consent;
@@ -167,6 +168,20 @@ const STORED_PLUGINS: &str = "SELECT id, source, url, sha256, manifest_url, mani
         package_cid, manifest_cid, registry_did, registry_name, registry_channel, version_uri,
         manifest
      FROM happyview_plugins WHERE enabled = true";
+
+/// Every enabled plugin installed here, as its row has it, without modules:
+/// what reads manifests before the registry loads.
+pub async fn stored_plugins(
+    db: &sqlx::AnyPool,
+    backend: crate::db::DatabaseBackend,
+) -> Result<Vec<LoadedPlugin>, String> {
+    let sql = adapt_sql(STORED_PLUGINS, backend);
+    let rows: Vec<StoredPlugin> = crate::db::query_as(&sql)
+        .fetch_all(db)
+        .await
+        .map_err(|e| format!("Failed to read plugins: {e}"))?;
+    Ok(rows.into_iter().map(StoredPlugin::unloaded).collect())
+}
 
 impl StoredPlugin {
     /// The plugin this row installs, without its module.

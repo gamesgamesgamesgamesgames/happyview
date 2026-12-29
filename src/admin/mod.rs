@@ -323,6 +323,10 @@ pub fn admin_routes(state: AppState) -> Router<AppState> {
         )
         .route("/network-lexicons/{nsid}", delete(network_lexicons::remove))
         .route(
+            "/network-lexicons/{nsid}/pending",
+            post(network_lexicons::decide_pending),
+        )
+        .route(
             "/script-variables",
             post(script_variables::upsert).get(script_variables::list),
         )

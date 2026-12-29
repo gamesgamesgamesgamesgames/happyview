@@ -103,6 +103,9 @@ pub async fn sync(state: &AppState, plugin: &LoadedPlugin) -> Result<Synced, Cat
             Some(_) if owned.contains(id) => synced.updated.push(id.to_string()),
             Some(_) if kept => synced.reclaimed.push(id.to_string()),
             Some(_) => synced.added.push(id.to_string()),
+            None if take_over(state, id, &origin, lexicon).await? => {
+                synced.updated.push(id.to_string())
+            }
             None => synced.held_elsewhere.push(id.to_string()),
         }
     }
@@ -138,6 +141,50 @@ pub async fn sync(state: &AppState, plugin: &LoadedPlugin) -> Result<Synced, Cat
         .await;
     }
     Ok(synced)
+}
+
+/// Takes over another plugin's row for `id` when `plugin`'s copy extends it
+/// and every plugin relying on it can use that copy, so the row holds the
+/// widest one.
+async fn take_over(
+    state: &AppState,
+    id: &str,
+    plugin: &PluginOrigin,
+    lexicon: &Value,
+) -> Result<bool, CatalogError> {
+    if state.project.load().lexicons.contains_key(id) {
+        return Ok(false);
+    }
+    let Some(owner) = state.lexicons.plugin_owner(id) else {
+        return Ok(false);
+    };
+    let Some(here) = state.lexicons.held_document(id) else {
+        return Ok(false);
+    };
+    if owner == plugin.plugin_id
+        || compat::compare(&here, lexicon) != LexiconMatch::Compatible(Compatibility::Extends)
+    {
+        return Ok(false);
+    }
+    let claims = crate::plugin::claims::claims(state, id).await?;
+    if !claims
+        .iter()
+        .filter(|c| crate::plugin::claims::uses(&here, &c.copy, false))
+        .all(|c| crate::plugin::claims::uses(lexicon, &c.copy, false))
+    {
+        return Ok(false);
+    }
+    state
+        .lexicons
+        .hand_plugin(
+            &state.db,
+            state.db_backend,
+            id,
+            &owner,
+            &plugin.plugin_id,
+            lexicon.clone(),
+        )
+        .await
 }
 
 /// Store every installed plugin's lexicons, as boot does once plugins load.
