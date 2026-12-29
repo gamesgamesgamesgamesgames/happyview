@@ -169,6 +169,7 @@ pub(crate) async fn forward_to_caller_pds(
     parts: &Parts,
 ) -> Result<Response, AppError> {
     check_repo_matches_caller(body, claims.did())?;
+    check_record_keys(state, claims.did(), method, body).await?;
 
     let auth = crate::repo::pds_auth_for_claims(state, claims).await?;
     let headers = forwarded_headers(parts);
@@ -187,6 +188,45 @@ pub(crate) async fn forward_to_caller_pds(
         .await?;
 
     crate::repo::forward_pds_response(resp).await
+}
+
+/// Refuse a forwarded repo write whose record key its lexicon's `key` refuses.
+async fn check_record_keys(
+    state: &AppState,
+    did: &str,
+    method: &str,
+    body: &Value,
+) -> Result<(), AppError> {
+    let str_of = |v: &Value, k: &str| v.get(k).and_then(Value::as_str).map(str::to_owned);
+    let writes: Vec<(String, Option<String>)> = match method {
+        "com.atproto.repo.createRecord" | "com.atproto.repo.putRecord" => {
+            str_of(body, "collection")
+                .map(|c| (c, str_of(body, "rkey")))
+                .into_iter()
+                .collect()
+        }
+        "com.atproto.repo.applyWrites" => body
+            .get("writes")
+            .and_then(Value::as_array)
+            .into_iter()
+            .flatten()
+            .filter(|w| {
+                matches!(
+                    w.get("$type").and_then(Value::as_str),
+                    Some(
+                        "com.atproto.repo.applyWrites#create"
+                            | "com.atproto.repo.applyWrites#update"
+                    )
+                )
+            })
+            .filter_map(|w| str_of(w, "collection").map(|c| (c, str_of(w, "rkey"))))
+            .collect(),
+        _ => Vec::new(),
+    };
+    for (collection, rkey) in writes {
+        crate::spaces::service::check_record_key(state, did, &collection, rkey.as_deref()).await?;
+    }
+    Ok(())
 }
 
 /// Check a forwarded request against the scopes the session actually holds.

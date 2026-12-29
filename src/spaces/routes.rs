@@ -1217,6 +1217,17 @@ async fn apply_writes(
         xrpc_claims.space_credential.as_deref(),
     )
     .await?;
+    for write in &writes {
+        match write {
+            WriteOp::Create {
+                collection, rkey, ..
+            } => service::check_record_key(&state, &did, collection, rkey.as_deref()).await?,
+            WriteOp::Update {
+                collection, rkey, ..
+            } => service::check_record_key(&state, &did, collection, Some(rkey)).await?,
+            WriteOp::Delete { .. } => {}
+        }
+    }
 
     // Every op in the batch must be individually covered: a grant for one
     // collection must not carry a write to another just because they arrived

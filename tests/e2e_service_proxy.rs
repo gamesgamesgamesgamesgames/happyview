@@ -846,3 +846,90 @@ async fn a_write_path_refresh_records_the_scope_it_reports() {
         .count();
     assert_eq!(token_requests_after, 2);
 }
+
+#[tokio::test]
+#[serial]
+async fn a_forwarded_write_away_from_its_literal_key_never_reaches_the_pds() {
+    common::require_db!();
+    let app = TestApp::new_with_encryption().await;
+    let (client_key, dpop_key) = register_session(&app, "atproto transition:generic").await;
+    set_routing(&app, ProxyRouting::ServiceProxy);
+    app.state
+        .lexicons
+        .put_manual(
+            &app.state.db,
+            app.state.db_backend,
+            happyview::catalog::LexiconWrite {
+                lexicon_json: json!({
+                    "lexicon": 1, "id": "com.example.profile",
+                    "defs": { "main": { "type": "record", "key": "literal:self",
+                        "record": { "type": "object", "properties": {} } } },
+                }),
+                backfill: false,
+                token_cost: None,
+                authority_did: None,
+                indexed: true,
+                rate_limited: true,
+            },
+        )
+        .await
+        .unwrap();
+
+    for method in ["createRecord", "putRecord", "applyWrites"] {
+        Mock::given(http_method("POST"))
+            .and(path(format!("/pds/{DID}/xrpc/com.atproto.repo.{method}")))
+            .respond_with(ResponseTemplate::new(200).set_body_json(json!({})))
+            .expect(u64::from(method == "applyWrites"))
+            .mount(&app.mock_server)
+            .await;
+    }
+
+    let refused = [
+        (
+            "createRecord",
+            json!({ "repo": DID, "collection": "com.example.profile", "record": {} }),
+        ),
+        (
+            "putRecord",
+            json!({ "repo": DID, "collection": "com.example.profile", "rkey": "other", "record": {} }),
+        ),
+        (
+            "applyWrites",
+            json!({ "repo": DID, "writes": [
+                { "$type": "com.atproto.repo.applyWrites#create", "collection": "com.example.profile", "rkey": "self", "value": {} },
+                { "$type": "com.atproto.repo.applyWrites#update", "collection": "com.example.profile", "rkey": "other", "value": {} },
+            ] }),
+        ),
+    ];
+    for (method, body) in refused {
+        let req = dpop_request(
+            "POST",
+            &format!("/xrpc/com.atproto.repo.{method}"),
+            &client_key,
+            &dpop_key,
+            Some(&body),
+            &[],
+        );
+        let resp = app.router.clone().oneshot(req).await.unwrap();
+        assert_eq!(resp.status(), StatusCode::BAD_REQUEST, "{method}");
+        assert_eq!(
+            response_json(resp).await["error"],
+            "InvalidRequest",
+            "{method}"
+        );
+    }
+
+    let deletes_pass = json!({ "repo": DID, "writes": [
+        { "$type": "com.atproto.repo.applyWrites#delete", "collection": "com.example.profile", "rkey": "other" },
+    ] });
+    let req = dpop_request(
+        "POST",
+        "/xrpc/com.atproto.repo.applyWrites",
+        &client_key,
+        &dpop_key,
+        Some(&deletes_pass),
+        &[],
+    );
+    let resp = app.router.clone().oneshot(req).await.unwrap();
+    assert_eq!(resp.status(), StatusCode::OK);
+}

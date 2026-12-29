@@ -632,3 +632,69 @@ async fn an_oversized_batch_is_refused_before_the_space_is_looked_up() {
     assert_eq!(status, StatusCode::BAD_REQUEST, "{body}");
     assert_eq!(body["error"], "InvalidRequest", "{body}");
 }
+
+#[tokio::test]
+#[serial]
+async fn a_space_record_away_from_its_literal_key_is_refused() {
+    common::require_db!();
+    let (app, space, author) = setup("literal").await;
+    const PROFILE: &str = "com.example.spaceprofile";
+    app.state
+        .lexicons
+        .put_manual(
+            &app.state.db,
+            app.state.db_backend,
+            happyview::catalog::LexiconWrite {
+                lexicon_json: json!({
+                    "lexicon": 1,
+                    "id": PROFILE,
+                    "defs": {"main": {"type": "record", "key": "literal:self"}},
+                }),
+                backfill: false,
+                token_cost: None,
+                rate_limited: true,
+                authority_did: None,
+                indexed: true,
+            },
+        )
+        .await
+        .unwrap();
+    let value = json!({ "$type": PROFILE });
+
+    for (method, body) in [
+        (
+            "createRecord",
+            json!({ "space": space, "collection": PROFILE, "rkey": "other", "record": value }),
+        ),
+        (
+            "createRecord",
+            json!({ "space": space, "collection": PROFILE, "record": value }),
+        ),
+        (
+            "putRecord",
+            json!({ "space": space, "collection": PROFILE, "rkey": "other", "record": value }),
+        ),
+        (
+            "applyWrites",
+            json!({
+                "space": space,
+                "writes": [{ "$type": CREATE, "collection": PROFILE, "rkey": "other", "value": value }],
+            }),
+        ),
+    ] {
+        let (status, body) = post(&app, &author, method, body).await;
+        assert_eq!(status, StatusCode::BAD_REQUEST, "{method}: {body}");
+        assert_eq!(body["error"], "InvalidRequest", "{method}: {body}");
+    }
+    assert!(rkeys(&app, &author, &space).await.is_empty());
+
+    let (status, body) = post(
+        &app,
+        &author,
+        "createRecord",
+        json!({ "space": space, "collection": PROFILE, "rkey": "self", "record": value }),
+    )
+    .await;
+    assert_eq!(status, StatusCode::CREATED, "{body}");
+    assert_eq!(rkeys(&app, &author, &space).await, ["self"]);
+}

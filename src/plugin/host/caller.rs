@@ -205,6 +205,14 @@ pub async fn create_record(
         .unwrap_or_else(|| caller.default_repo().to_string());
     check_writable_repo(&repo, &caller.did, caller.delegate_did.as_deref())
         .map_err(CallerError::WritableRepo)?;
+    crate::lexicon::record_key::check(
+        &caller.app_state,
+        &repo,
+        &spec.collection,
+        spec.rkey.as_deref(),
+    )
+    .await
+    .map_err(CallerError::Validation)?;
     // Checked here unless the caller asked for no validation at all.
     if spec.validate != Some(false) {
         check_against_lexicon(caller, &spec.collection, &spec.record).await?;
@@ -239,6 +247,9 @@ pub async fn put_record(
     let (repo, collection, rkey) = parse_at_uri(&spec.uri)?;
     check_writable_repo(&repo, &caller.did, caller.delegate_did.as_deref())
         .map_err(CallerError::WritableRepo)?;
+    crate::lexicon::record_key::check(&caller.app_state, &repo, &collection, Some(&rkey))
+        .await
+        .map_err(CallerError::Validation)?;
     // Checked here unless the caller asked for no validation at all.
     if spec.validate != Some(false) {
         check_against_lexicon(caller, &collection, &spec.record).await?;
@@ -1555,6 +1566,47 @@ mod tests {
                 .await
                 .unwrap();
         assert_eq!(indexed_at, None);
+    }
+
+    /// A create or put away from a collection's literal record key is refused
+    /// before anything reaches the PDS.
+    #[tokio::test]
+    async fn a_write_away_from_a_literal_key_never_reaches_the_pds() {
+        let did = "did:plc:literalcaller";
+        let (caller, pds) = cookie_caller(did).await;
+        let parsed = crate::lexicon::ParsedLexicon::parse(
+            json!({
+                "lexicon": 1,
+                "id": "app.test.profile",
+                "defs": {"main": {"type": "record", "key": "literal:self"}},
+            }),
+            1,
+            None,
+        )
+        .unwrap();
+        caller.app_state.lexicons.upsert(parsed).await;
+        wiremock::Mock::given(wiremock::matchers::method("POST"))
+            .respond_with(wiremock::ResponseTemplate::new(500))
+            .expect(0)
+            .mount(&pds)
+            .await;
+
+        for create in [
+            json!({ "collection": "app.test.profile", "rkey": "other", "record": {} }),
+            json!({ "collection": "app.test.profile", "record": {} }),
+        ] {
+            let create: CallerRecordCreate = serde_json::from_value(create).unwrap();
+            let err = create_record(&caller, create).await.unwrap_err();
+            assert_eq!(err.code(), "BAD_INPUT", "{err}");
+        }
+        let put: CallerRecordPut = serde_json::from_value(json!({
+            "uri": format!("at://{did}/app.test.profile/other"), "record": {},
+        }))
+        .unwrap();
+        assert_eq!(
+            put_record(&caller, put).await.unwrap_err().code(),
+            "BAD_INPUT"
+        );
     }
 
     /// A query's session reads as the caller but never writes: every write

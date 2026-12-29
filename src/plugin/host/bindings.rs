@@ -1086,12 +1086,23 @@ pub(crate) fn define_host_functions(
             Box::pin(async move {
                 // Plugin unit tests build no app state: their own pool then.
                 let shared = shared_records(caller.data());
+                let app = caller.data().app_state.clone();
                 host_spec_impl(
                     caller,
                     "host_records_index_put",
                     req_ptr,
                     req_len,
-                    |db, backend, spec| async move {
+                    |db, backend, spec: happyview_plugin_sdk::wire::IndexPut| async move {
+                        if let Some(app) = &app {
+                            crate::lexicon::record_key::check(
+                                app,
+                                spec.did.as_deref().unwrap_or_default(),
+                                &spec.collection,
+                                Some(&spec.rkey),
+                            )
+                            .await
+                            .map_err(super::records::invalid)?;
+                        }
                         let store = shared
                             .unwrap_or_else(|| crate::record_store::RecordStore::new(db, backend));
                         super::index_put(&store, spec).await
