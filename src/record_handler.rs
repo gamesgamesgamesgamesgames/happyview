@@ -84,14 +84,7 @@ pub async fn handle_lexicon_schema_event(
     did: &str,
     record: &RecordEvent,
 ) -> RecordOutcome {
-    crate::ingest::lexicon_schema_event(
-        state,
-        did,
-        &record.rkey,
-        &record.action,
-        record.record.as_ref(),
-    )
-    .await
+    crate::ingest::lexicon_schema_event(state, did, &record.rkey, &record.action).await
 }
 
 #[cfg(test)]
@@ -1244,6 +1237,35 @@ mod tests {
         }
     }
 
+    /// Has `did`'s repo, at a mock PDS, prove `record` filed as `nsid`, or
+    /// prove that it holds nothing there.
+    async fn proving(
+        state: &AppState,
+        did: &str,
+        nsid: &str,
+        record: Option<&serde_json::Value>,
+    ) -> wiremock::MockServer {
+        let pds = wiremock::MockServer::start().await;
+        let signer = crate::record_proof::fixture::Signer::new(6);
+        state
+            .lexicon_authorities
+            .fix(&format!("{did}/{nsid}"), signer.authority(did, &pds.uri()));
+        let car = match record {
+            Some(record) => signer.record_car(did, LEXICON_SCHEMA_COLLECTION, nsid, record),
+            None => signer.record_car(
+                did,
+                LEXICON_SCHEMA_COLLECTION,
+                "com.example.zzz",
+                &serde_json::json!({}),
+            ),
+        };
+        wiremock::Mock::given(wiremock::matchers::path("/xrpc/com.atproto.sync.getRecord"))
+            .respond_with(wiremock::ResponseTemplate::new(200).set_body_bytes(car))
+            .mount(&pds)
+            .await;
+        pds
+    }
+
     async fn network_state() -> AppState {
         let state = test_state_with_pool(crate::test_support::migrated_memory_pool().await);
         state
@@ -1267,13 +1289,14 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn a_schema_event_from_the_authority_refreshes_the_row_and_memory() {
+    async fn a_schema_event_from_the_authority_applies_the_record_its_repo_proves() {
         let state = network_state().await;
+        let _pds = proving(&state, AUTHORITY, NET, Some(&net_json("v2"))).await;
         assert_eq!(
             handle_lexicon_schema_event(
                 &state,
                 AUTHORITY,
-                &net_event("update", Some(net_json("v2")))
+                &net_event("update", Some(net_json("the event's own")))
             )
             .await,
             RecordOutcome::SchemaEvent
@@ -1298,9 +1321,10 @@ mod tests {
         let state = network_state().await;
         let mut other = net_json("v2");
         other["id"] = "com.example.elsewhere".into();
+        let _pds = proving(&state, AUTHORITY, NET, Some(&other)).await;
         let outcome =
             handle_lexicon_schema_event(&state, AUTHORITY, &net_event("update", Some(other))).await;
-        assert_eq!(outcome, RecordOutcome::Invalid);
+        assert_eq!(outcome, RecordOutcome::Errored);
         let net = state.lexicons.get_network(NET).await.unwrap();
         assert_eq!(
             (net.parsed.revision, net.parsed.raw["id"].clone()),
@@ -1345,6 +1369,7 @@ mod tests {
             handle_lexicon_schema_event(&state, AUTHORITY, &stale).await,
             RecordOutcome::SchemaEvent
         );
+        let _pds = proving(&state, resolved, NET, Some(&net_json("v2"))).await;
         let mut current = net_event("update", Some(net_json("v2")));
         current.did = resolved.to_string();
         assert_eq!(
@@ -1383,6 +1408,7 @@ mod tests {
     #[tokio::test]
     async fn a_schema_delete_from_the_authority_drops_the_row_and_memory() {
         let state = network_state().await;
+        let _pds = proving(&state, AUTHORITY, NET, None).await;
         let outcome =
             handle_lexicon_schema_event(&state, AUTHORITY, &net_event("delete", None)).await;
         assert_eq!(outcome, RecordOutcome::SchemaEvent);
@@ -1390,6 +1416,69 @@ mod tests {
         let fresh = crate::catalog::LexiconCatalog::detached();
         fresh.load_from_db(&state.db).await.unwrap();
         assert!(fresh.get(NET).await.is_none());
+    }
+
+    #[tokio::test]
+    async fn a_schema_delete_applies_only_once_the_authority_no_longer_holds_the_record() {
+        let state = network_state().await;
+        let pds = proving(&state, AUTHORITY, NET, Some(&net_json("v1"))).await;
+        let outcome =
+            handle_lexicon_schema_event(&state, AUTHORITY, &net_event("delete", None)).await;
+        assert_eq!(outcome, RecordOutcome::SchemaEvent);
+        assert!(state.lexicons.get(NET).await.is_some(), "still in the repo");
+
+        pds.reset().await;
+        wiremock::Mock::given(wiremock::matchers::path("/xrpc/com.atproto.sync.getRecord"))
+            .respond_with(wiremock::ResponseTemplate::new(400).set_body_json(
+                serde_json::json!({"error": "RecordNotFound", "message": "Could not locate record"}),
+            ))
+            .mount(&pds)
+            .await;
+        let outcome =
+            handle_lexicon_schema_event(&state, AUTHORITY, &net_event("delete", None)).await;
+        assert_eq!(outcome, RecordOutcome::SchemaEvent);
+        assert!(state.lexicons.get(NET).await.is_none());
+    }
+
+    #[tokio::test]
+    async fn a_schema_event_whose_record_cant_be_proven_is_retried_and_changes_nothing() {
+        let state = network_state().await;
+        let pds = proving(&state, AUTHORITY, NET, Some(&net_json("v2"))).await;
+        pds.reset().await;
+        wiremock::Mock::given(wiremock::matchers::path("/xrpc/com.atproto.sync.getRecord"))
+            .respond_with(wiremock::ResponseTemplate::new(502))
+            .mount(&pds)
+            .await;
+        for action in ["update", "delete"] {
+            let outcome = handle_lexicon_schema_event(
+                &state,
+                AUTHORITY,
+                &net_event(action, Some(net_json("v2"))),
+            )
+            .await;
+            assert_eq!(outcome, RecordOutcome::Errored, "{action}");
+        }
+
+        pds.reset().await;
+        let forged = crate::record_proof::fixture::Signer::new(9).record_car(
+            AUTHORITY,
+            LEXICON_SCHEMA_COLLECTION,
+            NET,
+            &net_json("v2"),
+        );
+        wiremock::Mock::given(wiremock::matchers::path("/xrpc/com.atproto.sync.getRecord"))
+            .respond_with(wiremock::ResponseTemplate::new(200).set_body_bytes(forged))
+            .mount(&pds)
+            .await;
+        let outcome = handle_lexicon_schema_event(
+            &state,
+            AUTHORITY,
+            &net_event("update", Some(net_json("v2"))),
+        )
+        .await;
+        assert_eq!(outcome, RecordOutcome::Errored);
+        let net = state.lexicons.get_network(NET).await.unwrap();
+        assert_eq!(net.parsed.revision, 1);
     }
 
     /// The network row keeps refreshing under a file, so it is current when
@@ -1408,6 +1497,7 @@ mod tests {
             },
         );
         state.project.store(std::sync::Arc::new(snap));
+        let _pds = proving(&state, AUTHORITY, NET, Some(&net_json("v2"))).await;
 
         let outcome = handle_lexicon_schema_event(
             &state,
@@ -1462,6 +1552,14 @@ mod tests {
         track_schema_nsid(&state).await;
         state.db.close().await;
         for action in ["create", "update", "delete"] {
+            let record = schema_event("create").record;
+            let _pds = proving(
+                &state,
+                "did:plc:abc",
+                "com.example.schema",
+                record.as_ref().filter(|_| action != "delete"),
+            )
+            .await;
             assert_eq!(
                 handle_record_event(&state, &schema_event(action)).await,
                 RecordOutcome::Unavailable,
@@ -1481,6 +1579,13 @@ mod tests {
         .execute(&state.db)
         .await
         .expect("drop lexicons table");
+        let _pds = proving(
+            &state,
+            "did:plc:abc",
+            "com.example.schema",
+            schema_event("create").record.as_ref(),
+        )
+        .await;
         assert_eq!(
             handle_record_event(&state, &schema_event("create")).await,
             RecordOutcome::Errored

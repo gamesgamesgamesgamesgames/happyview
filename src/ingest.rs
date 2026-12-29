@@ -892,14 +892,8 @@ async fn apply_record_changed(
 ) -> (IngestOutcome, bool) {
     // Handle lexicon schema events for tracked network lexicons.
     if ev.key.collection == LEXICON_SCHEMA_COLLECTION {
-        let outcome = lexicon_schema_event(
-            state,
-            &ev.key.did,
-            &ev.key.rkey,
-            ev.action.as_str(),
-            ev.body.as_ref(),
-        )
-        .await;
+        let outcome =
+            lexicon_schema_event(state, &ev.key.did, &ev.key.rkey, ev.action.as_str()).await;
         return (outcome, false);
     }
 
@@ -1348,14 +1342,16 @@ pub(crate) fn failed_write_outcome(e: &sqlx::Error) -> IngestOutcome {
 
 /// Handle a `com.atproto.lexicon.schema` record event for tracked network
 /// lexicons: `nsid` is the record's rkey, `action` its operation as the
-/// source spelled it. `SchemaEvent` when it was applied or is not one
-/// HappyView tracks; a database error is classified like a record write's.
+/// source spelled it. The event only says something changed: what applies is
+/// the record as the authority's repo proves it now, fetched again. `Errored`
+/// when that can't be fetched, so the event is retried; `SchemaEvent` when it
+/// was applied or is not one HappyView tracks; a database error is
+/// classified like a record write's.
 pub(crate) async fn lexicon_schema_event(
     state: &AppState,
     did: &str,
     nsid: &str,
     action: &str,
-    body: Option<&Value>,
 ) -> IngestOutcome {
     let lexicons = &state.lexicons;
 
@@ -1381,10 +1377,22 @@ pub(crate) async fn lexicon_schema_event(
         }
     };
 
+    if !matches!(action, "create" | "update" | "delete") {
+        return IngestOutcome::Invalid;
+    }
+    let proven = match proven_lexicon(state, did, nsid).await {
+        Ok(proven) => proven,
+        Err(outcome) => return outcome,
+    };
+
     match action {
         "create" | "update" => {
-            let Some(rec) = body else {
-                return IngestOutcome::Invalid;
+            let Some(rec) = proven else {
+                tracing::debug!(
+                    nsid,
+                    "network lexicon event not applied: its authority's repo no longer holds it"
+                );
+                return IngestOutcome::SchemaEvent;
             };
             let claims = match crate::plugin::claims::claims(state, nsid).await {
                 Ok(claims) => claims,
@@ -1398,7 +1406,7 @@ pub(crate) async fn lexicon_schema_event(
                 state.db_backend,
                 lexicons,
                 nsid,
-                rec.clone(),
+                rec,
                 &claims,
             )
             .await
@@ -1433,6 +1441,13 @@ pub(crate) async fn lexicon_schema_event(
             }
         }
         "delete" => {
+            if proven.is_some() {
+                tracing::info!(
+                    nsid,
+                    "network lexicon delete not applied: its authority's repo still holds it"
+                );
+                return IngestOutcome::SchemaEvent;
+            }
             let claims = match crate::plugin::claims::claims(state, nsid).await {
                 Ok(claims) => claims,
                 Err(e) => {
@@ -1497,6 +1512,26 @@ pub(crate) async fn lexicon_schema_event(
         _ => return IngestOutcome::Invalid,
     }
     IngestOutcome::SchemaEvent
+}
+
+/// The authority `did`'s record for `nsid` as its repo proves it now, or
+/// `None` when the repo doesn't hold it.
+async fn proven_lexicon(
+    state: &AppState,
+    did: &str,
+    nsid: &str,
+) -> Result<Option<Value>, IngestOutcome> {
+    let fetched = async {
+        let authority = state
+            .lexicon_authorities
+            .of_did(&state.http, &state.config.plc_url, did)
+            .await?;
+        crate::resolve::fetch_lexicon_state(&state.http, &authority, nsid).await
+    };
+    fetched.await.map_err(|e| {
+        tracing::debug!(nsid, "network lexicon event not applied yet: {e}");
+        IngestOutcome::Errored
+    })
 }
 
 // ---------------------------------------------------------------------------

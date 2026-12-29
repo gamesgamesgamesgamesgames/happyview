@@ -314,6 +314,14 @@ async fn a_declared_lexicon_stays_while_its_plugin_is_installed() {
         .await;
     assert_eq!(status, 409, "{body}");
 
+    Mock::given(method("GET"))
+        .and(path("/xrpc/com.atproto.sync.getRecord"))
+        .respond_with(
+            ResponseTemplate::new(400).set_body_json(json!({ "error": "RecordNotFound" })),
+        )
+        .with_priority(1)
+        .mount(&app.mock_server)
+        .await;
     let event = happyview::record_handler::RecordEvent {
         did: AUTHORITY.into(),
         collection: "com.atproto.lexicon.schema".into(),

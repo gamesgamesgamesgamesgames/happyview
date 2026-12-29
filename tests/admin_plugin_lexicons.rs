@@ -1737,7 +1737,29 @@ async fn network_record(app: &TestApp) {
 
 const AUTHORITY: &str = "did:plc:authority";
 
+/// A schema event from `AUTHORITY`, whose repo then proves `body` for
+/// `RECORD`, or proves it holds nothing there.
 async fn schema_event(app: &TestApp, action: &str, body: Option<Value>) {
+    let signer = happyview::record_proof::fixture::Signer::new(4);
+    app.state.lexicon_authorities.fix(
+        &format!("{AUTHORITY}/{RECORD}"),
+        signer.authority(AUTHORITY, &app.mock_server.uri()),
+    );
+    let car = match &body {
+        Some(body) => signer.record_car(AUTHORITY, "com.atproto.lexicon.schema", RECORD, body),
+        None => signer.record_car(
+            AUTHORITY,
+            "com.atproto.lexicon.schema",
+            "com.example.zzz",
+            &json!({}),
+        ),
+    };
+    wiremock::Mock::given(wiremock::matchers::path("/xrpc/com.atproto.sync.getRecord"))
+        .and(wiremock::matchers::query_param("did", AUTHORITY))
+        .respond_with(wiremock::ResponseTemplate::new(200).set_body_bytes(car))
+        .up_to_n_times(1)
+        .mount(&app.mock_server)
+        .await;
     let event = happyview::record_handler::RecordEvent {
         did: AUTHORITY.into(),
         collection: "com.atproto.lexicon.schema".into(),

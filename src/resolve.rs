@@ -103,15 +103,21 @@ pub async fn lookup_nsid_authority(
         })?
         .to_string();
 
-    let doc = resolve_did_document(http, plc_url, &did)
-        .await
-        .map_err(failed)?;
+    authority_of(http, plc_url, did).await.map_err(failed)
+}
+
+/// `did` as an authority: its PDS and repo key, from its DID document.
+pub async fn authority_of(
+    http: &reqwest::Client,
+    plc_url: &str,
+    did: String,
+) -> Result<Authority, AppError> {
+    let doc = resolve_did_document(http, plc_url, &did).await?;
     let pds = find_service_endpoint(&doc, "atproto_pds")
-        .ok_or_else(|| failed(AppError::NotFound("no PDS endpoint in DID document".into())))?;
+        .ok_or_else(|| AppError::NotFound("no PDS endpoint in DID document".into()))?;
     let key = RepoKey::of(&doc, &did)
         .inspect_err(|e| tracing::debug!(did, "no usable repo key: {e}"))
         .ok();
-
     Ok(Authority { did, pds, key })
 }
 
@@ -148,6 +154,27 @@ impl LexiconAuthorities {
             None => lookup_nsid_authority(http, plc_url, nsid).await,
         }
     }
+
+    /// The authority `did`: one of the fixed answers when one is `did`,
+    /// otherwise from its DID document.
+    pub async fn of_did(
+        &self,
+        http: &reqwest::Client,
+        plc_url: &str,
+        did: &str,
+    ) -> Result<Authority, AppError> {
+        let fixed = self
+            .fixed
+            .read()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .values()
+            .find(|a| a.did == did)
+            .cloned();
+        match fixed {
+            Some(answer) => Ok(answer),
+            None => authority_of(http, plc_url, did.to_string()).await,
+        }
+    }
 }
 
 /// Fetch a lexicon record from its authority's repo.
@@ -160,6 +187,24 @@ pub async fn fetch_lexicon_from_pds(
     authority: &Authority,
     nsid: &str,
 ) -> Result<serde_json::Value, AppError> {
+    fetch_lexicon_state(http, authority, nsid)
+        .await?
+        .ok_or_else(|| {
+            AppError::NotFound(format!(
+                "lexicon record not found for {nsid} in {}'s repo",
+                authority.did
+            ))
+        })
+}
+
+/// [`fetch_lexicon_from_pds`], with `None` when the authority's repo doesn't
+/// hold the record: proven absent, or answered `RecordNotFound` by its PDS,
+/// which carries no proof.
+pub async fn fetch_lexicon_state(
+    http: &reqwest::Client,
+    authority: &Authority,
+    nsid: &str,
+) -> Result<Option<serde_json::Value>, AppError> {
     let Authority { did, pds, key } = authority;
     let key = key.as_ref().ok_or_else(|| {
         AppError::BadRequest(format!(
@@ -178,22 +223,35 @@ pub async fn fetch_lexicon_from_pds(
         .map_err(|e| AppError::Internal(format!("PDS request failed: {e}")))?;
 
     if !resp.status().is_success() {
+        let status = resp.status();
+        let body = crate::http_retry::read_limited(resp, 4096)
+            .await
+            .unwrap_or_default();
+        let error = serde_json::from_slice::<serde_json::Value>(&body)
+            .ok()
+            .and_then(|b| b.get("error")?.as_str().map(String::from));
+        if matches!(status.as_u16(), 400 | 404) && error.as_deref() == Some("RecordNotFound") {
+            return Ok(None);
+        }
         return Err(AppError::NotFound(format!(
-            "lexicon record not found for {nsid} in {did}'s repo"
+            "lexicon record for {nsid} in {did}'s repo can't be fetched: {status}"
         )));
     }
 
     let car = crate::http_retry::read_limited(resp, MAX_PROOF_BYTES)
         .await
         .map_err(|e| AppError::BadRequest(format!("the lexicon record for {nsid}: {e}")))?;
-    let value = crate::record_proof::verify_record(&car, did, key, SCHEMA_COLLECTION, nsid)
-        .map_err(|e| {
-            AppError::BadRequest(format!(
+    let value = match crate::record_proof::verify_record(&car, did, key, SCHEMA_COLLECTION, nsid) {
+        Ok(value) => value,
+        Err(crate::record_proof::ProofError::Absent) => return Ok(None),
+        Err(e) => {
+            return Err(AppError::BadRequest(format!(
                 "the lexicon record for {nsid} in {did}'s repo couldn't be verified: {e}"
-            ))
-        })?;
+            )));
+        }
+    };
     match value.get("id").and_then(serde_json::Value::as_str) {
-        Some(id) if id == nsid => Ok(value),
+        Some(id) if id == nsid => Ok(Some(value)),
         Some(id) => Err(AppError::BadRequest(format!(
             "the lexicon record for {nsid} in {did}'s repo declares the id '{id}'"
         ))),
