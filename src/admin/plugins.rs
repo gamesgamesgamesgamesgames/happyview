@@ -597,10 +597,10 @@ fn shipped_lexicons(
             let status = if held.differs(id) {
                 ShippedStatus::HeldElsewhere
             } else if state.lexicons.plugin_owner(id).as_deref() == Some(p.info.id.as_str())
-                || state.lexicons.kept_from(id, &origin)
+                || state.lexicons.reclaims(id, &origin, l)
             {
                 ShippedStatus::Owned
-            } else if state.lexicons.held_by_other_than(id, &origin) {
+            } else if state.lexicons.held_by_other_than(id, &origin, l) {
                 ShippedStatus::Shared
             } else {
                 ShippedStatus::Adds

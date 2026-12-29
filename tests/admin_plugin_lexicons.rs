@@ -1138,34 +1138,29 @@ async fn preview_status(app: &TestApp, url: &str) -> (u16, Value) {
 
 #[tokio::test]
 #[serial]
-async fn a_reinstall_reclaims_the_lexicons_its_uninstall_kept() {
+async fn a_url_reinstall_leaves_the_lexicons_its_uninstall_kept() {
     common::require_db!();
     let app = TestApp::new().await;
-    let shipped = json!({
-        "record_scripts": [RECORD], "capabilities": ["record_scripts:shipped"],
-    });
-    let url = serve(&app, "p", shipped, HANDLER).await;
+    let url = serve(&app, "p", json!({}), "").await;
     install_accepting(&app, &url).await;
     let keep = format!("/admin/plugins/p?keep_lexicons={RECORD},{QUERY}");
     let (status, body) = app.delete_json(&keep).await;
     assert_eq!(status, 200, "{body}");
-    assert_eq!(
-        app.get_json(&format!("/admin/lexicons/{RECORD}")).await["layer"],
-        "manual"
-    );
 
     let (status, preview) = preview_status(&app, &url).await;
     assert_eq!(status, 200, "{preview}");
-    assert_eq!(preview["lexicons"][0]["status"], "owned");
+    assert_eq!(preview["lexicons"][0]["status"], "shared", "{preview}");
+    assert_eq!(
+        preview["lexicons"][0]["held_by"],
+        json!({ "kind": "manual" })
+    );
     let (status, body) = app
         .post_json_status("/admin/plugins", acceptance(&url, &preview))
         .await;
     assert_eq!(status, 200, "{body}");
-    assert_eq!(body["record_scripts"], json!([RECORD]));
     for id in [RECORD, QUERY] {
         let lexicon = app.get_json(&format!("/admin/lexicons/{id}")).await;
-        assert_eq!(lexicon["layer"], "plugin", "{id}");
-        assert_eq!(lexicon["plugin_id"], "p", "{id}");
+        assert_eq!(lexicon["layer"], "manual", "{id}");
     }
 }
 
@@ -1371,36 +1366,6 @@ async fn deleting_a_lexicon_a_plugin_shares_hands_it_to_that_plugin() {
     let lexicon = app.get_json(&format!("/admin/lexicons/{RECORD}")).await;
     assert_eq!(lexicon["layer"], "plugin");
     assert_eq!(lexicon["plugin_id"], "q");
-}
-
-#[tokio::test]
-#[serial]
-async fn a_lexicons_settings_survive_a_reclaim() {
-    common::require_db!();
-    let app = TestApp::new().await;
-    let url = serve(&app, "p", json!({}), "").await;
-    install_accepting(&app, &url).await;
-    for (lexicon, settings) in [
-        (record(), json!({ "indexed": false })),
-        (query(), json!({ "token_cost": 7, "rate_limited": false })),
-    ] {
-        let mut body = settings;
-        body["lexicon_json"] = lexicon;
-        let (status, body) = app.post_json_status("/admin/lexicons", body).await;
-        assert!(status == 200 || status == 201, "{status}: {body}");
-    }
-    let keep = format!("/admin/plugins/p?keep_lexicons={RECORD},{QUERY}");
-    let (status, body) = app.delete_json(&keep).await;
-    assert_eq!(status, 200, "{body}");
-    install_accepting(&app, &url).await;
-
-    let record = app.get_json(&format!("/admin/lexicons/{RECORD}")).await;
-    assert_eq!(record["plugin_id"], "p");
-    assert_eq!(record["indexed"], false, "{record}");
-    let query = app.get_json(&format!("/admin/lexicons/{QUERY}")).await;
-    assert_eq!(query["plugin_id"], "p");
-    assert_eq!(query["token_cost"], 7, "{query}");
-    assert_eq!(query["rate_limited"], false, "{query}");
 }
 
 /// `record()` with an optional property added.

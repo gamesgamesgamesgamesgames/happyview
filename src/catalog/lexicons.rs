@@ -10,6 +10,7 @@ use tracing::{info, warn};
 
 use super::{CatalogError, Entry, Layer, lexicon_rows};
 use crate::db::DatabaseBackend;
+use crate::lexicon::compat::{self, Compatibility, LexiconMatch};
 use crate::lexicon::{LexiconType, ParsedLexicon};
 use crate::project::{ProjectLexicon, SharedSnapshot, shared_empty};
 
@@ -510,14 +511,36 @@ impl LexiconCatalog {
             .is_some_and(|s| s.kept_from.as_ref() == Some(plugin))
     }
 
-    /// Whether a source other than `plugin` holds `id`: a project file, a
-    /// stored row its uninstall did not keep, or another plugin.
-    pub fn held_by_other_than(&self, id: &str, plugin: &PluginOrigin) -> bool {
-        self.project.load().lexicons.contains_key(id)
-            || self.stored().get(id).is_some_and(|s| {
-                s.plugin_id.as_ref() != Some(&plugin.plugin_id)
-                    && s.kept_from.as_ref() != Some(plugin)
+    /// Whether installing `plugin` with its copy `lexicon` takes back the row
+    /// its uninstall kept: only from a registry, and only when that copy is
+    /// the kept one or extends it.
+    pub fn reclaims(&self, id: &str, plugin: &PluginOrigin, lexicon: &Value) -> bool {
+        plugin.publisher_did.is_some()
+            && !self.project.load().lexicons.contains_key(id)
+            && self.stored().get(id).is_some_and(|s| {
+                s.kept_from.as_ref() == Some(plugin)
+                    && matches!(
+                        compat::compare(&s.parsed.raw, lexicon),
+                        LexiconMatch::Compatible(
+                            Compatibility::Identical
+                                | Compatibility::Equivalent
+                                | Compatibility::Extends
+                        )
+                    )
             })
+    }
+
+    /// Whether a source other than `plugin` holds `id`: a project file, a
+    /// stored row it can't take back with `lexicon`, or another plugin.
+    pub fn held_by_other_than(&self, id: &str, plugin: &PluginOrigin, lexicon: &Value) -> bool {
+        if self.project.load().lexicons.contains_key(id) {
+            return true;
+        }
+        let other = self
+            .stored()
+            .get(id)
+            .is_some_and(|s| s.plugin_id.as_ref() != Some(&plugin.plugin_id));
+        other && !self.reclaims(id, plugin, lexicon)
     }
 
     /// Stores `plugin`'s copy of a lexicon it ships, indexed unless the
@@ -541,7 +564,7 @@ impl LexiconCatalog {
         let id = lexicon.id()?;
         let mut parsed = lexicon.parse(1)?;
         let _gate = self.write_gate.lock().await;
-        let reclaim = !self.project.load().lexicons.contains_key(&id);
+        let reclaim = self.reclaims(&id, plugin, &lexicon.lexicon_json);
         let Some(revision) =
             lexicon_rows::upsert_plugin(db, backend, &id, &lexicon.lexicon_json, plugin, reclaim)
                 .await?

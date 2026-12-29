@@ -64,7 +64,7 @@ impl HeldElsewhere {
             .filter_map(|lexicon| Some((lexicon.get("id")?.as_str()?, lexicon)));
         let mut held = HashMap::new();
         for (id, lexicon) in shipped {
-            if !state.lexicons.held_by_other_than(id, plugin) {
+            if !state.lexicons.held_by_other_than(id, plugin, lexicon) {
                 continue;
             }
             let Some(here) = state.lexicons.held_document(id) else {

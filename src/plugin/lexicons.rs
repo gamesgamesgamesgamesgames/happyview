@@ -94,7 +94,7 @@ pub async fn sync(state: &AppState, plugin: &LoadedPlugin) -> Result<Synced, Cat
         {
             continue;
         }
-        let kept = state.lexicons.kept_from(id, &origin);
+        let kept = state.lexicons.reclaims(id, &origin, lexicon);
         match state
             .lexicons
             .put_plugin(db, backend, &origin, lexicon.clone())
@@ -506,6 +506,31 @@ mod tests {
         }
     }
 
+    /// [`plugin`], installed from the registry of `did:plc:pub`.
+    fn from_registry(lexicons: Vec<Value>) -> LoadedPlugin {
+        LoadedPlugin {
+            source: PluginSource::Url {
+                url: "https://registry.test/p".into(),
+                sha256: None,
+                registry: Some(Box::new(crate::plugin::RegistryInstall {
+                    did: PUBLISHER.into(),
+                    name: "p".into(),
+                    channel: None,
+                    version: "1.0.0".into(),
+                    version_uri: None,
+                    manifest_cid: None,
+                    manifest_url: String::new(),
+                    manifest_blob_cid: String::new(),
+                    package_url: String::new(),
+                    package_cid: String::new(),
+                })),
+            },
+            ..plugin(lexicons)
+        }
+    }
+
+    const PUBLISHER: &str = "did:plc:pub";
+
     async fn state() -> AppState {
         test_state_with_pool(migrated_memory_pool().await)
     }
@@ -679,20 +704,19 @@ mod tests {
     #[tokio::test]
     async fn a_reinstall_takes_back_what_its_uninstall_kept() {
         let state = state().await;
-        sync(&state, &plugin(vec![record("a"), query()]))
+        let p = origin("p", Some(PUBLISHER));
+        sync(&state, &from_registry(vec![record("a"), query()]))
             .await
             .unwrap();
         let keep = Disposals::from([
             (RECORD.to_string(), Disposal::Keep),
             (QUERY.to_string(), Disposal::Keep),
         ]);
-        release(&state, &origin("p", None), &keep, &[])
-            .await
-            .unwrap();
+        release(&state, &p, &keep, &[]).await.unwrap();
         state.lexicons.load_from_db(&state.db).await.unwrap();
-        assert!(state.lexicons.kept_from(RECORD, &origin("p", None)));
+        assert!(state.lexicons.kept_from(RECORD, &p));
 
-        let synced = sync(&state, &plugin(vec![record("b"), query()]))
+        let synced = sync(&state, &from_registry(vec![record("b"), query()]))
             .await
             .unwrap();
         assert_eq!(
@@ -704,7 +728,66 @@ mod tests {
         assert_eq!(entry.layer, Layer::Plugin);
         assert_eq!(entry.value.raw["description"], "b");
         assert_eq!(state.lexicons.plugin_owner(RECORD).as_deref(), Some("p"));
-        assert!(!state.lexicons.kept_from(RECORD, &origin("p", None)));
+        assert!(!state.lexicons.kept_from(RECORD, &p));
+    }
+
+    #[tokio::test]
+    async fn a_reinstall_from_a_url_leaves_what_its_uninstall_kept() {
+        let state = state().await;
+        sync(&state, &plugin(vec![record("a")])).await.unwrap();
+        let keep = Disposals::from([(RECORD.to_string(), Disposal::Keep)]);
+        release(&state, &origin("p", None), &keep, &[])
+            .await
+            .unwrap();
+
+        let synced = sync(&state, &plugin(vec![record("a")])).await.unwrap();
+        assert_eq!(synced.held_elsewhere, vec![RECORD.to_string()]);
+        assert_eq!(
+            state.lexicons.get_entry(RECORD).await.unwrap().layer,
+            Layer::Manual
+        );
+    }
+
+    #[tokio::test]
+    async fn a_reinstall_takes_back_only_a_copy_that_is_the_kept_one_or_extends_it() {
+        let wider = serde_json::json!({
+            "lexicon": 1, "id": RECORD,
+            "defs": {"main": {"type": "record", "key": "tid", "record": {
+                "type": "object", "properties": {"extra": {"type": "string"}},
+            }}},
+        });
+        let narrower = record("a");
+        let other_key = serde_json::json!({
+            "lexicon": 1, "id": RECORD,
+            "defs": {"main": {"type": "record", "key": "any", "record": {"type": "object", "properties": {}}}},
+        });
+        for (kept, shipped, reclaims) in [
+            (narrower.clone(), narrower.clone(), true),
+            (narrower.clone(), wider.clone(), true),
+            (wider.clone(), narrower.clone(), false),
+            (narrower.clone(), other_key, false),
+        ] {
+            let state = state().await;
+            let p = origin("p", Some(PUBLISHER));
+            sync(&state, &from_registry(vec![kept])).await.unwrap();
+            let keep = Disposals::from([(RECORD.to_string(), Disposal::Keep)]);
+            release(&state, &p, &keep, &[]).await.unwrap();
+
+            assert_eq!(
+                state.lexicons.reclaims(RECORD, &p, &shipped),
+                reclaims,
+                "{shipped}"
+            );
+            let synced = sync(&state, &from_registry(vec![shipped.clone()]))
+                .await
+                .unwrap();
+            assert_eq!(synced.reclaimed.len(), usize::from(reclaims), "{shipped}");
+            assert_eq!(
+                synced.held_elsewhere.len(),
+                usize::from(!reclaims),
+                "{shipped}"
+            );
+        }
     }
 
     #[tokio::test]
@@ -731,7 +814,9 @@ mod tests {
             origin("q", Some("did:plc:ours")),
         ] {
             assert!(
-                state.lexicons.held_by_other_than(RECORD, &other),
+                state
+                    .lexicons
+                    .held_by_other_than(RECORD, &other, &record("theirs")),
                 "{other:?}"
             );
             let put = state
@@ -746,7 +831,11 @@ mod tests {
             Layer::Manual
         );
 
-        assert!(!state.lexicons.held_by_other_than(RECORD, &ours));
+        assert!(
+            !state
+                .lexicons
+                .held_by_other_than(RECORD, &ours, &record("b"))
+        );
         let put = state
             .lexicons
             .put_plugin(db, backend, &ours, record("b"))
