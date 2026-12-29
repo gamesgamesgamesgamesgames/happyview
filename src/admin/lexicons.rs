@@ -610,6 +610,8 @@ pub(super) async fn delete_lexicon(
     // still exists: its type, and whether this caller may delete records at
     // all. Removing it first and then refusing would leave the lexicon gone
     // and the records orphaned, which is the state this route exists to stop.
+    // Held to the hand-off, so the plugin chosen can't be uninstalled first.
+    let _changes = state.plugin_registry.lock_changes().await;
     let handoff = crate::plugin::lexicons::handoff(&state, &id, &[]).await?;
     if params.delete_records && !handoff.is_empty() {
         return Err(AppError::BadRequest(shared_records(&id, &handoff.sharers)));

@@ -504,6 +504,14 @@ impl LexiconCatalog {
         }
     }
 
+    /// The revision of the operator's own copy of `id`.
+    pub fn manual_revision(&self, id: &str) -> Option<i32> {
+        self.stored()
+            .get(id)
+            .filter(|s| s.layer == Layer::Manual)
+            .map(|s| s.parsed.revision)
+    }
+
     /// Whether `plugin`'s uninstall kept `id`, untouched since.
     pub fn kept_from(&self, id: &str, plugin: &PluginOrigin) -> bool {
         self.stored()
@@ -844,6 +852,44 @@ impl LexiconCatalog {
             },
         );
         Ok(revision)
+    }
+
+    /// Replaces the document of the operator's own copy of `id`, keeping its
+    /// settings, while it is still at `revision`. `false` when it isn't.
+    pub async fn update_manual_document(
+        &self,
+        db: &AnyPool,
+        backend: DatabaseBackend,
+        id: &str,
+        revision: i32,
+        lexicon_json: Value,
+    ) -> Result<bool, CatalogError> {
+        let _gate = self.write_gate.lock().await;
+        let Some(old) = self
+            .stored()
+            .get(id)
+            .filter(|s| s.layer == Layer::Manual)
+            .map(|s| (s.parsed.token_cost, s.parsed.rate_limited))
+        else {
+            return Ok(false);
+        };
+        let mut parsed = ParsedLexicon::parse(lexicon_json.clone(), revision, old.0)
+            .map_err(|e| CatalogError::Invalid(format!("failed to parse lexicon: {e}")))?;
+        parsed.rate_limited = old.1;
+        let Some(revision) =
+            lexicon_rows::update_manual_document(db, backend, id, revision, &lexicon_json).await?
+        else {
+            return Ok(false);
+        };
+        parsed.revision = revision;
+        if let Some(stored) = self
+            .stored_mut()
+            .get_mut(id)
+            .filter(|s| s.layer == Layer::Manual)
+        {
+            stored.parsed = parsed;
+        }
+        Ok(true)
     }
 
     pub async fn put_network(

@@ -1660,6 +1660,8 @@ async fn an_install_can_update_the_operators_copy_to_the_plugins() {
     accepted["update_lexicons"] = json!([RECORD]);
     let (status, body) = app.post_json_status("/admin/plugins", accepted).await;
     assert_eq!(status, 200, "{body}");
+    assert_eq!(body["updated_lexicons"], json!([RECORD]), "{body}");
+    assert!(body.get("not_updated_lexicons").is_none(), "{body}");
     let lexicon = app.get_json(&format!("/admin/lexicons/{RECORD}")).await;
     assert_eq!(lexicon["layer"], "manual", "it stays the operator's");
     assert_eq!(lexicon["lexicon_json"], extended());
@@ -1679,4 +1681,80 @@ async fn without_the_choice_an_install_leaves_the_operators_copy() {
     install_accepting(&app, &url).await;
     let lexicon = app.get_json(&format!("/admin/lexicons/{RECORD}")).await;
     assert_eq!(lexicon["lexicon_json"], record());
+}
+
+#[tokio::test]
+#[serial]
+async fn an_operators_copy_changed_since_the_check_is_not_updated() {
+    common::require_db!();
+    let app = TestApp::new().await;
+    let (status, body) = app
+        .post_json_status(
+            "/admin/lexicons",
+            json!({ "lexicon_json": record(), "indexed": false }),
+        )
+        .await;
+    assert_eq!(status, 201, "{body}");
+    let (db, backend) = (&app.state.db, app.state.db_backend);
+    let checked = app.state.lexicons.manual_revision(RECORD).unwrap();
+    let (status, body) = app
+        .post_json_status(
+            "/admin/lexicons",
+            json!({ "lexicon_json": record(), "indexed": false }),
+        )
+        .await;
+    assert_eq!(status, 200, "{body}");
+
+    let stale = app
+        .state
+        .lexicons
+        .update_manual_document(db, backend, RECORD, checked, extended())
+        .await
+        .unwrap();
+    assert!(!stale);
+    assert_eq!(app.state.lexicons.held_document(RECORD), Some(record()));
+
+    let current = app.state.lexicons.manual_revision(RECORD).unwrap();
+    let updated = app
+        .state
+        .lexicons
+        .update_manual_document(db, backend, RECORD, current, extended())
+        .await
+        .unwrap();
+    assert!(updated);
+    let lexicon = app.get_json(&format!("/admin/lexicons/{RECORD}")).await;
+    assert_eq!(lexicon["lexicon_json"], extended());
+    assert_eq!(lexicon["indexed"], false);
+    assert_eq!(lexicon["revision"], current + 1);
+}
+
+#[tokio::test]
+#[serial]
+async fn a_lexicon_delete_waits_for_a_plugin_change_in_progress() {
+    common::require_db!();
+    let app = TestApp::new().await;
+    let (status, body) = app
+        .post_json_status("/admin/lexicons", json!({ "lexicon_json": record() }))
+        .await;
+    assert_eq!(status, 201, "{body}");
+    let url = serve(&app, "p", json!({ "lexicons": [record()] }), "").await;
+    install_accepting(&app, &url).await;
+
+    let changing = app.state.plugin_registry.lock_changes().await;
+    let path = format!("/admin/lexicons/{RECORD}");
+    let waited = tokio::time::timeout(
+        std::time::Duration::from_millis(300),
+        app.delete_json(&path),
+    )
+    .await;
+    assert!(
+        waited.is_err(),
+        "the delete went ahead during a plugin change"
+    );
+    drop(changing);
+
+    let (status, body) = app.delete_json(&path).await;
+    assert_eq!(status, 200, "{body}");
+    let lexicon = app.get_json(&path).await;
+    assert_eq!(lexicon["plugin_id"], "p", "{lexicon}");
 }

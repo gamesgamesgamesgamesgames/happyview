@@ -168,6 +168,29 @@ pub(crate) async fn get_full(
     Ok(row.map(full))
 }
 
+/// Replaces the document of the manual row for `id` while it is still at
+/// `revision`, keeping its settings. `None` when it isn't.
+pub(crate) async fn update_manual_document(
+    db: &AnyPool,
+    backend: DatabaseBackend,
+    id: &str,
+    revision: i32,
+    lexicon_json: &Value,
+) -> Result<Option<i32>, sqlx::Error> {
+    let sql = adapt_sql(
+        "UPDATE happyview_lexicons SET lexicon_json = ?, revision = revision + 1, updated_at = ? WHERE id = ? AND source = 'manual' AND revision = ? RETURNING revision",
+        backend,
+    );
+    let row: Option<(i32,)> = crate::db::query_as(&sql)
+        .bind(lexicon_json.to_string())
+        .bind(now_rfc3339())
+        .bind(id)
+        .bind(revision)
+        .fetch_optional(db)
+        .await?;
+    Ok(row.map(|(r,)| r))
+}
+
 pub(crate) async fn upsert_manual(
     db: &AnyPool,
     backend: DatabaseBackend,
