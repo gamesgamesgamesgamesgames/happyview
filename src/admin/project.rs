@@ -241,6 +241,7 @@ fn drift_list(drift: &[deploy::drift::Drifted]) -> String {
             deploy::drift::Kind::Script => "script",
             deploy::drift::Kind::NetworkLexicon => "network lexicon",
             deploy::drift::Kind::Labeler => "labeler",
+            deploy::drift::Kind::Template => "template",
         };
         let conflict = if d.state == deploy::drift::State::Conflict {
             ", changed in both"

@@ -242,24 +242,7 @@ fn refuse(plan: &Plan, out: &mut dyn Write) -> u8 {
                 )
             })
             .collect();
-        let why = match c.reason {
-            merge::ConflictReason::Differs => "the project has a different file here".to_string(),
-            merge::ConflictReason::OtherTemplate => format!(
-                "template '{}' has a different file here",
-                c.other_template.as_deref().unwrap_or_default()
-            ),
-            merge::ConflictReason::ChangedOnBoth => "changed here and in the new version".into(),
-            merge::ConflictReason::ChangedButRemoved => {
-                "changed here, and the new version removes it".into()
-            }
-            merge::ConflictReason::RemovedButChanged => {
-                "removed here, and the new version changes it".into()
-            }
-            merge::ConflictReason::ChangedOnRemove => "changed since it was installed".into(),
-            merge::ConflictReason::LexiconOnRemove => {
-                "a lexicon; its records stay either way".into()
-            }
-        };
+        let why = c.why();
         let _ = writeln!(out, "  {}: {why} ({})", c.path, choices.join(" or "));
     }
     1
@@ -351,10 +334,7 @@ pub async fn add(
             &package,
             &source,
             &others,
-            &Options {
-                resolutions,
-                markers: Markers::Write,
-            },
+            &Options::new(resolutions, Markers::Write),
         )
         .map_err(|e| e.to_string())?;
         Ok::<_, String>((config, package, before, plan))
@@ -401,10 +381,7 @@ pub async fn upgrade(
             &package,
             &source,
             &others,
-            &Options {
-                resolutions,
-                markers: Markers::Write,
-            },
+            &Options::new(resolutions, Markers::Write),
         )
         .map_err(|e| e.to_string())?;
         Ok::<_, String>((config, base, package, before, plan))
@@ -456,10 +433,7 @@ pub async fn remove(
             &base,
             &others,
             keep_files,
-            &Options {
-                resolutions,
-                markers: Markers::Refuse,
-            },
+            &Options::new(resolutions, Markers::Refuse),
         )
         .map_err(|e| e.to_string())?;
         Ok::<_, String>((base, before, plan))

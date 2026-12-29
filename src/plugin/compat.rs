@@ -52,6 +52,12 @@ pub fn check_here(requirement: Option<&str>) -> Result<(), Incompatible> {
     }
 }
 
+/// Whether `version` meets `requirement`, prereleases ordered as [`check`]
+/// orders them.
+pub fn meets(requirement: &VersionReq, version: &Version) -> bool {
+    requirement.comparators.iter().all(|c| holds(c, version))
+}
+
 fn holds(c: &Comparator, version: &Version) -> bool {
     let order = version.cmp(&bound(c));
     match c.op {

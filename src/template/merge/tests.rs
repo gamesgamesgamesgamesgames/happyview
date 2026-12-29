@@ -54,10 +54,7 @@ fn none() -> BTreeMap<String, Resolution> {
 }
 
 fn opts(resolutions: &BTreeMap<String, Resolution>) -> Options<'_> {
-    Options {
-        resolutions,
-        markers: Markers::Refuse,
-    }
+    Options::new(resolutions, Markers::Refuse)
 }
 
 fn source() -> Source {
@@ -316,10 +313,7 @@ fn markers_are_written_for_the_cli_instead_of_a_conflict() {
         &pkg,
         &source(),
         &Others::default(),
-        &Options {
-            resolutions: &r,
-            markers: Markers::Write,
-        },
+        &Options::new(&r, Markers::Write),
     )
     .unwrap();
     assert!(plan.is_clean());
@@ -575,10 +569,7 @@ fn a_cli_upgrade_merges_text_on_both_sides() {
         &next,
         &Source::default(),
         &Others::default(),
-        &Options {
-            resolutions: &r,
-            markers: Markers::Write,
-        },
+        &Options::new(&r, Markers::Write),
     )
     .unwrap();
     assert!(plan.is_clean());
@@ -672,4 +663,40 @@ fn removal_with_keep_files_leaves_everything_but_the_record() {
     let c = config(&plan.files);
     assert!(c.templates.is_empty());
     assert!(c.declares_network_lexicon("community.lexicon.bookmarks.bookmark"));
+}
+
+#[test]
+fn a_backfill_choice_and_a_plugin_entry_are_written_to_happyview_toml() {
+    let mut files = installed(&v1());
+    set_backfill(&mut files, "community.lexicon.bookmarks.bookmark", true).unwrap();
+    assert!(
+        name_plugin(
+            &mut files,
+            "interpreters",
+            "lua",
+            "did:plc:mo7vq4jbioxwafy5zkcc3eux",
+            "happyview-lua",
+            "0.2.0"
+        )
+        .unwrap()
+    );
+    assert!(
+        !name_plugin(
+            &mut files,
+            "interpreters",
+            "lua2",
+            "did:plc:mo7vq4jbioxwafy5zkcc3eux",
+            "happyview-lua",
+            "0.3.0"
+        )
+        .unwrap()
+    );
+    let c = config(&files);
+    assert_eq!(
+        c.lexicons["community.lexicon.bookmarks.bookmark"].backfill,
+        Some(true)
+    );
+    assert_eq!(c.interpreters["lua"].name, "happyview-lua");
+    assert_eq!(c.interpreters["lua"].version.as_deref(), Some("0.2.0"));
+    assert!(text(&files, PROJECT_FILE).starts_with("# mine\n"));
 }

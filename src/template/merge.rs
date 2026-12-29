@@ -69,6 +69,22 @@ pub enum ConflictReason {
     ChangedOnRemove,
     /// Removing the template would take a lexicon; records stay either way.
     LexiconOnRemove,
+    /// The instance has a dashboard lexicon with this id, which the
+    /// template's file would answer in place of.
+    ManualLexicon,
+    /// The lexicon's authority publishes it here; a template can't bundle it.
+    NetworkLexicon,
+    /// The instance has a dashboard script for this trigger, which the
+    /// template's file would answer in place of.
+    ManualScript,
+}
+
+/// What the instance already holds at a path the project leaves empty.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Occupied {
+    pub reason: ConflictReason,
+    pub changes: Vec<Change>,
+    pub choices: Vec<Resolution>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize)]
@@ -81,6 +97,37 @@ pub struct Conflict {
     #[serde(skip_serializing_if = "Vec::is_empty")]
     pub changes: Vec<Change>,
     pub choices: Vec<Resolution>,
+}
+
+impl Conflict {
+    /// The conflict in a sentence fragment.
+    pub fn why(&self) -> String {
+        match self.reason {
+            ConflictReason::Differs => "the project has a different file here".into(),
+            ConflictReason::OtherTemplate => format!(
+                "template '{}' has a different file here",
+                self.other_template.as_deref().unwrap_or_default()
+            ),
+            ConflictReason::ChangedOnBoth => "changed here and in the new version".into(),
+            ConflictReason::ChangedButRemoved => {
+                "changed here, and the new version removes it".into()
+            }
+            ConflictReason::RemovedButChanged => {
+                "removed here, and the new version changes it".into()
+            }
+            ConflictReason::ChangedOnRemove => "changed since it was installed".into(),
+            ConflictReason::LexiconOnRemove => "a lexicon; its records stay either way".into(),
+            ConflictReason::ManualLexicon => {
+                "the instance has a dashboard lexicon with this id, which this file would answer in place of".into()
+            }
+            ConflictReason::NetworkLexicon => {
+                "its authority publishes this lexicon here, so the template can't bundle it".into()
+            }
+            ConflictReason::ManualScript => {
+                "the instance has a dashboard script for this trigger, which this file would answer in place of".into()
+            }
+        }
+    }
 }
 
 /// A lexicon whose new version breaks the installed one.
@@ -182,6 +229,20 @@ pub enum Markers {
 pub struct Options<'a> {
     pub resolutions: &'a BTreeMap<String, Resolution>,
     pub markers: Markers,
+    /// Paths the instance holds outside the project, by path.
+    pub occupied: &'a BTreeMap<String, Occupied>,
+}
+
+static NOTHING_OCCUPIED: BTreeMap<String, Occupied> = BTreeMap::new();
+
+impl<'a> Options<'a> {
+    pub fn new(resolutions: &'a BTreeMap<String, Resolution>, markers: Markers) -> Self {
+        Self {
+            resolutions,
+            markers,
+            occupied: &NOTHING_OCCUPIED,
+        }
+    }
 }
 
 struct Builder<'a> {
@@ -221,6 +282,29 @@ impl<'a> Builder<'a> {
         if self.files.remove(path).is_some() {
             self.change(path, Action::Removed);
         }
+    }
+
+    /// Write a file the project doesn't have, unless the instance holds
+    /// something there that needs a choice first.
+    fn add_new(&mut self, path: &str, bytes: &[u8]) -> Result<(), MergeError> {
+        let Some(occupied) = self.opts.occupied.get(path).cloned() else {
+            self.write(path, bytes, Action::Added);
+            return Ok(());
+        };
+        self.conflict(
+            Conflict {
+                path: path.to_string(),
+                reason: occupied.reason,
+                other_template: None,
+                changes: occupied.changes,
+                choices: occupied.choices,
+            },
+            None,
+            |b, r| match r {
+                Resolution::Replace => b.write(path, bytes, Action::Added),
+                _ => b.detach(path),
+            },
+        )
     }
 
     fn detach(&mut self, path: &str) {
@@ -374,7 +458,7 @@ pub fn add(
             continue;
         }
         match project.get(path) {
-            None => b.write(path, theirs, Action::Added),
+            None => b.add_new(path, theirs)?,
             Some(ours) => match compare(path, ours, theirs) {
                 Ok(()) => b.change(path, Action::Adopted),
                 Err(changes) => {
@@ -401,6 +485,7 @@ pub fn add(
     let empty = Toml::empty();
     let fragment = Toml::parse(&package.fragment)?;
     let network = toml.merge_fragment(&empty, Some(&fragment), &others.network);
+    drop_unserved_settings(&mut toml, package, &b.files);
     let entry = entry_for(package, source, std::mem::take(&mut b.detached));
     toml.set_installed(&id, &entry);
     Ok(finish(b, toml, network, Vec::new(), Some(entry)))
@@ -456,7 +541,7 @@ pub fn upgrade(
         }
         match (before, after) {
             (None, Some(after)) => match &ours {
-                None => b.write(path, after, Action::Added),
+                None => b.add_new(path, after)?,
                 Some(ours) => match compare(path, ours, after) {
                     Ok(()) => b.change(path, Action::Adopted),
                     Err(changes) => {
@@ -543,6 +628,7 @@ pub fn upgrade(
     let base_fragment = Toml::parse(&base.fragment)?;
     let fragment = Toml::parse(&package.fragment)?;
     let network = toml.merge_fragment(&base_fragment, Some(&fragment), &others.network);
+    drop_unserved_settings(&mut toml, package, &b.files);
     let mut entry = entry_for(package, source, std::mem::take(&mut b.detached));
     if source == &Source::default() {
         entry.did = installed.did.clone();
@@ -626,6 +712,21 @@ pub fn remove(
     Ok(finish(b, toml, network, Vec::new(), None))
 }
 
+/// A bundled lexicon the project doesn't end up with (kept as a dashboard
+/// or network row instead) can't take the fragment's settings for it.
+fn drop_unserved_settings(toml: &mut Toml, package: &Package, files: &Files) {
+    let served: BTreeSet<String> = files.keys().filter_map(|p| lexicon_id(p)).collect();
+    let network: BTreeSet<String> = toml
+        .members("network_lexicons", "include")
+        .into_iter()
+        .collect();
+    for nsid in package.bundled_lexicons() {
+        if !served.contains(&nsid) && !network.contains(&nsid) {
+            toml.remove_table("lexicons", &nsid);
+        }
+    }
+}
+
 fn finish(
     mut b: Builder<'_>,
     toml: Toml,
@@ -646,6 +747,62 @@ fn finish(
         network_removed,
         entry,
     }
+}
+
+/// Set `[lexicons."<nsid>"] backfill` in `files`' happyview.toml.
+pub fn set_backfill(files: &mut Files, nsid: &str, on: bool) -> Result<(), MergeError> {
+    let mut toml = Toml::read(files)?;
+    let leaf = (
+        "lexicons".to_string(),
+        nsid.to_string(),
+        "backfill".to_string(),
+    );
+    toml.set(&leaf, &toml_edit::value(on));
+    files.insert(PROJECT_FILE.to_string(), toml.render().into_bytes());
+    Ok(())
+}
+
+/// Name a plugin under `[interpreters]` or `[libraries]` in `files`'
+/// happyview.toml, unless the project already names it.
+pub fn name_plugin(
+    files: &mut Files,
+    table: &str,
+    key: &str,
+    did: &str,
+    name: &str,
+    version: &str,
+) -> Result<bool, MergeError> {
+    let mut toml = Toml::read(files)?;
+    let named = toml
+        .doc
+        .get(table)
+        .and_then(|t| t.as_table_like())
+        .is_some_and(|t| {
+            t.get(key).is_some()
+                || t.iter().any(|(_, v)| {
+                    v.as_table_like()
+                        .and_then(|e| e.get("name"))
+                        .and_then(|n| n.as_str())
+                        == Some(name)
+                })
+        });
+    if named {
+        return Ok(false);
+    }
+    let mut entry = toml_edit::InlineTable::new();
+    entry.insert("did", did.into());
+    entry.insert("name", name.into());
+    entry.insert("version", version.into());
+    let outer = toml.doc.as_table_mut().entry(table).or_insert_with(|| {
+        let mut t = toml_edit::Table::new();
+        t.decor_mut().set_prefix("\n");
+        toml_edit::Item::Table(t)
+    });
+    if let Some(outer) = outer.as_table_like_mut() {
+        outer.insert(key, toml_edit::value(entry));
+    }
+    files.insert(PROJECT_FILE.to_string(), toml.render().into_bytes());
+    Ok(true)
 }
 
 /// The tables of a fragment whose entries merge field by field.

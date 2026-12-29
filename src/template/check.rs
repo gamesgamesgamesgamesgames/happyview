@@ -28,7 +28,8 @@ pub fn read(path: &Path) -> Result<Package, Vec<crate::project::Diagnostic>> {
 }
 
 /// The package as a project directory: its fragment as `happyview.toml`,
-/// its `src/`, and, when `with_tests`, its `tests/` under `src/tests/`.
+/// its `src/`, and, when `with_tests`, its `tests/` laid over `src/`, so a
+/// test may bring the lexicons a network declaration stands for.
 pub fn materialize(package: &Package, with_tests: bool) -> std::io::Result<tempfile::TempDir> {
     let dir = tempfile::tempdir()?;
     let write = |rel: &str, bytes: &[u8]| -> std::io::Result<()> {
@@ -45,7 +46,8 @@ pub fn materialize(package: &Package, with_tests: bool) -> std::io::Result<tempf
     }
     if with_tests {
         for (path, bytes) in &package.tests {
-            write(&format!("src/{path}"), bytes)?;
+            let rel = path.strip_prefix("tests/").unwrap_or(path);
+            write(&format!("src/{rel}"), bytes)?;
         }
     }
     Ok(dir)

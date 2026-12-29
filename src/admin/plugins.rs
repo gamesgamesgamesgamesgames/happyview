@@ -74,10 +74,10 @@ impl InstalledPublisher {
 
 /// What a plugin's row says about where it came from.
 #[derive(Debug, Default, Clone)]
-struct InstalledRow {
-    publisher_did: Option<String>,
-    registry_did: Option<String>,
-    registry_name: Option<String>,
+pub(super) struct InstalledRow {
+    pub(super) publisher_did: Option<String>,
+    pub(super) registry_did: Option<String>,
+    pub(super) registry_name: Option<String>,
     registry_channel: Option<String>,
     version_uri: Option<String>,
     unresolved: bool,
@@ -167,7 +167,9 @@ fn installed_row_from(row: InstalledRowTuple) -> (String, InstalledRow) {
 
 /// Every plugin row, by id. A plugin registered without a row (file plugins
 /// on an instance that doesn't persist them) is absent.
-async fn installed_rows(state: &AppState) -> Result<HashMap<String, InstalledRow>, AppError> {
+pub(super) async fn installed_rows(
+    state: &AppState,
+) -> Result<HashMap<String, InstalledRow>, AppError> {
     let sql = adapt_sql(INSTALLED_ROW_SELECT, state.db_backend);
     let rows: Vec<InstalledRowTuple> = crate::db::query_as(&sql)
         .fetch_all(&state.db)
@@ -943,8 +945,21 @@ pub(super) async fn preview(
     Json(body): Json<PreviewPluginBody>,
 ) -> Result<Json<PluginPreviewResponse>, AppError> {
     auth.require(Permission::PluginsCreate).await?;
+    let origin = origin(&body.url, &body.registry)?;
+    preview_of(&state, origin, auth.has(Permission::BackfillCreate))
+        .await
+        .map(Json)
+}
 
-    let (preview, registry) = match origin(&body.url, &body.registry)? {
+/// What installing the plugin `origin` names would do here, fetched and
+/// checked as an install would.
+pub(super) async fn preview_of(
+    state: &AppState,
+    origin: Origin<'_>,
+    may_backfill: bool,
+) -> Result<PluginPreviewResponse, AppError> {
+    let state = state.clone();
+    let (preview, registry) = match origin {
         Origin::Url(url) => (
             loader::fetch_manifest(&state.http, url)
                 .await
@@ -988,9 +1003,9 @@ pub(super) async fn preview(
         &held,
         &resolutions,
     );
-    let lexicons = shipped_lexicons(&state, &plugin, &held, auth.has(Permission::BackfillCreate));
+    let lexicons = shipped_lexicons(&state, &plugin, &held, may_backfill);
 
-    Ok(Json(PluginPreviewResponse {
+    Ok(PluginPreviewResponse {
         id: preview.manifest.id,
         name: preview.manifest.name,
         version: preview.manifest.version,
@@ -1022,7 +1037,7 @@ pub(super) async fn preview(
         sha256,
         preview_digest,
         registry,
-    }))
+    })
 }
 
 /// Everything `plugin` would be granted here must be accepted: each
