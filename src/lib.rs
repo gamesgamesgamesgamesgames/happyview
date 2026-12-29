@@ -70,6 +70,7 @@ pub mod spaces;
 pub mod state;
 pub mod telemetry;
 pub mod telemetry_middleware;
+pub mod template;
 pub mod test_support;
 pub mod testing;
 pub mod testkit;

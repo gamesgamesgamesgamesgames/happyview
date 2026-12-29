@@ -50,6 +50,36 @@ pub struct ProjectConfig {
     /// Cached queries, keyed by NSID.
     #[serde(deserialize_with = "de_keyed::<_, NsidRule, _>")]
     pub caches: BTreeMap<String, crate::xrpc_cache::CacheSpec>,
+    /// Installed templates, keyed by template id.
+    #[serde(deserialize_with = "de_installed_templates")]
+    pub templates: BTreeMap<String, InstalledTemplate>,
+}
+
+/// One `[templates."<id>"]` entry: what was installed, from where, and the
+/// package that is the base of its next upgrade.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Deserialize, serde::Serialize)]
+#[serde(default, deny_unknown_fields)]
+pub struct InstalledTemplate {
+    /// The publisher's DID, for a registry install.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub did: Option<String>,
+    /// The registry project, for a registry install.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub name: Option<String>,
+    pub version: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub channel: Option<String>,
+    /// The package blob's CID, for a registry install.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub cid: Option<String>,
+    /// Where the package was fetched, for a URL install.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub url: Option<String>,
+    /// The package's sha256, which names the upgrade base.
+    pub sha256: String,
+    /// Project paths kept against the template, which upgrades skip.
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub detached: Vec<String>,
 }
 
 /// One `[jobs."<id>"]` entry: a recurring schedule the project owns. The
@@ -230,6 +260,14 @@ impl ProjectConfig {
     pub fn declares_network_lexicon(&self, nsid: &str) -> bool {
         self.network_lexicons.include.iter().any(|n| n == nsid)
     }
+
+    /// The settings for a declared network lexicon, which has no file to
+    /// carry them.
+    pub fn network_lexicon_override(&self, nsid: &str) -> Option<&LexiconOverride> {
+        self.declares_network_lexicon(nsid)
+            .then(|| self.lexicons.get(nsid))
+            .flatten()
+    }
 }
 
 #[derive(Debug, Clone, Default, PartialEq, Deserialize)]
@@ -253,11 +291,11 @@ pub struct ModuleDecl {
 /// A check a string must pass to be accepted where it is written. Raising
 /// it from inside deserialisation is what lets the parser report the
 /// offending value's own line.
-trait Rule {
+pub(crate) trait Rule {
     fn check(value: &str) -> Result<(), String>;
 }
 
-struct NonEmptyRule;
+pub(crate) struct NonEmptyRule;
 impl Rule for NonEmptyRule {
     fn check(value: &str) -> Result<(), String> {
         if value.trim().is_empty() {
@@ -268,7 +306,7 @@ impl Rule for NonEmptyRule {
     }
 }
 
-struct DidRule;
+pub(crate) struct DidRule;
 impl Rule for DidRule {
     fn check(value: &str) -> Result<(), String> {
         atrium_api::types::string::Did::new(value.to_string())
@@ -277,7 +315,7 @@ impl Rule for DidRule {
     }
 }
 
-struct NsidRule;
+pub(crate) struct NsidRule;
 impl Rule for NsidRule {
     fn check(value: &str) -> Result<(), String> {
         happyview_nsid::validate_nsid(value).map_err(|e| e.to_string())
@@ -318,7 +356,7 @@ impl Rule for ScheduleIdRule {
     }
 }
 
-struct Checked<R>(String, PhantomData<R>);
+pub(crate) struct Checked<R>(pub(crate) String, PhantomData<R>);
 
 impl<'de, R: Rule> Deserialize<'de> for Checked<R> {
     fn deserialize<D: Deserializer<'de>>(d: D) -> Result<Self, D::Error> {
@@ -501,10 +539,91 @@ impl PluginEntry {
     }
 }
 
-const PROJECT_NAME_SHAPE: &str = "must be lowercase letters, digits and '-', start and end with a letter or digit, and be at most 64 characters";
+fn de_installed_templates<'de, D: Deserializer<'de>>(
+    d: D,
+) -> Result<BTreeMap<String, InstalledTemplate>, D::Error> {
+    struct TemplatesVisitor;
+
+    impl<'de> serde::de::Visitor<'de> for TemplatesVisitor {
+        type Value = BTreeMap<String, InstalledTemplate>;
+
+        fn expecting(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+            f.write_str("a table of installed templates")
+        }
+
+        fn visit_map<A: serde::de::MapAccess<'de>>(
+            self,
+            mut map: A,
+        ) -> Result<Self::Value, A::Error> {
+            let mut entries = BTreeMap::new();
+            while let Some(key) = map.next_key::<Checked<TemplateIdRule>>()? {
+                let entry: InstalledTemplate = map.next_value()?;
+                entry.check(&key.0).map_err(A::Error::custom)?;
+                entries.insert(key.0, entry);
+            }
+            Ok(entries)
+        }
+    }
+
+    d.deserialize_map(TemplatesVisitor)
+}
+
+impl InstalledTemplate {
+    fn check(&self, key: &str) -> Result<(), String> {
+        if let Some(did) = &self.did {
+            DidRule::check(did).map_err(|e| format!("templates.{key}: {e}"))?;
+        }
+        if let Some(name) = &self.name
+            && name != key
+        {
+            return Err(format!(
+                "templates.{key}: name '{name}' must be the template id '{key}'"
+            ));
+        }
+        if !is_release_version(&self.version) {
+            return Err(format!(
+                "templates.{key}: version '{}' must be MAJOR.MINOR.PATCH with an optional -prerelease",
+                self.version
+            ));
+        }
+        if let Some(channel) = &self.channel
+            && !TRACKS.contains(&channel.as_str())
+        {
+            return Err(format!(
+                "templates.{key}: channel '{channel}' must be one of {}",
+                TRACKS.join(", ")
+            ));
+        }
+        if self.sha256.len() != 64 || !self.sha256.bytes().all(|b| b.is_ascii_hexdigit()) {
+            return Err(format!(
+                "templates.{key}: sha256 must be 64 hexadecimal characters"
+            ));
+        }
+        if self.did.is_some() && self.url.is_some() {
+            return Err(format!(
+                "templates.{key}: a template comes from the registry (did) or a url, not both"
+            ));
+        }
+        Ok(())
+    }
+}
+
+/// A template id: a registry project name, which a template's id must be.
+pub(crate) struct TemplateIdRule;
+impl Rule for TemplateIdRule {
+    fn check(value: &str) -> Result<(), String> {
+        if is_project_name(value) {
+            Ok(())
+        } else {
+            Err(format!("template id '{value}' {PROJECT_NAME_SHAPE}"))
+        }
+    }
+}
+
+pub(crate) const PROJECT_NAME_SHAPE: &str = "must be lowercase letters, digits and '-', start and end with a letter or digit, and be at most 64 characters";
 
 /// A registry project name, which a channel name shares.
-fn is_project_name(value: &str) -> bool {
+pub(crate) fn is_project_name(value: &str) -> bool {
     static NAME: std::sync::LazyLock<regex::Regex> = std::sync::LazyLock::new(|| {
         regex::Regex::new(r"^[a-z0-9](?:[a-z0-9-]{0,62}[a-z0-9])?$").expect("valid pattern")
     });
@@ -513,7 +632,7 @@ fn is_project_name(value: &str) -> bool {
 
 /// The registry's version grammar. A numeric prerelease identifier may not
 /// have a leading zero, which the pattern alone cannot say.
-fn is_release_version(value: &str) -> bool {
+pub(crate) fn is_release_version(value: &str) -> bool {
     static VERSION: std::sync::LazyLock<regex::Regex> = std::sync::LazyLock::new(|| {
         regex::Regex::new(
             r"^(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)(-[0-9a-z-]+(\.[0-9a-z-]+)*)?$",
@@ -646,7 +765,7 @@ pub fn parse_project_config(text: &str, path: &Path) -> Result<ProjectConfig, Pr
 
 /// One-based line and column of a byte offset, with the column counted in
 /// characters so it matches what an editor shows.
-fn line_col(text: &str, offset: usize) -> (usize, usize) {
+pub(crate) fn line_col(text: &str, offset: usize) -> (usize, usize) {
     let before = text.get(..offset.min(text.len())).unwrap_or(text);
     let line = before.matches('\n').count() + 1;
     let column = before.rsplit('\n').next().map_or(0, |l| l.chars().count()) + 1;
@@ -703,6 +822,65 @@ mod tests {
         .unwrap_err()
         .to_string();
         assert!(unknown.contains("ttl"), "{unknown}");
+    }
+
+    const SHA: &str = "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef";
+
+    #[test]
+    fn an_installed_template_parses() {
+        let config = parse_project_config(
+            &format!(
+                "[templates.standard-site]\ndid = \"did:plc:mo7vq4jbioxwafy5zkcc3eux\"\nname = \"standard-site\"\nversion = \"1.0.0\"\nchannel = \"latest\"\ncid = \"bafkreiexample\"\nsha256 = \"{SHA}\"\ndetached = [\"src/jobs/sweep.lua\"]\n"
+            ),
+            Path::new(PROJECT_FILE),
+        )
+        .unwrap();
+        let entry = &config.templates["standard-site"];
+        assert_eq!(entry.version, "1.0.0");
+        assert_eq!(entry.detached, ["src/jobs/sweep.lua"]);
+    }
+
+    #[test]
+    fn a_bad_installed_template_is_refused() {
+        for (body, needle) in [
+            (
+                "version = \"1.0.0\"\nsha256 = \"abc\"\n".to_string(),
+                "sha256",
+            ),
+            (
+                format!("name = \"other\"\nversion = \"1.0.0\"\nsha256 = \"{SHA}\"\n"),
+                "must be the template id",
+            ),
+            (
+                format!(
+                    "did = \"did:plc:mo7vq4jbioxwafy5zkcc3eux\"\nurl = \"https://x\"\nversion = \"1.0.0\"\nsha256 = \"{SHA}\"\n"
+                ),
+                "not both",
+            ),
+            (
+                format!("version = \"one\"\nsha256 = \"{SHA}\"\n"),
+                "MAJOR.MINOR.PATCH",
+            ),
+            (
+                format!("version = \"1.0.0\"\nsha256 = \"{SHA}\"\nchannel = \"nightly\"\n"),
+                "channel",
+            ),
+        ] {
+            let err = parse_project_config(
+                &format!("[templates.site]\n{body}"),
+                Path::new(PROJECT_FILE),
+            )
+            .unwrap_err()
+            .to_string();
+            assert!(err.contains(needle), "{needle}: {err}");
+        }
+        let err = parse_project_config(
+            &format!("[templates.\"Bad Id\"]\nversion = \"1.0.0\"\nsha256 = \"{SHA}\"\n"),
+            Path::new(PROJECT_FILE),
+        )
+        .unwrap_err()
+        .to_string();
+        assert!(err.contains("template id"), "{err}");
     }
 
     #[test]

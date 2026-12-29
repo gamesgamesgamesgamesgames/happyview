@@ -129,7 +129,8 @@ pub fn stale_overrides(
             Diagnostic::error(
                 PROJECT_FILE,
                 format!(
-                    "[lexicons.\"{id}\"] names no lexicon under src/lexicons/; \
+                    "[lexicons.\"{id}\"] names no lexicon under src/lexicons/ \
+                     and none in [network_lexicons] include; \
                      a stale override is most likely a typo or a rename"
                 ),
             )
@@ -365,8 +366,8 @@ mod tests {
         assert_eq!(stale.len(), 1);
         assert_eq!(
             stale[0].to_string(),
-            "happyview.toml: [lexicons.\"com.example.gone\"] names no lexicon under src/lexicons/; \
-             a stale override is most likely a typo or a rename"
+            "happyview.toml: [lexicons.\"com.example.gone\"] names no lexicon under src/lexicons/ \
+             and none in [network_lexicons] include; a stale override is most likely a typo or a rename"
         );
     }
 

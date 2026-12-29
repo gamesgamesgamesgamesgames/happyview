@@ -14,7 +14,11 @@ usage:
   happyview test <root> [--watch] [--plugin <dir>]... [filter]
                                               run the project's *.test.* files
   happyview types <root> [--plugin <dir>]... [--out <dir>]
-                                              write editor declarations for the project";
+                                              write editor declarations for the project
+  happyview template check <package> [--plugin <dir>]...
+                                              check a template package and build it
+  happyview template test <package> [--plugin <dir>]... [filter]
+                                              run a template package's tests/";
 
 #[derive(Debug, PartialEq, Eq)]
 pub enum Command {
@@ -23,7 +27,21 @@ pub enum Command {
     Dev { root: PathBuf },
     Test(TestArgs),
     Types(TypesArgs),
+    Template(TemplateCommand),
     Help,
+}
+
+#[derive(Debug, PartialEq, Eq)]
+pub enum TemplateCommand {
+    Check {
+        package: PathBuf,
+        plugin_dirs: Vec<PathBuf>,
+    },
+    Test {
+        package: PathBuf,
+        plugin_dirs: Vec<PathBuf>,
+        filter: Option<String>,
+    },
 }
 
 #[derive(Debug, Default, PartialEq, Eq)]
@@ -166,9 +184,57 @@ fn parse_inner(mut args: impl Iterator<Item = OsString>) -> Result<Command, Stri
                 root: PathBuf::from(root),
             })
         }
+        "template" => parse_template(args).map(Command::Template),
         "-h" | "--help" | "help" => Ok(Command::Help),
         other => Err(format!("unknown command '{other}'")),
     }
+}
+
+fn parse_template(mut args: impl Iterator<Item = OsString>) -> Result<TemplateCommand, String> {
+    let sub = args
+        .next()
+        .ok_or("template needs a subcommand: check or test")?;
+    let sub = sub.to_string_lossy().into_owned();
+    let mut plugin_dirs = Vec::new();
+    let mut positional: Vec<OsString> = Vec::new();
+    while let Some(arg) = args.next() {
+        let text = arg.to_string_lossy().into_owned();
+        match text.as_str() {
+            "--plugin" => {
+                let dir = args.next().ok_or("--plugin needs a directory")?;
+                plugin_dirs.push(dir.into());
+            }
+            flag if flag.starts_with('-') => {
+                return Err(format!("unknown option '{flag}' for template {sub}"));
+            }
+            _ => positional.push(arg),
+        }
+    }
+    let mut positional = positional.into_iter();
+    let mut next = |what: &str| {
+        positional
+            .next()
+            .ok_or_else(|| format!("template {sub} needs {what}"))
+    };
+    let command = match sub.as_str() {
+        "check" => TemplateCommand::Check {
+            package: next("a package: happyview template check <package>")?.into(),
+            plugin_dirs,
+        },
+        "test" => TemplateCommand::Test {
+            package: next("a package: happyview template test <package>")?.into(),
+            plugin_dirs,
+            filter: positional.next().map(|f| f.to_string_lossy().into_owned()),
+        },
+        other => return Err(format!("unknown template subcommand '{other}'")),
+    };
+    if let Some(extra) = positional.next() {
+        return Err(format!(
+            "template {sub} got one argument too many: '{}'",
+            extra.to_string_lossy()
+        ));
+    }
+    Ok(command)
 }
 
 #[cfg(test)]
@@ -203,6 +269,45 @@ mod tests {
             parse_args(&["types", "a", "--out"])
                 .unwrap_err()
                 .contains("--out needs a directory")
+        );
+    }
+
+    #[test]
+    fn template_check_and_test_take_a_package_and_plugins() {
+        assert_eq!(
+            parse_args(&["template", "check", "pkg", "--plugin", "p/lua"]),
+            Ok(Command::Template(TemplateCommand::Check {
+                package: "pkg".into(),
+                plugin_dirs: vec!["p/lua".into()],
+            }))
+        );
+        assert_eq!(
+            parse_args(&["template", "test", "pkg", "list"]),
+            Ok(Command::Template(TemplateCommand::Test {
+                package: "pkg".into(),
+                plugin_dirs: vec![],
+                filter: Some("list".into()),
+            }))
+        );
+        assert!(
+            parse_args(&["template"])
+                .unwrap_err()
+                .contains("needs a subcommand")
+        );
+        assert!(
+            parse_args(&["template", "check"])
+                .unwrap_err()
+                .contains("needs a package")
+        );
+        assert!(
+            parse_args(&["template", "check", "a", "b"])
+                .unwrap_err()
+                .contains("one argument too many")
+        );
+        assert!(
+            parse_args(&["template", "nope"])
+                .unwrap_err()
+                .contains("unknown template subcommand 'nope'")
         );
     }
 

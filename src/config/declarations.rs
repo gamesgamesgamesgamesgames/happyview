@@ -20,7 +20,9 @@ pub async fn apply_at_boot(
     http: &reqwest::Client,
     lexicons: &LexiconCatalog,
 ) {
+    let project = config.project.as_deref();
     apply_with(config, db, backend, lexicons, |nsid| async move {
+        let (backfill, indexed) = declared_settings(project, &nsid);
         crate::admin::network_lexicons::track_network_lexicon(
             http,
             &config.plc_url,
@@ -28,8 +30,8 @@ pub async fn apply_at_boot(
             backend,
             lexicons,
             &nsid,
-            false,
-            None,
+            backfill,
+            indexed,
             &[],
         )
         .await
@@ -83,6 +85,7 @@ pub async fn apply_project_declarations(
     lexicons: &LexiconCatalog,
 ) {
     declare_with(project, db, backend, lexicons, |nsid| async move {
+        let (backfill, indexed) = declared_settings(Some(project), &nsid);
         crate::admin::network_lexicons::track_network_lexicon(
             http,
             plc_url,
@@ -90,13 +93,23 @@ pub async fn apply_project_declarations(
             backend,
             lexicons,
             &nsid,
-            false,
-            None,
+            backfill,
+            indexed,
             &[],
         )
         .await
     })
     .await;
+}
+
+/// The `backfill` and `indexed` settings `[lexicons."<nsid>"]` gives a
+/// declared network lexicon, which apply when it is first tracked.
+fn declared_settings(project: Option<&ProjectConfig>, nsid: &str) -> (bool, Option<bool>) {
+    let found = project.and_then(|p| p.network_lexicon_override(nsid));
+    (
+        found.and_then(|o| o.backfill).unwrap_or(false),
+        found.and_then(|o| o.indexed),
+    )
 }
 
 async fn declare_with<T, Fut>(
@@ -246,6 +259,24 @@ mod tests {
                 .await
                 .unwrap();
         assert_eq!(row, Some((1,)));
+    }
+
+    #[test]
+    fn a_declared_network_lexicon_takes_its_settings_from_the_project() {
+        let project = crate::config::project::parse_project_config(
+            "[network_lexicons]\ninclude = [\"at.example.a\"]\n[lexicons.\"at.example.a\"]\nbackfill = true\nindexed = false\n",
+            std::path::Path::new("happyview.toml"),
+        )
+        .unwrap();
+        assert_eq!(
+            declared_settings(Some(&project), "at.example.a"),
+            (true, Some(false))
+        );
+        assert_eq!(
+            declared_settings(Some(&project), "at.example.b"),
+            (false, None)
+        );
+        assert_eq!(declared_settings(None, "at.example.a"), (false, None));
     }
 
     #[tokio::test]

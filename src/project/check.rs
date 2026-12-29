@@ -152,7 +152,7 @@ pub async fn run(args: &CheckArgs, out: &mut dyn Write) -> u8 {
     }
 }
 
-async fn build(
+pub(crate) async fn build(
     root: &Path,
     registry: Arc<PluginRegistry>,
     executor: PluginExecutor,
@@ -204,7 +204,7 @@ async fn run_json(args: &CheckArgs, out: &mut dyn Write) -> u8 {
     code
 }
 
-fn plural<'a>(n: usize, one: &'a str, many: &'a str) -> &'a str {
+pub(crate) fn plural<'a>(n: usize, one: &'a str, many: &'a str) -> &'a str {
     if n == 1 { one } else { many }
 }
 
