@@ -18,6 +18,7 @@ use crate::plugin::encryption::encrypt;
 use crate::plugin::graph::GraphError;
 use crate::plugin::lexicons as plugin_lexicons;
 use crate::plugin::loader;
+use crate::plugin::network_lexicons;
 use crate::plugin::official_registry::{
     CatalogueEntry, OFFICIAL_PUBLISHER_DID, OfficialRegistryState, ReleaseEntry,
 };
@@ -975,6 +976,8 @@ pub(super) async fn preview(
 
     let held = held_elsewhere(&state, &plugin);
     check_record_scripts_here(&state, &plugin, &held)?;
+    let resolutions = network_lexicons::resolve_all(&state, plugin.manifest.as_ref()).await;
+    let declared = network_lexicons::previewed(&state, &plugin, &resolutions);
     let cap_fields = capability_fields(&plugin, &held);
     let pres = presentation_fields(&plugin);
     let sha256 = hex::encode(Sha256::digest(&plugin.wasm_bytes));
@@ -1010,6 +1013,7 @@ pub(super) async fn preview(
         allowed_hosts: cap_fields.allowed_hosts,
         capabilities: cap_fields.capabilities,
         lexicons,
+        network_lexicons: declared,
         sha256,
         preview_digest,
         registry,
@@ -1186,6 +1190,7 @@ pub(super) async fn add(
             backfill_as: auth
                 .has(Permission::BackfillCreate)
                 .then_some(auth.did.as_str()),
+            may_track_network: auth.has(Permission::LexiconsCreate),
         },
     )
     .await?;
@@ -1225,6 +1230,9 @@ pub(super) struct Install<'a> {
     /// Who the backfill of a record lexicon the plugin adds runs as; `None`
     /// starts none.
     pub(super) backfill_as: Option<&'a str>,
+    /// Whether the installer may track network lexicons, which a plugin
+    /// that declares any needs.
+    pub(super) may_track_network: bool,
 }
 
 pub(super) enum Installed {
@@ -1244,6 +1252,7 @@ pub(super) async fn install(state: &AppState, req: Install<'_>) -> Result<Instal
         actor_did,
         if_absent,
         backfill_as,
+        may_track_network,
     } = req;
     if matches!(origin, Origin::Registry(_)) && sha256.is_some() {
         return Err(AppError::BadRequest(
@@ -1276,6 +1285,8 @@ pub(super) async fn install(state: &AppState, req: Install<'_>) -> Result<Instal
         }
     };
 
+    let resolutions = declared_lexicons(state, &plugin, may_track_network).await?;
+
     let _changes = state.plugin_registry.lock_changes().await;
     if if_absent && state.plugin_registry.get(&plugin.info.id).await.is_some() {
         return Ok(Installed::AlreadyInstalled(plugin.info.id.clone()));
@@ -1287,6 +1298,7 @@ pub(super) async fn install(state: &AppState, req: Install<'_>) -> Result<Instal
     check_previewed(preview_digest, &preview, &plugin, &held)?;
     check_record_scripts_here(state, &plugin, &held)?;
     let update_revisions = check_updates(state, &held, update_lexicons)?;
+    let network_plan = network_lexicons::plan(state, &plugin, &resolutions).await?;
     let grants = match consent {
         Consent::Accepted(accepted) => check_consent(&plugin, &held, accepted)?,
         Consent::Operator => {
@@ -1316,6 +1328,7 @@ pub(super) async fn install(state: &AppState, req: Install<'_>) -> Result<Instal
         .install(plugin)
         .await
         .map_err(|e| AppError::BadRequest(e.to_string()))?;
+    let tracked = network_lexicons::apply(state, network_plan).await?;
     let synced = store_lexicons(state, &plugin_id, backfill_as).await?;
     let mut updated = Vec::new();
     let mut not_updated = Vec::new();
@@ -1376,6 +1389,9 @@ pub(super) async fn install(state: &AppState, req: Install<'_>) -> Result<Instal
     if !not_updated.is_empty() {
         detail["not_updated_lexicons"] = serde_json::json!(not_updated);
     }
+    if !tracked.is_empty() {
+        detail["network_lexicons"] = serde_json::json!(tracked);
+    }
     summary.updated_lexicons = updated;
     summary.not_updated_lexicons = not_updated;
 
@@ -1393,6 +1409,25 @@ pub(super) async fn install(state: &AppState, req: Install<'_>) -> Result<Instal
     .await;
 
     Ok(Installed::Added(Box::new(summary)))
+}
+
+/// Resolves each lexicon `plugin` declares, refusing a plugin that declares
+/// any when the installer may not track network lexicons.
+async fn declared_lexicons(
+    state: &AppState,
+    plugin: &LoadedPlugin,
+    may_track_network: bool,
+) -> Result<Vec<network_lexicons::Resolution>, AppError> {
+    let declares = plugin
+        .manifest
+        .as_ref()
+        .is_some_and(|m| !m.network_lexicons.is_empty());
+    if declares && !may_track_network {
+        return Err(AppError::Forbidden(
+            "this plugin declares network lexicons, which needs lexicons:create".into(),
+        ));
+    }
+    Ok(network_lexicons::resolve_all(state, plugin.manifest.as_ref()).await)
 }
 
 /// Store `plugin_id`'s lexicons, and backfill each record collection it
@@ -1931,6 +1966,8 @@ pub(super) async fn reload(
             plugin.info.id
         )));
     }
+    let resolutions =
+        declared_lexicons(&state, &plugin, auth.has(Permission::LexiconsCreate)).await?;
     let _changes = state.plugin_registry.lock_changes().await;
     if state.plugin_registry.get(&plugin_id).await.is_none()
         && !installed_unloaded(&state, &plugin_id).await?
@@ -1943,6 +1980,7 @@ pub(super) async fn reload(
     check_previewed(preview_digest.as_ref(), preview, &plugin, &held)?;
     check_record_scripts_here(&state, &plugin, &held)?;
     let grants = check_consent(&plugin, &held, &accepted)?;
+    let network_plan = network_lexicons::plan(&state, &plugin, &resolutions).await?;
     refuse_a_bad_surface(&state, &plugin).await?;
     let registry_publisher = registry_install_of(&plugin).map(|r| r.did.clone());
     let mut detail = match registry_install_of(&plugin) {
@@ -1959,6 +1997,7 @@ pub(super) async fn reload(
         .await
         .map_err(|e| AppError::BadRequest(e.to_string()))?;
 
+    let tracked = network_lexicons::apply(&state, network_plan).await?;
     let synced = store_lexicons(
         &state,
         &plugin_id,
@@ -1988,6 +2027,9 @@ pub(super) async fn reload(
     log_grants(&mut detail, &grants);
     if synced.changed() || !synced.held_elsewhere.is_empty() || !synced.dropped.is_empty() {
         detail["lexicons"] = serde_json::json!(synced);
+    }
+    if !tracked.is_empty() {
+        detail["network_lexicons"] = serde_json::json!(tracked);
     }
 
     log_event(

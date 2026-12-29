@@ -90,10 +90,23 @@ pub struct PluginManifest {
     /// Lexicon documents installed with the plugin.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub lexicons: Vec<serde_json::Value>,
+    /// Lexicons the plugin uses as their authorities publish them, which
+    /// HappyView fetches from the network and keeps up to date.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub network_lexicons: Vec<NetworkLexicon>,
     /// Library only: record collections, each among `lexicons`, whose events
     /// the plugin's `handle_record` export hears before the operator's script.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub record_scripts: Vec<String>,
+}
+
+/// One `network_lexicons` entry.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct NetworkLexicon {
+    pub nsid: String,
+    /// The CID the authority's record must have when the plugin installs.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub cid: Option<String>,
 }
 
 fn default_wasm_file() -> String {

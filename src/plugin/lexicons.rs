@@ -20,10 +20,45 @@ use crate::plugin::{LoadedPlugin, PluginManifest};
 /// The most lexicons one plugin may ship.
 pub const MAX_LEXICONS: usize = 64;
 
-/// Check a manifest's lexicons: each a valid document with an id, none twice.
+/// Namespaces HappyView serves itself, which no plugin may declare.
+const SERVED_HERE: &[&str] = &["com.atproto.", "dev.happyview."];
+
+/// Check a manifest's lexicons: each a valid document with an id, none twice,
+/// and each network lexicon an exact NSID, with a CIDv1 when it pins one.
 pub fn validate(manifest: &PluginManifest) -> Result<(), String> {
-    if manifest.lexicons.len() > MAX_LEXICONS {
-        return Err(format!("a plugin may ship at most {MAX_LEXICONS} lexicons"));
+    let mut all: HashSet<&str> = manifest.lexicons.iter().filter_map(id_of).collect();
+    all.extend(manifest.network_lexicons.iter().map(|n| n.nsid.as_str()));
+    if manifest.lexicons.len() > MAX_LEXICONS || all.len() > MAX_LEXICONS {
+        return Err(format!(
+            "a plugin may ship and declare at most {MAX_LEXICONS} lexicons"
+        ));
+    }
+    let mut declared = HashSet::new();
+    for network in &manifest.network_lexicons {
+        let nsid = network.nsid.as_str();
+        if nsid.contains('*') {
+            return Err(format!(
+                "network lexicon '{nsid}': name each lexicon, wildcards aren't allowed"
+            ));
+        }
+        happyview_nsid::validate_nsid(nsid)
+            .map_err(|e| format!("network lexicon '{nsid}': {e}"))?;
+        if SERVED_HERE.iter().any(|ns| nsid.starts_with(ns)) {
+            return Err(format!(
+                "network lexicon '{nsid}' is one HappyView serves itself"
+            ));
+        }
+        if !declared.insert(nsid) {
+            return Err(format!("network lexicon '{nsid}' is declared twice"));
+        }
+        if let Some(cid) = &network.cid {
+            match cid::Cid::try_from(cid.as_str()) {
+                Ok(parsed) if parsed.version() == cid::Version::V1 => {}
+                _ => {
+                    return Err(format!("network lexicon '{nsid}': '{cid}' isn't a CIDv1"));
+                }
+            }
+        }
     }
     let mut seen = HashSet::new();
     for lexicon in &manifest.lexicons {
@@ -88,6 +123,11 @@ pub async fn sync(state: &AppState, plugin: &LoadedPlugin) -> Result<Synced, Cat
     for lexicon in plugin.lexicons() {
         let Some(id) = id_of(lexicon) else { continue };
         shipped.insert(id);
+        if crate::plugin::network_lexicons::declares(plugin, id)
+            && state.lexicons.holder(id) == Some(crate::catalog::LexiconHolder::Network)
+        {
+            continue;
+        }
         if owned.contains(id)
             && !state.lexicons.plugin_dropped(id)
             && state.lexicons.stored_json(id).as_ref() == Some(lexicon)
@@ -689,6 +729,69 @@ mod tests {
 
     fn query() -> Value {
         serde_json::json!({"lexicon": 1, "id": QUERY, "defs": {"main": {"type": "query"}}})
+    }
+
+    fn declaring(network: Value, lexicons: Vec<Value>) -> Result<(), String> {
+        let manifest: PluginManifest = serde_json::from_value(serde_json::json!({
+            "id": "p", "name": "p", "version": "1.0.0", "api_version": "2",
+            "plugin_type": "library", "lexicons": lexicons, "network_lexicons": network,
+        }))
+        .unwrap();
+        validate(&manifest)
+    }
+
+    #[test]
+    fn a_network_lexicon_is_one_exact_nsid_it_may_pin() {
+        let cid = crate::cid_verify::compute_record_cid(&serde_json::json!({"a": 1}))
+            .unwrap()
+            .to_string();
+        assert!(
+            declaring(
+                serde_json::json!([{"nsid": "com.example.net.a", "cid": cid}]),
+                vec![]
+            )
+            .is_ok()
+        );
+        assert!(
+            declaring(
+                serde_json::json!([{"nsid": RECORD}]),
+                vec![record("fallback")]
+            )
+            .is_ok(),
+            "a shipped copy of a declared lexicon is its fallback"
+        );
+        let refused = [
+            (serde_json::json!([{"nsid": "com.example.*"}]), "wildcards"),
+            (
+                serde_json::json!([{"nsid": "not an nsid"}]),
+                "network lexicon",
+            ),
+            (
+                serde_json::json!([{"nsid": "com.atproto.repo.strongRef"}]),
+                "serves itself",
+            ),
+            (
+                serde_json::json!([{"nsid": "dev.happyview.thing"}]),
+                "serves itself",
+            ),
+            (
+                serde_json::json!([{"nsid": "com.example.net.a"}, {"nsid": "com.example.net.a"}]),
+                "twice",
+            ),
+            (
+                serde_json::json!([{"nsid": "com.example.net.a", "cid": "bafy-not-a-cid"}]),
+                "CIDv1",
+            ),
+        ];
+        for (network, why) in refused {
+            let err = declaring(network.clone(), vec![]).unwrap_err();
+            assert!(err.contains(why), "{network}: {err}");
+        }
+        let many: Vec<Value> = (0..=MAX_LEXICONS)
+            .map(|i| serde_json::json!({"nsid": format!("com.example.net.n{i}")}))
+            .collect();
+        let err = declaring(Value::Array(many), vec![]).unwrap_err();
+        assert!(err.contains("at most"), "{err}");
     }
 
     fn plugin(lexicons: Vec<Value>) -> LoadedPlugin {

@@ -99,6 +99,7 @@ pub async fn apply(state: &AppState) {
                     actor_did: None,
                     if_absent: true,
                     backfill_as: Some("HAPPYVIEW_DEFAULT_PLUGINS"),
+                    may_track_network: true,
                 },
             ),
         )

@@ -80,6 +80,23 @@ impl HeldElsewhere {
             };
             held.insert(id.to_string(), entry);
         }
+        let declared_only = manifest.into_iter().flat_map(|m| {
+            m.network_lexicons.iter().filter(|n| {
+                !m.lexicons
+                    .iter()
+                    .any(|l| l.get("id").and_then(Value::as_str) == Some(&n.nsid))
+            })
+        });
+        for declared in declared_only {
+            let other = match state.lexicons.holder(&declared.nsid) {
+                None | Some(LexiconHolder::Network) => false,
+                Some(LexiconHolder::Plugin { id }) => id != plugin.plugin_id,
+                Some(_) => true,
+            };
+            if other {
+                held.insert(declared.nsid.clone(), Held::Elsewhere(Vec::new()));
+            }
+        }
         Self(held)
     }
 
@@ -127,7 +144,8 @@ impl RecordScope {
         let ships = manifest
             .lexicons
             .iter()
-            .any(|lexicon| lexicon.get("id").and_then(Value::as_str) == Some(entry));
+            .any(|lexicon| lexicon.get("id").and_then(Value::as_str) == Some(entry))
+            || manifest.network_lexicons.iter().any(|n| n.nsid == entry);
         if ships && !held.contains(entry) {
             Self::Shipped(entry.to_string())
         } else {
@@ -255,11 +273,16 @@ fn validate_entries(manifest: &PluginManifest, held: &HeldElsewhere) -> Result<(
                     .map_err(|e| format!("'{nsid}' is not an NSID: {e}"))?;
             }
             RecordScope::Shipped(nsid) => {
-                let is_record = manifest.lexicons.iter().any(|lexicon| {
-                    lexicon.get("id").and_then(Value::as_str) == Some(nsid)
-                        && lexicon.pointer("/defs/main/type").and_then(Value::as_str)
-                            == Some("record")
-                });
+                let shipped = manifest
+                    .lexicons
+                    .iter()
+                    .find(|lexicon| lexicon.get("id").and_then(Value::as_str) == Some(nsid));
+                let is_record = match shipped {
+                    Some(lexicon) => {
+                        lexicon.pointer("/defs/main/type").and_then(Value::as_str) == Some("record")
+                    }
+                    None => manifest.network_lexicons.iter().any(|n| n.nsid == *nsid),
+                };
                 if !is_record {
                     return Err(format!("'{nsid}' is shipped but not a record lexicon"));
                 }

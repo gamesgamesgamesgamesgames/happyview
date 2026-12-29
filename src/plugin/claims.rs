@@ -44,6 +44,56 @@ pub async fn claims(state: &AppState, id: &str) -> Result<Vec<Claim>, CatalogErr
     Ok(found)
 }
 
+/// Every installed plugin that declares `id` as a network lexicon, in plugin
+/// id order. These follow the lexicon's authority, so they constrain no copy,
+/// but they rely on the lexicon staying.
+pub async fn declarers(state: &AppState, id: &str) -> Result<Vec<PluginOrigin>, CatalogError> {
+    let unloaded = state
+        .plugin_registry
+        .unloaded()
+        .await
+        .map_err(CatalogError::Invalid)?;
+    let loaded = state.plugin_registry.list().await;
+    let mut found: Vec<PluginOrigin> = loaded
+        .iter()
+        .map(|p| p.as_ref())
+        .chain(unloaded.iter().map(|(_, p)| p))
+        .filter(|p| {
+            p.manifest
+                .as_ref()
+                .is_some_and(|m| m.network_lexicons.iter().any(|n| n.nsid == id))
+        })
+        .map(|p| p.origin())
+        .collect();
+    found.sort_by(|a, b| a.plugin_id.cmp(&b.plugin_id));
+    found.dedup_by(|a, b| a.plugin_id == b.plugin_id);
+    Ok(found)
+}
+
+/// `LexiconClaimed` for `id` when plugins declare it.
+pub fn refuse_declared(id: &str, declarers: &[PluginOrigin]) -> Result<(), crate::error::AppError> {
+    if declarers.is_empty() {
+        return Ok(());
+    }
+    let names = declarers
+        .iter()
+        .map(|d| format!("'{}'", d.plugin_id))
+        .collect::<Vec<_>>()
+        .join(", ");
+    Err(crate::error::AppError::LexiconClaimed {
+        message: format!(
+            "the plugins {names} use '{id}' as its authority publishes it; remove or update them first"
+        ),
+        claims: declarers
+            .iter()
+            .map(|d| ClaimedBy {
+                plugin_id: d.plugin_id.clone(),
+                changes: Vec::new(),
+            })
+            .collect(),
+    })
+}
+
 /// Whether a plugin's `copy` can use `here`. Against a network copy, one
 /// that extends it can't: the publisher hasn't published those additions.
 pub fn uses(here: &Value, copy: &Value, network: bool) -> bool {

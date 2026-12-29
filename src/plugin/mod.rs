@@ -15,6 +15,7 @@ pub mod lexicons;
 pub mod library;
 pub mod loader;
 pub mod memory;
+pub mod network_lexicons;
 pub mod official_registry;
 pub mod prepared;
 pub mod publisher;
@@ -101,6 +102,7 @@ fn hold_to_consent(plugin: &mut LoadedPlugin, stored: Option<&str>) -> Vec<Strin
                 capabilities: Vec::new(),
                 record_scripts: Vec::new(),
                 lexicons: Vec::new(),
+                network_lexicons: Vec::new(),
                 allowed_hosts: Vec::new(),
                 ..fetched
             }
@@ -108,6 +110,7 @@ fn hold_to_consent(plugin: &mut LoadedPlugin, stored: Option<&str>) -> Vec<Strin
         None => PluginManifest {
             record_scripts: Vec::new(),
             lexicons: Vec::new(),
+            network_lexicons: Vec::new(),
             ..fetched
         },
     };

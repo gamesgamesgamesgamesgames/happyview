@@ -1435,7 +1435,16 @@ pub(crate) async fn lexicon_schema_event(
                     return IngestOutcome::Errored;
                 }
             };
-            let plugins = crate::plugin::claims::relying_on(lexicons, nsid, &claims);
+            let mut plugins = crate::plugin::claims::relying_on(lexicons, nsid, &claims);
+            match crate::plugin::claims::declarers(state, nsid).await {
+                Ok(declarers) => plugins.extend(declarers.into_iter().map(|d| d.plugin_id)),
+                Err(e) => {
+                    tracing::warn!(nsid, "failed to read plugin claims: {e}");
+                    return IngestOutcome::Errored;
+                }
+            }
+            plugins.sort();
+            plugins.dedup();
             if !plugins.is_empty() {
                 let pending = crate::plugin::claims::PendingUpdate::Delete { plugins };
                 return match lexicons

@@ -70,7 +70,12 @@ impl Grants {
         if let Some(hosts) = capabilities.get_mut(NETWORK_REQUEST.as_str()) {
             hosts.extend(manifest.allowed_hosts.iter().map(|h| host_key(h)));
         }
-        let lexicons = manifest.lexicons.iter().filter_map(lexicon_id).collect();
+        let lexicons = manifest
+            .lexicons
+            .iter()
+            .filter_map(lexicon_id)
+            .chain(manifest.network_lexicons.iter().map(|n| n.nsid.clone()))
+            .collect();
         Self {
             capabilities,
             lexicons,
@@ -216,6 +221,9 @@ fn restrict(manifest: &mut PluginManifest, ceiling: &Grants) {
     manifest
         .lexicons
         .retain(|l| lexicon_id(l).is_some_and(|id| ceiling.lexicons.contains(&id)));
+    manifest
+        .network_lexicons
+        .retain(|n| ceiling.lexicons.contains(&n.nsid));
     manifest
         .capabilities
         .retain(|c| ceiling.capabilities.contains_key(c.as_str()));
