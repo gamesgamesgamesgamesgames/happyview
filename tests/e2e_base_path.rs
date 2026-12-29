@@ -144,7 +144,7 @@ async fn router_serves_the_configured_static_dir() {
         .clone()
         .oneshot(
             Request::builder()
-                .uri("/some/spa/route")
+                .uri("/dashboard/some/spa/route")
                 .body(Body::empty())
                 .unwrap(),
         )

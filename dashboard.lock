@@ -1,0 +1,3 @@
+# The dashboard HappyView serves. Change it with scripts/bump-dashboard.sh.
+version = "1.4.0"
+integrity = "sha512-Iu3RQ575076xMNtEO99ZAtGwE0bKCZIjI9eiQ7FJFdwMOCarU6PCautz9sDT6jgrGVE7S1mGRNHOa7Xnb/8FPg=="

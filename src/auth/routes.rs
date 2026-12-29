@@ -936,11 +936,10 @@ async fn linked_repo_callback(
     let finish = |status: &str, handle: Option<&str>| -> Response {
         match origin {
             AuthOrigin::Admin if status == "success" => {
-                let dashboard = format!(
-                    "{}/dashboard/settings/linked-repos",
-                    state.config.effective_public_url().trim_end_matches('/')
-                );
-                Redirect::to(&dashboard).into_response()
+                match crate::dashboard::page(&state.config, "/linked-repos") {
+                    Some(page) => Redirect::to(&page).into_response(),
+                    None => flow::link_result_redirect(state, status, handle),
+                }
             }
             _ => flow::link_result_redirect(state, status, handle),
         }

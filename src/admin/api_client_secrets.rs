@@ -83,7 +83,7 @@ pub(super) async fn create(
     auth.require(Permission::ApiClientsEdit).await?;
     // Role tickets don't create lasting credentials.
     auth.require_user_row()?;
-    crate::auth::cli_client::refuse_change(&id)?;
+    crate::auth::dashboard_client::refuse_change(&id)?;
     let label = client_secrets::checked_label(&body.label)?;
     let client = client(&state, &id).await?;
     if client.client_type != "confidential" {
@@ -149,7 +149,7 @@ pub(super) async fn revoke(
     auth.require(Permission::ApiClientsEdit).await?;
     // Role tickets don't create lasting credentials.
     auth.require_user_row()?;
-    crate::auth::cli_client::refuse_change(&id)?;
+    crate::auth::dashboard_client::refuse_change(&id)?;
     let client = client(&state, &id).await?;
 
     let revoked = match client_secrets::revoke(&state.db, state.db_backend, &id, &secret_id).await?

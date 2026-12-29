@@ -1,6 +1,6 @@
 use axum::extract::{DefaultBodyLimit, State};
 use axum::http::{Method, header};
-use axum::response::{IntoResponse, Redirect, Response};
+use axum::response::{IntoResponse, Response};
 use axum::routing::{get, post};
 use axum::{Json, Router};
 use base64::Engine;
@@ -145,8 +145,7 @@ pub fn router(state: AppState) -> Router {
     let app_routes = crate::dashboard::attach(
         Router::new()
             .nest("/admin", admin::admin_routes(state.clone()))
-            .merge(domain_routes)
-            .route("/", get(|| async { Redirect::to("/dashboard/") })),
+            .merge(domain_routes),
         &state.config,
     );
 

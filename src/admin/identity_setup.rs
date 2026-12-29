@@ -37,8 +37,7 @@ const ATTACH_TTL_MINUTES: i64 = 10;
 /// address.
 const DID_WEB_REFUSED: &str = "did:web is only available on the project's own HappyProto address.";
 
-/// The scopes the attached account signs in with: the dashboard's
-/// `ATTACHED_ACCOUNT_SCOPE`.
+/// The scopes the attached account signs in with.
 pub(crate) fn attached_account_scope() -> String {
     format!(
         "atproto identity:* {}",

@@ -219,6 +219,14 @@ pub(super) struct UserSummary {
     pub(super) last_used_at: Option<String>,
 }
 
+/// GET /admin/me: the caller, and what this request may do.
+#[derive(Serialize)]
+pub(super) struct CallerSummary {
+    pub(super) did: String,
+    pub(super) is_super: bool,
+    pub(super) permissions: Vec<&'static str>,
+}
+
 // ---------------------------------------------------------------------------
 // API key types
 // ---------------------------------------------------------------------------

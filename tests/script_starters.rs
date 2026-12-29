@@ -35,9 +35,13 @@ const JOB_TYPE: &str = "test.starter";
 /// The three starters each language has, by the stem the form imports.
 const STARTERS: [&str; 3] = ["job", "record-event", "trigger"];
 
+/// Where the dashboard keeps them, once `scripts/fetch-dashboard.sh` has run.
+const STARTERS_DIR: &str = "src/core/screens/scripts/starters";
+
 fn starter(language: &str, ext: &str, stem: &str) -> String {
     let path = Path::new(env!("CARGO_MANIFEST_DIR"))
-        .join("web/src/lib/script-templates")
+        .join("dashboard/package")
+        .join(STARTERS_DIR)
         .join(language)
         .join(format!("{stem}.{ext}.txt"));
     std::fs::read_to_string(&path).unwrap_or_else(|e| panic!("{}: {e}", path.display()))
@@ -47,10 +51,11 @@ fn starter(language: &str, ext: &str, stem: &str) -> String {
 /// one nobody checked.
 #[test]
 fn every_starter_on_disk_is_covered() {
+    let Some(root) = happyview::test_support::dashboard_path(STARTERS_DIR) else {
+        return;
+    };
     for (language, ext) in [("javascript", "js"), ("typescript", "ts")] {
-        let dir: PathBuf = Path::new(env!("CARGO_MANIFEST_DIR"))
-            .join("web/src/lib/script-templates")
-            .join(language);
+        let dir: PathBuf = root.join(language);
         let mut found: Vec<String> = std::fs::read_dir(&dir)
             .unwrap_or_else(|e| panic!("{}: {e}", dir.display()))
             .map(|entry| entry.unwrap().file_name().into_string().unwrap())
@@ -276,6 +281,9 @@ async fn job_completes(app: &TestApp, language: &str, ext: &str) {
 
 async fn starters_save_and_run(var: &str, language: &str, ext: &str) {
     common::require_db!();
+    if happyview::test_support::dashboard_path(STARTERS_DIR).is_none() {
+        return;
+    }
     let app = TestApp::new().await;
     let Some(plugin) = register(&app, var).await else {
         return;

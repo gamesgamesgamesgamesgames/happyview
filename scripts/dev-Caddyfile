@@ -34,8 +34,8 @@
 		reverse_proxy happyview:3000
 	}
 
-	# Everything else → Next.js dev server
+	# Everything else → HappyView
 	handle {
-		reverse_proxy web:3001
+		reverse_proxy happyview:3000
 	}
 }

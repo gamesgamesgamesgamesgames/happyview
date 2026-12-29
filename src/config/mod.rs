@@ -353,6 +353,9 @@ pub struct Config {
     pub relay_url: String,
     pub plc_url: String,
     pub static_dir: Option<String>,
+    /// Where the dashboard is hosted, from `DASHBOARD_URL`, for an instance
+    /// that doesn't serve its own. Invite links name it.
+    pub dashboard_url: Option<String>,
     pub base_path: Option<String>,
     pub app_name: Option<String>,
     pub logo_uri: Option<String>,
@@ -639,6 +642,7 @@ impl Config {
             relay_url: var("RELAY_URL").unwrap_or_else(|| "https://bsky.network".into()),
             plc_url: var("PLC_URL").unwrap_or_else(|| "https://plc.directory".into()),
             static_dir: var("STATIC_DIR").filter(|s| !s.is_empty()),
+            dashboard_url: var("DASHBOARD_URL").filter(|s| !s.is_empty()),
             base_path: var("BASE_PATH").and_then(|s| {
                 let s = s.trim_end_matches('/').to_string();
                 if s.is_empty() {
@@ -1013,6 +1017,7 @@ mod tests {
             relay_url: String::new(),
             plc_url: String::new(),
             static_dir: None,
+            dashboard_url: None,
             base_path: None,
             app_name: None,
             logo_uri: None,
@@ -1477,6 +1482,7 @@ mod tests {
             relay_url: String::new(),
             plc_url: String::new(),
             static_dir: None,
+            dashboard_url: None,
             base_path: None,
             app_name: None,
             logo_uri: None,
@@ -1524,6 +1530,7 @@ mod tests {
             relay_url: String::new(),
             plc_url: String::new(),
             static_dir: None,
+            dashboard_url: None,
             base_path: Some("/hv".into()),
             app_name: None,
             logo_uri: None,
@@ -1571,6 +1578,7 @@ mod tests {
             relay_url: String::new(),
             plc_url: String::new(),
             static_dir: None,
+            dashboard_url: None,
             base_path: Some("/hv".into()),
             app_name: None,
             logo_uri: None,
@@ -1618,6 +1626,7 @@ mod tests {
             relay_url: String::new(),
             plc_url: String::new(),
             static_dir: None,
+            dashboard_url: None,
             base_path: Some("/hv".into()),
             app_name: None,
             logo_uri: None,
@@ -1695,6 +1704,7 @@ mod tests {
             relay_url: String::new(),
             plc_url: String::new(),
             static_dir: None,
+            dashboard_url: None,
             base_path: None,
             app_name: None,
             logo_uri: None,
