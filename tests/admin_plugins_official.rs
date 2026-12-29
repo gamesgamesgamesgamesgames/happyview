@@ -1423,6 +1423,10 @@ async fn put_in_catalogue(app: &TestApp, id: &str, versions: &[&str]) {
             })
             .collect(),
         sections: Default::default(),
+        license: None,
+        namespace: None,
+        keywords: Vec::new(),
+        authors: Vec::new(),
         banner_url: None,
     };
     app.state
