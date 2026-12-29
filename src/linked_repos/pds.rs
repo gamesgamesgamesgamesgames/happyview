@@ -289,6 +289,9 @@ pub async fn create_record(
     require_repo_scope(grant, collection, RepoAction::Create)?;
     let session = session_for(state, grant).await?;
     let did = grant.did.as_deref().expect("session_for requires a did");
+    crate::lexicon::record_key::check(state, did, collection, rkey)
+        .await
+        .map_err(AppError::BadRequest)?;
 
     let mut body = json!({
         "repo": did,
@@ -316,6 +319,9 @@ pub async fn put_record(
     require_put_scope(grant, collection, swap_cid.is_some())?;
     let session = session_for(state, grant).await?;
     let did = grant.did.as_deref().expect("session_for requires a did");
+    crate::lexicon::record_key::check(state, did, collection, Some(rkey))
+        .await
+        .map_err(AppError::BadRequest)?;
 
     let mut body = json!({
         "repo": did,
@@ -527,6 +533,44 @@ mod tests {
             .unwrap();
         assert_eq!(uri, "at://did:plc:linked/app.test.rec/1");
         assert_eq!(harness.pds().writes()[0].repo, "did:plc:linked");
+    }
+
+    #[tokio::test]
+    async fn a_linked_repo_write_away_from_a_literal_key_is_refused() {
+        let harness = std::sync::Arc::new(crate::testing::TestHarness::new("a.test.lua"));
+        let mut state = crate::test_support::test_state_with_pool(
+            crate::test_support::migrated_memory_pool().await,
+        );
+        state.test = Some(harness.clone());
+        let parsed = crate::lexicon::ParsedLexicon::parse(
+            json!({
+                "lexicon": 1,
+                "id": "app.test.rec",
+                "defs": {"main": {"type": "record", "key": "literal:self"}},
+            }),
+            1,
+            None,
+        )
+        .unwrap();
+        state.lexicons.upsert(parsed).await;
+        let grant = bound_grant(&state).await;
+
+        let refused = create_record(&state, &grant, "app.test.rec", Some("1"), json!({})).await;
+        assert!(
+            matches!(refused, Err(AppError::BadRequest(_))),
+            "{refused:?}"
+        );
+        let refused = put_record(&state, &grant, "app.test.rec", "1", json!({}), None).await;
+        assert!(
+            matches!(refused, Err(AppError::BadRequest(_))),
+            "{refused:?}"
+        );
+        assert!(harness.pds().writes().is_empty());
+
+        create_record(&state, &grant, "app.test.rec", Some("self"), json!({}))
+            .await
+            .unwrap();
+        assert_eq!(harness.pds().writes().len(), 1);
     }
 
     /// Outside a test run a grant acts through its stored OAuth session, and

@@ -1207,6 +1207,15 @@ async fn apply_writes(
         | WriteOp::Update { collection, .. }
         | WriteOp::Delete { collection, .. }) = write;
         crate::spaces::publish::refuse_direct_write(collection)?;
+        match write {
+            WriteOp::Create {
+                collection, rkey, ..
+            } => service::check_record_key(&state, &did, collection, rkey.as_deref()).await?,
+            WriteOp::Update {
+                collection, rkey, ..
+            } => service::check_record_key(&state, &did, collection, Some(rkey)).await?,
+            WriteOp::Delete { .. } => {}
+        }
     }
     let space = service::resolve_space(&state, &input.space).await?;
     service::require_membership(

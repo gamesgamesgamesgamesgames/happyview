@@ -761,6 +761,13 @@ async fn decide(
         return Decision::CidMismatch;
     }
 
+    if crate::lexicon::record_key::check(state, &ev.key.did, &ev.key.collection, Some(&ev.key.rkey))
+        .await
+        .is_err()
+    {
+        return Decision::Skip;
+    }
+
     // Run record-event script (if any) before storing. The script's
     // return value determines what gets written:
     //   Skip → skip indexing entirely

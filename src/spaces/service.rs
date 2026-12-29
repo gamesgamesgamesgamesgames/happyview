@@ -944,6 +944,22 @@ fn with_swap_record(mut body: serde_json::Value, swap_cid: Option<&str>) -> serd
     body
 }
 
+/// A space record whose key its lexicon's `key` refuses is `InvalidRequest`.
+pub(crate) async fn check_record_key(
+    state: &AppState,
+    did: &str,
+    collection: &str,
+    rkey: Option<&str>,
+) -> Result<(), AppError> {
+    crate::lexicon::record_key::check(state, did, collection, rkey)
+        .await
+        .map_err(|message| AppError::XrpcError {
+            status: axum::http::StatusCode::BAD_REQUEST,
+            code: "InvalidRequest",
+            message,
+        })
+}
+
 pub(crate) async fn create_record(
     state: &AppState,
     did: &str,
@@ -976,6 +992,7 @@ pub(crate) async fn create_record_at(
     record: serde_json::Value,
 ) -> Result<(String, String), AppError> {
     publish::refuse_direct_write(collection)?;
+    check_record_key(state, did, collection, rkey).await?;
     let space = resolve_space(state, space_ref).await?;
     require_membership(state, &space, did, true, space_credential).await?;
 
@@ -1084,6 +1101,7 @@ pub(crate) async fn put_record(
     swap_cid: Option<String>,
 ) -> Result<(String, String), AppError> {
     publish::refuse_direct_write(collection)?;
+    check_record_key(state, did, collection, Some(rkey)).await?;
     let space = resolve_space(state, space_ref).await?;
     require_membership(state, &space, did, true, space_credential).await?;
 

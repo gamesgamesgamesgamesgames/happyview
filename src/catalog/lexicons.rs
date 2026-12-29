@@ -353,6 +353,18 @@ impl LexiconCatalog {
             .is_some_and(|s| s.parsed.lexicon_type == LexiconType::Record && s.indexed)
     }
 
+    /// The `key` rule of the record lexicon answering for `id`.
+    pub fn record_key_rule(&self, id: &str) -> Option<crate::lexicon::record_key::KeyRule> {
+        let rule = |parsed: &ParsedLexicon| {
+            (parsed.lexicon_type == LexiconType::Record)
+                .then(|| crate::lexicon::record_key::KeyRule::parse(parsed.record_key.as_deref()))
+        };
+        if let Some(lex) = self.project.load().lexicons.get(id) {
+            return rule(&lex.parsed);
+        }
+        self.stored().get(id).and_then(|s| rule(&s.parsed))
+    }
+
     /// Sorted, so the Jetstream filter and every listing built from it are
     /// stable between calls. A record lexicon installed unindexed is left out:
     /// nothing subscribes to, backfills or counts its collection.

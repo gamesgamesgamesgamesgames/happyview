@@ -1194,6 +1194,7 @@ async fn boot(
         proxy_config,
         verbose_event_logging,
         ignored_keeps: Arc::default(),
+        key_mismatches: Arc::default(),
         client_jwks,
         telemetry_counters,
         script_limits,

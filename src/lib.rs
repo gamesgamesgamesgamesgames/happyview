@@ -161,6 +161,8 @@ pub struct AppState {
     pub verbose_event_logging: std::sync::Arc<std::sync::atomic::AtomicBool>,
     /// Ignored keep-on-delete reports, rate-limited per collection.
     pub ignored_keeps: Arc<ingest::IgnoredKeeps>,
+    /// Record key mismatches, logged at most once an interval per collection.
+    pub key_mismatches: Arc<lexicon::record_key::KeyMismatches>,
     pub client_jwks: Vec<jose_jwk::Jwk>,
     pub telemetry_counters: std::sync::Arc<telemetry::counters::Counters>,
     pub script_limits: Arc<lua::limits::ScriptLimits>,

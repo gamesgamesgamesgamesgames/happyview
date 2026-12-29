@@ -1533,4 +1533,112 @@ mod tests {
             RecordOutcome::Invalid
         );
     }
+
+    async fn keyed_state(key: &str) -> AppState {
+        let state = test_state_with_pool(crate::test_support::migrated_memory_pool().await);
+        let parsed = ParsedLexicon::parse(
+            serde_json::json!({
+                "lexicon": 1,
+                "id": NSID,
+                "defs": {"main": {"type": "record", "key": key}},
+            }),
+            1,
+            None,
+        )
+        .expect("parse test lexicon");
+        state.lexicons.upsert(parsed).await;
+        state
+    }
+
+    async fn stored(state: &AppState, rkey: &str) -> bool {
+        body_of(state, &format!("at://did:plc:abc/{NSID}/{rkey}"))
+            .await
+            .is_some()
+    }
+
+    async fn key_mismatches(state: &AppState) -> Vec<serde_json::Value> {
+        let rows: Vec<(String,)> = crate::db::query_as(
+            "SELECT detail FROM happyview_event_logs WHERE event_type = 'record.key_mismatch'",
+        )
+        .fetch_all(&state.db)
+        .await
+        .expect("read record.key_mismatch events");
+        rows.into_iter()
+            .map(|(detail,)| serde_json::from_str(&detail).expect("detail is JSON"))
+            .collect()
+    }
+
+    #[tokio::test]
+    async fn a_record_away_from_its_literal_key_is_not_stored() {
+        let state = keyed_state("literal:self").await;
+        let body = serde_json::json!({"text": "hello"});
+
+        assert_eq!(
+            handle_record_event(&state, &create_with("other", body.clone())).await,
+            RecordOutcome::Skipped
+        );
+        let mut update = create_with("other", body.clone());
+        update.action = "update".into();
+        assert_eq!(
+            handle_record_event(&state, &update).await,
+            RecordOutcome::Skipped
+        );
+        assert!(!stored(&state, "other").await);
+
+        assert_eq!(
+            handle_record_event(&state, &create_with("self", body)).await,
+            RecordOutcome::Matched
+        );
+        assert!(stored(&state, "self").await);
+
+        let refused = key_mismatches(&state).await;
+        assert_eq!(refused.len(), 1, "reported once an interval");
+        assert_eq!(refused[0]["expected"], "literal:self");
+        assert_eq!(refused[0]["refused"], true);
+    }
+
+    #[tokio::test]
+    async fn a_batch_skips_records_away_from_their_literal_key() {
+        let state = keyed_state("literal:self").await;
+        let events = ["other", "self"]
+            .into_iter()
+            .map(|rkey| {
+                create_with(rkey, serde_json::json!({"text": rkey}))
+                    .to_source_event(crate::ingest::Origin::Live)
+                    .expect("a create")
+            })
+            .collect();
+        crate::ingest::apply_batch(&state, events).await;
+        assert!(!stored(&state, "other").await);
+        assert!(stored(&state, "self").await);
+    }
+
+    #[tokio::test]
+    async fn a_record_away_from_its_literal_key_is_still_deleted() {
+        let state = keyed_state("literal:self").await;
+        insert_record(&state).await;
+        assert!(record_exists(&state).await);
+        assert_eq!(
+            handle_record_event(&state, &delete_event()).await,
+            RecordOutcome::Matched
+        );
+        assert!(!record_exists(&state).await);
+        assert!(key_mismatches(&state).await.is_empty());
+    }
+
+    #[tokio::test]
+    async fn tid_and_nsid_mismatches_are_stored_and_reported() {
+        for key in ["tid", "nsid"] {
+            let state = keyed_state(key).await;
+            assert_eq!(
+                handle_record_event(&state, &create_with("self", serde_json::json!({}))).await,
+                RecordOutcome::Matched
+            );
+            assert!(stored(&state, "self").await, "{key}");
+            let noted = key_mismatches(&state).await;
+            assert_eq!(noted.len(), 1, "{key}");
+            assert_eq!(noted[0]["expected"], key);
+            assert_eq!(noted[0]["refused"], false);
+        }
+    }
 }
