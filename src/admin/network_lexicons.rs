@@ -13,7 +13,7 @@ use crate::db::DatabaseBackend;
 use crate::error::AppError;
 use crate::lexicon::LexiconType;
 use crate::plugin::claims::NetworkUpdate;
-use crate::resolve::{Authority, AuthorityLookup, fetch_lexicon_from_pds, resolve_nsid_authority};
+use crate::resolve::{Authority, AuthorityLookup, fetch_lexicon_from_pds};
 
 use super::auth::UserAuth;
 use super::permissions::Permission;
@@ -35,7 +35,10 @@ pub(super) async fn resolve(
 ) -> Result<Json<Value>, AppError> {
     auth.require(Permission::LexiconsRead).await?;
 
-    let authority = resolve_nsid_authority(&state.http, &state.config.plc_url, &nsid).await?;
+    let authority = state
+        .lexicon_authorities
+        .lookup(&state.http, &state.config.plc_url, &nsid)
+        .await?;
     let lexicon_json = fetch_lexicon_from_pds(&state.http, &authority, &nsid).await?;
 
     let main_type = lexicon_json
@@ -76,7 +79,7 @@ pub(crate) async fn track_network_lexicon(
     indexed: Option<bool>,
     claims: &[crate::plugin::claims::Claim],
 ) -> Result<TrackedNetworkLexicon, AppError> {
-    let fetched = fetch_network_lexicon(http, plc_url, lexicons, nsid).await?;
+    let fetched = fetch_network_lexicon(http, plc_url, &Default::default(), lexicons, nsid).await?;
     store_network_lexicon(
         db, backend, lexicons, nsid, backfill, indexed, claims, fetched,
     )
@@ -111,13 +114,14 @@ pub(crate) struct Fetched {
 pub(crate) async fn fetch_network_lexicon(
     http: &reqwest::Client,
     plc_url: &str,
+    authorities: &crate::resolve::LexiconAuthorities,
     lexicons: &LexiconCatalog,
     nsid: &str,
 ) -> Result<Fetched, AppError> {
     if lexicons.plugin_owner(nsid).is_none() {
         lexicons.check_writable(nsid)?;
     }
-    let authority = resolve_nsid_authority(http, plc_url, nsid).await?;
+    let authority = authorities.lookup(http, plc_url, nsid).await?;
     let lexicon_json = fetch_lexicon_from_pds(http, &authority, nsid).await?;
     Ok(Fetched {
         authority_did: authority.did,
@@ -363,8 +367,14 @@ pub(super) async fn add(
     auth.require(Permission::LexiconsCreate).await?;
     let nsid = &body.nsid;
     refuse_while_authority_waits(&state.db, state.db_backend, nsid).await?;
-    let fetched =
-        fetch_network_lexicon(&state.http, &state.config.plc_url, &state.lexicons, nsid).await?;
+    let fetched = fetch_network_lexicon(
+        &state.http,
+        &state.config.plc_url,
+        &state.lexicon_authorities,
+        &state.lexicons,
+        nsid,
+    )
+    .await?;
     let _changes = state.plugin_registry.lock_changes().await;
     let claims = crate::plugin::claims::claims(&state, nsid).await?;
 

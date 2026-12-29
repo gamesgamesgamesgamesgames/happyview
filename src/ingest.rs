@@ -1541,8 +1541,16 @@ async fn proven_lexicon(
     };
     match tokio::time::timeout(authorities.fetch_limit(), fetched).await {
         Ok(Ok(proven)) => Ok(proven),
+        Ok(Err((e, IngestOutcome::Invalid))) => {
+            tracing::warn!(
+                nsid,
+                did,
+                "network lexicon event skipped, and the copy here kept: {e}"
+            );
+            Err(IngestOutcome::Invalid)
+        }
         Ok(Err((e, outcome))) => {
-            tracing::debug!(nsid, "network lexicon event not applied: {e}");
+            tracing::debug!(nsid, "network lexicon event not applied yet: {e}");
             Err(outcome)
         }
         Err(_) => {
