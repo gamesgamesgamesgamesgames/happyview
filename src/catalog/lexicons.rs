@@ -888,6 +888,7 @@ impl LexiconCatalog {
             .filter(|s| s.layer == Layer::Manual)
         {
             stored.parsed = parsed;
+            stored.kept_from = None;
         }
         Ok(true)
     }
@@ -970,6 +971,20 @@ impl LexiconCatalog {
         id: &str,
         pending: &crate::plugin::claims::PendingUpdate,
     ) -> Result<bool, NetworkWriteError> {
+        use crate::plugin::claims::PendingUpdate;
+        let lexicon = match pending {
+            PendingUpdate::Update { lexicon, .. } => Some(lexicon),
+            PendingUpdate::Authority { lexicon, .. } => lexicon.as_ref(),
+            PendingUpdate::Delete { .. } => None,
+        };
+        if let Some(declared) = lexicon.map(|l| l.get("id").and_then(Value::as_str))
+            && declared != Some(id)
+        {
+            return Err(NetworkWriteError::Invalid(format!(
+                "the update held for '{id}' declares the id '{}'",
+                declared.unwrap_or_default()
+            )));
+        }
         let value =
             serde_json::to_value(pending).map_err(|e| NetworkWriteError::Invalid(e.to_string()))?;
         Ok(lexicon_rows::set_pending(db, backend, id, Some(&value)).await?)

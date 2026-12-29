@@ -170,6 +170,35 @@ pub(crate) async fn refresh_resolved(
         .get_network(nsid)
         .await
         .and_then(|l| l.authority_did);
+    let moved = before.as_deref() != Some(did.as_str());
+    let relying = crate::plugin::claims::relying_on(lexicons, nsid, claims);
+    if moved && !relying.is_empty() {
+        let lexicon = match fetch_lexicon_from_pds(http, &pds_endpoint, &did, nsid).await {
+            Ok(lexicon) => Some(lexicon),
+            Err(e) => {
+                warn!(
+                    nsid,
+                    "failed to fetch network lexicon from its new authority: {e}"
+                );
+                None
+            }
+        };
+        let pending = crate::plugin::claims::PendingUpdate::Authority {
+            authority: did,
+            authority_changed_from: before,
+            lexicon,
+            plugins: relying,
+        };
+        match lexicons.hold_network(db, backend, nsid, &pending).await {
+            Ok(_) => warn!(
+                nsid,
+                ?pending,
+                "network lexicon authority change held: installed plugins rely on it"
+            ),
+            Err(e) => warn!(nsid, "failed to hold network lexicon authority change: {e}"),
+        }
+        return;
+    }
     let changed = match lexicons
         .align_network_authority(db, backend, nsid, &did)
         .await
@@ -194,17 +223,8 @@ pub(crate) async fn refresh_resolved(
             return;
         }
     };
-    let changed_from = before.filter(|_| changed);
-    match crate::plugin::claims::update_network(
-        db,
-        backend,
-        lexicons,
-        nsid,
-        lexicon_json,
-        claims,
-        changed_from,
-    )
-    .await
+    match crate::plugin::claims::update_network(db, backend, lexicons, nsid, lexicon_json, claims)
+        .await
     {
         Ok(NetworkUpdate::Applied(Some(_))) => info!(nsid, "refreshed network lexicon"),
         Ok(NetworkUpdate::Applied(None)) => {
@@ -227,6 +247,7 @@ pub(super) async fn add(
 ) -> Result<(StatusCode, Json<Value>), AppError> {
     auth.require(Permission::LexiconsCreate).await?;
     let nsid = &body.nsid;
+    let _changes = state.plugin_registry.lock_changes().await;
     let claims = crate::plugin::claims::claims(&state, nsid).await?;
 
     let tracked = track_network_lexicon(
@@ -313,6 +334,7 @@ pub(super) async fn decide_pending(
             .await?;
         return Ok(StatusCode::NO_CONTENT.into_response());
     }
+    let _changes = state.plugin_registry.lock_changes().await;
     let claims = crate::plugin::claims::claims(&state, &nsid).await?;
     match pending {
         PendingUpdate::Update { lexicon, .. } => {
@@ -333,8 +355,43 @@ pub(super) async fn decide_pending(
             notify_collections(&state).await;
             Ok(StatusCode::NO_CONTENT.into_response())
         }
+        PendingUpdate::Authority {
+            authority, lexicon, ..
+        } => {
+            if let Some(lexicon) = &lexicon {
+                let current = state.lexicons.held_document(&nsid);
+                crate::plugin::claims::refuse(
+                    &nsid,
+                    crate::plugin::claims::broken_by(
+                        &claims,
+                        current.as_ref().map(|c| (c, true)),
+                        lexicon,
+                        true,
+                    ),
+                )?;
+            }
+            state
+                .lexicons
+                .align_network_authority(db, backend, &nsid, &authority)
+                .await?;
+            match lexicon {
+                Some(lexicon) => {
+                    state
+                        .lexicons
+                        .refresh_network(db, backend, &nsid, lexicon)
+                        .await?;
+                }
+                None => {
+                    state
+                        .lexicons
+                        .clear_pending_network(db, backend, &nsid)
+                        .await?;
+                }
+            }
+            notify_collections(&state).await;
+            Ok(StatusCode::NO_CONTENT.into_response())
+        }
         PendingUpdate::Delete { .. } => {
-            let _changes = state.plugin_registry.lock_changes().await;
             let handoff = crate::plugin::lexicons::handoff(&state, &nsid, &[]).await?;
             if handoff.is_empty() {
                 crate::plugin::claims::refuse_declared(
@@ -723,35 +780,90 @@ mod tests {
             .await
             .unwrap();
         assert!(
-            matches!(&pending, Some(crate::plugin::claims::PendingUpdate::Update { plugins, authority_changed_from: None, .. }) if plugins == &["p"]),
+            matches!(&pending, Some(crate::plugin::claims::PendingUpdate::Update { plugins, .. }) if plugins == &["p"]),
             "{pending:?}"
         );
     }
 
+    async fn refresh_as(
+        db: &AnyPool,
+        lexicons: &LexiconCatalog,
+        authority: &str,
+        pds: &str,
+        claims: &[crate::plugin::claims::Claim],
+    ) {
+        refresh_resolved(
+            &reqwest::Client::new(),
+            db,
+            DatabaseBackend::Sqlite,
+            lexicons,
+            NET,
+            Ok((authority.into(), pds.into())),
+            claims,
+        )
+        .await;
+    }
+
     #[tokio::test]
-    async fn a_new_authoritys_copy_waits_while_plugins_rely_on_the_lexicon() {
+    async fn a_new_authority_waits_while_plugins_rely_on_the_lexicon() {
         let (db, lexicons) = tracked().await;
         let pds = serving(net("tid")).await;
         let new = "did:plc:newauthority";
-        refresh_resolved(
-            &reqwest::Client::new(),
-            &db,
-            DatabaseBackend::Sqlite,
-            &lexicons,
-            NET,
-            Ok((new.into(), pds.uri())),
-            &[claim(net("tid"))],
-        )
-        .await;
+        for _ in 0..2 {
+            refresh_as(&db, &lexicons, new, &pds.uri(), &[claim(net("tid"))]).await;
+        }
         let pending = lexicons
             .pending_network(&db, DatabaseBackend::Sqlite, NET)
             .await
             .unwrap();
         assert!(
-            matches!(&pending, Some(crate::plugin::claims::PendingUpdate::Update { authority_changed_from: Some(old), .. }) if old == OLD),
+            matches!(
+                &pending,
+                Some(crate::plugin::claims::PendingUpdate::Authority { authority, authority_changed_from: Some(old), lexicon: Some(_), plugins })
+                    if authority == new && old == OLD && plugins == &["p"]
+            ),
             "{pending:?}"
         );
-        assert_eq!(lexicons.get_network(NET).await.unwrap().parsed.revision, 1);
+        let net_row = lexicons.get_network(NET).await.unwrap();
+        assert_eq!(net_row.authority_did.as_deref(), Some(OLD));
+        assert_eq!(net_row.parsed.revision, 1);
+        assert_eq!(stored_authority(&db).await.as_deref(), Some(OLD));
+    }
+
+    #[tokio::test]
+    async fn a_new_authority_whose_fetch_fails_is_held_while_plugins_rely_on_the_lexicon() {
+        use wiremock::{Mock, MockServer, ResponseTemplate, matchers::method};
+        let pds = MockServer::start().await;
+        Mock::given(method("GET"))
+            .respond_with(ResponseTemplate::new(500))
+            .mount(&pds)
+            .await;
+        let (db, lexicons) = tracked().await;
+        let new = "did:plc:newauthority";
+        refresh_as(&db, &lexicons, new, &pds.uri(), &[claim(net("tid"))]).await;
+        let pending = lexicons
+            .pending_network(&db, DatabaseBackend::Sqlite, NET)
+            .await
+            .unwrap();
+        assert!(
+            matches!(
+                &pending,
+                Some(crate::plugin::claims::PendingUpdate::Authority { authority, lexicon: None, .. }) if authority == new
+            ),
+            "{pending:?}"
+        );
+        assert_eq!(stored_authority(&db).await.as_deref(), Some(OLD));
+    }
+
+    #[tokio::test]
+    async fn a_new_authority_is_followed_when_no_plugin_relies_on_the_lexicon() {
+        let (db, lexicons) = tracked().await;
+        let pds = serving(net("any")).await;
+        let new = "did:plc:newauthority";
+        refresh_as(&db, &lexicons, new, &pds.uri(), &[]).await;
+        let net_row = lexicons.get_network(NET).await.unwrap();
+        assert_eq!(net_row.authority_did.as_deref(), Some(new));
+        assert_eq!(net_row.parsed.raw, net("any"));
     }
 
     #[tokio::test]

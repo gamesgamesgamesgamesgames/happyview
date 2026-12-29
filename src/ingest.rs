@@ -1400,7 +1400,6 @@ pub(crate) async fn lexicon_schema_event(
                 nsid,
                 rec.clone(),
                 &claims,
-                None,
             )
             .await
             {

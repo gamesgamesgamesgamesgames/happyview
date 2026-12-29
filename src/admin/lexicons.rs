@@ -110,6 +110,7 @@ pub(super) async fn upload_lexicon(
     // to.
     let warnings = issues;
 
+    let _changes = state.plugin_registry.lock_changes().await;
     refuse_breaking_claims(&state, &id, &body.lexicon_json).await?;
 
     if owner == super::project_edits::Owner::Project {

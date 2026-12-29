@@ -1921,3 +1921,132 @@ async fn a_lexicon_delete_waits_for_a_plugin_change_in_progress() {
     let lexicon = app.get_json(&path).await;
     assert_eq!(lexicon["plugin_id"], "p", "{lexicon}");
 }
+
+#[tokio::test]
+#[serial]
+async fn updating_a_kept_lexicon_to_a_plugins_copy_makes_it_the_operators() {
+    common::require_db!();
+    let app = TestApp::new().await;
+    let url = serve(&app, "p", json!({}), "").await;
+    install_accepting(&app, &url).await;
+    let (status, body) = app
+        .delete_json(&format!("/admin/plugins/p?keep_lexicons={RECORD},{QUERY}"))
+        .await;
+    assert_eq!(status, 200, "{body}");
+    let origin = happyview::catalog::PluginOrigin {
+        plugin_id: "p".into(),
+        publisher_did: None,
+    };
+    assert!(app.state.lexicons.kept_from(RECORD, &origin));
+
+    let revision = app.state.lexicons.manual_revision(RECORD).unwrap();
+    let updated = app
+        .state
+        .lexicons
+        .update_manual_document(
+            &app.state.db,
+            app.state.db_backend,
+            RECORD,
+            revision,
+            extended(),
+        )
+        .await
+        .unwrap();
+    assert!(updated);
+    assert!(!app.state.lexicons.kept_from(RECORD, &origin));
+
+    let fresh = happyview::catalog::LexiconCatalog::new(happyview::project::shared_empty());
+    fresh.load_from_db(&app.state.db).await.unwrap();
+    assert!(
+        !fresh.kept_from(RECORD, &origin),
+        "cleared in the table too"
+    );
+}
+
+const NEW_AUTHORITY: &str = "did:plc:newauthority";
+
+async fn hold_new_authority(app: &TestApp, lexicon: Option<Value>) {
+    let pending = happyview::plugin::claims::PendingUpdate::Authority {
+        authority: NEW_AUTHORITY.into(),
+        authority_changed_from: Some(AUTHORITY.into()),
+        lexicon,
+        plugins: vec!["p".into()],
+    };
+    assert!(
+        app.state
+            .lexicons
+            .hold_network(&app.state.db, app.state.db_backend, RECORD, &pending)
+            .await
+            .unwrap()
+    );
+}
+
+#[tokio::test]
+#[serial]
+async fn a_held_authority_change_is_applied_only_when_accepted() {
+    common::require_db!();
+    let app = TestApp::new().await;
+    network_record(&app).await;
+    let url = serve(&app, "p", json!({ "lexicons": [record()] }), "").await;
+    install_accepting(&app, &url).await;
+    hold_new_authority(&app, Some(extended())).await;
+
+    let from_new = happyview::record_handler::RecordEvent {
+        did: NEW_AUTHORITY.into(),
+        collection: "com.atproto.lexicon.schema".into(),
+        rkey: RECORD.into(),
+        action: "update".into(),
+        record: Some(extended()),
+        cid: None,
+        rev: None,
+    };
+    assert_eq!(
+        happyview::record_handler::handle_record_event(&app.state, &from_new).await,
+        happyview::record_handler::RecordOutcome::SchemaEvent
+    );
+    let path = format!("/admin/lexicons/{RECORD}");
+    let lexicon = app.get_json(&path).await;
+    assert_eq!(lexicon["lexicon_json"], record(), "{lexicon}");
+    assert_eq!(lexicon["authority_did"], AUTHORITY);
+    assert_eq!(lexicon["pending_update"]["kind"], "authority");
+
+    let pending = format!("/admin/network-lexicons/{RECORD}/pending");
+    let (status, body) = app
+        .post_json_status(&pending, json!({ "accept": false }))
+        .await;
+    assert_eq!(status, 204, "{body}");
+    let lexicon = app.get_json(&path).await;
+    assert_eq!(lexicon["authority_did"], AUTHORITY, "{lexicon}");
+    assert_eq!(lexicon["lexicon_json"], record());
+    assert!(lexicon.get("pending_update").is_none());
+
+    hold_new_authority(&app, Some(extended())).await;
+    let (status, body) = app
+        .post_json_status(&pending, json!({ "accept": true }))
+        .await;
+    assert_eq!(status, 204, "{body}");
+    let lexicon = app.get_json(&path).await;
+    assert_eq!(lexicon["authority_did"], NEW_AUTHORITY, "{lexicon}");
+    assert_eq!(lexicon["lexicon_json"], extended());
+    assert!(lexicon.get("pending_update").is_none());
+}
+
+#[tokio::test]
+#[serial]
+async fn a_held_update_must_be_for_its_own_lexicon() {
+    common::require_db!();
+    let app = TestApp::new().await;
+    network_record(&app).await;
+    let mut other = record();
+    other["id"] = json!("com.example.plugin.elsewhere");
+    let pending = happyview::plugin::claims::PendingUpdate::Update {
+        lexicon: other,
+        plugins: vec![],
+    };
+    let held = app
+        .state
+        .lexicons
+        .hold_network(&app.state.db, app.state.db_backend, RECORD, &pending)
+        .await;
+    assert!(held.is_err(), "{held:?}");
+}
