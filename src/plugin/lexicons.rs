@@ -545,34 +545,17 @@ pub async fn hand_to_sharer(
 }
 
 /// Replaces the operator's own copy of `id` with `lexicon`, keeping its
-/// settings.
+/// settings, while it is still at `revision`. `false` when it changed.
 pub async fn update_operator_copy(
     state: &AppState,
     id: &str,
+    revision: i32,
     lexicon: Value,
-) -> Result<(), CatalogError> {
-    let (db, backend) = (&state.db, state.db_backend);
-    let listing = state
-        .lexicons
-        .get_listing(db, backend, id)
-        .await?
-        .ok_or_else(|| CatalogError::Invalid(format!("lexicon '{id}' not found")))?;
+) -> Result<bool, CatalogError> {
     state
         .lexicons
-        .put_manual(
-            db,
-            backend,
-            crate::catalog::LexiconWrite {
-                lexicon_json: lexicon,
-                backfill: listing.backfill,
-                token_cost: listing.token_cost,
-                authority_did: None,
-                indexed: listing.indexed,
-                rate_limited: listing.rate_limited,
-            },
-        )
-        .await?;
-    Ok(())
+        .update_manual_document(&state.db, state.db_backend, id, revision, lexicon)
+        .await
 }
 
 /// Keep or remove each lexicon `plugin` owns, as `disposals` says. One it

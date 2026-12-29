@@ -334,6 +334,7 @@ pub(super) async fn decide_pending(
             Ok(StatusCode::NO_CONTENT.into_response())
         }
         PendingUpdate::Delete { .. } => {
+            let _changes = state.plugin_registry.lock_changes().await;
             let handoff = crate::plugin::lexicons::handoff(&state, &nsid, &[]).await?;
             let handed = crate::plugin::lexicons::hand_row(
                 &state,
@@ -425,6 +426,8 @@ pub(super) async fn remove(
 
     // Decided while the lexicon still exists, as on the other route: a
     // refusal must not leave it removed and its records orphaned.
+    // Held to the hand-off, so the plugin chosen can't be uninstalled first.
+    let _changes = state.plugin_registry.lock_changes().await;
     let handoff = crate::plugin::lexicons::handoff(&state, &nsid, &[]).await?;
     if params.delete_records && !handoff.is_empty() {
         return Err(AppError::BadRequest(super::lexicons::shared_records(

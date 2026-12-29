@@ -528,6 +528,8 @@ fn summarize(
         dependencies: cap_fields.dependencies,
         allowed_hosts: cap_fields.allowed_hosts,
         capabilities: cap_fields.capabilities,
+        updated_lexicons: Vec::new(),
+        not_updated_lexicons: Vec::new(),
     }
 }
 
@@ -645,18 +647,27 @@ fn updatable(state: &AppState, held: &HeldElsewhere, id: &str) -> bool {
         && state.lexicons.holder(id) == Some(crate::catalog::LexiconHolder::Manual)
 }
 
-/// Refuses an `update_lexicons` id the preview didn't mark `updatable`.
+/// Refuses an `update_lexicons` id the preview didn't mark `updatable`, and
+/// gives each the revision its update must still find.
 fn check_updates(
     state: &AppState,
     held: &HeldElsewhere,
     updates: &[String],
-) -> Result<(), AppError> {
-    match updates.iter().find(|id| !updatable(state, held, id)) {
-        Some(id) => Err(AppError::BadRequest(format!(
-            "'{id}' can't be updated to the plugin's copy: only an operator's own lexicon that the plugin's copy extends can"
-        ))),
-        None => Ok(()),
-    }
+) -> Result<Vec<(String, i32)>, AppError> {
+    updates
+        .iter()
+        .map(|id| {
+            let revision = state
+                .lexicons
+                .manual_revision(id)
+                .filter(|_| updatable(state, held, id));
+            revision.map(|r| (id.clone(), r)).ok_or_else(|| {
+                AppError::BadRequest(format!(
+                    "'{id}' can't be updated to the plugin's copy: only an operator's own lexicon that the plugin's copy extends can"
+                ))
+            })
+        })
+        .collect()
 }
 
 /// GET /admin/plugins - list every installed plugin, loaded or not,
@@ -1275,7 +1286,7 @@ pub(super) async fn install(state: &AppState, req: Install<'_>) -> Result<Instal
     let held = held_elsewhere(state, &plugin);
     check_previewed(preview_digest, &preview, &plugin, &held)?;
     check_record_scripts_here(state, &plugin, &held)?;
-    check_updates(state, &held, update_lexicons)?;
+    let update_revisions = check_updates(state, &held, update_lexicons)?;
     let grants = match consent {
         Consent::Accepted(accepted) => check_consent(&plugin, &held, accepted)?,
         Consent::Operator => {
@@ -1305,14 +1316,22 @@ pub(super) async fn install(state: &AppState, req: Install<'_>) -> Result<Instal
         .install(plugin)
         .await
         .map_err(|e| AppError::BadRequest(e.to_string()))?;
+    let synced = store_lexicons(state, &plugin_id, backfill_as).await?;
     let mut updated = Vec::new();
-    for id in update_lexicons {
-        if let Some(copy) = shipped_copies.get(id) {
-            plugin_lexicons::update_operator_copy(state, id, copy.clone()).await?;
-            updated.push(id.clone());
+    let mut not_updated = Vec::new();
+    for (id, revision) in update_revisions {
+        let Some(copy) = shipped_copies.get(&id) else {
+            continue;
+        };
+        match plugin_lexicons::update_operator_copy(state, &id, revision, copy.clone()).await {
+            Ok(true) => updated.push(id),
+            Ok(false) => not_updated.push(serde_json::json!({
+                "id": id,
+                "reason": "it changed after the install was checked",
+            })),
+            Err(e) => not_updated.push(serde_json::json!({ "id": id, "reason": e.to_string() })),
         }
     }
-    let synced = store_lexicons(state, &plugin_id, backfill_as).await?;
 
     match origin {
         Origin::Url(_) => {
@@ -1354,6 +1373,11 @@ pub(super) async fn install(state: &AppState, req: Install<'_>) -> Result<Instal
     if !updated.is_empty() {
         detail["updated_lexicons"] = serde_json::json!(updated);
     }
+    if !not_updated.is_empty() {
+        detail["not_updated_lexicons"] = serde_json::json!(not_updated);
+    }
+    summary.updated_lexicons = updated;
+    summary.not_updated_lexicons = not_updated;
 
     log_event(
         &state.db,
