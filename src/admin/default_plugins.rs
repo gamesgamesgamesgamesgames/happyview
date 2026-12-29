@@ -95,6 +95,7 @@ pub async fn apply(state: &AppState) {
                     sha256: None,
                     preview_digest: None,
                     consent: Consent::Operator,
+                    update_lexicons: &[],
                     actor_did: None,
                     if_absent: true,
                     backfill_as: Some("HAPPYVIEW_DEFAULT_PLUGINS"),

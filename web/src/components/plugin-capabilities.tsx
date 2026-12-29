@@ -136,8 +136,19 @@ function lexiconBadge(lexicon: ShippedLexicon): string | null {
   }
 }
 
-/** The lexicons a plugin ships, and what installing each does here. */
-export function PluginLexicons({ lexicons }: { lexicons: ShippedLexicon[] }) {
+/** The lexicons a plugin ships, and what installing each does here. With
+ * `updates`, the operator can choose to update a copy of their own that the
+ * plugin's extends. */
+export function PluginLexicons({
+  lexicons,
+  updates,
+}: {
+  lexicons: ShippedLexicon[];
+  updates?: {
+    chosen: ReadonlySet<string>;
+    onChange: (id: string, update: boolean) => void;
+  };
+}) {
   if (lexicons.length === 0) return null;
   return (
     <div className="flex flex-col gap-2">
@@ -160,6 +171,17 @@ export function PluginLexicons({ lexicons }: { lexicons: ShippedLexicon[] }) {
                 <Badge variant={lexicon.backfills ? "default" : "outline"}>
                   {badge}
                 </Badge>
+              )}
+              {lexicon.updatable && updates && (
+                <label className="flex w-full items-center gap-2 text-xs">
+                  <Checkbox
+                    checked={updates.chosen.has(lexicon.id)}
+                    onCheckedChange={(checked) =>
+                      updates.onChange(lexicon.id, checked === true)
+                    }
+                  />
+                  Update this instance&apos;s copy to the plugin&apos;s version?
+                </label>
               )}
               {lexicon.changes && lexicon.changes.length > 0 && (
                 <ul className="w-full text-xs text-muted-foreground">

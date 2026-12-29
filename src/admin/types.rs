@@ -586,6 +586,10 @@ pub(super) struct AddPluginBody {
     pub(super) preview_digest: Option<crate::plugin::consent::PreviewDigest>,
     #[serde(flatten)]
     pub(super) accepted: crate::plugin::consent::Accepted,
+    /// Operator lexicons to update to the plugin's copy, each one the
+    /// preview marked `updatable`.
+    #[serde(default)]
+    pub(super) update_lexicons: Vec<String>,
 }
 
 #[derive(Deserialize)]
@@ -674,6 +678,11 @@ pub(super) struct ShippedLexicon {
     /// here.
     #[serde(skip_serializing_if = "Vec::is_empty")]
     pub(super) changes: Vec<crate::lexicon::compat::Change>,
+    /// For `shared`: the operator's own copy, which the plugin's extends.
+    /// Naming it in an install's `update_lexicons` updates it to the
+    /// plugin's copy.
+    #[serde(skip_serializing_if = "std::ops::Not::not")]
+    pub(super) updatable: bool,
 }
 
 #[derive(Serialize, Debug, Clone, Copy, PartialEq, Eq)]

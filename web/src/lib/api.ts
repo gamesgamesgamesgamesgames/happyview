@@ -1692,7 +1692,9 @@ export interface Previewed {
 }
 
 export function addPlugin(
-  body: PluginOrigin & Partial<Acceptance> & Previewed,
+  body: PluginOrigin &
+    Partial<Acceptance> &
+    Previewed & { update_lexicons?: string[] },
 ) {
   return apiFetch<PluginSummary>("/admin/plugins", {
     method: "POST",

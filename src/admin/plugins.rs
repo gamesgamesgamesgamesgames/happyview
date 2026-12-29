@@ -619,6 +619,7 @@ fn shipped_lexicons(
                 Some(Held::Shared(c)) if status == ShippedStatus::Shared => Some(*c),
                 _ => None,
             };
+            let updatable = updatable(state, held, id);
             Some(ShippedLexicon {
                 id: id.to_string(),
                 lexicon_type,
@@ -628,9 +629,34 @@ fn shipped_lexicons(
                 held_by,
                 compatibility,
                 changes: held.changes(id).to_vec(),
+                updatable,
             })
         })
         .collect()
+}
+
+/// Whether the copy of `id` here is the operator's own, and the plugin's
+/// extends it.
+fn updatable(state: &AppState, held: &HeldElsewhere, id: &str) -> bool {
+    held.get(id)
+        == Some(&Held::Shared(
+            crate::lexicon::compat::Compatibility::Extends,
+        ))
+        && state.lexicons.holder(id) == Some(crate::catalog::LexiconHolder::Manual)
+}
+
+/// Refuses an `update_lexicons` id the preview didn't mark `updatable`.
+fn check_updates(
+    state: &AppState,
+    held: &HeldElsewhere,
+    updates: &[String],
+) -> Result<(), AppError> {
+    match updates.iter().find(|id| !updatable(state, held, id)) {
+        Some(id) => Err(AppError::BadRequest(format!(
+            "'{id}' can't be updated to the plugin's copy: only an operator's own lexicon that the plugin's copy extends can"
+        ))),
+        None => Ok(()),
+    }
 }
 
 /// GET /admin/plugins - list every installed plugin, loaded or not,
@@ -1132,6 +1158,9 @@ pub(super) async fn add(
     Json(body): Json<AddPluginBody>,
 ) -> Result<Json<PluginSummary>, AppError> {
     auth.require(Permission::PluginsCreate).await?;
+    if !body.update_lexicons.is_empty() {
+        auth.require(Permission::LexiconsCreate).await?;
+    }
 
     let installed = install(
         &state,
@@ -1140,6 +1169,7 @@ pub(super) async fn add(
             sha256: body.sha256.as_deref(),
             preview_digest: body.preview_digest.as_ref(),
             consent: Consent::Accepted(&body.accepted),
+            update_lexicons: &body.update_lexicons,
             actor_did: Some(&auth.did),
             if_absent: false,
             backfill_as: auth
@@ -1174,6 +1204,8 @@ pub(super) struct Install<'a> {
     /// The preview the install was made from, which it must still match.
     pub(super) preview_digest: Option<&'a PreviewDigest>,
     pub(super) consent: Consent<'a>,
+    /// Operator lexicons to update to the plugin's copy first.
+    pub(super) update_lexicons: &'a [String],
     /// Who the event log names; `None` for the instance itself.
     pub(super) actor_did: Option<&'a str>,
     /// Leave a plugin already installed under the same id alone, rather
@@ -1197,6 +1229,7 @@ pub(super) async fn install(state: &AppState, req: Install<'_>) -> Result<Instal
         sha256,
         preview_digest,
         consent,
+        update_lexicons,
         actor_did,
         if_absent,
         backfill_as,
@@ -1242,6 +1275,7 @@ pub(super) async fn install(state: &AppState, req: Install<'_>) -> Result<Instal
     let held = held_elsewhere(state, &plugin);
     check_previewed(preview_digest, &preview, &plugin, &held)?;
     check_record_scripts_here(state, &plugin, &held)?;
+    check_updates(state, &held, update_lexicons)?;
     let grants = match consent {
         Consent::Accepted(accepted) => check_consent(&plugin, &held, accepted)?,
         Consent::Operator => {
@@ -1257,6 +1291,11 @@ pub(super) async fn install(state: &AppState, req: Install<'_>) -> Result<Instal
 
     let plugin_id = plugin.info.id.clone();
     let registry_publisher = registry_install_of(&plugin).map(|r| r.did.clone());
+    let shipped_copies: std::collections::HashMap<String, serde_json::Value> = plugin
+        .lexicons()
+        .iter()
+        .filter_map(|l| Some((l.get("id")?.as_str()?.to_string(), l.clone())))
+        .collect();
 
     refuse_a_bad_surface(state, &plugin).await?;
     // Validate against the dependency graph and register (this also
@@ -1266,6 +1305,13 @@ pub(super) async fn install(state: &AppState, req: Install<'_>) -> Result<Instal
         .install(plugin)
         .await
         .map_err(|e| AppError::BadRequest(e.to_string()))?;
+    let mut updated = Vec::new();
+    for id in update_lexicons {
+        if let Some(copy) = shipped_copies.get(id) {
+            plugin_lexicons::update_operator_copy(state, id, copy.clone()).await?;
+            updated.push(id.clone());
+        }
+    }
     let synced = store_lexicons(state, &plugin_id, backfill_as).await?;
 
     match origin {
@@ -1304,6 +1350,9 @@ pub(super) async fn install(state: &AppState, req: Install<'_>) -> Result<Instal
     log_grants(&mut detail, &grants);
     if synced.changed() || !synced.held_elsewhere.is_empty() || !synced.dropped.is_empty() {
         detail["lexicons"] = serde_json::json!(synced);
+    }
+    if !updated.is_empty() {
+        detail["updated_lexicons"] = serde_json::json!(updated);
     }
 
     log_event(

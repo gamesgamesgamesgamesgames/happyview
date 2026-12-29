@@ -96,8 +96,11 @@ export function PluginDetail({
   plugin,
   actions,
   settings,
+  lexiconUpdates,
 }: {
   plugin: PluginView;
+  /** The operator's choice to update copies of their own, before install. */
+  lexiconUpdates?: React.ComponentProps<typeof PluginLexicons>["updates"];
   /** Install, or the controls an installed plugin has. */
   actions: React.ReactNode;
   /** Secrets and hosts, rendered only where they can be saved. */
@@ -356,7 +359,7 @@ export function PluginDetail({
             entries={capabilities}
             allowedHosts={plugin.allowedHosts}
           />
-          <PluginLexicons lexicons={plugin.lexicons} />
+          <PluginLexicons lexicons={plugin.lexicons} updates={lexiconUpdates} />
           {plugin.sections.security ? (
             <div className="flex flex-col gap-2 pt-2">
               <h3 className="text-sm font-medium">From the publisher</h3>

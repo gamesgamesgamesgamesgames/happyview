@@ -1627,3 +1627,56 @@ async fn a_deleted_network_lexicon_is_handed_over_in_place() {
     assert_eq!(lexicon["authority_did"], Value::Null);
     assert_eq!(lexicon["created_at"], created);
 }
+
+#[tokio::test]
+#[serial]
+async fn an_install_can_update_the_operators_copy_to_the_plugins() {
+    common::require_db!();
+    let app = TestApp::new().await;
+    let (status, body) = app
+        .post_json_status(
+            "/admin/lexicons",
+            json!({ "lexicon_json": record(), "indexed": false }),
+        )
+        .await;
+    assert_eq!(status, 201, "{body}");
+    let url = serve(&app, "p", json!({ "lexicons": [extended(), query()] }), "").await;
+
+    let (status, preview) = preview_status(&app, &url).await;
+    assert_eq!(status, 200, "{preview}");
+    let shipped = preview["lexicons"].as_array().unwrap();
+    let of = |id: &str| shipped.iter().find(|l| l["id"] == id).unwrap().clone();
+    assert_eq!(of(RECORD)["match"], "extends", "{preview}");
+    assert_eq!(of(RECORD)["updatable"], true, "{preview}");
+    assert_eq!(of(QUERY).get("updatable"), None, "{preview}");
+
+    let mut wrong = acceptance(&url, &preview);
+    wrong["update_lexicons"] = json!([QUERY]);
+    let (status, body) = app.post_json_status("/admin/plugins", wrong).await;
+    assert_eq!(status, 400, "{body}");
+    assert!(app.state.plugin_registry.get("p").await.is_none());
+
+    let mut accepted = acceptance(&url, &preview);
+    accepted["update_lexicons"] = json!([RECORD]);
+    let (status, body) = app.post_json_status("/admin/plugins", accepted).await;
+    assert_eq!(status, 200, "{body}");
+    let lexicon = app.get_json(&format!("/admin/lexicons/{RECORD}")).await;
+    assert_eq!(lexicon["layer"], "manual", "it stays the operator's");
+    assert_eq!(lexicon["lexicon_json"], extended());
+    assert_eq!(lexicon["indexed"], false);
+}
+
+#[tokio::test]
+#[serial]
+async fn without_the_choice_an_install_leaves_the_operators_copy() {
+    common::require_db!();
+    let app = TestApp::new().await;
+    let (status, body) = app
+        .post_json_status("/admin/lexicons", json!({ "lexicon_json": record() }))
+        .await;
+    assert_eq!(status, 201, "{body}");
+    let url = serve(&app, "p", json!({ "lexicons": [extended(), query()] }), "").await;
+    install_accepting(&app, &url).await;
+    let lexicon = app.get_json(&format!("/admin/lexicons/{RECORD}")).await;
+    assert_eq!(lexicon["lexicon_json"], record());
+}

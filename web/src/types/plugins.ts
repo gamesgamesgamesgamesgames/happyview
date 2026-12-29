@@ -82,6 +82,9 @@ export interface ShippedLexicon {
   match?: LexiconMatch;
   /** For `held_elsewhere`: what the plugin's copy changes. */
   changes?: LexiconChange[];
+  /** For `shared`: the operator's own copy, which the plugin's extends. An
+   * install naming it in `update_lexicons` updates it to the plugin's. */
+  updatable?: boolean;
 }
 
 export interface CapabilityReport {

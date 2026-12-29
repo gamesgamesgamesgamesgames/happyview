@@ -63,6 +63,7 @@ export default function CataloguePlugin() {
   const [reading, setReading] = useState<Reading | null>(null);
   const [installing, setInstalling] = useState(false);
   const [installed, setInstalled] = useState(false);
+  const [updates, setUpdates] = useState<ReadonlySet<string>>(new Set());
   const [installError, setInstallError] = useState<string | null>(null);
   const [previewRun, setPreviewRun] = useState(0);
 
@@ -193,7 +194,12 @@ export default function CataloguePlugin() {
     const origin = JSON.parse(originKey) as PluginOrigin;
     setInstalling(true);
     setInstallError(null);
-    const accepted = acceptance(preview.capabilities, preview.lexicons);
+    const accepted = {
+      ...acceptance(preview.capabilities, preview.lexicons),
+      update_lexicons: preview.lexicons
+        .filter((l) => l.updatable && updates.has(l.id))
+        .map((l) => l.id),
+    };
     try {
       await addPlugin(
         "registry" in origin
@@ -224,7 +230,7 @@ export default function CataloguePlugin() {
       }
       setInstalling(false);
     }
-  }, [preview, originKey, router]);
+  }, [preview, originKey, router, updates]);
 
   const channelPicker =
     byProject && !retired && channelNames.length > 0 ? (
@@ -359,6 +365,20 @@ export default function CataloguePlugin() {
         ) : (
           <PluginDetail
             plugin={view}
+            lexiconUpdates={
+              installed
+                ? undefined
+                : {
+                    chosen: updates,
+                    onChange: (id, update) =>
+                      setUpdates((current) => {
+                        const next = new Set(current);
+                        if (update) next.add(id);
+                        else next.delete(id);
+                        return next;
+                      }),
+                  }
+            }
             actions={
               <InstallAction
                 installed={installed}
