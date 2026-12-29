@@ -318,7 +318,7 @@ pub async fn fetch_lexicon_state(
     match value.get("id").and_then(serde_json::Value::as_str) {
         Some(id) if id == nsid => Ok(Some(value)),
         Some(id) => Err(AppError::BadRequest(format!(
-            "the lexicon record for {nsid} in {did}'s repo declares the id '{id}'"
+            "the lexicon record for {nsid} in {did}'s repo declares the id {id:?}"
         ))),
         None => Err(AppError::BadRequest(format!(
             "the lexicon record for {nsid} in {did}'s repo has no id"
