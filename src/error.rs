@@ -157,6 +157,12 @@ pub enum AppError {
         message: String,
         lexicons: Vec<HeldLexicon>,
     },
+    /// A change to a lexicon that installed plugins rely on, which their
+    /// copies aren't compatible with.
+    LexiconClaimed {
+        message: String,
+        claims: Vec<ClaimedBy>,
+    },
     /// An XRPC error carrying a lexicon-defined code, e.g. `UnsupportedPolicy`.
     ///
     /// Clients switch on `error`, so a generic BadRequest is not
@@ -207,6 +213,14 @@ pub struct HeldLexicon {
     pub held_by: Option<crate::catalog::LexiconHolder>,
     /// What the plugin's copy changes from the one held, when it differs.
     #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub changes: Vec<crate::lexicon::compat::Change>,
+}
+
+/// A plugin whose copy of a lexicon a change would break, and what the change
+/// takes away from it.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+pub struct ClaimedBy {
+    pub plugin_id: String,
     pub changes: Vec<crate::lexicon::compat::Change>,
 }
 
@@ -290,6 +304,7 @@ impl std::fmt::Display for AppError {
             }
             AppError::InvalidProject { message, .. } => write!(f, "invalid project: {message}"),
             AppError::LexiconConflict { message, .. } => write!(f, "lexicon conflict: {message}"),
+            AppError::LexiconClaimed { message, .. } => write!(f, "lexicon claimed: {message}"),
             AppError::RateLimited { retry_after, .. } => {
                 write!(f, "rate limited: retry after {retry_after}s")
             }
@@ -436,6 +451,14 @@ impl IntoResponse for AppError {
                 });
                 (StatusCode::BAD_REQUEST, axum::Json(body)).into_response()
             }
+            AppError::LexiconClaimed { message, claims } => {
+                let body = serde_json::json!({
+                    "error": "LexiconClaimed",
+                    "message": message,
+                    "claims": claims,
+                });
+                (StatusCode::CONFLICT, axum::Json(body)).into_response()
+            }
             AppError::InvalidProject { message, problems } => {
                 let body = serde_json::json!({
                     "error": "InvalidProject",
@@ -542,6 +565,7 @@ impl IntoResponse for AppError {
                     | AppError::InvalidLexicon(..)
                     | AppError::InvalidProject { .. }
                     | AppError::LexiconConflict { .. }
+                    | AppError::LexiconClaimed { .. }
                     | AppError::RateLimited { .. }
                     | AppError::OverBudget { .. }
                     | AppError::XrpcError { .. }

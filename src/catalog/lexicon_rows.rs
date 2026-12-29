@@ -257,6 +257,7 @@ pub(crate) async fn upsert_network(
             kept_from_plugin = NULL,
             kept_from_publisher = NULL,
             authority_did = EXCLUDED.authority_did,
+            pending_update = NULL,
             last_fetched_at = ?,
             revision = happyview_lexicons.revision + 1,
             updated_at = ?
@@ -310,7 +311,7 @@ pub(crate) async fn refresh_network(
     lexicon_json: &Value,
 ) -> Result<Option<i32>, sqlx::Error> {
     let sql = adapt_sql(
-        "UPDATE happyview_lexicons SET lexicon_json = ?, last_fetched_at = ?, revision = revision + 1, updated_at = ? WHERE id = ? AND source = 'network' RETURNING revision",
+        r#"UPDATE happyview_lexicons SET lexicon_json = ?, pending_update = CASE WHEN pending_update LIKE '{"kind":"authority"%' THEN pending_update END, last_fetched_at = ?, revision = revision + 1, updated_at = ? WHERE id = ? AND source = 'network' RETURNING revision"#,
         backend,
     );
     let now = now_rfc3339();
@@ -483,7 +484,7 @@ pub(crate) async fn hand_row(
     };
     let sql = adapt_sql(
         &format!(
-            "UPDATE happyview_lexicons SET source = 'plugin', plugin_id = ?, lexicon_json = ?, authority_did = NULL, plugin_dropped_at = NULL, kept_from_plugin = NULL, kept_from_publisher = NULL, revision = revision + 1, updated_at = ? WHERE id = ? AND {only} RETURNING revision"
+            "UPDATE happyview_lexicons SET source = 'plugin', plugin_id = ?, lexicon_json = ?, authority_did = NULL, pending_update = NULL, plugin_dropped_at = NULL, kept_from_plugin = NULL, kept_from_publisher = NULL, revision = revision + 1, updated_at = ? WHERE id = ? AND {only} RETURNING revision"
         ),
         backend,
     );
@@ -529,6 +530,46 @@ pub(crate) async fn insert_plugin(
         .fetch_optional(db)
         .await?;
     Ok(row.map(|r| r.0))
+}
+
+/// Sets the pending update on the network row for `id`, or clears it.
+/// `false` when there is no network row.
+pub(crate) async fn set_pending(
+    db: &AnyPool,
+    backend: DatabaseBackend,
+    id: &str,
+    pending: Option<&str>,
+) -> Result<bool, sqlx::Error> {
+    let sql = adapt_sql(
+        "UPDATE happyview_lexicons SET pending_update = ?, updated_at = ? WHERE id = ? AND source = 'network'",
+        backend,
+    );
+    Ok(crate::db::query(&sql)
+        .bind(pending)
+        .bind(now_rfc3339())
+        .bind(id)
+        .execute(db)
+        .await?
+        .rows_affected()
+        > 0)
+}
+
+pub(crate) async fn pending(
+    db: &AnyPool,
+    backend: DatabaseBackend,
+    id: &str,
+) -> Result<Option<Value>, sqlx::Error> {
+    let sql = adapt_sql(
+        "SELECT pending_update FROM happyview_lexicons WHERE id = ? AND source = 'network'",
+        backend,
+    );
+    let row: Option<(Option<String>,)> = crate::db::query_as(&sql)
+        .bind(id)
+        .fetch_optional(db)
+        .await?;
+    Ok(row
+        .and_then(|(p,)| p)
+        .and_then(|p| serde_json::from_str(&p).ok()))
 }
 
 pub(crate) async fn delete_plugin(

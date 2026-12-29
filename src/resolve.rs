@@ -97,6 +97,41 @@ pub async fn lookup_nsid_authority(
     Ok((did, pds_endpoint))
 }
 
+/// Looks up NSID authorities through DNS, unless one has been given a fixed
+/// answer, as tests do.
+#[derive(Debug, Default)]
+pub struct LexiconAuthorities {
+    fixed: std::sync::RwLock<std::collections::HashMap<String, (String, String)>>,
+}
+
+impl LexiconAuthorities {
+    /// Answers `nsid` with `did` and `pds` from now on.
+    pub fn fix(&self, nsid: &str, did: &str, pds: &str) {
+        self.fixed
+            .write()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .insert(nsid.to_string(), (did.to_string(), pds.to_string()));
+    }
+
+    pub async fn lookup(
+        &self,
+        http: &reqwest::Client,
+        plc_url: &str,
+        nsid: &str,
+    ) -> Result<(String, String), AuthorityLookup> {
+        let fixed = self
+            .fixed
+            .read()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .get(nsid)
+            .cloned();
+        match fixed {
+            Some(answer) => Ok(answer),
+            None => lookup_nsid_authority(http, plc_url, nsid).await,
+        }
+    }
+}
+
 /// Fetch a lexicon record from a PDS.
 ///
 /// Calls `com.atproto.repo.getRecord` with collection `com.atproto.lexicon.schema`

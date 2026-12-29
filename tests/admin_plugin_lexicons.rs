@@ -1685,6 +1685,169 @@ async fn without_the_choice_an_install_leaves_the_operators_copy() {
 
 #[tokio::test]
 #[serial]
+async fn an_operator_edit_a_plugin_relies_on_must_stay_compatible() {
+    common::require_db!();
+    let app = TestApp::new().await;
+    let (status, body) = app
+        .post_json_status("/admin/lexicons", json!({ "lexicon_json": record() }))
+        .await;
+    assert_eq!(status, 201, "{body}");
+    let url = serve(&app, "p", json!({ "lexicons": [record()] }), "").await;
+    install_accepting(&app, &url).await;
+
+    let (status, body) = app
+        .post_json_status("/admin/lexicons", json!({ "lexicon_json": mine(record()) }))
+        .await;
+    assert_eq!(status, 409, "{body}");
+    assert_eq!(body["error"], "LexiconClaimed");
+    assert_eq!(body["claims"][0]["plugin_id"], "p", "{body}");
+    assert_eq!(
+        app.get_json(&format!("/admin/lexicons/{RECORD}")).await["lexicon_json"],
+        record()
+    );
+
+    let (status, body) = app
+        .post_json_status("/admin/lexicons", json!({ "lexicon_json": extended() }))
+        .await;
+    assert!(status == 200 || status == 201, "{status}: {body}");
+    let lexicon = app.get_json(&format!("/admin/lexicons/{RECORD}")).await;
+    assert_eq!(lexicon["claims"][0]["plugin_id"], "p", "{lexicon}");
+    assert_eq!(lexicon["claims"][0]["match"], "extended_by", "{lexicon}");
+}
+
+async fn network_record(app: &TestApp) {
+    app.state
+        .lexicons
+        .put_network(
+            &app.state.db,
+            app.state.db_backend,
+            RECORD,
+            happyview::catalog::LexiconWrite {
+                lexicon_json: record(),
+                backfill: false,
+                token_cost: None,
+                authority_did: Some(AUTHORITY.into()),
+                indexed: true,
+                rate_limited: true,
+            },
+        )
+        .await
+        .unwrap();
+}
+
+const AUTHORITY: &str = "did:plc:authority";
+
+async fn schema_event(app: &TestApp, action: &str, body: Option<Value>) {
+    let event = happyview::record_handler::RecordEvent {
+        did: AUTHORITY.into(),
+        collection: "com.atproto.lexicon.schema".into(),
+        rkey: RECORD.into(),
+        action: action.into(),
+        record: body,
+        cid: None,
+        rev: None,
+    };
+    assert_eq!(
+        happyview::record_handler::handle_record_event(&app.state, &event).await,
+        happyview::record_handler::RecordOutcome::SchemaEvent
+    );
+}
+
+#[tokio::test]
+#[serial]
+async fn a_network_update_a_plugin_cant_use_waits_for_the_operator() {
+    common::require_db!();
+    let app = TestApp::new().await;
+    network_record(&app).await;
+    let url = serve(&app, "p", json!({ "lexicons": [record()] }), "").await;
+    install_accepting(&app, &url).await;
+
+    schema_event(&app, "update", Some(mine(record()))).await;
+    let lexicon = app.get_json(&format!("/admin/lexicons/{RECORD}")).await;
+    assert_eq!(lexicon["lexicon_json"], record(), "{lexicon}");
+    assert_eq!(lexicon["pending_update"]["kind"], "update", "{lexicon}");
+    assert_eq!(lexicon["pending_update"]["plugins"], json!(["p"]));
+
+    let pending = format!("/admin/network-lexicons/{RECORD}/pending");
+    let (status, body) = app
+        .post_json_status(&pending, json!({ "accept": true }))
+        .await;
+    assert_eq!(status, 409, "{body}");
+    let (status, body) = app
+        .post_json_status(&pending, json!({ "accept": false }))
+        .await;
+    assert_eq!(status, 204, "{body}");
+    let lexicon = app.get_json(&format!("/admin/lexicons/{RECORD}")).await;
+    assert!(lexicon.get("pending_update").is_none(), "{lexicon}");
+
+    schema_event(&app, "update", Some(extended())).await;
+    let lexicon = app.get_json(&format!("/admin/lexicons/{RECORD}")).await;
+    assert_eq!(
+        lexicon["lexicon_json"],
+        extended(),
+        "a compatible update applies"
+    );
+}
+
+#[tokio::test]
+#[serial]
+async fn a_network_delete_a_plugin_relies_on_waits_for_the_operator() {
+    common::require_db!();
+    let app = TestApp::new().await;
+    network_record(&app).await;
+    let url = serve(&app, "p", json!({ "lexicons": [record()] }), "").await;
+    install_accepting(&app, &url).await;
+
+    schema_event(&app, "delete", None).await;
+    let lexicon = app.get_json(&format!("/admin/lexicons/{RECORD}")).await;
+    assert_eq!(lexicon["layer"], "network", "{lexicon}");
+    assert_eq!(lexicon["pending_update"]["kind"], "delete", "{lexicon}");
+
+    let (status, body) = app
+        .post_json_status(
+            &format!("/admin/network-lexicons/{RECORD}/pending"),
+            json!({ "accept": true }),
+        )
+        .await;
+    assert_eq!(status, 200, "{body}");
+    let lexicon = app.get_json(&format!("/admin/lexicons/{RECORD}")).await;
+    assert_eq!(lexicon["layer"], "plugin");
+    assert_eq!(lexicon["plugin_id"], "p");
+}
+
+#[tokio::test]
+#[serial]
+async fn a_network_delete_nobody_relies_on_applies() {
+    common::require_db!();
+    let app = TestApp::new().await;
+    network_record(&app).await;
+    schema_event(&app, "delete", None).await;
+    assert!(app.state.lexicons.get(RECORD).await.is_none());
+}
+
+#[tokio::test]
+#[serial]
+async fn a_plugin_with_a_wider_copy_takes_over_the_row() {
+    common::require_db!();
+    let app = TestApp::new().await;
+    let narrow = serve(&app, "a", json!({ "lexicons": [record()] }), "").await;
+    install_accepting(&app, &narrow).await;
+    let wide = serve(&app, "b", json!({ "lexicons": [extended()] }), "").await;
+    install_accepting(&app, &wide).await;
+    let lexicon = app.get_json(&format!("/admin/lexicons/{RECORD}")).await;
+    assert_eq!(lexicon["plugin_id"], "b", "{lexicon}");
+    assert_eq!(lexicon["lexicon_json"], extended());
+
+    let (status, body) = app
+        .delete_json(&format!("/admin/plugins/b?remove_lexicons={RECORD}"))
+        .await;
+    assert_eq!(status, 200, "{body}");
+    let lexicon = app.get_json(&format!("/admin/lexicons/{RECORD}")).await;
+    assert_eq!(lexicon["plugin_id"], "a", "{lexicon}");
+}
+
+#[tokio::test]
+#[serial]
 async fn an_operators_copy_changed_since_the_check_is_not_updated() {
     common::require_db!();
     let app = TestApp::new().await;
@@ -1798,4 +1961,179 @@ async fn updating_a_kept_lexicon_to_a_plugins_copy_makes_it_the_operators() {
         !fresh.kept_from(RECORD, &origin),
         "cleared in the table too"
     );
+}
+
+const NEW_AUTHORITY: &str = "did:plc:newauthority";
+
+async fn hold_new_authority(app: &TestApp, lexicon: Option<Value>) {
+    let pending = happyview::plugin::claims::PendingUpdate::Authority {
+        authority: NEW_AUTHORITY.into(),
+        authority_changed_from: Some(AUTHORITY.into()),
+        lexicon,
+        plugins: vec!["p".into()],
+    };
+    assert!(
+        app.state
+            .lexicons
+            .hold_network(&app.state.db, app.state.db_backend, RECORD, &pending)
+            .await
+            .unwrap()
+    );
+}
+
+#[tokio::test]
+#[serial]
+async fn a_held_authority_change_is_applied_only_when_accepted() {
+    common::require_db!();
+    let app = TestApp::new().await;
+    network_record(&app).await;
+    let url = serve(&app, "p", json!({ "lexicons": [record()] }), "").await;
+    install_accepting(&app, &url).await;
+    hold_new_authority(&app, Some(extended())).await;
+
+    let from_new = happyview::record_handler::RecordEvent {
+        did: NEW_AUTHORITY.into(),
+        collection: "com.atproto.lexicon.schema".into(),
+        rkey: RECORD.into(),
+        action: "update".into(),
+        record: Some(extended()),
+        cid: None,
+        rev: None,
+    };
+    assert_eq!(
+        happyview::record_handler::handle_record_event(&app.state, &from_new).await,
+        happyview::record_handler::RecordOutcome::SchemaEvent
+    );
+    let path = format!("/admin/lexicons/{RECORD}");
+    let lexicon = app.get_json(&path).await;
+    assert_eq!(lexicon["lexicon_json"], record(), "{lexicon}");
+    assert_eq!(lexicon["authority_did"], AUTHORITY);
+    assert_eq!(lexicon["pending_update"]["kind"], "authority");
+
+    let pending = format!("/admin/network-lexicons/{RECORD}/pending");
+    let (status, body) = app
+        .post_json_status(&pending, json!({ "accept": false }))
+        .await;
+    assert_eq!(status, 204, "{body}");
+    let lexicon = app.get_json(&path).await;
+    assert_eq!(lexicon["authority_did"], AUTHORITY, "{lexicon}");
+    assert_eq!(lexicon["lexicon_json"], record());
+    assert!(lexicon.get("pending_update").is_none());
+
+    hold_new_authority(&app, Some(extended())).await;
+    app.state
+        .lexicon_authorities
+        .fix(RECORD, NEW_AUTHORITY, &app.mock_server.uri());
+    let (status, body) = app
+        .post_json_status(&pending, json!({ "accept": true }))
+        .await;
+    assert_eq!(status, 204, "{body}");
+    let lexicon = app.get_json(&path).await;
+    assert_eq!(lexicon["authority_did"], NEW_AUTHORITY, "{lexicon}");
+    assert_eq!(lexicon["lexicon_json"], extended());
+    assert!(lexicon.get("pending_update").is_none());
+}
+
+#[tokio::test]
+#[serial]
+async fn a_held_authority_change_isnt_accepted_once_the_nsid_resolves_elsewhere() {
+    common::require_db!();
+    let app = TestApp::new().await;
+    network_record(&app).await;
+    let url = serve(&app, "p", json!({ "lexicons": [record()] }), "").await;
+    install_accepting(&app, &url).await;
+    hold_new_authority(&app, Some(extended())).await;
+    app.state
+        .lexicon_authorities
+        .fix(RECORD, AUTHORITY, &app.mock_server.uri());
+
+    let pending = format!("/admin/network-lexicons/{RECORD}/pending");
+    let (status, body) = app
+        .post_json_status(&pending, json!({ "accept": true }))
+        .await;
+    assert_eq!(status, 409, "{body}");
+    let lexicon = app.get_json(&format!("/admin/lexicons/{RECORD}")).await;
+    assert_eq!(lexicon["authority_did"], AUTHORITY, "{lexicon}");
+    assert_eq!(lexicon["lexicon_json"], record());
+    assert_eq!(lexicon["pending_update"]["kind"], "authority");
+
+    let (status, body) = app
+        .post_json_status(&pending, json!({ "accept": false }))
+        .await;
+    assert_eq!(status, 204, "{body}");
+}
+
+#[tokio::test]
+#[serial]
+async fn a_held_update_must_be_for_its_own_lexicon() {
+    common::require_db!();
+    let app = TestApp::new().await;
+    network_record(&app).await;
+    let mut other = record();
+    other["id"] = json!("com.example.plugin.elsewhere");
+    let pending = happyview::plugin::claims::PendingUpdate::Update {
+        lexicon: other,
+        plugins: vec![],
+    };
+    let held = app
+        .state
+        .lexicons
+        .hold_network(&app.state.db, app.state.db_backend, RECORD, &pending)
+        .await;
+    assert!(held.is_err(), "{held:?}");
+}
+
+#[tokio::test]
+#[serial]
+async fn a_held_authority_change_survives_changes_from_the_current_authority() {
+    common::require_db!();
+    let app = TestApp::new().await;
+    network_record(&app).await;
+    let url = serve(&app, "p", json!({ "lexicons": [record()] }), "").await;
+    install_accepting(&app, &url).await;
+    hold_new_authority(&app, Some(extended())).await;
+    let path = format!("/admin/lexicons/{RECORD}");
+
+    let mut reworded = record();
+    reworded["description"] = json!("reworded");
+    schema_event(&app, "update", Some(reworded.clone())).await;
+    let lexicon = app.get_json(&path).await;
+    assert_eq!(
+        lexicon["lexicon_json"], reworded,
+        "a compatible change applies"
+    );
+    assert_eq!(lexicon["pending_update"]["kind"], "authority", "{lexicon}");
+
+    schema_event(&app, "update", Some(mine(record()))).await;
+    let lexicon = app.get_json(&path).await;
+    assert_eq!(lexicon["lexicon_json"], reworded);
+    assert_eq!(lexicon["pending_update"]["kind"], "authority", "{lexicon}");
+
+    schema_event(&app, "delete", None).await;
+    let lexicon = app.get_json(&path).await;
+    assert_eq!(lexicon["layer"], "network");
+    assert_eq!(lexicon["pending_update"]["kind"], "authority", "{lexicon}");
+    assert_eq!(lexicon["pending_update"]["authority"], NEW_AUTHORITY);
+}
+
+#[tokio::test]
+#[serial]
+async fn a_network_lexicon_isnt_added_again_while_an_authority_change_waits() {
+    common::require_db!();
+    let app = TestApp::new().await;
+    network_record(&app).await;
+    let url = serve(&app, "p", json!({ "lexicons": [record()] }), "").await;
+    install_accepting(&app, &url).await;
+    hold_new_authority(&app, Some(extended())).await;
+
+    let (status, body) = app
+        .post_json_status("/admin/network-lexicons", json!({ "nsid": RECORD }))
+        .await;
+    assert_eq!(status, 409, "{body}");
+    assert!(
+        body.to_string().contains("accept or reject it first"),
+        "{body}"
+    );
+    let lexicon = app.get_json(&format!("/admin/lexicons/{RECORD}")).await;
+    assert_eq!(lexicon["pending_update"]["kind"], "authority", "{lexicon}");
 }

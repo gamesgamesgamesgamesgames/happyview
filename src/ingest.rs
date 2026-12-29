@@ -1393,11 +1393,37 @@ pub(crate) async fn lexicon_schema_event(
             let Some(rec) = body else {
                 return IngestOutcome::Invalid;
             };
-            match lexicons
-                .refresh_network(&state.db, state.db_backend, nsid, rec.clone())
-                .await
+            let claims = match crate::plugin::claims::claims(state, nsid).await {
+                Ok(claims) => claims,
+                Err(e) => {
+                    tracing::warn!(nsid, "failed to read plugin claims: {e}");
+                    return IngestOutcome::Errored;
+                }
+            };
+            match crate::plugin::claims::update_network(
+                &state.db,
+                state.db_backend,
+                lexicons,
+                nsid,
+                rec.clone(),
+                &claims,
+            )
+            .await
             {
-                Ok(Some(_)) => {
+                Ok(crate::plugin::claims::NetworkUpdate::Held(pending)) => {
+                    tracing::warn!(
+                        nsid,
+                        ?pending,
+                        "network lexicon update held: installed plugins rely on the copy here"
+                    );
+                }
+                Ok(crate::plugin::claims::NetworkUpdate::Deferred) => {
+                    tracing::warn!(
+                        nsid,
+                        "network lexicon update not applied: an authority change waits for the operator"
+                    );
+                }
+                Ok(crate::plugin::claims::NetworkUpdate::Applied(Some(_))) => {
                     tracing::info!(nsid, "updated network lexicon from network event");
                     if lexicons
                         .get_network(nsid)
@@ -1409,23 +1435,63 @@ pub(crate) async fn lexicon_schema_event(
                             .send_replace(lexicons.get_record_collections().await);
                     }
                 }
-                Ok(None) => {}
+                Ok(crate::plugin::claims::NetworkUpdate::Applied(None)) => {}
                 Err(e) => return failed(e),
             }
         }
-        "delete" => match lexicons
-            .remove_network(&state.db, state.db_backend, nsid)
-            .await
-        {
-            Ok(true) => {
-                tracing::info!(nsid, "removed network lexicon from network delete event");
-                let _ = state
-                    .collections_tx
-                    .send_replace(lexicons.get_record_collections().await);
+        "delete" => {
+            let claims = match crate::plugin::claims::claims(state, nsid).await {
+                Ok(claims) => claims,
+                Err(e) => {
+                    tracing::warn!(nsid, "failed to read plugin claims: {e}");
+                    return IngestOutcome::Errored;
+                }
+            };
+            let plugins = crate::plugin::claims::relying_on(lexicons, nsid, &claims);
+            if !plugins.is_empty() {
+                match crate::plugin::claims::authority_waiting(&state.db, state.db_backend, nsid)
+                    .await
+                {
+                    Ok(Some(_)) => {
+                        tracing::warn!(
+                            nsid,
+                            "network lexicon delete not applied: an authority change waits for the operator"
+                        );
+                        return IngestOutcome::SchemaEvent;
+                    }
+                    Ok(None) => {}
+                    Err(e) => return failed(e.into()),
+                }
+                let pending = crate::plugin::claims::PendingUpdate::Delete { plugins };
+                return match lexicons
+                    .hold_network(&state.db, state.db_backend, nsid, &pending)
+                    .await
+                {
+                    Ok(_) => {
+                        tracing::warn!(
+                            nsid,
+                            ?pending,
+                            "network lexicon delete held: installed plugins rely on it"
+                        );
+                        IngestOutcome::SchemaEvent
+                    }
+                    Err(e) => failed(e),
+                };
             }
-            Ok(false) => {}
-            Err(e) => return failed(e),
-        },
+            match lexicons
+                .remove_network(&state.db, state.db_backend, nsid)
+                .await
+            {
+                Ok(true) => {
+                    tracing::info!(nsid, "removed network lexicon from network delete event");
+                    let _ = state
+                        .collections_tx
+                        .send_replace(lexicons.get_record_collections().await);
+                }
+                Ok(false) => {}
+                Err(e) => return failed(e),
+            }
+        }
         _ => return IngestOutcome::Invalid,
     }
     IngestOutcome::SchemaEvent

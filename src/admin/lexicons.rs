@@ -24,6 +24,45 @@ async fn notify_collections(state: &AppState) {
     let _ = state.collections_tx.send_replace(collections);
 }
 
+/// Each installed plugin that ships `id`, and how its copy relates to the
+/// one here.
+async fn claims_of(state: &AppState, id: &str, here: &Value) -> Result<Vec<Value>, AppError> {
+    use crate::lexicon::compat::{self, LexiconMatch};
+    Ok(crate::plugin::claims::claims(state, id)
+        .await?
+        .into_iter()
+        .map(|c| {
+            let mut claim = serde_json::json!({ "plugin_id": c.origin.plugin_id });
+            if let Some(publisher) = c.origin.publisher_did {
+                claim["publisher_did"] = publisher.into();
+            }
+            match compat::compare(here, &c.copy) {
+                LexiconMatch::Compatible(m) => claim["match"] = serde_json::json!(m),
+                LexiconMatch::Incompatible(changes) => {
+                    claim["match"] = "incompatible".into();
+                    claim["changes"] = serde_json::json!(changes);
+                }
+            }
+            claim
+        })
+        .collect())
+}
+
+/// Refuses replacing the copy of `id` here with `next`, an operator's own, when
+/// an installed plugin that uses the current copy couldn't use it.
+async fn refuse_breaking_claims(state: &AppState, id: &str, next: &Value) -> Result<(), AppError> {
+    let claims = crate::plugin::claims::claims(state, id).await?;
+    let current = state.lexicons.held_document(id);
+    let network = state.lexicons.holder(id) == Some(crate::catalog::LexiconHolder::Network);
+    let broken = crate::plugin::claims::broken_by(
+        &claims,
+        current.as_ref().map(|c| (c, network)),
+        next,
+        false,
+    );
+    crate::plugin::claims::refuse(id, broken)
+}
+
 /// POST /admin/lexicons — upload (upsert) a lexicon.
 pub(super) async fn upload_lexicon(
     State(state): State<AppState>,
@@ -64,6 +103,9 @@ pub(super) async fn upload_lexicon(
     // Carried on the success response, since there is no error to attach it
     // to.
     let warnings = issues;
+
+    let _changes = state.plugin_registry.lock_changes().await;
+    refuse_breaking_claims(&state, &id, &body.lexicon_json).await?;
 
     if owner == super::project_edits::Owner::Project {
         return upload_to_project(&state, &auth, id, body, warnings).await;
@@ -475,6 +517,14 @@ pub(super) async fn get_lexicon(
     );
     let mut out = serde_json::to_value(&summary)
         .map_err(|e| AppError::Internal(format!("failed to encode lexicon: {e}")))?;
+    out["claims"] = serde_json::json!(claims_of(&state, &id, &lexicon_json).await?);
+    if let Some(pending) = state
+        .lexicons
+        .pending_network(&state.db, state.db_backend, &id)
+        .await?
+    {
+        out["pending_update"] = serde_json::json!(pending);
+    }
     out["lexicon_json"] = lexicon_json;
     if let Some(obj) = out.as_object_mut() {
         obj.remove("record_schema");
