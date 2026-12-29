@@ -684,6 +684,81 @@ impl LexiconCatalog {
         Ok(true)
     }
 
+    /// Gives the stored row for `id` to `to` in place, with `lexicon_json`
+    /// and the row's settings, so its collection stays tracked throughout.
+    /// Only a manual or network row, or one of `from` when given; `false`
+    /// when there is none.
+    pub async fn hand_row(
+        &self,
+        db: &AnyPool,
+        backend: DatabaseBackend,
+        id: &str,
+        from: Option<Layer>,
+        to: &PluginOrigin,
+        lexicon_json: Value,
+    ) -> Result<bool, CatalogError> {
+        let mut parsed = ParsedLexicon::parse(lexicon_json.clone(), 1, None)
+            .map_err(|e| CatalogError::Invalid(format!("failed to parse lexicon: {e}")))?;
+        let _gate = self.write_gate.lock().await;
+        let Some(revision) = lexicon_rows::hand_row(
+            db,
+            backend,
+            id,
+            from.map(Layer::as_str),
+            &to.plugin_id,
+            &lexicon_json,
+        )
+        .await?
+        else {
+            return Ok(false);
+        };
+        if let Some(stored) = self.stored_mut().get_mut(id) {
+            parsed.revision = revision;
+            parsed.token_cost = stored.parsed.token_cost;
+            parsed.rate_limited = stored.parsed.rate_limited;
+            stored.parsed = parsed;
+            stored.layer = Layer::Plugin;
+            stored.authority_did = None;
+            stored.plugin_id = Some(to.plugin_id.clone());
+            stored.plugin_dropped = false;
+            stored.kept_from = None;
+        }
+        Ok(true)
+    }
+
+    /// Stores `plugin`'s row for an id no row holds, with `lexicon`'s
+    /// settings, in one write. `None` when a row already holds it.
+    pub async fn insert_plugin(
+        &self,
+        db: &AnyPool,
+        backend: DatabaseBackend,
+        plugin: &PluginOrigin,
+        lexicon: LexiconWrite,
+    ) -> Result<Option<i32>, CatalogError> {
+        let id = lexicon.id()?;
+        let mut parsed = lexicon.parse(1)?;
+        let _gate = self.write_gate.lock().await;
+        let Some(revision) =
+            lexicon_rows::insert_plugin(db, backend, &id, &plugin.plugin_id, &lexicon).await?
+        else {
+            return Ok(None);
+        };
+        parsed.revision = revision;
+        self.stored_mut().insert(
+            id,
+            StoredLexicon {
+                parsed,
+                layer: Layer::Plugin,
+                authority_did: None,
+                indexed: lexicon.indexed,
+                plugin_id: Some(plugin.plugin_id.clone()),
+                plugin_dropped: false,
+                kept_from: None,
+            },
+        );
+        Ok(Some(revision))
+    }
+
     /// Marks `plugin_id`'s row for `id` as one the plugin no longer ships.
     /// It stays the plugin's, and in use, until the operator keeps or
     /// removes it.

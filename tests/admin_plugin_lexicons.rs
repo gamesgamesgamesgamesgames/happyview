@@ -1539,3 +1539,91 @@ async fn a_compatible_sharer_keeps_a_deleted_lexicons_records() {
         "the operator's settings carry across"
     );
 }
+
+/// `record()` with `name` added as an optional property.
+fn with_property(name: &str) -> Value {
+    let mut lexicon = record();
+    lexicon["defs"]["main"]["record"]["properties"][name] = json!({ "type": "string" });
+    lexicon
+}
+
+#[tokio::test]
+#[serial]
+async fn with_no_covering_sharer_a_deleted_lexicon_keeps_its_copy() {
+    common::require_db!();
+    let app = TestApp::new().await;
+    let (status, body) = app
+        .post_json_status(
+            "/admin/lexicons",
+            json!({ "lexicon_json": record(), "indexed": false }),
+        )
+        .await;
+    assert_eq!(status, 201, "{body}");
+    let created = app.get_json(&format!("/admin/lexicons/{RECORD}")).await["created_at"].clone();
+    for (id, property) in [("b", "left"), ("c", "right")] {
+        let url = serve(
+            &app,
+            id,
+            json!({ "lexicons": [with_property(property)] }),
+            "",
+        )
+        .await;
+        install_accepting(&app, &url).await;
+    }
+
+    let (status, body) = app.delete_json(&format!("/admin/lexicons/{RECORD}")).await;
+    assert_eq!(status, 200, "{body}");
+    let warnings = body["warnings"].to_string();
+    assert!(
+        warnings.contains("'b'") && warnings.contains("'c'"),
+        "{body}"
+    );
+    let lexicon = app.get_json(&format!("/admin/lexicons/{RECORD}")).await;
+    assert_eq!(lexicon["plugin_id"], "b");
+    assert_eq!(lexicon["lexicon_json"], record(), "the copy held is kept");
+    assert_eq!(lexicon["indexed"], false);
+    assert_eq!(
+        lexicon["created_at"], created,
+        "the row is handed over in place"
+    );
+}
+
+#[tokio::test]
+#[serial]
+async fn a_deleted_network_lexicon_is_handed_over_in_place() {
+    common::require_db!();
+    let app = TestApp::new().await;
+    app.state
+        .lexicons
+        .put_network(
+            &app.state.db,
+            app.state.db_backend,
+            RECORD,
+            happyview::catalog::LexiconWrite {
+                lexicon_json: record(),
+                backfill: false,
+                token_cost: None,
+                rate_limited: false,
+                authority_did: Some("did:plc:authority".into()),
+                indexed: false,
+            },
+        )
+        .await
+        .unwrap();
+    let created = app.get_json(&format!("/admin/lexicons/{RECORD}")).await["created_at"].clone();
+    let url = serve(&app, "b", json!({ "lexicons": [extended()] }), "").await;
+    install_accepting(&app, &url).await;
+
+    let (status, body) = app
+        .delete_json(&format!("/admin/network-lexicons/{RECORD}"))
+        .await;
+    assert_eq!(status, 200, "{body}");
+    let lexicon = app.get_json(&format!("/admin/lexicons/{RECORD}")).await;
+    assert_eq!(lexicon["layer"], "plugin");
+    assert_eq!(lexicon["plugin_id"], "b");
+    assert_eq!(lexicon["lexicon_json"], extended());
+    assert_eq!(lexicon["indexed"], false);
+    assert_eq!(lexicon["rate_limited"], false);
+    assert_eq!(lexicon["authority_did"], Value::Null);
+    assert_eq!(lexicon["created_at"], created);
+}

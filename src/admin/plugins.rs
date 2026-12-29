@@ -1630,10 +1630,7 @@ impl ReleaseOutcome {
         self.kept.extend(released.kept);
         self.removed.extend(released.removed);
         for handed in released.handed {
-            self.warnings.push(format!(
-                "'{}' stays, because the plugin '{}' ships the same lexicon, and is now that plugin's",
-                handed.id, handed.plugin
-            ));
+            self.warnings.extend(handed.warnings());
         }
         for collection in released.collections {
             if let Some(reason) = super::lexicons::records_not_locally_deletable(state, &collection)

@@ -308,7 +308,7 @@ pub(super) async fn remove(
     // Decided while the lexicon still exists, as on the other route: a
     // refusal must not leave it removed and its records orphaned.
     let handoff = crate::plugin::lexicons::handoff(&state, &nsid, &[]).await?;
-    if params.delete_records && !handoff.sharers.is_empty() {
+    if params.delete_records && !handoff.is_empty() {
         return Err(AppError::BadRequest(super::lexicons::shared_records(
             &nsid,
             &handoff.sharers,
@@ -342,25 +342,30 @@ pub(super) async fn remove(
         )
         .await?;
     }
-    if !state
-        .lexicons
-        .remove_network(&state.db, state.db_backend, &nsid)
-        .await?
+    let handed = crate::plugin::lexicons::hand_row(
+        &state,
+        &nsid,
+        Some(crate::catalog::Layer::Network),
+        handoff,
+    )
+    .await?;
+    if handed.is_none()
+        && !state
+            .lexicons
+            .remove_network(&state.db, state.db_backend, &nsid)
+            .await?
         && !declared
     {
         return Err(AppError::NotFound(format!(
             "network lexicon '{nsid}' not found"
         )));
     }
-    let handed = crate::plugin::lexicons::hand_to_sharer(&state, handoff).await?;
     notify_collections(&state).await;
 
-    if let Some(plugin) = handed {
+    if let Some(handed) = handed {
         return Ok((
             StatusCode::OK,
-            axum::Json(serde_json::json!({
-                "warnings": [super::lexicons::handed_to(&nsid, &plugin)]
-            })),
+            axum::Json(serde_json::json!({ "warnings": handed.warnings() })),
         )
             .into_response());
     }
