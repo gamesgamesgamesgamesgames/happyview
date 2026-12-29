@@ -1584,6 +1584,12 @@ pub(super) async fn remove(
     if removed.is_empty() {
         removed = order;
     }
+    for id in &removed {
+        state
+            .lexicons
+            .forget_declarer(&state.db, state.db_backend, id)
+            .await?;
+    }
 
     let mut outcome = ReleaseOutcome::default();
     for id in &removed {
@@ -1592,10 +1598,6 @@ pub(super) async fn remove(
         };
         let released = plugin_lexicons::release(&state, &origin, &disposals, &removed).await?;
         outcome.add(&state, &auth, released).await?;
-        state
-            .lexicons
-            .forget_declarer(&state.db, state.db_backend, id)
-            .await?;
     }
     let ReleaseOutcome {
         kept,
