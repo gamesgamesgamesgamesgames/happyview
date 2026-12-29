@@ -523,8 +523,9 @@ async fn boot(
         let nsid = nsid.as_str();
         let resolved = lookup_nsid_authority(&http, &config.plc_url, nsid).await;
         let claims = crate::plugin::claims::claims_in(&installed, nsid);
+        let declarers = crate::plugin::claims::declarers_in(&installed, nsid);
         crate::admin::network_lexicons::refresh_resolved(
-            &http, &db_pool, db_backend, &lexicons, nsid, resolved, &claims,
+            &http, &db_pool, db_backend, &lexicons, nsid, resolved, &claims, &declarers,
         )
         .await;
     }

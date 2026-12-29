@@ -54,10 +54,22 @@ pub async fn declarers(state: &AppState, id: &str) -> Result<Vec<PluginOrigin>, 
         .await
         .map_err(CatalogError::Invalid)?;
     let loaded = state.plugin_registry.list().await;
-    let mut found: Vec<PluginOrigin> = loaded
-        .iter()
-        .map(|p| p.as_ref())
-        .chain(unloaded.iter().map(|(_, p)| p))
+    Ok(declarers_in(
+        loaded
+            .iter()
+            .map(|p| p.as_ref())
+            .chain(unloaded.iter().map(|(_, p)| p)),
+        id,
+    ))
+}
+
+/// The plugins among `plugins` that declare the network lexicon `id`.
+pub fn declarers_in<'a>(
+    plugins: impl IntoIterator<Item = &'a crate::plugin::LoadedPlugin>,
+    id: &str,
+) -> Vec<PluginOrigin> {
+    let mut found: Vec<PluginOrigin> = plugins
+        .into_iter()
         .filter(|p| {
             p.manifest
                 .as_ref()
@@ -67,7 +79,7 @@ pub async fn declarers(state: &AppState, id: &str) -> Result<Vec<PluginOrigin>, 
         .collect();
     found.sort_by(|a, b| a.plugin_id.cmp(&b.plugin_id));
     found.dedup_by(|a, b| a.plugin_id == b.plugin_id);
-    Ok(found)
+    found
 }
 
 /// `LexiconClaimed` for `id` when plugins declare it.

@@ -179,6 +179,7 @@ pub(crate) async fn store_network_lexicon(
 /// One network lexicon's refresh at boot, given how its NSID resolved. An
 /// NSID that no longer has an authority keeps its document, but no schema
 /// event applies to it until it resolves again.
+#[allow(clippy::too_many_arguments)]
 pub(crate) async fn refresh_resolved(
     http: &reqwest::Client,
     db: &AnyPool,
@@ -187,6 +188,7 @@ pub(crate) async fn refresh_resolved(
     nsid: &str,
     resolved: Result<(String, String), AuthorityLookup>,
     claims: &[crate::plugin::claims::Claim],
+    declarers: &[crate::catalog::PluginOrigin],
 ) {
     let (did, pds_endpoint) = match resolved {
         Ok(resolved) => resolved,
@@ -212,7 +214,10 @@ pub(crate) async fn refresh_resolved(
         .await
         .and_then(|l| l.authority_did);
     let moved = before.as_deref() != Some(did.as_str());
-    let relying = crate::plugin::claims::relying_on(lexicons, nsid, claims);
+    let mut relying = crate::plugin::claims::relying_on(lexicons, nsid, claims);
+    relying.extend(declarers.iter().map(|d| d.plugin_id.clone()));
+    relying.sort();
+    relying.dedup();
     if moved && !relying.is_empty() {
         let lexicon = match fetch_lexicon_from_pds(http, &pds_endpoint, &did, nsid).await {
             Ok(lexicon) => Some(lexicon),
@@ -770,6 +775,7 @@ mod tests {
             NET,
             missing,
             &[],
+            &[],
         )
         .await;
         assert_eq!(lexicons.get_network(NET).await.unwrap().authority_did, None);
@@ -817,6 +823,7 @@ mod tests {
             NET,
             Ok((OLD.into(), pds.uri())),
             &[claim(net("tid"))],
+            &[],
         )
         .await;
         assert_eq!(lexicons.held_document(NET), Some(net("tid")));
@@ -845,6 +852,7 @@ mod tests {
             NET,
             Ok((authority.into(), pds.into())),
             claims,
+            &[],
         )
         .await;
     }
@@ -872,6 +880,41 @@ mod tests {
         let net_row = lexicons.get_network(NET).await.unwrap();
         assert_eq!(net_row.authority_did.as_deref(), Some(OLD));
         assert_eq!(net_row.parsed.revision, 1);
+        assert_eq!(stored_authority(&db).await.as_deref(), Some(OLD));
+    }
+
+    #[tokio::test]
+    async fn a_new_authority_waits_while_a_plugin_declares_the_lexicon() {
+        let (db, lexicons) = tracked().await;
+        let pds = serving(net("tid")).await;
+        let new = "did:plc:newauthority";
+        let declarer = crate::catalog::PluginOrigin {
+            plugin_id: "d".into(),
+            publisher_did: None,
+        };
+        refresh_resolved(
+            &reqwest::Client::new(),
+            &db,
+            DatabaseBackend::Sqlite,
+            &lexicons,
+            NET,
+            Ok((new.into(), pds.uri())),
+            &[],
+            &[declarer],
+        )
+        .await;
+        let pending = lexicons
+            .pending_network(&db, DatabaseBackend::Sqlite, NET)
+            .await
+            .unwrap();
+        assert!(
+            matches!(
+                &pending,
+                Some(crate::plugin::claims::PendingUpdate::Authority { authority, plugins, .. })
+                    if authority == new && plugins == &["d"]
+            ),
+            "{pending:?}"
+        );
         assert_eq!(stored_authority(&db).await.as_deref(), Some(OLD));
     }
 
@@ -925,6 +968,7 @@ mod tests {
             NET,
             failed,
             &[],
+            &[],
         )
         .await;
         assert_eq!(
@@ -956,6 +1000,7 @@ mod tests {
             &lexicons,
             NET,
             Ok((new.into(), pds.uri())),
+            &[],
             &[],
         )
         .await;
