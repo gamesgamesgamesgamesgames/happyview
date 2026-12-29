@@ -271,6 +271,20 @@ pub struct LoadedPlugin {
 }
 
 impl LoadedPlugin {
+    pub fn origin(&self) -> crate::catalog::PluginOrigin {
+        let publisher_did = match &self.source {
+            PluginSource::Url {
+                registry: Some(registry),
+                ..
+            } => Some(registry.did.clone()),
+            PluginSource::Url { registry: None, .. } | PluginSource::File { .. } => None,
+        };
+        crate::catalog::PluginOrigin {
+            plugin_id: self.info.id.clone(),
+            publisher_did,
+        }
+    }
+
     /// Derived from the manifest; `PluginInfo` is what the module's own
     /// `plugin_info()` reports and carries none of this.
     pub fn plugin_type(&self) -> PluginType {

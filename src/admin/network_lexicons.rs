@@ -307,6 +307,12 @@ pub(super) async fn remove(
 
     // Decided while the lexicon still exists, as on the other route: a
     // refusal must not leave it removed and its records orphaned.
+    let sharers = crate::plugin::lexicons::sharers(&state, &nsid, &[]).await?;
+    if params.delete_records && !sharers.is_empty() {
+        return Err(AppError::BadRequest(super::lexicons::shared_records(
+            &nsid, &sharers,
+        )));
+    }
     let mut counted: Option<i64> = None;
     if params.delete_records {
         auth.require(Permission::RecordsDeleteCollection).await?;
@@ -345,8 +351,18 @@ pub(super) async fn remove(
             "network lexicon '{nsid}' not found"
         )));
     }
+    let handed = crate::plugin::lexicons::hand_to_sharer(&state, sharers).await?;
     notify_collections(&state).await;
 
+    if let Some(plugin) = handed {
+        return Ok((
+            StatusCode::OK,
+            axum::Json(serde_json::json!({
+                "warnings": [super::lexicons::handed_to(&nsid, &plugin)]
+            })),
+        )
+            .into_response());
+    }
     if !params.delete_records {
         return Ok(StatusCode::NO_CONTENT.into_response());
     }

@@ -1,5 +1,6 @@
 import type { LimitReached } from "@/types/limits";
-import { errorMessage } from "@/lib/error-message";
+import type { LexiconHolder } from "@/types/plugins";
+import { LEXICON_CONFLICT, errorMessage } from "@/lib/error-message";
 import { parseLimitReached } from "@/lib/limits";
 import { sendsJson } from "@/lib/json-request";
 import type { ApiKeySummary, CreateApiKeyResponse } from "@/types/api-keys";
@@ -188,6 +189,12 @@ export type {
 
 const BASE_PATH = process.env.NEXT_PUBLIC_BASE_PATH || "";
 
+/** A lexicon another source holds, as a `LexiconConflict` names it. */
+export type HeldLexicon = {
+  id: string;
+  held_by: LexiconHolder | null;
+};
+
 /** One thing wrong with an uploaded lexicon, and where in the document. */
 export type LexiconIssue = {
   /** A dotted path, e.g. `defs.main.record.properties.title`. */
@@ -213,18 +220,27 @@ export class ApiError extends Error {
    * on every other error.
    */
   limitReached?: LimitReached;
+  /** The XRPC error name, when the body carries one beside a message. */
+  code?: string;
+  /** The lexicons a `LexiconConflict` refusal names, with their holders.
+   * Absent on every other error. */
+  lexiconConflicts?: HeldLexicon[];
   constructor(
     status: number,
     message: string,
     removedGlobals?: string[],
     lexiconIssues?: LexiconIssue[],
     limitReached?: LimitReached,
+    code?: string,
+    lexiconConflicts?: HeldLexicon[],
   ) {
     super(message);
     this.status = status;
     this.removedGlobals = removedGlobals;
     this.lexiconIssues = lexiconIssues;
     this.limitReached = limitReached;
+    this.code = code;
+    this.lexiconConflicts = lexiconConflicts;
   }
 }
 
@@ -249,9 +265,20 @@ async function apiFetch<T = unknown>(
     let removedGlobals: string[] | undefined;
     let lexiconIssues: LexiconIssue[] | undefined;
     let limitReached: LimitReached | undefined;
+    let code: string | undefined;
+    let lexiconConflicts: HeldLexicon[] | undefined;
     try {
       const parsed = JSON.parse(text);
       message = errorMessage(parsed) ?? message;
+      if (
+        typeof parsed.error === "string" &&
+        typeof parsed.message === "string"
+      ) {
+        code = parsed.error;
+      }
+      if (parsed.error === LEXICON_CONFLICT && Array.isArray(parsed.lexicons)) {
+        lexiconConflicts = parsed.lexicons;
+      }
       // A refused project change names each file it would break.
       if (
         parsed.error === "InvalidProject" &&
@@ -286,6 +313,8 @@ async function apiFetch<T = unknown>(
       removedGlobals,
       lexiconIssues,
       limitReached,
+      code,
+      lexiconConflicts,
     );
   }
   if (res.status === 204) return null as T;

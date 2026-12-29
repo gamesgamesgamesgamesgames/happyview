@@ -98,12 +98,21 @@ fn module_bytes(name: &str, version: &str) -> Vec<u8> {
     .unwrap()
 }
 
+const KEPT: &str = "com.example.kept.thing";
+
+/// A project named `kept` ships the record lexicon `KEPT`.
 fn manifest_bytes(name: &str, version: &str) -> Vec<u8> {
-    serde_json::to_vec(&json!({
+    let mut manifest = json!({
         "id": name, "name": name, "version": version, "api_version": "2",
         "plugin_type": "library", "capabilities": [], "wasm_file": "plugin.wasm",
-    }))
-    .unwrap()
+    });
+    if name == "kept" {
+        manifest["lexicons"] = json!([{
+            "lexicon": 1, "id": KEPT,
+            "defs": {"main": {"type": "record", "key": "tid", "record": {"type": "object", "properties": {}}}},
+        }]);
+    }
+    serde_json::to_vec(&manifest).unwrap()
 }
 
 fn cid(bytes: &[u8]) -> String {
@@ -1868,4 +1877,63 @@ async fn a_directory_url_still_finds_its_manifest() {
         assert_eq!(status, 200, "{url}: {body}");
         assert_eq!(body["id"], "dirred");
     }
+}
+
+#[tokio::test]
+#[serial]
+async fn a_reinstall_takes_back_kept_lexicons_only_from_the_same_publisher() {
+    common::require_db!();
+    const THIRD: &str = "did:plc:athirdparty";
+    let mut registry = Registry::start().await;
+    registry.project(STRANGER, "kept").publish("1.0.0");
+    registry.project(THIRD, "kept").publish("1.0.0");
+    registry.serve().await;
+    let app = app_on(&registry).await;
+
+    async fn preview(app: &TestApp, did: &str) -> Value {
+        let (status, preview) = app
+            .post_json_status(
+                "/admin/plugins/preview",
+                json!({ "registry": { "did": did, "name": "kept" } }),
+            )
+            .await;
+        assert_eq!(status, 200, "{preview}");
+        preview
+    }
+    async fn install(app: &TestApp, did: &str, preview: &Value) {
+        let (status, body) = app
+            .post_json_status(
+                "/admin/plugins",
+                json!({
+                    "registry": { "did": did, "name": "kept" },
+                    "preview_digest": preview["preview_digest"],
+                    "accepted_lexicons": [KEPT],
+                }),
+            )
+            .await;
+        assert_eq!(status, 200, "{body}");
+    }
+    async fn layer(app: &TestApp) -> Value {
+        app.get_json(&format!("/admin/lexicons/{KEPT}")).await["layer"].clone()
+    }
+
+    install(&app, STRANGER, &preview(&app, STRANGER).await).await;
+    let (status, body) = app
+        .delete_json(&format!("/admin/plugins/kept?keep_lexicons={KEPT}"))
+        .await;
+    assert_eq!(status, 200, "{body}");
+    assert_eq!(layer(&app).await, "manual");
+
+    let other = preview(&app, THIRD).await;
+    assert_eq!(other["lexicons"][0]["status"], "shared", "{other}");
+    assert_eq!(other["lexicons"][0]["held_by"], json!({ "kind": "manual" }));
+    install(&app, THIRD, &other).await;
+    assert_eq!(layer(&app).await, "manual");
+    let (status, body) = app.delete_json("/admin/plugins/kept").await;
+    assert!(status == 200 || status == 204, "{status}: {body}");
+
+    let same = preview(&app, STRANGER).await;
+    assert_eq!(same["lexicons"][0]["status"], "owned", "{same}");
+    install(&app, STRANGER, &same).await;
+    assert_eq!(layer(&app).await, "plugin");
 }

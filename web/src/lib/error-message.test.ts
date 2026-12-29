@@ -1,6 +1,10 @@
 import { describe, expect, it } from "vitest";
 
-import { errorMessage } from "./error-message";
+import {
+  LEXICON_CONFLICT,
+  NOT_INSTALLABLE_HERE,
+  errorMessage,
+} from "./error-message";
 
 describe("errorMessage", () => {
   it("shows a 429's message", () => {
@@ -13,6 +17,20 @@ describe("errorMessage", () => {
         budget: "address",
       } as never),
     ).toBe(message);
+  });
+
+  it("shows why a plugin is refused here", () => {
+    const message =
+      "record_scripts entry 'com.x.a' needs the capability 'record_scripts:named'";
+    expect(errorMessage({ error: NOT_INSTALLABLE_HERE, message })).toBe(
+      message,
+    );
+  });
+
+  it("shows why a lexicon conflicts with a plugin", () => {
+    const message =
+      "record_scripts entry 'com.x.a' needs the capability 'record_scripts:named', because this instance already has a different copy of it from another source";
+    expect(errorMessage({ error: LEXICON_CONFLICT, message })).toBe(message);
   });
 
   it("names any other error", () => {

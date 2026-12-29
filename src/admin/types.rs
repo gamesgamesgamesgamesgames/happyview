@@ -643,6 +643,10 @@ pub(super) struct ShippedLexicon {
     /// backfill runs once, at install, so it's never set on one the plugin
     /// already owns.
     pub(super) backfills: bool,
+    /// Who holds it, when the plugin doesn't: for `shared` and
+    /// `held_elsewhere`.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub(super) held_by: Option<crate::catalog::LexiconHolder>,
 }
 
 #[derive(Serialize, Debug, Clone, Copy, PartialEq, Eq)]
@@ -650,9 +654,13 @@ pub(super) struct ShippedLexicon {
 pub(super) enum ShippedStatus {
     /// The install adds it, owned by the plugin.
     Adds,
-    /// The plugin already owns it.
+    /// The plugin already owns it, or its uninstall kept it and installing
+    /// it again takes it back.
     Owned,
-    /// Another source here holds it, and keeps it.
+    /// Another source here holds an identical copy. It keeps it, and the
+    /// plugin uses it as its own.
+    Shared,
+    /// Another source here holds a different copy, and keeps it.
     HeldElsewhere,
 }
 

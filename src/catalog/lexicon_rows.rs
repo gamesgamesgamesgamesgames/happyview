@@ -4,7 +4,7 @@
 use serde_json::Value;
 use sqlx::AnyPool;
 
-use super::lexicons::LexiconWrite;
+use super::lexicons::{LexiconWrite, PluginOrigin};
 use crate::db::{DatabaseBackend, adapt_sql, now_rfc3339};
 
 pub const TABLE: &str = "happyview_lexicons";
@@ -21,6 +21,7 @@ pub(crate) struct LoadedRow {
     pub rate_limited: bool,
     pub plugin_id: Option<String>,
     pub plugin_dropped: bool,
+    pub kept_from: Option<PluginOrigin>,
 }
 
 #[allow(clippy::type_complexity)]
@@ -36,8 +37,10 @@ pub(crate) async fn load_all(db: &AnyPool) -> Result<Vec<LoadedRow>, sqlx::Error
         i32,
         Option<String>,
         Option<String>,
+        Option<String>,
+        Option<String>,
     )> = crate::db::query_as(
-        "SELECT id, lexicon_json, revision, token_cost, source, authority_did, indexed, rate_limited, plugin_id, plugin_dropped_at FROM happyview_lexicons",
+        "SELECT id, lexicon_json, revision, token_cost, source, authority_did, indexed, rate_limited, plugin_id, plugin_dropped_at, kept_from_plugin, kept_from_publisher FROM happyview_lexicons",
     )
     .fetch_all(db)
     .await?;
@@ -55,6 +58,8 @@ pub(crate) async fn load_all(db: &AnyPool) -> Result<Vec<LoadedRow>, sqlx::Error
                 rate_limited,
                 plugin_id,
                 plugin_dropped_at,
+                kept_from_plugin,
+                kept_from_publisher,
             )| LoadedRow {
                 id,
                 lexicon_json,
@@ -66,6 +71,10 @@ pub(crate) async fn load_all(db: &AnyPool) -> Result<Vec<LoadedRow>, sqlx::Error
                 rate_limited: rate_limited != 0,
                 plugin_id,
                 plugin_dropped: plugin_dropped_at.is_some(),
+                kept_from: kept_from_plugin.map(|plugin_id| PluginOrigin {
+                    plugin_id,
+                    publisher_did: kept_from_publisher,
+                }),
             },
         )
         .collect())
@@ -178,6 +187,8 @@ pub(crate) async fn upsert_manual(
             source = 'manual',
             plugin_id = NULL,
             plugin_dropped_at = NULL,
+            kept_from_plugin = NULL,
+            kept_from_publisher = NULL,
             authority_did = NULL,
             last_fetched_at = NULL,
             revision = happyview_lexicons.revision + 1,
@@ -220,6 +231,8 @@ pub(crate) async fn upsert_network(
             source = 'network',
             plugin_id = NULL,
             plugin_dropped_at = NULL,
+            kept_from_plugin = NULL,
+            kept_from_publisher = NULL,
             authority_did = EXCLUDED.authority_did,
             last_fetched_at = ?,
             revision = happyview_lexicons.revision + 1,
@@ -288,39 +301,60 @@ pub(crate) async fn refresh_network(
     Ok(row.map(|r| r.0))
 }
 
-/// Inserts `plugin_id`'s lexicon, or replaces the document of a row that
-/// plugin already owns, keeping its settings. `None` when another source
-/// holds the id.
+/// Inserts `plugin`'s lexicon, or replaces the document of a row that
+/// plugin already owns or that its uninstall kept, keeping its settings.
+/// `None` when another source holds the id.
 pub(crate) async fn upsert_plugin(
     db: &AnyPool,
     backend: DatabaseBackend,
     id: &str,
     lexicon_json: &Value,
-    plugin_id: &str,
+    plugin: &PluginOrigin,
+    reclaim: bool,
 ) -> Result<Option<i32>, sqlx::Error> {
+    let publisher = match &plugin.publisher_did {
+        Some(_) => "happyview_lexicons.kept_from_publisher = ?",
+        None => "happyview_lexicons.kept_from_publisher IS NULL",
+    };
+    let reclaims = if reclaim {
+        format!(
+            "OR (happyview_lexicons.source = 'manual' AND happyview_lexicons.kept_from_plugin = EXCLUDED.plugin_id AND {publisher})"
+        )
+    } else {
+        String::new()
+    };
     let sql = adapt_sql(
-        r#"
+        &format!(
+            r#"
         INSERT INTO happyview_lexicons (id, lexicon_json, backfill, indexed, rate_limited, source, plugin_id, created_at)
         VALUES (?, ?, 1, 1, 1, 'plugin', ?, ?)
         ON CONFLICT (id) DO UPDATE SET
             lexicon_json = EXCLUDED.lexicon_json,
+            source = 'plugin',
+            plugin_id = EXCLUDED.plugin_id,
             plugin_dropped_at = NULL,
+            kept_from_plugin = NULL,
+            kept_from_publisher = NULL,
             revision = happyview_lexicons.revision + 1,
             updated_at = ?
-        WHERE happyview_lexicons.source = 'plugin' AND happyview_lexicons.plugin_id = EXCLUDED.plugin_id
+        WHERE (happyview_lexicons.source = 'plugin' AND happyview_lexicons.plugin_id = EXCLUDED.plugin_id)
+            {reclaims}
         RETURNING revision
-        "#,
+        "#
+        ),
         backend,
     );
     let now = now_rfc3339();
-    let row: Option<(i32,)> = crate::db::query_as(&sql)
+    let mut query = crate::db::query_as(&sql)
         .bind(id)
         .bind(serde_json::to_string(lexicon_json).unwrap_or_default())
-        .bind(plugin_id)
+        .bind(&plugin.plugin_id)
         .bind(&now)
-        .bind(&now)
-        .fetch_optional(db)
-        .await?;
+        .bind(&now);
+    if let (true, Some(did)) = (reclaim, &plugin.publisher_did) {
+        query = query.bind(did);
+    }
+    let row: Option<(i32,)> = query.fetch_optional(db).await?;
     Ok(row.map(|r| r.0))
 }
 
@@ -360,26 +394,53 @@ pub(crate) async fn update_plugin_settings(
     Ok(row.map(|r| r.0))
 }
 
-/// Hands a plugin's row to the operator, as a manual row with its settings.
-/// `false` when `plugin_id` does not own `id`.
+/// Hands a plugin's row to the operator, as a manual row with its settings
+/// that remembers `plugin`. `false` when `plugin` does not own `id`.
 pub(crate) async fn adopt_plugin(
     db: &AnyPool,
     backend: DatabaseBackend,
     id: &str,
-    plugin_id: &str,
+    plugin: &PluginOrigin,
 ) -> Result<bool, sqlx::Error> {
     let sql = adapt_sql(
-        "UPDATE happyview_lexicons SET source = 'manual', plugin_id = NULL, plugin_dropped_at = NULL, updated_at = ? WHERE id = ? AND source = 'plugin' AND plugin_id = ?",
+        "UPDATE happyview_lexicons SET source = 'manual', plugin_id = NULL, plugin_dropped_at = NULL, kept_from_plugin = ?, kept_from_publisher = ?, updated_at = ? WHERE id = ? AND source = 'plugin' AND plugin_id = ?",
         backend,
     );
     Ok(crate::db::query(&sql)
+        .bind(&plugin.plugin_id)
+        .bind(&plugin.publisher_did)
         .bind(now_rfc3339())
         .bind(id)
-        .bind(plugin_id)
+        .bind(&plugin.plugin_id)
         .execute(db)
         .await?
         .rows_affected()
         > 0)
+}
+
+/// Hands `from`'s row to `to`, with `to`'s document and the row's settings.
+/// `None` when `from` does not own `id`.
+pub(crate) async fn hand_plugin(
+    db: &AnyPool,
+    backend: DatabaseBackend,
+    id: &str,
+    from: &str,
+    to: &str,
+    lexicon_json: &Value,
+) -> Result<Option<i32>, sqlx::Error> {
+    let sql = adapt_sql(
+        "UPDATE happyview_lexicons SET plugin_id = ?, lexicon_json = ?, plugin_dropped_at = NULL, revision = revision + 1, updated_at = ? WHERE id = ? AND source = 'plugin' AND plugin_id = ? RETURNING revision",
+        backend,
+    );
+    let row: Option<(i32,)> = crate::db::query_as(&sql)
+        .bind(to)
+        .bind(serde_json::to_string(lexicon_json).unwrap_or_default())
+        .bind(now_rfc3339())
+        .bind(id)
+        .bind(from)
+        .fetch_optional(db)
+        .await?;
+    Ok(row.map(|r| r.0))
 }
 
 pub(crate) async fn delete_plugin(

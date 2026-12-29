@@ -5,12 +5,14 @@ import Link from "next/link";
 import { usePathname, useRouter, useSearchParams } from "next/navigation";
 
 import { useOfficialPlugins } from "@/hooks/use-official-plugins";
+import { NOT_INSTALLABLE_HERE } from "@/lib/error-message";
 import {
   ApiError,
   addPlugin,
   getPlugins,
   previewPlugin,
   previewedVersion,
+  type HeldLexicon,
   type PluginOrigin,
   type PluginPreview,
 } from "@/lib/api";
@@ -29,6 +31,7 @@ import {
   orderedChannels,
   unavailableChannelCopy,
 } from "@/components/plugin-lifecycle";
+import { LexiconConflictNotice } from "@/components/plugin-lexicon-conflict";
 import { PageBreadcrumbs } from "@/components/page-breadcrumbs";
 import { SiteHeader } from "@/components/site-header";
 import { Button } from "@/components/ui/button";
@@ -43,6 +46,8 @@ type Reading = {
   key: string;
   preview: PluginPreview | null;
   error: string | null;
+  refused: boolean;
+  conflicts: HeldLexicon[] | null;
 };
 
 export default function CataloguePlugin() {
@@ -102,13 +107,24 @@ export default function CataloguePlugin() {
     const origin = JSON.parse(originKey) as PluginOrigin;
     const controller = new AbortController();
     void previewPlugin(origin, controller.signal)
-      .then((preview) => setReading({ key: originKey, preview, error: null }))
+      .then((preview) =>
+        setReading({
+          key: originKey,
+          preview,
+          error: null,
+          refused: false,
+          conflicts: null,
+        }),
+      )
       .catch((e: unknown) => {
         if (controller.signal.aborted) return;
         setReading({
           key: originKey,
           preview: null,
           error: e instanceof Error ? e.message : String(e),
+          refused: e instanceof ApiError && e.code === NOT_INSTALLABLE_HERE,
+          conflicts:
+            e instanceof ApiError ? (e.lexiconConflicts ?? null) : null,
         });
       });
     return () => controller.abort();
@@ -119,7 +135,8 @@ export default function CataloguePlugin() {
   // Derived rather than held: a `loading` flag the effect sets would render
   // once with the wrong value before correcting itself.
   const loadingPreview = originKey !== null && current === null;
-  const error = installError ?? current?.error ?? null;
+  const conflicts = current?.conflicts ?? null;
+  const error = installError ?? (conflicts ? null : (current?.error ?? null));
 
   useEffect(() => {
     if (!preview) return;
@@ -322,14 +339,18 @@ export default function CataloguePlugin() {
               <Link href="/dashboard/settings/plugins/add">Find a plugin</Link>
             </Button>
           </div>
+        ) : conflicts ? (
+          <LexiconConflictNotice lexicons={conflicts} />
         ) : !view ? (
           <div className="flex flex-col items-start gap-3 rounded-lg border border-dashed p-8">
             <p className="text-sm font-medium">
-              {pastedUrl
-                ? "Couldn't read that manifest"
-                : entry
-                  ? "Couldn't read this plugin from the registry"
-                  : "The registry doesn't list that plugin"}
+              {current?.refused
+                ? "This plugin can't be installed here"
+                : pastedUrl
+                  ? "Couldn't read that manifest"
+                  : entry
+                    ? "Couldn't read this plugin from the registry"
+                    : "The registry doesn't list that plugin"}
             </p>
             <Button variant="outline" size="sm" asChild>
               <Link href="/dashboard/settings/plugins/add">Find a plugin</Link>
