@@ -1451,13 +1451,8 @@ pub(crate) async fn lexicon_schema_event(
             plugins.sort();
             plugins.dedup();
             if !plugins.is_empty() {
-                match crate::plugin::claims::authority_waiting(
-                    &state.db,
-                    state.db_backend,
-                    lexicons,
-                    nsid,
-                )
-                .await
+                match crate::plugin::claims::authority_waiting(&state.db, state.db_backend, nsid)
+                    .await
                 {
                     Ok(Some(_)) => {
                         tracing::warn!(
@@ -1467,7 +1462,7 @@ pub(crate) async fn lexicon_schema_event(
                         return IngestOutcome::SchemaEvent;
                     }
                     Ok(None) => {}
-                    Err(e) => return failed(e),
+                    Err(e) => return failed(e.into()),
                 }
                 let pending = crate::plugin::claims::PendingUpdate::Delete { plugins };
                 return match lexicons

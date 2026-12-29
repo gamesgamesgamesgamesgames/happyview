@@ -207,14 +207,12 @@ pub enum NetworkUpdate {
 pub async fn authority_waiting(
     db: &sqlx::AnyPool,
     backend: crate::db::DatabaseBackend,
-    lexicons: &crate::catalog::LexiconCatalog,
     nsid: &str,
-) -> Result<Option<PendingUpdate>, crate::catalog::NetworkWriteError> {
-    let pending = lexicons
-        .pending_network(db, backend, nsid)
-        .await
-        .map_err(|e| crate::catalog::NetworkWriteError::Invalid(e.to_string()))?;
-    Ok(pending.filter(|p| matches!(p, PendingUpdate::Authority { .. })))
+) -> Result<Option<PendingUpdate>, sqlx::Error> {
+    Ok(crate::catalog::lexicon_rows::pending(db, backend, nsid)
+        .await?
+        .and_then(|p| serde_json::from_value(p).ok())
+        .filter(|p| matches!(p, PendingUpdate::Authority { .. })))
 }
 
 /// Applies `next` to the network row for `nsid`, unless a plugin relying on
@@ -241,7 +239,7 @@ pub async fn update_network(
         .filter(|c| !uses(&next, &c.copy, true))
         .map(|c| c.origin.plugin_id.clone())
         .collect();
-    let waiting = authority_waiting(db, backend, lexicons, nsid).await?;
+    let waiting = authority_waiting(db, backend, nsid).await?;
     if broken.is_empty() {
         let applied = lexicons.refresh_network(db, backend, nsid, next).await?;
         if let Some(waiting) = &waiting {
