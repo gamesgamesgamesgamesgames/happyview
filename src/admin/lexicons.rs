@@ -614,9 +614,9 @@ pub(super) async fn delete_lexicon(
     // still exists: its type, and whether this caller may delete records at
     // all. Removing it first and then refusing would leave the lexicon gone
     // and the records orphaned, which is the state this route exists to stop.
-    let sharers = crate::plugin::lexicons::sharers(&state, &id, &[]).await?;
-    if params.delete_records && !sharers.is_empty() {
-        return Err(AppError::BadRequest(shared_records(&id, &sharers)));
+    let handoff = crate::plugin::lexicons::handoff(&state, &id, &[]).await?;
+    if params.delete_records && !handoff.sharers.is_empty() {
+        return Err(AppError::BadRequest(shared_records(&id, &handoff.sharers)));
     }
     let mut counted: Option<i64> = None;
     if params.delete_records {
@@ -669,7 +669,7 @@ pub(super) async fn delete_lexicon(
     {
         return Err(AppError::NotFound(format!("lexicon '{id}' not found")));
     }
-    if let Some(plugin) = crate::plugin::lexicons::hand_to_sharer(&state, sharers).await? {
+    if let Some(plugin) = crate::plugin::lexicons::hand_to_sharer(&state, handoff).await? {
         warnings.push(handed_to(&id, &plugin));
     }
     // Before the job: this stops live indexing, so the delete is not racing

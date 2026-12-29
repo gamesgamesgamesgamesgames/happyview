@@ -21,9 +21,17 @@ fn query() -> Value {
     json!({"lexicon": 1, "id": QUERY, "defs": {"main": {"type": "query"}}})
 }
 
-/// `lexicon` as an operator's own, different copy.
+/// `lexicon` as an operator's own copy, incompatible with the plugin's.
 fn mine(mut lexicon: Value) -> Value {
-    lexicon["description"] = json!("mine");
+    let main = &mut lexicon["defs"]["main"];
+    if main["type"] == "record" {
+        main["key"] = json!("any");
+    } else {
+        main["parameters"] = json!({
+            "type": "params", "required": ["mine"],
+            "properties": { "mine": { "type": "string" } },
+        });
+    }
     lexicon
 }
 
@@ -450,6 +458,10 @@ async fn a_preview_shows_each_lexicon_and_what_installing_it_does() {
             {
                 "id": QUERY, "lexicon_type": "query", "status": "held_elsewhere",
                 "indexes": false, "backfills": false, "held_by": { "kind": "manual" },
+                "changes": [{
+                    "path": "defs.main.parameters.properties.mine",
+                    "kind": "removed_property",
+                }],
             },
         ])
     );
@@ -1205,7 +1217,10 @@ async fn another_plugin_does_not_reclaim_what_an_uninstall_kept() {
     assert_eq!(body["error"], "LexiconConflict", "{body}");
     assert_eq!(
         body["lexicons"],
-        json!([{ "id": RECORD, "held_by": { "kind": "manual" } }])
+        json!([{
+            "id": RECORD, "held_by": { "kind": "manual" },
+            "changes": [{ "path": "defs.main", "kind": "key_changed" }],
+        }])
     );
     assert!(
         body["message"]
@@ -1386,4 +1401,176 @@ async fn a_lexicons_settings_survive_a_reclaim() {
     assert_eq!(query["plugin_id"], "p");
     assert_eq!(query["token_cost"], 7, "{query}");
     assert_eq!(query["rate_limited"], false, "{query}");
+}
+
+/// `record()` with an optional property added.
+fn extended() -> Value {
+    let mut lexicon = record();
+    lexicon["defs"]["main"]["record"]["properties"]["extra"] = json!({ "type": "string" });
+    lexicon
+}
+
+#[tokio::test]
+#[serial]
+async fn a_compatible_copy_is_shared_and_says_how_it_matches() {
+    common::require_db!();
+    let app = TestApp::new().await;
+    let mut described = query();
+    described["description"] = json!("the operator's words");
+    for lexicon in [record(), described] {
+        let (status, body) = app
+            .post_json_status("/admin/lexicons", json!({ "lexicon_json": lexicon }))
+            .await;
+        assert_eq!(status, 201, "{body}");
+    }
+    let url = serve(&app, "p", json!({ "lexicons": [extended(), query()] }), "").await;
+    let (status, preview) = preview_status(&app, &url).await;
+    assert_eq!(status, 200, "{preview}");
+    assert_eq!(preview["lexicons"][0]["status"], "shared", "{preview}");
+    assert_eq!(preview["lexicons"][0]["match"], "extends");
+    assert_eq!(preview["lexicons"][1]["status"], "shared");
+    assert_eq!(preview["lexicons"][1]["match"], "equivalent");
+    install_accepting(&app, &url).await;
+    let lexicon = app.get_json(&format!("/admin/lexicons/{RECORD}")).await;
+    assert_eq!(lexicon["layer"], "manual");
+    assert!(
+        lexicon["lexicon_json"]["defs"]["main"]["record"]["properties"]
+            .get("extra")
+            .is_none(),
+        "the operator's copy keeps answering"
+    );
+}
+
+#[tokio::test]
+#[serial]
+async fn an_incompatible_copy_lists_what_it_changes() {
+    common::require_db!();
+    let app = TestApp::new().await;
+    let (status, body) = app
+        .post_json_status("/admin/lexicons", json!({ "lexicon_json": mine(record()) }))
+        .await;
+    assert_eq!(status, 201, "{body}");
+    let url = serve(
+        &app,
+        "p",
+        json!({ "record_scripts": [RECORD], "capabilities": ["record_scripts:shipped"] }),
+        HANDLER,
+    )
+    .await;
+    let (status, body) = preview_status(&app, &url).await;
+    assert_eq!(status, 400, "{body}");
+    assert_eq!(
+        body["lexicons"][0]["changes"],
+        json!([{ "path": "defs.main", "kind": "key_changed" }])
+    );
+
+    let url = serve(&app, "q", json!({}), "").await;
+    let (status, preview) = preview_status(&app, &url).await;
+    assert_eq!(status, 200, "{preview}");
+    assert_eq!(preview["lexicons"][0]["status"], "held_elsewhere");
+    assert_eq!(
+        preview["lexicons"][0]["changes"],
+        json!([{ "path": "defs.main", "kind": "key_changed" }])
+    );
+    assert!(preview["lexicons"][0].get("match").is_none());
+}
+
+#[tokio::test]
+#[serial]
+async fn a_copy_extending_a_network_lexicon_is_held_elsewhere() {
+    common::require_db!();
+    let app = TestApp::new().await;
+    app.state
+        .lexicons
+        .put_network(
+            &app.state.db,
+            app.state.db_backend,
+            RECORD,
+            happyview::catalog::LexiconWrite {
+                lexicon_json: record(),
+                backfill: false,
+                token_cost: None,
+                authority_did: Some("did:plc:authority".into()),
+                indexed: true,
+                rate_limited: true,
+            },
+        )
+        .await
+        .unwrap();
+    let url = serve(&app, "p", json!({ "lexicons": [extended(), query()] }), "").await;
+    let (status, preview) = preview_status(&app, &url).await;
+    assert_eq!(status, 200, "{preview}");
+    assert_eq!(
+        preview["lexicons"][0]["status"], "held_elsewhere",
+        "{preview}"
+    );
+    assert_eq!(
+        preview["lexicons"][0]["held_by"],
+        json!({ "kind": "network" })
+    );
+    assert_eq!(
+        preview["lexicons"][0]["changes"],
+        json!([{ "path": "defs.main.record.properties.extra", "kind": "added_property" }])
+    );
+}
+
+#[tokio::test]
+#[serial]
+async fn uninstalling_hands_a_lexicon_to_the_compatible_sharer_with_the_superset() {
+    common::require_db!();
+    let app = TestApp::new().await;
+    let url = serve(&app, "a", json!({}), "").await;
+    install_accepting(&app, &url).await;
+    let mut described = record();
+    described["description"] = json!("b's words");
+    let url = serve(&app, "b", json!({ "lexicons": [described, query()] }), "").await;
+    install_accepting(&app, &url).await;
+    let url = serve(&app, "c", json!({ "lexicons": [extended(), query()] }), "").await;
+    let (status, preview) = preview_status(&app, &url).await;
+    assert_eq!(status, 200, "{preview}");
+    assert_eq!(preview["lexicons"][0]["match"], "extends");
+    install_accepting(&app, &url).await;
+
+    let remove = format!("/admin/plugins/a?remove_lexicons={RECORD},{QUERY}");
+    let (status, body) = app.delete_json(&remove).await;
+    assert_eq!(status, 200, "{body}");
+    assert_eq!(body["delete_records_jobs"], json!([]), "{body}");
+    let lexicon = app.get_json(&format!("/admin/lexicons/{RECORD}")).await;
+    assert_eq!(lexicon["layer"], "plugin");
+    assert_eq!(lexicon["plugin_id"], "c", "{lexicon}");
+    assert!(
+        lexicon["lexicon_json"]["defs"]["main"]["record"]["properties"]
+            .get("extra")
+            .is_some(),
+        "the receiver's own copy answers"
+    );
+}
+
+#[tokio::test]
+#[serial]
+async fn a_compatible_sharer_keeps_a_deleted_lexicons_records() {
+    common::require_db!();
+    let app = TestApp::new().await;
+    let (status, body) = app
+        .post_json_status(
+            "/admin/lexicons",
+            json!({ "lexicon_json": record(), "indexed": false }),
+        )
+        .await;
+    assert_eq!(status, 201, "{body}");
+    let url = serve(&app, "b", json!({ "lexicons": [extended(), query()] }), "").await;
+    install_accepting(&app, &url).await;
+
+    let (status, body) = app
+        .delete_json(&format!("/admin/lexicons/{RECORD}?delete_records=true"))
+        .await;
+    assert_eq!(status, 400, "{body}");
+    let (status, body) = app.delete_json(&format!("/admin/lexicons/{RECORD}")).await;
+    assert_eq!(status, 200, "{body}");
+    let lexicon = app.get_json(&format!("/admin/lexicons/{RECORD}")).await;
+    assert_eq!(lexicon["plugin_id"], "b");
+    assert_eq!(
+        lexicon["indexed"], false,
+        "the operator's settings carry across"
+    );
 }

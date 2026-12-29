@@ -9,13 +9,14 @@
 //! operator cannot edit a plugin's script: it is the plugin's
 //! `handle_record` export.
 
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
 
 use happyview_plugin_sdk::wire::{RecordAction, RecordDecision, RecordScriptEvent};
 use serde_json::Value;
 
 use crate::AppState;
-use crate::catalog::PluginOrigin;
+use crate::catalog::{LexiconHolder, PluginOrigin};
+use crate::lexicon::compat::{self, Change, Compatibility, LexiconMatch};
 use crate::lua::scripts::{
     DeadLetterEntry, DeadLetterSource, RecordEventPayload, RecordHookOutcome,
 };
@@ -44,48 +45,75 @@ pub enum RecordScope {
 /// named one, not a shipped one. One the plugin's own uninstall kept is taken
 /// back.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
-pub struct HeldElsewhere {
-    held: HashSet<String>,
-    differs: HashSet<String>,
+pub struct HeldElsewhere(HashMap<String, Held>);
+
+/// How a held lexicon's copy here relates to the plugin's.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum Held {
+    /// The plugin uses the copy here.
+    Shared(Compatibility),
+    /// The plugin's copy can't be used here, for these changes.
+    Elsewhere(Vec<Change>),
 }
 
 impl HeldElsewhere {
     pub fn of(state: &AppState, plugin: &PluginOrigin, manifest: Option<&PluginManifest>) -> Self {
-        let mut this = Self::default();
         let shipped = manifest
             .into_iter()
             .flat_map(|m| m.lexicons.iter())
             .filter_map(|lexicon| Some((lexicon.get("id")?.as_str()?, lexicon)));
+        let mut held = HashMap::new();
         for (id, lexicon) in shipped {
             if !state.lexicons.held_by_other_than(id, plugin) {
                 continue;
             }
-            if !state.lexicons.holds_same(id, lexicon) {
-                this.differs.insert(id.to_string());
-            }
-            this.held.insert(id.to_string());
+            let Some(here) = state.lexicons.held_document(id) else {
+                continue;
+            };
+            let network = state.lexicons.holder(id) == Some(LexiconHolder::Network);
+            let entry = match compat::compare(&here, lexicon) {
+                LexiconMatch::Compatible(Compatibility::Extends) if network => {
+                    Held::Elsewhere(compat::changes(&here, lexicon))
+                }
+                LexiconMatch::Compatible(c) => Held::Shared(c),
+                LexiconMatch::Incompatible(changes) => Held::Elsewhere(changes),
+            };
+            held.insert(id.to_string(), entry);
         }
-        this
+        Self(held)
     }
 
-    /// Whether another source holds `id`, the same copy or not.
+    /// Whether another source holds `id`, whatever its copy.
     pub fn contains(&self, id: &str) -> bool {
-        self.held.contains(id)
+        self.0.contains_key(id)
     }
 
-    /// Whether another source holds a different copy of `id`.
+    pub fn get(&self, id: &str) -> Option<&Held> {
+        self.0.get(id)
+    }
+
+    /// Whether the plugin's copy of `id` can't be used here.
     pub fn differs(&self, id: &str) -> bool {
-        self.differs.contains(id)
+        matches!(self.0.get(id), Some(Held::Elsewhere(_)))
+    }
+
+    /// What the plugin's copy of `id` changes from the one here, when it
+    /// can't be used.
+    pub fn changes(&self, id: &str) -> &[Change] {
+        match self.0.get(id) {
+            Some(Held::Elsewhere(changes)) => changes,
+            _ => &[],
+        }
     }
 }
 
 impl FromIterator<String> for HeldElsewhere {
     fn from_iter<I: IntoIterator<Item = String>>(iter: I) -> Self {
-        let held: HashSet<String> = iter.into_iter().collect();
-        Self {
-            differs: held.clone(),
-            held,
-        }
+        Self(
+            iter.into_iter()
+                .map(|id| (id, Held::Elsewhere(Vec::new())))
+                .collect(),
+        )
     }
 }
 
@@ -143,7 +171,8 @@ pub fn covers(record_scripts: &[String], collection: &str) -> bool {
 pub enum RecordScriptsError {
     /// Wrong whatever this instance holds.
     Invalid(String),
-    /// Entries for lexicons another source here holds, which need `record_scripts:named` the plugin doesn't declare.
+    /// Entries for lexicons another source here holds, which need
+    /// `record_scripts:named` the plugin doesn't declare.
     HeldElsewhere(Vec<String>),
 }
 

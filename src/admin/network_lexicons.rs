@@ -307,10 +307,11 @@ pub(super) async fn remove(
 
     // Decided while the lexicon still exists, as on the other route: a
     // refusal must not leave it removed and its records orphaned.
-    let sharers = crate::plugin::lexicons::sharers(&state, &nsid, &[]).await?;
-    if params.delete_records && !sharers.is_empty() {
+    let handoff = crate::plugin::lexicons::handoff(&state, &nsid, &[]).await?;
+    if params.delete_records && !handoff.sharers.is_empty() {
         return Err(AppError::BadRequest(super::lexicons::shared_records(
-            &nsid, &sharers,
+            &nsid,
+            &handoff.sharers,
         )));
     }
     let mut counted: Option<i64> = None;
@@ -351,7 +352,7 @@ pub(super) async fn remove(
             "network lexicon '{nsid}' not found"
         )));
     }
-    let handed = crate::plugin::lexicons::hand_to_sharer(&state, sharers).await?;
+    let handed = crate::plugin::lexicons::hand_to_sharer(&state, handoff).await?;
     notify_collections(&state).await;
 
     if let Some(plugin) = handed {
