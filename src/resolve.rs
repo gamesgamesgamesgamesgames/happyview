@@ -8,6 +8,9 @@ use crate::record_proof::RepoKey;
 /// The most a lexicon record's proof may weigh.
 const MAX_PROOF_BYTES: usize = 2 * 1024 * 1024;
 
+/// The longest fetching a lexicon record, body included, may take.
+pub const LEXICON_FETCH_LIMIT: std::time::Duration = std::time::Duration::from_secs(45);
+
 /// An NSID's authority: its DID, the PDS hosting its repo, and the key its
 /// repo is signed with, when its DID document has a usable one.
 #[derive(Debug, Clone)]
@@ -102,6 +105,11 @@ pub async fn lookup_nsid_authority(
             AuthorityLookup::Missing(format!("no did= TXT record found at {lookup_name}"))
         })?
         .to_string();
+    if !crate::xrpc::validate::is_did(&did) {
+        return Err(AuthorityLookup::Missing(format!(
+            "the did= TXT record at {lookup_name} isn't a DID"
+        )));
+    }
 
     authority_of(http, plc_url, did).await.map_err(failed)
 }
@@ -126,9 +134,26 @@ pub async fn authority_of(
 #[derive(Debug, Default)]
 pub struct LexiconAuthorities {
     fixed: std::sync::RwLock<std::collections::HashMap<String, Authority>>,
+    limit: std::sync::RwLock<Option<std::time::Duration>>,
 }
 
 impl LexiconAuthorities {
+    /// The longest resolving an authority and fetching its record may take
+    /// together: [`LEXICON_FETCH_LIMIT`] unless tests set another.
+    pub fn fetch_limit(&self) -> std::time::Duration {
+        self.limit
+            .read()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .unwrap_or(LEXICON_FETCH_LIMIT)
+    }
+
+    pub fn limit_fetches(&self, limit: std::time::Duration) {
+        *self
+            .limit
+            .write()
+            .unwrap_or_else(std::sync::PoisonError::into_inner) = Some(limit);
+    }
+
     /// Answers `nsid` with `authority` from now on.
     pub fn fix(&self, nsid: &str, authority: Authority) {
         self.fixed
@@ -212,12 +237,15 @@ pub async fn fetch_lexicon_state(
         ))
     })?;
     let url = format!(
-        "{}/xrpc/com.atproto.sync.getRecord?did={did}&collection={SCHEMA_COLLECTION}&rkey={nsid}",
+        "{}/xrpc/com.atproto.sync.getRecord?did={}&collection={SCHEMA_COLLECTION}&rkey={}",
         pds.trim_end_matches('/'),
+        urlencoding::encode(did),
+        urlencoding::encode(nsid),
     );
 
     let resp = http
         .get(&url)
+        .timeout(LEXICON_FETCH_LIMIT)
         .send()
         .await
         .map_err(|e| AppError::Internal(format!("PDS request failed: {e}")))?;
@@ -240,7 +268,14 @@ pub async fn fetch_lexicon_state(
 
     let car = crate::http_retry::read_limited(resp, MAX_PROOF_BYTES)
         .await
-        .map_err(|e| AppError::BadRequest(format!("the lexicon record for {nsid}: {e}")))?;
+        .map_err(|e| match e {
+            crate::http_retry::BodyReadError::TooLarge(_) => {
+                AppError::BadRequest(format!("the lexicon record for {nsid}: {e}"))
+            }
+            crate::http_retry::BodyReadError::Failed(_) => {
+                AppError::BadGateway(format!("the lexicon record for {nsid}: {e}"))
+            }
+        })?;
     let value = match crate::record_proof::verify_record(&car, did, key, SCHEMA_COLLECTION, nsid) {
         Ok(value) => value,
         Err(crate::record_proof::ProofError::Absent) => return Ok(None),

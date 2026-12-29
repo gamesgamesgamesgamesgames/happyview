@@ -1515,23 +1515,44 @@ pub(crate) async fn lexicon_schema_event(
 }
 
 /// The authority `did`'s record for `nsid` as its repo proves it now, or
-/// `None` when the repo doesn't hold it.
+/// `None` when the repo doesn't hold it. `Invalid` when the record it serves
+/// can't be verified or is filed under another id; `Errored`, to be retried,
+/// when it can't be fetched in time.
 async fn proven_lexicon(
     state: &AppState,
     did: &str,
     nsid: &str,
 ) -> Result<Option<Value>, IngestOutcome> {
+    let authorities = &state.lexicon_authorities;
     let fetched = async {
-        let authority = state
-            .lexicon_authorities
+        let authority = authorities
             .of_did(&state.http, &state.config.plc_url, did)
-            .await?;
-        crate::resolve::fetch_lexicon_state(&state.http, &authority, nsid).await
+            .await
+            .map_err(|e| (e, IngestOutcome::Errored))?;
+        crate::resolve::fetch_lexicon_state(&state.http, &authority, nsid)
+            .await
+            .map_err(|e| {
+                let outcome = match e {
+                    crate::error::AppError::BadRequest(_) => IngestOutcome::Invalid,
+                    _ => IngestOutcome::Errored,
+                };
+                (e, outcome)
+            })
     };
-    fetched.await.map_err(|e| {
-        tracing::debug!(nsid, "network lexicon event not applied yet: {e}");
-        IngestOutcome::Errored
-    })
+    match tokio::time::timeout(authorities.fetch_limit(), fetched).await {
+        Ok(Ok(proven)) => Ok(proven),
+        Ok(Err((e, outcome))) => {
+            tracing::debug!(nsid, "network lexicon event not applied: {e}");
+            Err(outcome)
+        }
+        Err(_) => {
+            tracing::debug!(
+                nsid,
+                "network lexicon event not applied yet: its record took too long to fetch"
+            );
+            Err(IngestOutcome::Errored)
+        }
+    }
 }
 
 // ---------------------------------------------------------------------------

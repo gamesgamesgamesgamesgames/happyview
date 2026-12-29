@@ -1324,7 +1324,7 @@ mod tests {
         let _pds = proving(&state, AUTHORITY, NET, Some(&other)).await;
         let outcome =
             handle_lexicon_schema_event(&state, AUTHORITY, &net_event("update", Some(other))).await;
-        assert_eq!(outcome, RecordOutcome::Errored);
+        assert_eq!(outcome, RecordOutcome::Invalid);
         let net = state.lexicons.get_network(NET).await.unwrap();
         assert_eq!(
             (net.parsed.revision, net.parsed.raw["id"].clone()),
@@ -1441,7 +1441,8 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn a_schema_event_whose_record_cant_be_proven_is_retried_and_changes_nothing() {
+    async fn a_schema_event_whose_record_cant_be_fetched_is_retried_and_one_that_cant_be_proven_is_invalid()
+     {
         let state = network_state().await;
         let pds = proving(&state, AUTHORITY, NET, Some(&net_json("v2"))).await;
         pds.reset().await;
@@ -1476,7 +1477,42 @@ mod tests {
             &net_event("update", Some(net_json("v2"))),
         )
         .await;
+        assert_eq!(outcome, RecordOutcome::Invalid);
+        let net = state.lexicons.get_network(NET).await.unwrap();
+        assert_eq!(net.parsed.revision, 1);
+    }
+
+    #[tokio::test]
+    async fn a_schema_event_whose_record_takes_too_long_is_retried() {
+        let state = network_state().await;
+        state
+            .lexicon_authorities
+            .limit_fetches(std::time::Duration::from_millis(200));
+        let pds = proving(&state, AUTHORITY, NET, Some(&net_json("v2"))).await;
+        pds.reset().await;
+        let car = crate::record_proof::fixture::Signer::new(6).record_car(
+            AUTHORITY,
+            LEXICON_SCHEMA_COLLECTION,
+            NET,
+            &net_json("v2"),
+        );
+        wiremock::Mock::given(wiremock::matchers::path("/xrpc/com.atproto.sync.getRecord"))
+            .respond_with(
+                wiremock::ResponseTemplate::new(200)
+                    .set_body_bytes(car)
+                    .set_delay(std::time::Duration::from_secs(5)),
+            )
+            .mount(&pds)
+            .await;
+        let started = std::time::Instant::now();
+        let outcome = handle_lexicon_schema_event(
+            &state,
+            AUTHORITY,
+            &net_event("update", Some(net_json("v2"))),
+        )
+        .await;
         assert_eq!(outcome, RecordOutcome::Errored);
+        assert!(started.elapsed() < std::time::Duration::from_secs(2));
         let net = state.lexicons.get_network(NET).await.unwrap();
         assert_eq!(net.parsed.revision, 1);
     }
