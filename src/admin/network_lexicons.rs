@@ -79,9 +79,53 @@ pub(crate) async fn track_network_lexicon(
     indexed: Option<bool>,
     claims: &[crate::plugin::claims::Claim],
 ) -> Result<TrackedNetworkLexicon, AppError> {
-    // Ahead of resolution: a file the project owns is never the network's. A
-    // plugin's row becomes the network's only when the plugins relying on it
-    // can use the network's copy, which needs their claims.
+    let fetched = fetch_network_lexicon(http, plc_url, nsid).await?;
+    store_network_lexicon(
+        db, backend, lexicons, nsid, backfill, indexed, claims, fetched,
+    )
+    .await
+}
+
+/// A network lexicon as its authority publishes it: the authority's DID and
+/// the document.
+pub(crate) struct Fetched {
+    authority_did: String,
+    lexicon_json: Value,
+}
+
+pub(crate) async fn fetch_network_lexicon(
+    http: &reqwest::Client,
+    plc_url: &str,
+    nsid: &str,
+) -> Result<Fetched, AppError> {
+    let (authority_did, pds_endpoint) = resolve_nsid_authority(http, plc_url, nsid).await?;
+    let lexicon_json = fetch_lexicon_from_pds(http, &pds_endpoint, &authority_did, nsid).await?;
+    Ok(Fetched {
+        authority_did,
+        lexicon_json,
+    })
+}
+
+/// Tracks `fetched` as the network lexicon `nsid`, unless a plugin relying on
+/// the copy here couldn't use it.
+#[allow(clippy::too_many_arguments)]
+pub(crate) async fn store_network_lexicon(
+    db: &AnyPool,
+    backend: DatabaseBackend,
+    lexicons: &LexiconCatalog,
+    nsid: &str,
+    backfill: bool,
+    indexed: Option<bool>,
+    claims: &[crate::plugin::claims::Claim],
+    fetched: Fetched,
+) -> Result<TrackedNetworkLexicon, AppError> {
+    let Fetched {
+        authority_did,
+        lexicon_json,
+    } = fetched;
+    // A file the project owns is never the network's. A plugin's row becomes
+    // the network's only when the plugins relying on it can use the
+    // network's copy, which needs their claims.
     let over_plugin = lexicons.plugin_owner(nsid).is_some() && !claims.is_empty();
     if !over_plugin {
         lexicons.check_writable(nsid)?;
@@ -91,9 +135,6 @@ pub(crate) async fn track_network_lexicon(
     let indexed = indexed.unwrap_or_else(|| existing.as_ref().is_none_or(|l| l.indexed));
     // Not a network setting: a refetch keeps what an operator chose.
     let rate_limited = existing.as_ref().is_none_or(|l| l.rate_limited);
-
-    let (authority_did, pds_endpoint) = resolve_nsid_authority(http, plc_url, nsid).await?;
-    let lexicon_json = fetch_lexicon_from_pds(http, &pds_endpoint, &authority_did, nsid).await?;
 
     let current = lexicons.held_document(nsid);
     let network = lexicons.holder(nsid) == Some(crate::catalog::LexiconHolder::Network);
@@ -235,6 +276,10 @@ pub(crate) async fn refresh_resolved(
             ?pending,
             "network lexicon update held: installed plugins rely on the copy here"
         ),
+        Ok(NetworkUpdate::Deferred) => warn!(
+            nsid,
+            "network lexicon update not applied: an authority change waits for the operator"
+        ),
         Err(e) => warn!(nsid, "failed to refresh network lexicon: {e}"),
     }
 }
@@ -247,12 +292,11 @@ pub(super) async fn add(
 ) -> Result<(StatusCode, Json<Value>), AppError> {
     auth.require(Permission::LexiconsCreate).await?;
     let nsid = &body.nsid;
+    let fetched = fetch_network_lexicon(&state.http, &state.config.plc_url, nsid).await?;
     let _changes = state.plugin_registry.lock_changes().await;
     let claims = crate::plugin::claims::claims(&state, nsid).await?;
 
-    let tracked = track_network_lexicon(
-        &state.http,
-        &state.config.plc_url,
+    let tracked = store_network_lexicon(
         &state.db,
         state.db_backend,
         &state.lexicons,
@@ -260,6 +304,7 @@ pub(super) async fn add(
         body.backfill,
         body.indexed,
         &claims,
+        fetched,
     )
     .await?;
 

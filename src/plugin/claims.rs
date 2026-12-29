@@ -148,6 +148,23 @@ pub enum NetworkUpdate {
     /// Applied: the row's new revision, or `None` when there was no row.
     Applied(Option<i32>),
     Held(PendingUpdate),
+    /// Not applied: an authority change waits, and this one would have to
+    /// wait too. The authority change stays.
+    Deferred,
+}
+
+/// The authority change held on `nsid`'s row, if one is.
+pub async fn authority_waiting(
+    db: &sqlx::AnyPool,
+    backend: crate::db::DatabaseBackend,
+    lexicons: &crate::catalog::LexiconCatalog,
+    nsid: &str,
+) -> Result<Option<PendingUpdate>, crate::catalog::NetworkWriteError> {
+    let pending = lexicons
+        .pending_network(db, backend, nsid)
+        .await
+        .map_err(|e| crate::catalog::NetworkWriteError::Invalid(e.to_string()))?;
+    Ok(pending.filter(|p| matches!(p, PendingUpdate::Authority { .. })))
 }
 
 /// Applies `next` to the network row for `nsid`, unless a plugin relying on
@@ -174,10 +191,16 @@ pub async fn update_network(
         .filter(|c| !uses(&next, &c.copy, true))
         .map(|c| c.origin.plugin_id.clone())
         .collect();
+    let waiting = authority_waiting(db, backend, lexicons, nsid).await?;
     if broken.is_empty() {
-        return Ok(NetworkUpdate::Applied(
-            lexicons.refresh_network(db, backend, nsid, next).await?,
-        ));
+        let applied = lexicons.refresh_network(db, backend, nsid, next).await?;
+        if let Some(waiting) = &waiting {
+            lexicons.hold_network(db, backend, nsid, waiting).await?;
+        }
+        return Ok(NetworkUpdate::Applied(applied));
+    }
+    if waiting.is_some() {
+        return Ok(NetworkUpdate::Deferred);
     }
     let pending = PendingUpdate::Update {
         lexicon: next,

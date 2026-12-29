@@ -2050,3 +2050,36 @@ async fn a_held_update_must_be_for_its_own_lexicon() {
         .await;
     assert!(held.is_err(), "{held:?}");
 }
+
+#[tokio::test]
+#[serial]
+async fn a_held_authority_change_survives_changes_from_the_current_authority() {
+    common::require_db!();
+    let app = TestApp::new().await;
+    network_record(&app).await;
+    let url = serve(&app, "p", json!({ "lexicons": [record()] }), "").await;
+    install_accepting(&app, &url).await;
+    hold_new_authority(&app, Some(extended())).await;
+    let path = format!("/admin/lexicons/{RECORD}");
+
+    let mut reworded = record();
+    reworded["description"] = json!("reworded");
+    schema_event(&app, "update", Some(reworded.clone())).await;
+    let lexicon = app.get_json(&path).await;
+    assert_eq!(
+        lexicon["lexicon_json"], reworded,
+        "a compatible change applies"
+    );
+    assert_eq!(lexicon["pending_update"]["kind"], "authority", "{lexicon}");
+
+    schema_event(&app, "update", Some(mine(record()))).await;
+    let lexicon = app.get_json(&path).await;
+    assert_eq!(lexicon["lexicon_json"], reworded);
+    assert_eq!(lexicon["pending_update"]["kind"], "authority", "{lexicon}");
+
+    schema_event(&app, "delete", None).await;
+    let lexicon = app.get_json(&path).await;
+    assert_eq!(lexicon["layer"], "network");
+    assert_eq!(lexicon["pending_update"]["kind"], "authority", "{lexicon}");
+    assert_eq!(lexicon["pending_update"]["authority"], NEW_AUTHORITY);
+}
