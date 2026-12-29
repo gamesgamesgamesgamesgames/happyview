@@ -1178,6 +1178,7 @@ async fn boot(
     let state = AppState {
         config: config.clone(),
         http,
+        lexicon_authorities: Default::default(),
         records,
         source: providers.source,
         db: db_pool,

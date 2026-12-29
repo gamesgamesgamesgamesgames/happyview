@@ -221,3 +221,22 @@ pub fn relying_on(
         .map(|c| c.origin.plugin_id.clone())
         .collect()
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// `lexicon_rows::refresh_network` tells an authority change by how its
+    /// stored JSON starts.
+    #[test]
+    fn an_authority_change_is_stored_tag_first() {
+        let pending = PendingUpdate::Authority {
+            authority: "did:plc:new".into(),
+            authority_changed_from: Some("did:plc:old".into()),
+            lexicon: Some(serde_json::json!({ "lexicon": 1, "id": "com.example.x" })),
+            plugins: vec!["p".into()],
+        };
+        let stored = serde_json::to_string(&pending).unwrap();
+        assert!(stored.starts_with(r#"{"kind":"authority""#), "{stored}");
+    }
+}

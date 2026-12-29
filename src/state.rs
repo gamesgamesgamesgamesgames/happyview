@@ -80,6 +80,7 @@ pub fn state_with_pool_on(
     let mut state = AppState {
         config,
         http: reqwest::Client::new(),
+        lexicon_authorities: Default::default(),
         db: pool.clone(),
         backfill_db: pool.clone(),
         db_backend: backend,
