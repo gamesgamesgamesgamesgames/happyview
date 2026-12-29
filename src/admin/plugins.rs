@@ -7,7 +7,7 @@ use sha2::{Digest, Sha256};
 use std::collections::{HashMap, HashSet};
 
 use crate::AppState;
-use crate::catalog::PluginOrigin;
+use crate::catalog::{LexiconHolder, PluginOrigin};
 use crate::db::{adapt_sql, now_rfc3339};
 use crate::error::{AppError, HeldLexicon};
 use crate::event_log::{EventLog, Severity, log_event};
@@ -977,12 +977,17 @@ pub(super) async fn preview(
     let held = held_elsewhere(&state, &plugin);
     check_record_scripts_here(&state, &plugin, &held)?;
     let resolutions = network_lexicons::resolve_all(&state, plugin.manifest.as_ref()).await;
-    let declared = network_lexicons::previewed(&state, &plugin, &resolutions);
+    let declared = network_lexicons::previewed(&state, &plugin, &resolutions).await;
     let cap_fields = capability_fields(&plugin, &held);
     let pres = presentation_fields(&plugin);
     let sha256 = hex::encode(Sha256::digest(&plugin.wasm_bytes));
-    let preview_digest =
-        PreviewDigest::of(&preview.manifest_url, &preview.wasm_url, &plugin, &held);
+    let preview_digest = PreviewDigest::of(
+        &preview.manifest_url,
+        &preview.wasm_url,
+        &plugin,
+        &held,
+        &resolutions,
+    );
     let lexicons = shipped_lexicons(&state, &plugin, &held, auth.has(Permission::BackfillCreate));
 
     Ok(Json(PluginPreviewResponse {
@@ -1054,11 +1059,18 @@ fn check_previewed(
     preview: &loader::PluginPreview,
     plugin: &LoadedPlugin,
     held: &HeldElsewhere,
+    declared: &[network_lexicons::Resolution],
 ) -> Result<(), AppError> {
     let Some(expected) = expected else {
         return Ok(());
     };
-    let actual = PreviewDigest::of(&preview.manifest_url, &preview.wasm_url, plugin, held);
+    let actual = PreviewDigest::of(
+        &preview.manifest_url,
+        &preview.wasm_url,
+        plugin,
+        held,
+        declared,
+    );
     if *expected != actual {
         return Err(AppError::Conflict(PREVIEW_CHANGED.into()));
     }
@@ -1295,7 +1307,7 @@ pub(super) async fn install(state: &AppState, req: Install<'_>) -> Result<Instal
     // Everything the plugin would be granted here must be accepted. The
     // operator's consent is to everything the manifest declares and ships.
     let held = held_elsewhere(state, &plugin);
-    check_previewed(preview_digest, &preview, &plugin, &held)?;
+    check_previewed(preview_digest, &preview, &plugin, &held, &resolutions)?;
     check_record_scripts_here(state, &plugin, &held)?;
     let update_revisions = check_updates(state, &held, update_lexicons)?;
     let network_plan = network_lexicons::plan(state, &plugin, &resolutions).await?;
@@ -1553,9 +1565,13 @@ pub(super) async fn remove(
     }
     require_disposal_permissions(&auth, &disposals).await?;
     let mut origins = HashMap::new();
+    let mut still_tracked = Vec::new();
     for id in &order {
         origins.insert(id.clone(), origin_of(&state, id).await?);
+        still_tracked.extend(declared_network_rows(&state, id).await);
     }
+    still_tracked.sort();
+    still_tracked.dedup();
 
     // Unloaded first, so nothing runs as the plugins while their lexicons
     // go. Should a release fail after this, the rows stay, and the plugins
@@ -1630,7 +1646,11 @@ pub(super) async fn remove(
         .await;
     }
 
-    if removed == [plugin_id] && !touched_lexicons && warnings.is_empty() {
+    if removed == [plugin_id]
+        && !touched_lexicons
+        && warnings.is_empty()
+        && still_tracked.is_empty()
+    {
         Ok(StatusCode::NO_CONTENT.into_response())
     } else {
         Ok((
@@ -1638,12 +1658,38 @@ pub(super) async fn remove(
             Json(serde_json::json!({
                 "removed": removed,
                 "lexicons": { "kept": kept, "removed": removed_lexicons },
+                "network_lexicons_tracked": still_tracked,
                 "delete_records_jobs": jobs,
                 "warnings": warnings,
             })),
         )
             .into_response())
     }
+}
+
+/// The network lexicons `plugin_id` declares that are tracked here. They
+/// stay tracked, and indexed, once it is removed.
+async fn declared_network_rows(state: &AppState, plugin_id: &str) -> Vec<String> {
+    let declared: Vec<String> = match state.plugin_registry.get(plugin_id).await {
+        Some(plugin) => declared_ids(&plugin),
+        None => unloaded_plugin(state, plugin_id)
+            .await
+            .map(|p| declared_ids(&p))
+            .unwrap_or_default(),
+    };
+    declared
+        .into_iter()
+        .filter(|nsid| state.lexicons.holder(nsid) == Some(LexiconHolder::Network))
+        .collect()
+}
+
+fn declared_ids(plugin: &LoadedPlugin) -> Vec<String> {
+    plugin
+        .manifest
+        .iter()
+        .flat_map(|m| &m.network_lexicons)
+        .map(|n| n.nsid.clone())
+        .collect()
 }
 
 /// Who `plugin_id` is, as the lexicons it ships remember it: loaded, or as
@@ -1977,7 +2023,13 @@ pub(super) async fn reload(
         )));
     }
     let held = held_elsewhere(&state, &plugin);
-    check_previewed(preview_digest.as_ref(), preview, &plugin, &held)?;
+    check_previewed(
+        preview_digest.as_ref(),
+        preview,
+        &plugin,
+        &held,
+        &resolutions,
+    )?;
     check_record_scripts_here(&state, &plugin, &held)?;
     let grants = check_consent(&plugin, &held, &accepted)?;
     let network_plan = network_lexicons::plan(&state, &plugin, &resolutions).await?;

@@ -2083,3 +2083,25 @@ async fn a_held_authority_change_survives_changes_from_the_current_authority() {
     assert_eq!(lexicon["pending_update"]["kind"], "authority", "{lexicon}");
     assert_eq!(lexicon["pending_update"]["authority"], NEW_AUTHORITY);
 }
+
+#[tokio::test]
+#[serial]
+async fn a_network_lexicon_isnt_added_again_while_an_authority_change_waits() {
+    common::require_db!();
+    let app = TestApp::new().await;
+    network_record(&app).await;
+    let url = serve(&app, "p", json!({ "lexicons": [record()] }), "").await;
+    install_accepting(&app, &url).await;
+    hold_new_authority(&app, Some(extended())).await;
+
+    let (status, body) = app
+        .post_json_status("/admin/network-lexicons", json!({ "nsid": RECORD }))
+        .await;
+    assert_eq!(status, 409, "{body}");
+    assert!(
+        body.to_string().contains("accept or reject it first"),
+        "{body}"
+    );
+    let lexicon = app.get_json(&format!("/admin/lexicons/{RECORD}")).await;
+    assert_eq!(lexicon["pending_update"]["kind"], "authority", "{lexicon}");
+}

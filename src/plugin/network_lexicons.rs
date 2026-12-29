@@ -98,44 +98,75 @@ pub struct DeclaredLexicon {
     /// refused for it.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub problem: Option<String>,
+    /// What installing leaves as it is, for a lexicon already tracked here.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub note: Option<String>,
 }
 
 /// What the preview shows for each of `plugin`'s declarations.
-pub fn previewed(
+pub async fn previewed(
     state: &AppState,
     plugin: &LoadedPlugin,
     resolutions: &[Resolution],
 ) -> Vec<DeclaredLexicon> {
-    resolutions
-        .iter()
-        .map(|r| {
-            let nsid = r.declared.nsid.as_str();
-            let held_by = state.lexicons.holder(nsid);
-            let (matches, changes) = match (&r.found, state.lexicons.held_document(nsid)) {
-                (Ok(found), Some(here)) => match compat::compare(&here, &found.lexicon) {
-                    LexiconMatch::Compatible(c) => (
-                        serde_json::to_value(c)
-                            .ok()
-                            .and_then(|v| v.as_str().map(String::from)),
-                        Vec::new(),
-                    ),
-                    LexiconMatch::Incompatible(changes) => (Some("incompatible".into()), changes),
-                },
-                _ => (None, Vec::new()),
-            };
-            DeclaredLexicon {
-                nsid: nsid.to_string(),
-                authority_did: r.found.as_ref().ok().map(|f| f.authority_did.clone()),
-                cid: r.found.as_ref().ok().map(|f| f.cid.clone()),
-                pinned: r.declared.cid.clone(),
-                bundled: bundled(plugin.manifest.as_ref(), nsid).is_some(),
-                held_by,
-                matches,
-                changes,
-                problem: step_for(state, plugin, r).err(),
-            }
-        })
-        .collect()
+    let mut out = Vec::new();
+    for r in resolutions {
+        let nsid = r.declared.nsid.as_str();
+        let held_by = state.lexicons.holder(nsid);
+        let (matches, changes) = match (&r.found, state.lexicons.held_document(nsid)) {
+            (Ok(found), Some(here)) => match compat::compare(&here, &found.lexicon) {
+                LexiconMatch::Compatible(c) => (
+                    serde_json::to_value(c)
+                        .ok()
+                        .and_then(|v| v.as_str().map(String::from)),
+                    Vec::new(),
+                ),
+                LexiconMatch::Incompatible(changes) => (Some("incompatible".into()), changes),
+            },
+            _ => (None, Vec::new()),
+        };
+        let step = checked_step(state, plugin, r).await;
+        let note = match &step {
+            Ok(Step::Leave) => left_note(state, r).await,
+            _ => None,
+        };
+        out.push(DeclaredLexicon {
+            nsid: nsid.to_string(),
+            authority_did: r.found.as_ref().ok().map(|f| f.authority_did.clone()),
+            cid: r.found.as_ref().ok().map(|f| f.cid.clone()),
+            pinned: r.declared.cid.clone(),
+            bundled: bundled(plugin.manifest.as_ref(), nsid).is_some(),
+            held_by,
+            matches,
+            changes,
+            problem: step.err().map(|e| e.to_string()),
+            note,
+        });
+    }
+    out
+}
+
+/// What the preview says about a network row installing leaves as it is:
+/// a copy that isn't the pinned one, or a change waiting for the operator.
+async fn left_note(state: &AppState, r: &Resolution) -> Option<String> {
+    let nsid = r.declared.nsid.as_str();
+    let mut notes = Vec::new();
+    if let (Some(pinned), Some(here)) = (&r.declared.cid, state.lexicons.held_document(nsid))
+        && crate::cid_verify::compute_record_cid(&here)
+            .map(|c| c.to_string())
+            .as_ref()
+            != Some(pinned)
+    {
+        notes.push("the copy tracked here isn't the pinned one".to_string());
+    }
+    if let Ok(Some(_)) = state
+        .lexicons
+        .pending_network(&state.db, state.db_backend, nsid)
+        .await
+    {
+        notes.push("a change to it waits for the operator".to_string());
+    }
+    (!notes.is_empty()).then(|| format!("already tracked here: {}", notes.join("; ")))
 }
 
 /// What installing does with a declaration that may go ahead.
@@ -143,9 +174,9 @@ pub fn previewed(
 enum Step {
     /// Track the authority's copy as a network lexicon.
     Track(Resolved),
-    /// Take over this plugin's or another plugin's row with the authority's
-    /// copy.
-    TrackOverPlugin(Resolved),
+    /// Take over a plugin's row, this plugin's or another's, with the
+    /// authority's copy.
+    TrackOverPlugin { found: Resolved, from: String },
     /// Leave what is here: a network row already, or the operator's own.
     Leave,
     /// Install the shipped copy, as a version without the field would.
@@ -179,16 +210,60 @@ fn step_for(state: &AppState, plugin: &LoadedPlugin, r: &Resolution) -> Result<S
             "the plugin's own copy of '{nsid}' can't use the one its authority publishes"
         ));
     }
+    let scripted = plugin.record_scripts().iter().any(|e| e == nsid);
+    if scripted
+        && fallback.is_none()
+        && found.lexicon["defs"]["main"]["type"].as_str() != Some("record")
+    {
+        return Err(format!(
+            "'{nsid}' is in record_scripts, but its authority publishes it as something other than a record"
+        ));
+    }
     Ok(match state.lexicons.holder(nsid) {
         None => Step::Track(found.clone()),
-        Some(LexiconHolder::Plugin { .. }) => Step::TrackOverPlugin(found.clone()),
+        Some(LexiconHolder::Plugin { id }) => Step::TrackOverPlugin {
+            found: found.clone(),
+            from: id,
+        },
         Some(_) => Step::Leave,
     })
 }
 
+/// [`step_for`], refusing to take over another plugin's row unless every
+/// plugin relying on it can use the authority's copy.
+async fn checked_step(
+    state: &AppState,
+    plugin: &LoadedPlugin,
+    r: &Resolution,
+) -> Result<Step, AppError> {
+    let step = step_for(state, plugin, r).map_err(AppError::BadRequest)?;
+    if let Step::TrackOverPlugin { found, .. } = &step {
+        let origin = plugin.origin();
+        let others: Vec<claims::Claim> = claims::claims(state, &found.nsid)
+            .await?
+            .into_iter()
+            .filter(|c| c.origin.plugin_id != origin.plugin_id)
+            .collect();
+        let current = state.lexicons.held_document(&found.nsid);
+        claims::refuse(
+            &found.nsid,
+            claims::broken_by(
+                &others,
+                current.as_ref().map(|c| (c, false)),
+                &found.lexicon,
+                true,
+            ),
+        )?;
+    }
+    Ok(step)
+}
+
 /// The declarations of `plugin` that installing it may act on, or the
 /// refusal for the first that can't.
-pub struct Plan(Vec<Step>);
+pub struct Plan {
+    plugin_id: String,
+    steps: Vec<Step>,
+}
 
 /// Checks each of `plugin`'s declarations before it installs: an authority
 /// that can't be reached needs a shipped copy, a pin must match, a shipped
@@ -200,49 +275,62 @@ pub async fn plan(
     plugin: &LoadedPlugin,
     resolutions: &[Resolution],
 ) -> Result<Plan, AppError> {
-    let origin = plugin.origin();
     let mut steps = Vec::new();
     for r in resolutions {
-        let step = step_for(state, plugin, r).map_err(AppError::BadRequest)?;
-        if let Step::TrackOverPlugin(found) = &step {
-            let others: Vec<claims::Claim> = claims::claims(state, &found.nsid)
-                .await?
-                .into_iter()
-                .filter(|c| c.origin.plugin_id != origin.plugin_id)
-                .collect();
-            let current = state.lexicons.held_document(&found.nsid);
-            claims::refuse(
-                &found.nsid,
-                claims::broken_by(
-                    &others,
-                    current.as_ref().map(|c| (c, false)),
-                    &found.lexicon,
-                    true,
-                ),
-            )?;
-        }
-        steps.push(step);
+        steps.push(checked_step(state, plugin, r).await?);
     }
-    Ok(Plan(steps))
+    Ok(Plan {
+        plugin_id: plugin.info.id.clone(),
+        steps,
+    })
+}
+
+/// What [`apply`] did: the ids it tracked, and those it left because their
+/// row changed after the plan.
+#[derive(Debug, Default, Serialize)]
+pub struct Applied {
+    pub tracked: Vec<String>,
+    pub left: Vec<String>,
+}
+
+impl Applied {
+    pub fn is_empty(&self) -> bool {
+        self.tracked.is_empty() && self.left.is_empty()
+    }
 }
 
 /// Tracks what `plan` allowed, after the plugin is installed and before its
-/// shipped lexicons are stored. The ids it tracked.
-pub async fn apply(state: &AppState, plan: Plan) -> Result<Vec<String>, AppError> {
-    let mut tracked = Vec::new();
-    for step in plan.0 {
-        let (found, over_plugin) = match step {
-            Step::Track(found) => (found, false),
-            Step::TrackOverPlugin(found) => (found, true),
+/// shipped lexicons are stored.
+pub async fn apply(state: &AppState, plan: Plan) -> Result<Applied, AppError> {
+    let mut applied = Applied::default();
+    for step in plan.steps {
+        let (found, written) = match step {
+            Step::Track(found) => {
+                let written = track(state, &found, None, &plan.plugin_id).await?;
+                (found, written)
+            }
+            Step::TrackOverPlugin { found, from } => {
+                let written = track(state, &found, Some(&from), &plan.plugin_id).await?;
+                (found, written)
+            }
             Step::Leave | Step::Fallback => continue,
         };
-        track(state, &found, over_plugin).await?;
-        tracked.push(found.nsid);
+        match written {
+            true => applied.tracked.push(found.nsid),
+            false => applied.left.push(found.nsid),
+        }
     }
-    Ok(tracked)
+    Ok(applied)
 }
 
-async fn track(state: &AppState, found: &Resolved, over_plugin: bool) -> Result<(), AppError> {
+/// Writes `found` as a network row for `plugin_id`'s declaration: a new row,
+/// or over `from`'s row while it still is `from`'s. Whether it wrote.
+async fn track(
+    state: &AppState,
+    found: &Resolved,
+    from: Option<&str>,
+    plugin_id: &str,
+) -> Result<bool, AppError> {
     let write = LexiconWrite {
         lexicon_json: found.lexicon.clone(),
         backfill: false,
@@ -252,21 +340,22 @@ async fn track(state: &AppState, found: &Resolved, over_plugin: bool) -> Result<
         rate_limited: true,
     };
     let (db, backend) = (&state.db, state.db_backend);
-    match over_plugin {
-        true => {
+    let written = match from {
+        None => {
             state
                 .lexicons
-                .put_network_over_plugin(db, backend, &found.nsid, write)
+                .track_network(db, backend, &found.nsid, write, plugin_id)
                 .await?
         }
-        false => {
+        Some(from) => {
+            let declared_by = (from == plugin_id).then_some(plugin_id);
             state
                 .lexicons
-                .put_network(db, backend, &found.nsid, write)
+                .put_network_over_plugin(db, backend, &found.nsid, write, from, declared_by)
                 .await?
         }
     };
-    Ok(())
+    Ok(written.is_some())
 }
 
 /// Whether `plugin` declares `id`.
@@ -279,15 +368,14 @@ pub fn declares(plugin: &LoadedPlugin, id: &str) -> bool {
 
 /// Moves each declared lexicon still held by its plugin's shipped copy, one
 /// installed while its authority couldn't be reached, to the authority's
-/// copy, when the shipped copy can use it and so can every other plugin
-/// relying on it. One that can't stays as it is.
+/// copy, when it matches the plugin's pin, the shipped copy can use it, and
+/// so can every other plugin relying on it. One that can't stays as it is.
 pub async fn upgrade_fallbacks(state: &AppState) {
     for plugin in state.plugin_registry.list().await {
         let origin: PluginOrigin = plugin.origin();
         for declared in plugin.manifest.iter().flat_map(|m| &m.network_lexicons) {
             let nsid = declared.nsid.as_str();
-            if !matches!(state.lexicons.holder(nsid), Some(LexiconHolder::Plugin { id }) if id == origin.plugin_id)
-            {
+            if !holds_own_fallback(state, nsid, &origin) {
                 continue;
             }
             let found = match resolve(state, nsid).await {
@@ -297,6 +385,20 @@ pub async fn upgrade_fallbacks(state: &AppState) {
                     continue;
                 }
             };
+            if let Some(pinned) = declared.cid.as_ref().filter(|p| **p != found.cid) {
+                tracing::warn!(
+                    plugin = %origin.plugin_id,
+                    nsid,
+                    pinned = %pinned,
+                    published = %found.cid,
+                    "the authority's copy of a declared network lexicon isn't the pinned one; the shipped copy stays"
+                );
+                continue;
+            }
+            let _changes = state.plugin_registry.lock_changes().await;
+            if !holds_own_fallback(state, nsid, &origin) {
+                continue;
+            }
             let claims = match claims::claims(state, nsid).await {
                 Ok(claims) => claims,
                 Err(e) => {
@@ -319,14 +421,19 @@ pub async fn upgrade_fallbacks(state: &AppState) {
                 );
                 continue;
             }
-            match track(state, &found, true).await {
-                Ok(()) => {
+            match track(state, &found, Some(&origin.plugin_id), &origin.plugin_id).await {
+                Ok(true) => {
                     tracing::info!(plugin = %origin.plugin_id, nsid, "declared network lexicon now follows its authority")
                 }
+                Ok(false) => {}
                 Err(e) => {
                     tracing::warn!(plugin = %origin.plugin_id, nsid, "failed to track a declared network lexicon: {e}")
                 }
             }
         }
     }
+}
+
+fn holds_own_fallback(state: &AppState, nsid: &str, origin: &PluginOrigin) -> bool {
+    matches!(state.lexicons.holder(nsid), Some(LexiconHolder::Plugin { id }) if id == origin.plugin_id)
 }

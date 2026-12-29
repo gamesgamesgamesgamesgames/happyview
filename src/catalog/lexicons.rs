@@ -57,6 +57,14 @@ struct StoredLexicon {
     /// The plugin whose uninstall kept this manual row, until anything else
     /// writes it.
     kept_from: Option<PluginOrigin>,
+    /// The plugin whose declaration first tracked this network row.
+    declared_by: Option<String>,
+}
+
+fn network_authority(lexicon: &LexiconWrite) -> Result<String, CatalogError> {
+    lexicon.authority_did.clone().ok_or_else(|| {
+        CatalogError::Invalid("a network lexicon needs the DID its NSID resolved to".into())
+    })
 }
 
 impl StoredLexicon {
@@ -298,6 +306,7 @@ impl LexiconCatalog {
                             plugin_id: row.plugin_id,
                             plugin_dropped: row.plugin_dropped,
                             kept_from: row.kept_from,
+                            declared_by: row.declared_by,
                         },
                     );
                 }
@@ -598,6 +607,7 @@ impl LexiconCatalog {
                 plugin_id: Some(plugin.plugin_id.clone()),
                 plugin_dropped: false,
                 kept_from: None,
+                declared_by: None,
             },
         );
         Ok(Some(revision))
@@ -762,6 +772,7 @@ impl LexiconCatalog {
                 plugin_id: Some(plugin.plugin_id.clone()),
                 plugin_dropped: false,
                 kept_from: None,
+                declared_by: None,
             },
         );
         Ok(Some(revision))
@@ -849,6 +860,7 @@ impl LexiconCatalog {
                 plugin_id: None,
                 plugin_dropped: false,
                 kept_from: None,
+                declared_by: None,
             },
         );
         Ok(revision)
@@ -910,43 +922,103 @@ impl LexiconCatalog {
         self.write_network(db, backend, id, lexicon).await
     }
 
-    /// [`Self::put_network`] over a plugin's row, once the plugins relying on
-    /// it are known to be able to use the network's copy.
+    /// [`Self::put_network`] over `plugin_id`'s row, once the plugins
+    /// relying on it are known to be able to use the network's copy. `None`
+    /// when the row is no longer that plugin's.
     pub async fn put_network_over_plugin(
         &self,
         db: &AnyPool,
         backend: DatabaseBackend,
         expected_id: &str,
         lexicon: LexiconWrite,
-    ) -> Result<i32, CatalogError> {
+        plugin_id: &str,
+        declared_by: Option<&str>,
+    ) -> Result<Option<i32>, CatalogError> {
+        let id = self.network_id(expected_id, &lexicon)?;
+        if let Some(lex) = self.project.load().lexicons.get(&id) {
+            return Err(CatalogError::ProjectOwned {
+                path: lex.path.clone(),
+            });
+        }
+        let authority_did = network_authority(&lexicon)?;
+        let parsed = lexicon.parse(1)?;
+        let _gate = self.write_gate.lock().await;
+        let written = lexicon_rows::network_over_plugin(
+            db,
+            backend,
+            &id,
+            &lexicon,
+            &authority_did,
+            plugin_id,
+            declared_by,
+        )
+        .await?;
+        Ok(written.inspect(|&revision| {
+            self.remember_network(id, parsed, revision, &lexicon, authority_did, declared_by);
+        }))
+    }
+
+    /// Tracks the network lexicon `expected_id` for `plugin_id`'s
+    /// declaration. `None` when another row already has the id.
+    pub async fn track_network(
+        &self,
+        db: &AnyPool,
+        backend: DatabaseBackend,
+        expected_id: &str,
+        lexicon: LexiconWrite,
+        plugin_id: &str,
+    ) -> Result<Option<i32>, CatalogError> {
+        let id = self.network_id(expected_id, &lexicon)?;
+        self.check_writable(&id)?;
+        let authority_did = network_authority(&lexicon)?;
+        let parsed = lexicon.parse(1)?;
+        let _gate = self.write_gate.lock().await;
+        let written =
+            lexicon_rows::insert_network(db, backend, &id, &lexicon, &authority_did, plugin_id)
+                .await?;
+        Ok(written.inspect(|&revision| {
+            self.remember_network(
+                id,
+                parsed,
+                revision,
+                &lexicon,
+                authority_did,
+                Some(plugin_id),
+            );
+        }))
+    }
+
+    /// The plugin whose declaration first tracked the network row for `id`.
+    pub fn declared_by(&self, id: &str) -> Option<String> {
+        self.stored()
+            .get(id)
+            .filter(|s| s.layer == Layer::Network)
+            .and_then(|s| s.declared_by.clone())
+    }
+
+    fn network_id(
+        &self,
+        expected_id: &str,
+        lexicon: &LexiconWrite,
+    ) -> Result<String, CatalogError> {
         let id = lexicon.id()?;
         if id != expected_id {
             return Err(CatalogError::Invalid(format!(
                 "the lexicon for '{expected_id}' declares the id '{id}'"
             )));
         }
-        if let Some(lex) = self.project.load().lexicons.get(&id) {
-            return Err(CatalogError::ProjectOwned {
-                path: lex.path.clone(),
-            });
-        }
-        self.write_network(db, backend, id, lexicon).await
+        Ok(id)
     }
 
-    async fn write_network(
+    fn remember_network(
         &self,
-        db: &AnyPool,
-        backend: DatabaseBackend,
         id: String,
-        lexicon: LexiconWrite,
-    ) -> Result<i32, CatalogError> {
-        let authority_did = lexicon.authority_did.clone().ok_or_else(|| {
-            CatalogError::Invalid("a network lexicon needs the DID its NSID resolved to".into())
-        })?;
-        let mut parsed = lexicon.parse(1)?;
-        let _gate = self.write_gate.lock().await;
-        let revision =
-            lexicon_rows::upsert_network(db, backend, &id, &lexicon, &authority_did).await?;
+        mut parsed: ParsedLexicon,
+        revision: i32,
+        lexicon: &LexiconWrite,
+        authority_did: String,
+        declared_by: Option<&str>,
+    ) {
         parsed.revision = revision;
         self.stored_mut().insert(
             id,
@@ -958,7 +1030,31 @@ impl LexiconCatalog {
                 plugin_id: None,
                 plugin_dropped: false,
                 kept_from: None,
+                declared_by: declared_by.map(String::from),
             },
+        );
+    }
+
+    async fn write_network(
+        &self,
+        db: &AnyPool,
+        backend: DatabaseBackend,
+        id: String,
+        lexicon: LexiconWrite,
+    ) -> Result<i32, CatalogError> {
+        let authority_did = network_authority(&lexicon)?;
+        let parsed = lexicon.parse(1)?;
+        let _gate = self.write_gate.lock().await;
+        let revision =
+            lexicon_rows::upsert_network(db, backend, &id, &lexicon, &authority_did).await?;
+        let declared_by = self.declared_by(&id);
+        self.remember_network(
+            id,
+            parsed,
+            revision,
+            &lexicon,
+            authority_did,
+            declared_by.as_deref(),
         );
         Ok(revision)
     }
@@ -985,8 +1081,8 @@ impl LexiconCatalog {
                 declared.unwrap_or_default()
             )));
         }
-        let value =
-            serde_json::to_value(pending).map_err(|e| NetworkWriteError::Invalid(e.to_string()))?;
+        let value = serde_json::to_string(pending)
+            .map_err(|e| NetworkWriteError::Invalid(e.to_string()))?;
         Ok(lexicon_rows::set_pending(db, backend, id, Some(&value)).await?)
     }
 
@@ -1012,8 +1108,8 @@ impl LexiconCatalog {
         Ok(lexicon_rows::set_pending(db, backend, id, None).await?)
     }
 
-    /// Replaces a network row's document, keeping its other settings. `None`
-    /// when no network row has this id. A row memory could not load is read
+    /// Replaces a network row's document, keeping its other settings and an
+    /// authority change held on it. `None` when no network row has this id. A row memory could not load is read
     /// from the table, so refreshing it repairs it.
     pub async fn refresh_network(
         &self,
@@ -1049,6 +1145,7 @@ impl LexiconCatalog {
             return Ok(None);
         };
         parsed.revision = revision;
+        let declared_by = self.declared_by(id);
         self.stored_mut().insert(
             id.to_string(),
             StoredLexicon {
@@ -1059,6 +1156,7 @@ impl LexiconCatalog {
                 plugin_id: None,
                 plugin_dropped: false,
                 kept_from: None,
+                declared_by,
             },
         );
         Ok(Some(revision))
@@ -1272,6 +1370,7 @@ impl LexiconCatalog {
                 plugin_id: None,
                 plugin_dropped: false,
                 kept_from: None,
+                declared_by: None,
             },
         );
     }
@@ -1689,6 +1788,93 @@ mod tests {
 
     fn owning(id: &str, path: &str) -> ProjectSnapshot {
         snapshot_with(&[(record_json(id), path)])
+    }
+
+    #[tokio::test]
+    async fn a_declaration_tracks_only_an_id_no_row_has() {
+        for (db, backend) in backends().await {
+            let catalog = LexiconCatalog::detached();
+            let id = unique("declared");
+            catalog
+                .put_manual(&db, backend, manual(record_json(&id)))
+                .await
+                .unwrap();
+            let tracked = catalog
+                .track_network(
+                    &db,
+                    backend,
+                    &id,
+                    network(record_json(&id), "did:plc:a"),
+                    "p",
+                )
+                .await
+                .unwrap();
+            assert_eq!(tracked, None);
+            assert_eq!(catalog.holder(&id), Some(LexiconHolder::Manual));
+
+            let fresh = unique("fresh");
+            let tracked = catalog
+                .track_network(
+                    &db,
+                    backend,
+                    &fresh,
+                    network(record_json(&fresh), "did:plc:a"),
+                    "p",
+                )
+                .await
+                .unwrap();
+            assert_eq!(tracked, Some(1));
+            assert_eq!(catalog.declared_by(&fresh).as_deref(), Some("p"));
+            let reloaded = LexiconCatalog::detached();
+            reloaded.load_from_db(&db).await.unwrap();
+            assert_eq!(reloaded.declared_by(&fresh).as_deref(), Some("p"));
+
+            catalog
+                .put_network(
+                    &db,
+                    backend,
+                    &fresh,
+                    network(record_json(&fresh), "did:plc:a"),
+                )
+                .await
+                .unwrap();
+            assert_eq!(catalog.declared_by(&fresh).as_deref(), Some("p"));
+        }
+    }
+
+    #[tokio::test]
+    async fn a_plugins_row_becomes_the_networks_only_while_it_is_that_plugins() {
+        for (db, backend) in backends().await {
+            let catalog = LexiconCatalog::detached();
+            let id = unique("handed");
+            let owner = PluginOrigin {
+                plugin_id: "owner".into(),
+                publisher_did: None,
+            };
+            catalog
+                .put_plugin(&db, backend, &owner, record_json(&id))
+                .await
+                .unwrap()
+                .unwrap();
+            let write = || network(record_json(&id), "did:plc:a");
+            let taken = catalog
+                .put_network_over_plugin(&db, backend, &id, write(), "other", Some("other"))
+                .await
+                .unwrap();
+            assert_eq!(taken, None);
+            assert_eq!(
+                catalog.holder(&id),
+                Some(LexiconHolder::Plugin { id: "owner".into() })
+            );
+
+            let taken = catalog
+                .put_network_over_plugin(&db, backend, &id, write(), "owner", Some("owner"))
+                .await
+                .unwrap();
+            assert!(taken.is_some());
+            assert_eq!(catalog.holder(&id), Some(LexiconHolder::Network));
+            assert_eq!(catalog.declared_by(&id).as_deref(), Some("owner"));
+        }
     }
 
     #[tokio::test]

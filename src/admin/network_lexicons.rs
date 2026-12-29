@@ -83,6 +83,24 @@ pub(crate) async fn track_network_lexicon(
     .await
 }
 
+/// Refuses to add `nsid` again while a change of its authority waits for
+/// the operator: adding it would act as accepting that change.
+async fn refuse_while_authority_waits(
+    db: &AnyPool,
+    backend: DatabaseBackend,
+    nsid: &str,
+) -> Result<(), AppError> {
+    let waiting = crate::plugin::claims::authority_waiting(db, backend, nsid)
+        .await
+        .map_err(|e| AppError::Internal(e.to_string()))?;
+    match waiting {
+        Some(_) => Err(AppError::Conflict(format!(
+            "a change of authority for '{nsid}' waits for you; accept or reject it first"
+        ))),
+        None => Ok(()),
+    }
+}
+
 /// A network lexicon as its authority publishes it: the authority's DID and
 /// the document.
 pub(crate) struct Fetched {
@@ -124,11 +142,12 @@ pub(crate) async fn store_network_lexicon(
         authority_did,
         lexicon_json,
     } = fetched;
+    refuse_while_authority_waits(db, backend, nsid).await?;
     // A file the project owns is never the network's. A plugin's row becomes
     // the network's only when the plugins relying on it can use the
     // network's copy, which needs their claims.
-    let over_plugin = lexicons.plugin_owner(nsid).is_some() && !claims.is_empty();
-    if !over_plugin {
+    let owner = lexicons.plugin_owner(nsid).filter(|_| !claims.is_empty());
+    if owner.is_none() {
         lexicons.check_writable(nsid)?;
     }
 
@@ -157,10 +176,15 @@ pub(crate) async fn store_network_lexicon(
         indexed,
         rate_limited,
     };
-    let revision = if over_plugin {
+    let revision = if let Some(owner) = owner {
         lexicons
-            .put_network_over_plugin(db, backend, nsid, write)
+            .put_network_over_plugin(db, backend, nsid, write, &owner, None)
             .await?
+            .ok_or_else(|| {
+                AppError::Conflict(format!(
+                    "'{nsid}' changed hands while it was being added; try again"
+                ))
+            })?
     } else {
         lexicons.put_network(db, backend, nsid, write).await?
     };
@@ -299,6 +323,7 @@ pub(super) async fn add(
 ) -> Result<(StatusCode, Json<Value>), AppError> {
     auth.require(Permission::LexiconsCreate).await?;
     let nsid = &body.nsid;
+    refuse_while_authority_waits(&state.db, state.db_backend, nsid).await?;
     let fetched =
         fetch_network_lexicon(&state.http, &state.config.plc_url, &state.lexicons, nsid).await?;
     let _changes = state.plugin_registry.lock_changes().await;
@@ -427,20 +452,16 @@ pub(super) async fn decide_pending(
                 .lexicons
                 .align_network_authority(db, backend, &nsid, &authority)
                 .await?;
-            match lexicon {
-                Some(lexicon) => {
-                    state
-                        .lexicons
-                        .refresh_network(db, backend, &nsid, lexicon)
-                        .await?;
-                }
-                None => {
-                    state
-                        .lexicons
-                        .clear_pending_network(db, backend, &nsid)
-                        .await?;
-                }
+            if let Some(lexicon) = lexicon {
+                state
+                    .lexicons
+                    .refresh_network(db, backend, &nsid, lexicon)
+                    .await?;
             }
+            state
+                .lexicons
+                .clear_pending_network(db, backend, &nsid)
+                .await?;
             notify_collections(&state).await;
             Ok(StatusCode::NO_CONTENT.into_response())
         }
