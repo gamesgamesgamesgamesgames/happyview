@@ -22,7 +22,7 @@ use crate::plugin::official_registry::{
     CatalogueEntry, OFFICIAL_PUBLISHER_DID, OfficialRegistryState, ReleaseEntry,
 };
 use crate::plugin::publisher::Pick;
-use crate::plugin::records::{HeldElsewhere, RecordScriptsError};
+use crate::plugin::records::{Held, HeldElsewhere, RecordScriptsError};
 use crate::plugin::reference;
 use crate::plugin::registry_source::{LATEST, RegistrySource, TRACKS, VersionView};
 use crate::plugin::{LoadedPlugin, PluginSource, PluginType, RegistryInstall};
@@ -615,6 +615,10 @@ fn shipped_lexicons(
                 ShippedStatus::Owned | ShippedStatus::Shared => state.lexicons.is_indexed(id),
                 ShippedStatus::HeldElsewhere => false,
             };
+            let compatibility = match held.get(id) {
+                Some(Held::Shared(c)) if status == ShippedStatus::Shared => Some(*c),
+                _ => None,
+            };
             Some(ShippedLexicon {
                 id: id.to_string(),
                 lexicon_type,
@@ -622,6 +626,8 @@ fn shipped_lexicons(
                 indexes,
                 backfills: status == ShippedStatus::Adds && indexes && backfills,
                 held_by,
+                compatibility,
+                changes: held.changes(id).to_vec(),
             })
         })
         .collect()
@@ -1022,8 +1028,8 @@ fn check_previewed(
 const PREVIEW_CHANGED: &str =
     "the plugin changed since it was previewed; preview it again and review what it asks for";
 
-/// A record script for a lexicon another source here holds is a named one, so it needs `record_scripts:named` whatever the
-/// manifest ships.
+/// A record script for a lexicon another source here holds is a named one,
+/// so it needs `record_scripts:named` whatever the manifest ships.
 fn check_record_scripts_here(
     state: &AppState,
     plugin: &LoadedPlugin,
@@ -1048,6 +1054,7 @@ fn check_record_scripts_here(
                 .into_iter()
                 .map(|id| HeldLexicon {
                     held_by: state.lexicons.holder(&id),
+                    changes: held.changes(&id).to_vec(),
                     id,
                 })
                 .collect(),

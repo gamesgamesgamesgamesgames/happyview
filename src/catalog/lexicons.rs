@@ -494,6 +494,15 @@ impl LexiconCatalog {
         }
     }
 
+    /// The copy of `id` that answers here: a project file's, else a stored
+    /// row's.
+    pub fn held_document(&self, id: &str) -> Option<Value> {
+        match self.project.load().lexicons.get(id) {
+            Some(project) => Some(project.parsed.raw.clone()),
+            None => self.stored().get(id).map(|s| s.parsed.raw.clone()),
+        }
+    }
+
     /// Whether `plugin`'s uninstall kept `id`, untouched since.
     pub fn kept_from(&self, id: &str, plugin: &PluginOrigin) -> bool {
         self.stored()

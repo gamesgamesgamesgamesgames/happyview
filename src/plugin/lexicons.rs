@@ -13,6 +13,7 @@ use serde_json::Value;
 use crate::AppState;
 use crate::catalog::{CatalogError, PluginOrigin};
 use crate::event_log::{EventLog, Severity as EventSeverity, log_event};
+use crate::lexicon::compat::{self, Compatibility, LexiconMatch};
 use crate::lexicon::validate::Severity;
 use crate::plugin::{LoadedPlugin, PluginManifest};
 
@@ -243,8 +244,9 @@ pub struct Handed {
     pub plugin: String,
 }
 
-/// Installed plugins, other than those in `except`, that ship the copy of
-/// `id` this instance holds, each with its copy, in id order.
+/// Installed plugins, other than those in `except`, that ship a copy of `id`
+/// compatible with the one this instance holds, each with its copy: the one
+/// whose copy every other's is compatible with first, then in id order.
 pub async fn sharers(
     state: &AppState,
     id: &str,
@@ -256,6 +258,7 @@ pub async fn sharers(
         .await
         .map_err(CatalogError::Invalid)?;
     let loaded = state.plugin_registry.list().await;
+    let here = state.lexicons.held_document(id);
     let mut found: Vec<(PluginOrigin, Value)> = loaded
         .iter()
         .map(|p| p.as_ref())
@@ -263,32 +266,101 @@ pub async fn sharers(
         .filter(|p| !except.contains(&p.info.id))
         .filter_map(|p| {
             let lexicon = p.lexicons().iter().find(|l| id_of(l) == Some(id))?;
-            state
-                .lexicons
-                .holds_same(id, lexicon)
-                .then(|| (p.origin(), lexicon.clone()))
+            matches!(
+                compat::compare(here.as_ref()?, lexicon),
+                LexiconMatch::Compatible(_)
+            )
+            .then(|| (p.origin(), lexicon.clone()))
         })
         .collect();
     found.sort_by(|a, b| a.0.plugin_id.cmp(&b.0.plugin_id));
+    let covers = |copy: &Value| {
+        found.iter().all(|(_, other)| {
+            !matches!(
+                compat::compare(other, copy),
+                LexiconMatch::Incompatible(_) | LexiconMatch::Compatible(Compatibility::ExtendedBy)
+            )
+        })
+    };
+    if let Some(i) = found.iter().position(|(_, copy)| covers(copy)) {
+        let superset = found.remove(i);
+        found.insert(0, superset);
+    }
     Ok(found)
 }
 
-/// Gives `id` to the first of `sharers` once its holder has let it go.
+/// Who takes `id` over once its holder lets it go, and the settings it
+/// carries across, read while it is still here.
+pub struct Handoff {
+    pub sharers: Vec<(PluginOrigin, Value)>,
+    settings: Option<Settings>,
+}
+
+struct Settings {
+    backfill: bool,
+    token_cost: Option<i32>,
+    indexed: bool,
+    rate_limited: bool,
+}
+
+pub async fn handoff(
+    state: &AppState,
+    id: &str,
+    except: &[String],
+) -> Result<Handoff, CatalogError> {
+    let sharers = sharers(state, id, except).await?;
+    let settings = match sharers.is_empty() {
+        true => None,
+        false => state
+            .lexicons
+            .get_listing(&state.db, state.db_backend, id)
+            .await?
+            .map(|l| Settings {
+                backfill: l.backfill,
+                token_cost: l.token_cost,
+                indexed: l.indexed,
+                rate_limited: l.rate_limited,
+            }),
+    };
+    Ok(Handoff { sharers, settings })
+}
+
+/// Gives the lexicon to the first of `handoff`'s sharers once its holder has
+/// let it go, with the settings it had.
 pub async fn hand_to_sharer(
     state: &AppState,
-    sharers: Vec<(PluginOrigin, Value)>,
+    handoff: Handoff,
 ) -> Result<Option<String>, CatalogError> {
     let (db, backend) = (&state.db, state.db_backend);
-    for (origin, lexicon) in sharers {
+    for (origin, lexicon) in handoff.sharers {
         if state
             .lexicons
-            .put_plugin(db, backend, &origin, lexicon)
+            .put_plugin(db, backend, &origin, lexicon.clone())
             .await?
-            .is_some()
+            .is_none()
         {
-            notify_collections(state).await;
-            return Ok(Some(origin.plugin_id));
+            continue;
         }
+        if let Some(s) = &handoff.settings {
+            state
+                .lexicons
+                .put_plugin_settings(
+                    db,
+                    backend,
+                    &origin.plugin_id,
+                    crate::catalog::LexiconWrite {
+                        lexicon_json: lexicon,
+                        backfill: s.backfill,
+                        token_cost: s.token_cost,
+                        authority_did: None,
+                        indexed: s.indexed,
+                        rate_limited: s.rate_limited,
+                    },
+                )
+                .await?;
+        }
+        notify_collections(state).await;
+        return Ok(Some(origin.plugin_id));
     }
     Ok(None)
 }
