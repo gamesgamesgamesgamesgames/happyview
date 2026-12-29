@@ -287,6 +287,20 @@ pub(crate) async fn upsert_network(
     Ok(row.0)
 }
 
+/// Leaves the network rows `plugin_id`'s declarations tracked to no plugin.
+pub(crate) async fn forget_declarer(
+    db: &AnyPool,
+    backend: DatabaseBackend,
+    plugin_id: &str,
+) -> Result<(), sqlx::Error> {
+    let sql = adapt_sql(
+        "UPDATE happyview_lexicons SET declared_by = NULL WHERE source = 'network' AND declared_by = ?",
+        backend,
+    );
+    crate::db::query(&sql).bind(plugin_id).execute(db).await?;
+    Ok(())
+}
+
 /// Inserts the network row for `id` when no row has the id. `None` when one
 /// does.
 pub(crate) async fn insert_network(

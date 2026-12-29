@@ -988,6 +988,24 @@ impl LexiconCatalog {
         }))
     }
 
+    /// Forgets that `plugin_id`'s declarations tracked any network row, as
+    /// once it is removed: the rows are the operator's from then on.
+    pub async fn forget_declarer(
+        &self,
+        db: &AnyPool,
+        backend: DatabaseBackend,
+        plugin_id: &str,
+    ) -> Result<(), CatalogError> {
+        let _gate = self.write_gate.lock().await;
+        lexicon_rows::forget_declarer(db, backend, plugin_id).await?;
+        for stored in self.stored_mut().values_mut() {
+            if stored.declared_by.as_deref() == Some(plugin_id) {
+                stored.declared_by = None;
+            }
+        }
+        Ok(())
+    }
+
     /// The plugin whose declaration first tracked the network row for `id`.
     pub fn declared_by(&self, id: &str) -> Option<String> {
         self.stored()
