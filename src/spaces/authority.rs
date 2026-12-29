@@ -60,9 +60,6 @@ const PLC_LOCAL: &str = "local";
 /// its members' records name. The keys and the signed genesis operation are
 /// stored before the operation is submitted, and a failed submission fails the
 /// call, so no space is created on a DID the directory does not know.
-///
-/// Public so `tests/spaces_reference_interop.rs` can publish a space DID
-/// the reference PDS resolves; the space routes are its real callers.
 #[doc(hidden)]
 pub async fn create(
     state: &AppState,

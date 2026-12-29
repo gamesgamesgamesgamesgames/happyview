@@ -2543,33 +2543,8 @@ async fn stopped(
     NativeOutcome::Completed(result)
 }
 
-/// The `applyWrites` bodies that replay a repo's records onto its new host.
-///
-/// Pure, so interop tests can send the migration's request bodies to real hosts
-/// without an OAuth session.
-pub fn replay_batches(
-    space_uri: &str,
-    author_did: &str,
-    records: &[SpaceRecord],
-) -> Vec<serde_json::Value> {
-    records
-        .chunks(BATCH_SIZE)
-        .map(|chunk| {
-            let writes: Vec<serde_json::Value> =
-                chunk.iter().map(|r| write_op("create", r)).collect();
-            serde_json::json!({
-                "space": space_uri,
-                "repo": author_did,
-                "writes": writes,
-            })
-        })
-        .collect()
-}
-
 /// The `applyWrites` bodies of a catch-up round: the writes that take a host
 /// holding `before` to `after`.
-///
-/// Pure, like [`replay_batches`], so interop tests can send them to real hosts.
 pub fn catch_up_batches(
     space_uri: &str,
     author_did: &str,
