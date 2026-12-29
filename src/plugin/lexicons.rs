@@ -289,22 +289,78 @@ pub async fn sharers(
     Ok(found)
 }
 
-/// Gives `id` to the first of `sharers` once its holder has let it go.
+/// Who takes `id` over once its holder lets it go, and the settings it
+/// carries across, read while it is still here.
+pub struct Handoff {
+    pub sharers: Vec<(PluginOrigin, Value)>,
+    settings: Option<Settings>,
+}
+
+struct Settings {
+    backfill: bool,
+    token_cost: Option<i32>,
+    indexed: bool,
+    rate_limited: bool,
+}
+
+pub async fn handoff(
+    state: &AppState,
+    id: &str,
+    except: &[String],
+) -> Result<Handoff, CatalogError> {
+    let sharers = sharers(state, id, except).await?;
+    let settings = match sharers.is_empty() {
+        true => None,
+        false => state
+            .lexicons
+            .get_listing(&state.db, state.db_backend, id)
+            .await?
+            .map(|l| Settings {
+                backfill: l.backfill,
+                token_cost: l.token_cost,
+                indexed: l.indexed,
+                rate_limited: l.rate_limited,
+            }),
+    };
+    Ok(Handoff { sharers, settings })
+}
+
+/// Gives the lexicon to the first of `handoff`'s sharers once its holder has
+/// let it go, with the settings it had.
 pub async fn hand_to_sharer(
     state: &AppState,
-    sharers: Vec<(PluginOrigin, Value)>,
+    handoff: Handoff,
 ) -> Result<Option<String>, CatalogError> {
     let (db, backend) = (&state.db, state.db_backend);
-    for (origin, lexicon) in sharers {
+    for (origin, lexicon) in handoff.sharers {
         if state
             .lexicons
-            .put_plugin(db, backend, &origin, lexicon)
+            .put_plugin(db, backend, &origin, lexicon.clone())
             .await?
-            .is_some()
+            .is_none()
         {
-            notify_collections(state).await;
-            return Ok(Some(origin.plugin_id));
+            continue;
         }
+        if let Some(s) = &handoff.settings {
+            state
+                .lexicons
+                .put_plugin_settings(
+                    db,
+                    backend,
+                    &origin.plugin_id,
+                    crate::catalog::LexiconWrite {
+                        lexicon_json: lexicon,
+                        backfill: s.backfill,
+                        token_cost: s.token_cost,
+                        authority_did: None,
+                        indexed: s.indexed,
+                        rate_limited: s.rate_limited,
+                    },
+                )
+                .await?;
+        }
+        notify_collections(state).await;
+        return Ok(Some(origin.plugin_id));
     }
     Ok(None)
 }

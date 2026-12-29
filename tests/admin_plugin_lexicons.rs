@@ -1551,7 +1551,10 @@ async fn a_compatible_sharer_keeps_a_deleted_lexicons_records() {
     common::require_db!();
     let app = TestApp::new().await;
     let (status, body) = app
-        .post_json_status("/admin/lexicons", json!({ "lexicon_json": record() }))
+        .post_json_status(
+            "/admin/lexicons",
+            json!({ "lexicon_json": record(), "indexed": false }),
+        )
         .await;
     assert_eq!(status, 201, "{body}");
     let url = serve(&app, "b", json!({ "lexicons": [extended(), query()] }), "").await;
@@ -1565,4 +1568,8 @@ async fn a_compatible_sharer_keeps_a_deleted_lexicons_records() {
     assert_eq!(status, 200, "{body}");
     let lexicon = app.get_json(&format!("/admin/lexicons/{RECORD}")).await;
     assert_eq!(lexicon["plugin_id"], "b");
+    assert_eq!(
+        lexicon["indexed"], false,
+        "the operator's settings carry across"
+    );
 }

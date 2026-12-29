@@ -1020,8 +1020,8 @@ fn check_previewed(
 const PREVIEW_CHANGED: &str =
     "the plugin changed since it was previewed; preview it again and review what it asks for";
 
-/// A record script for a lexicon another source here holds is a named one, so it needs `record_scripts:named` whatever the
-/// manifest ships.
+/// A record script for a lexicon another source here holds is a named one,
+/// so it needs `record_scripts:named` whatever the manifest ships.
 fn check_record_scripts_here(
     state: &AppState,
     plugin: &LoadedPlugin,

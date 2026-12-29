@@ -171,7 +171,8 @@ pub fn covers(record_scripts: &[String], collection: &str) -> bool {
 pub enum RecordScriptsError {
     /// Wrong whatever this instance holds.
     Invalid(String),
-    /// Entries for lexicons another source here holds, which need `record_scripts:named` the plugin doesn't declare.
+    /// Entries for lexicons another source here holds, which need
+    /// `record_scripts:named` the plugin doesn't declare.
     HeldElsewhere(Vec<String>),
 }
 
