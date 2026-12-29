@@ -647,6 +647,13 @@ pub(super) struct ShippedLexicon {
     /// `held_elsewhere`.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub(super) held_by: Option<crate::catalog::LexiconHolder>,
+    /// For `shared`: how the plugin's copy relates to the one here.
+    #[serde(rename = "match", skip_serializing_if = "Option::is_none")]
+    pub(super) compatibility: Option<crate::lexicon::compat::Compatibility>,
+    /// For `held_elsewhere`: what the plugin's copy changes from the one
+    /// here.
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub(super) changes: Vec<crate::lexicon::compat::Change>,
 }
 
 #[derive(Serialize, Debug, Clone, Copy, PartialEq, Eq)]
@@ -657,10 +664,11 @@ pub(super) enum ShippedStatus {
     /// The plugin already owns it, or its uninstall kept it and installing
     /// it again takes it back.
     Owned,
-    /// Another source here holds an identical copy. It keeps it, and the
-    /// plugin uses it as its own.
+    /// Another source here holds a compatible copy. It keeps it, and the
+    /// plugin uses it.
     Shared,
-    /// Another source here holds a different copy, and keeps it.
+    /// Another source here holds a copy the plugin's can't be used with,
+    /// and keeps it.
     HeldElsewhere,
 }
 

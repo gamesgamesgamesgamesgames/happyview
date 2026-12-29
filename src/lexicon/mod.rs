@@ -1,6 +1,7 @@
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 
+pub mod compat;
 pub mod validate;
 
 /// The type of a lexicon's `main` definition.

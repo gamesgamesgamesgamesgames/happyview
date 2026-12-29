@@ -23,15 +23,52 @@ export type LexiconHolder =
   | { kind: "network" }
   | { kind: "plugin"; id: string };
 
+/** How a plugin's copy of a shared lexicon relates to the one here. */
+export type LexiconMatch =
+  "identical" | "equivalent" | "extends" | "extended_by";
+
+/** One way a plugin's copy of a lexicon differs from the one here. */
+export type LexiconChange = { path: string } & (
+  | { kind: "type_changed"; from: string; to: string }
+  | { kind: "constraint_changed" | "changed"; name: string }
+  | {
+      kind:
+        | "added_definition"
+        | "added_main_definition"
+        | "removed_definition"
+        | "added_property"
+        | "added_required_property"
+        | "removed_property"
+        | "became_required"
+        | "became_optional"
+        | "nullable_changed"
+        | "key_changed"
+        | "ref_changed"
+        | "added_union_ref"
+        | "removed_union_ref"
+        | "closed_changed"
+        | "added_known_value"
+        | "removed_known_value"
+        | "enum_changed"
+        | "const_changed"
+        | "default_changed"
+        | "added_error"
+        | "removed_error"
+        | "added_body"
+        | "removed_body"
+        | "encoding_changed";
+    }
+);
+
 /** A lexicon a plugin ships, and what installing it does here. */
 export interface ShippedLexicon {
   id: string;
   /** The main definition's type, such as `record` or `query`. */
   lexicon_type: string | null;
   /** `adds`: the install adds it, owned by the plugin. `owned`: the plugin
-   * already owns it. `shared`: another source here holds an identical copy
-   * the plugin uses. `held_elsewhere`: another source here keeps a different
-   * copy. */
+   * already owns it. `shared`: another source here holds a compatible copy
+   * the plugin uses. `held_elsewhere`: another source here keeps a copy the
+   * plugin's can't be used with. */
   status: "adds" | "owned" | "shared" | "held_elsewhere";
   /** A record lexicon that is indexed: one the install adds, or one the
    * plugin owns that is indexed now. */
@@ -41,6 +78,10 @@ export interface ShippedLexicon {
   backfills: boolean;
   /** Who holds it, for `shared` and `held_elsewhere`. */
   held_by?: LexiconHolder | null;
+  /** For `shared`: how the plugin's copy relates to the one here. */
+  match?: LexiconMatch;
+  /** For `held_elsewhere`: what the plugin's copy changes. */
+  changes?: LexiconChange[];
 }
 
 export interface CapabilityReport {

@@ -205,6 +205,9 @@ pub enum AppError {
 pub struct HeldLexicon {
     pub id: String,
     pub held_by: Option<crate::catalog::LexiconHolder>,
+    /// What the plugin's copy changes from the one held, when it differs.
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub changes: Vec<crate::lexicon::compat::Change>,
 }
 
 /// The envelope code a record import answers with when the storage that
