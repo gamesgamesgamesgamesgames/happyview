@@ -3,5 +3,7 @@
 
 pub mod check;
 pub mod cli;
+pub mod local;
 pub mod manifest;
+pub mod merge;
 pub mod package;

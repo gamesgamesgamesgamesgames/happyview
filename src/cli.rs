@@ -2,8 +2,11 @@
 //! other binaries: there are few of them and none takes more than a path and
 //! a repeated flag.
 
+use std::collections::BTreeMap;
 use std::ffi::OsString;
 use std::path::PathBuf;
+
+use crate::template::merge::Resolution;
 
 pub const USAGE: &str = "\
 usage:
@@ -18,7 +21,14 @@ usage:
   happyview template check <package> [--plugin <dir>]...
                                               check a template package and build it
   happyview template test <package> [--plugin <dir>]... [filter]
-                                              run a template package's tests/";
+                                              run a template package's tests/
+  happyview template add <root> <package|url> [--sha256 <hex>] [--keep|--replace <path>]...
+                                              install a template into the project at <root>
+  happyview template upgrade <root> <package|url> [--sha256 <hex>] [--keep|--replace|--remove <path>]...
+                                              upgrade an installed template to the package given
+  happyview template remove <root> <id> [--keep-files] [--keep|--remove <path>]...
+                                              take a template out of the project
+  happyview template list <root>              list the project's installed templates";
 
 #[derive(Debug, PartialEq, Eq)]
 pub enum Command {
@@ -41,6 +51,27 @@ pub enum TemplateCommand {
         package: PathBuf,
         plugin_dirs: Vec<PathBuf>,
         filter: Option<String>,
+    },
+    Add {
+        root: PathBuf,
+        package: String,
+        sha256: Option<String>,
+        resolutions: BTreeMap<String, Resolution>,
+    },
+    Upgrade {
+        root: PathBuf,
+        package: String,
+        sha256: Option<String>,
+        resolutions: BTreeMap<String, Resolution>,
+    },
+    Remove {
+        root: PathBuf,
+        id: String,
+        keep_files: bool,
+        resolutions: BTreeMap<String, Resolution>,
+    },
+    List {
+        root: PathBuf,
     },
 }
 
@@ -193,21 +224,49 @@ fn parse_inner(mut args: impl Iterator<Item = OsString>) -> Result<Command, Stri
 fn parse_template(mut args: impl Iterator<Item = OsString>) -> Result<TemplateCommand, String> {
     let sub = args
         .next()
-        .ok_or("template needs a subcommand: check or test")?;
+        .ok_or("template needs a subcommand: check, test, add, upgrade, remove, or list")?;
     let sub = sub.to_string_lossy().into_owned();
     let mut plugin_dirs = Vec::new();
+    let mut sha256 = None;
+    let mut keep_files = false;
+    let mut resolutions = BTreeMap::new();
     let mut positional: Vec<OsString> = Vec::new();
+    let takes = |flag: &str| -> bool {
+        match sub.as_str() {
+            "check" | "test" => flag == "--plugin",
+            "add" => matches!(flag, "--sha256" | "--keep" | "--replace"),
+            "upgrade" => matches!(flag, "--sha256" | "--keep" | "--replace" | "--remove"),
+            "remove" => matches!(flag, "--keep-files" | "--keep" | "--remove"),
+            _ => false,
+        }
+    };
     while let Some(arg) = args.next() {
         let text = arg.to_string_lossy().into_owned();
+        if !text.starts_with('-') {
+            positional.push(arg);
+            continue;
+        }
+        if !takes(&text) {
+            return Err(format!("unknown option '{text}' for template {sub}"));
+        }
+        let mut value = |what: &str| {
+            args.next()
+                .map(|v| v.to_string_lossy().into_owned())
+                .ok_or_else(|| format!("{text} needs {what}"))
+        };
         match text.as_str() {
-            "--plugin" => {
-                let dir = args.next().ok_or("--plugin needs a directory")?;
-                plugin_dirs.push(dir.into());
+            "--plugin" => plugin_dirs.push(PathBuf::from(value("a directory")?)),
+            "--sha256" => sha256 = Some(value("a hash")?),
+            "--keep-files" => keep_files = true,
+            "--keep" | "--replace" | "--remove" => {
+                let resolution = match text.as_str() {
+                    "--keep" => Resolution::Keep,
+                    "--replace" => Resolution::Replace,
+                    _ => Resolution::Remove,
+                };
+                resolutions.insert(value("a project path")?, resolution);
             }
-            flag if flag.starts_with('-') => {
-                return Err(format!("unknown option '{flag}' for template {sub}"));
-            }
-            _ => positional.push(arg),
+            _ => unreachable!("checked by takes"),
         }
     }
     let mut positional = positional.into_iter();
@@ -225,6 +284,34 @@ fn parse_template(mut args: impl Iterator<Item = OsString>) -> Result<TemplateCo
             package: next("a package: happyview template test <package>")?.into(),
             plugin_dirs,
             filter: positional.next().map(|f| f.to_string_lossy().into_owned()),
+        },
+        "add" | "upgrade" => {
+            let root = next("a project root and a package")?.into();
+            let package = next("a package")?.to_string_lossy().into_owned();
+            if sub == "add" {
+                TemplateCommand::Add {
+                    root,
+                    package,
+                    sha256,
+                    resolutions,
+                }
+            } else {
+                TemplateCommand::Upgrade {
+                    root,
+                    package,
+                    sha256,
+                    resolutions,
+                }
+            }
+        }
+        "remove" => TemplateCommand::Remove {
+            root: next("a project root and a template id")?.into(),
+            id: next("a template id")?.to_string_lossy().into_owned(),
+            keep_files,
+            resolutions,
+        },
+        "list" => TemplateCommand::List {
+            root: next("a project root: happyview template list <root>")?.into(),
         },
         other => return Err(format!("unknown template subcommand '{other}'")),
     };
@@ -308,6 +395,63 @@ mod tests {
             parse_args(&["template", "nope"])
                 .unwrap_err()
                 .contains("unknown template subcommand 'nope'")
+        );
+    }
+
+    #[test]
+    fn template_add_upgrade_and_remove_take_their_choices() {
+        assert_eq!(
+            parse_args(&[
+                "template",
+                "add",
+                "app",
+                "pkg.tar.gz",
+                "--sha256",
+                "ab",
+                "--keep",
+                "src/a.lua",
+                "--replace",
+                "src/b.lua",
+            ]),
+            Ok(Command::Template(TemplateCommand::Add {
+                root: "app".into(),
+                package: "pkg.tar.gz".into(),
+                sha256: Some("ab".into()),
+                resolutions: BTreeMap::from([
+                    ("src/a.lua".to_string(), Resolution::Keep),
+                    ("src/b.lua".to_string(), Resolution::Replace),
+                ]),
+            }))
+        );
+        assert_eq!(
+            parse_args(&["template", "remove", "app", "bookmarks", "--keep-files"]),
+            Ok(Command::Template(TemplateCommand::Remove {
+                root: "app".into(),
+                id: "bookmarks".into(),
+                keep_files: true,
+                resolutions: BTreeMap::new(),
+            }))
+        );
+        assert_eq!(
+            parse_args(&["template", "list", "app"]),
+            Ok(Command::Template(TemplateCommand::List {
+                root: "app".into()
+            }))
+        );
+        assert!(
+            parse_args(&["template", "add", "app", "pkg", "--remove", "x"])
+                .unwrap_err()
+                .contains("unknown option '--remove' for template add")
+        );
+        assert!(
+            parse_args(&["template", "upgrade", "app"])
+                .unwrap_err()
+                .contains("needs a package")
+        );
+        assert!(
+            parse_args(&["template", "add", "app", "pkg", "--keep"])
+                .unwrap_err()
+                .contains("--keep needs a project path")
         );
     }
 
