@@ -4,6 +4,25 @@ use hickory_resolver::proto::rr::RData;
 use crate::error::AppError;
 use crate::profile::resolve_pds_endpoint;
 
+/// Why an NSID's authority couldn't be resolved.
+#[derive(Debug)]
+pub enum AuthorityLookup {
+    /// DNS answers that the NSID has no authority: no `_lexicon` record, or
+    /// none with a `did=` value.
+    Missing(String),
+    /// Anything else, such as a timeout or a server failure, which may pass.
+    Failed(AppError),
+}
+
+impl From<AuthorityLookup> for AppError {
+    fn from(e: AuthorityLookup) -> Self {
+        match e {
+            AuthorityLookup::Missing(message) => AppError::BadRequest(message),
+            AuthorityLookup::Failed(e) => e,
+        }
+    }
+}
+
 /// Resolve the authority DID and PDS endpoint for the given NSID.
 ///
 /// 1. Extract the authority from the NSID (all segments except the last).
@@ -15,18 +34,42 @@ pub async fn resolve_nsid_authority(
     plc_url: &str,
     nsid: &str,
 ) -> Result<(String, String), AppError> {
-    let domain =
-        happyview_nsid::nsid_authority(nsid).map_err(|e| AppError::BadRequest(e.to_string()))?;
+    Ok(lookup_nsid_authority(http, plc_url, nsid).await?)
+}
+
+/// [`resolve_nsid_authority`], telling an NSID with no authority apart from
+/// a lookup that failed.
+pub async fn lookup_nsid_authority(
+    http: &reqwest::Client,
+    plc_url: &str,
+    nsid: &str,
+) -> Result<(String, String), AuthorityLookup> {
+    let failed = AuthorityLookup::Failed;
+    let domain = happyview_nsid::nsid_authority(nsid)
+        .map_err(|e| failed(AppError::BadRequest(e.to_string())))?;
 
     let lookup_name = format!("_lexicon.{domain}.");
 
     let resolver = Resolver::builder_tokio()
-        .map_err(|e| AppError::Internal(format!("failed to create DNS resolver: {e}")))?
+        .map_err(|e| {
+            failed(AppError::Internal(format!(
+                "failed to create DNS resolver: {e}"
+            )))
+        })?
         .build()
-        .map_err(|e| AppError::Internal(format!("failed to build DNS resolver: {e}")))?;
+        .map_err(|e| {
+            failed(AppError::Internal(format!(
+                "failed to build DNS resolver: {e}"
+            )))
+        })?;
 
     let txt_lookup = resolver.txt_lookup(&lookup_name).await.map_err(|e| {
-        AppError::BadRequest(format!("DNS TXT lookup failed for {lookup_name}: {e}"))
+        let message = format!("DNS TXT lookup failed for {lookup_name}: {e}");
+        if e.is_nx_domain() || e.is_no_records_found() {
+            AuthorityLookup::Missing(message)
+        } else {
+            failed(AppError::BadRequest(message))
+        }
     })?;
 
     let did = txt_lookup
@@ -42,10 +85,14 @@ pub async fn resolve_nsid_authority(
             s.strip_prefix("did=")
         })
         .next()
-        .ok_or_else(|| AppError::BadRequest(format!("no did= TXT record found at {lookup_name}")))?
+        .ok_or_else(|| {
+            AuthorityLookup::Missing(format!("no did= TXT record found at {lookup_name}"))
+        })?
         .to_string();
 
-    let pds_endpoint = resolve_pds_endpoint(http, plc_url, &did).await?;
+    let pds_endpoint = resolve_pds_endpoint(http, plc_url, &did)
+        .await
+        .map_err(failed)?;
 
     Ok((did, pds_endpoint))
 }
@@ -84,14 +131,51 @@ pub async fn fetch_lexicon_from_pds(
         .await
         .map_err(|e| AppError::Internal(format!("invalid PDS response: {e}")))?;
 
-    body.get("value")
+    let value = body
+        .get("value")
         .cloned()
-        .ok_or_else(|| AppError::Internal("PDS response missing 'value' field".into()))
+        .ok_or_else(|| AppError::Internal("PDS response missing 'value' field".into()))?;
+    match value.get("id").and_then(serde_json::Value::as_str) {
+        Some(id) if id == nsid => Ok(value),
+        Some(id) => Err(AppError::BadRequest(format!(
+            "the lexicon record for {nsid} in {did}'s repo declares the id '{id}'"
+        ))),
+        None => Err(AppError::BadRequest(format!(
+            "the lexicon record for {nsid} in {did}'s repo has no id"
+        ))),
+    }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[tokio::test]
+    async fn a_lexicon_record_must_declare_the_nsid_it_was_fetched_as() {
+        use wiremock::matchers::{method, path};
+        use wiremock::{Mock, MockServer, ResponseTemplate};
+
+        let pds = MockServer::start().await;
+        Mock::given(method("GET"))
+            .and(path("/xrpc/com.atproto.repo.getRecord"))
+            .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({
+                "value": { "lexicon": 1, "id": "com.example.other", "defs": {} },
+            })))
+            .mount(&pds)
+            .await;
+        let http = reqwest::Client::new();
+        let fetched =
+            fetch_lexicon_from_pds(&http, &pds.uri(), "did:plc:authority", "com.example.thing")
+                .await;
+        assert!(
+            matches!(fetched, Err(AppError::BadRequest(_))),
+            "{fetched:?}"
+        );
+        let fetched =
+            fetch_lexicon_from_pds(&http, &pds.uri(), "did:plc:authority", "com.example.other")
+                .await;
+        assert!(fetched.is_ok(), "{fetched:?}");
+    }
 
     #[test]
     fn nsid_too_few_segments_is_error() {

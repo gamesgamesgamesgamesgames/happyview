@@ -410,6 +410,12 @@ pub(super) struct PluginSummary {
     pub(super) registry: Option<PluginRegistryStatus>,
     pub(super) plugin_type: String,
     pub(super) namespace: Option<String>,
+    /// An interpreter's language, as scripts name it.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(super) language_id: Option<String>,
+    /// The file extensions an interpreter runs. Empty for any other plugin.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub(super) extensions: Vec<String>,
     #[serde(default)]
     pub(super) dependencies: Vec<crate::plugin::PluginDependency>,
     #[serde(default)]
@@ -502,6 +508,14 @@ pub(super) struct OfficialPluginSummary {
     /// The publisher's long-form prose, as published. Empty for a
     /// GitHub-sourced entry, which has no profile record behind it.
     pub(super) sections: crate::plugin::official_registry::PluginSections,
+    /// The latest version's licence, as an SPDX expression.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub(super) license: Option<String>,
+    /// The name a library plugin is required by, from the latest version.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub(super) namespace: Option<String>,
+    pub(super) keywords: Vec<String>,
+    pub(super) authors: Vec<crate::plugin::official_registry::CatalogueAuthor>,
 }
 
 #[derive(Serialize)]
@@ -623,6 +637,12 @@ pub(super) struct PluginPreviewResponse {
     pub(super) wasm_url: String,
     pub(super) plugin_type: String,
     pub(super) namespace: Option<String>,
+    /// An interpreter's language, as scripts name it.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(super) language_id: Option<String>,
+    /// The file extensions an interpreter runs. Empty for any other plugin.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub(super) extensions: Vec<String>,
     #[serde(default)]
     pub(super) dependencies: Vec<crate::plugin::PluginDependency>,
     #[serde(default)]
@@ -651,6 +671,10 @@ pub(super) struct ShippedLexicon {
     /// backfill runs once, at install, so it's never set on one the plugin
     /// already owns.
     pub(super) backfills: bool,
+    /// Who holds it, when the plugin doesn't: for `shared` and
+    /// `held_elsewhere`.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub(super) held_by: Option<crate::catalog::LexiconHolder>,
 }
 
 #[derive(Serialize, Debug, Clone, Copy, PartialEq, Eq)]
@@ -658,9 +682,13 @@ pub(super) struct ShippedLexicon {
 pub(super) enum ShippedStatus {
     /// The install adds it, owned by the plugin.
     Adds,
-    /// The plugin already owns it.
+    /// The plugin already owns it, or its uninstall kept it and installing
+    /// it again takes it back.
     Owned,
-    /// Another source here holds it, and keeps it.
+    /// Another source here holds an identical copy. It keeps it, and the
+    /// plugin uses it as its own.
+    Shared,
+    /// Another source here holds a different copy, and keeps it.
     HeldElsewhere,
 }
 

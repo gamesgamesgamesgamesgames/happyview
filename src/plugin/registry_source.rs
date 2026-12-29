@@ -11,7 +11,9 @@ use std::collections::{BTreeMap, HashMap};
 
 use serde::Deserialize;
 
-use super::official_registry::{CatalogueEntry, ChannelEntry, PluginSections, ReleaseEntry};
+use super::official_registry::{
+    CatalogueAuthor, CatalogueEntry, ChannelEntry, PluginSections, ReleaseEntry,
+};
 
 /// How many versions one `listVersions` page asks for: the registry's own
 /// ceiling, so a project's whole history is usually one request.
@@ -338,9 +340,21 @@ pub struct ProjectView {
     #[serde(default)]
     pub banner: Option<ImageView>,
     #[serde(default)]
+    pub keywords: Vec<String>,
+    #[serde(default)]
+    pub authors: Vec<AuthorView>,
+    #[serde(default)]
     pub lifecycle: ProjectLifecycle,
     #[serde(default)]
     pub indexed_at: Option<String>,
+}
+
+/// A project author. The registry may also send an email, which is not read.
+#[derive(Debug, Clone, Deserialize)]
+pub struct AuthorView {
+    pub name: String,
+    #[serde(default)]
+    pub url: Option<String>,
 }
 
 impl ProjectView {
@@ -379,6 +393,16 @@ impl ProjectView {
         out.push_str(self.publication.icon.as_deref().unwrap_or(""));
         out.push('\u{1f}');
         out.push_str(self.banner.as_ref().map(|b| b.cid.as_str()).unwrap_or(""));
+        for keyword in &self.keywords {
+            out.push('\u{1d}');
+            out.push_str(keyword);
+        }
+        for author in &self.authors {
+            out.push('\u{1c}');
+            out.push_str(&author.name);
+            out.push('\u{1f}');
+            out.push_str(author.url.as_deref().unwrap_or(""));
+        }
         // BTreeMap, so the order is the same on every read.
         for (channel, c) in &self.channels {
             out.push('\u{1e}');
@@ -523,6 +547,12 @@ pub struct PluginArtifact {
     pub manifest: BlobRef,
     #[serde(default)]
     pub plugin_type: Option<String>,
+    /// An SPDX expression.
+    #[serde(default)]
+    pub license: Option<String>,
+    /// The name a library plugin is required by.
+    #[serde(default)]
+    pub namespace: Option<String>,
     #[serde(default)]
     pub sections: PluginSections,
     /// Each key is `env:<name>` or a project's at-uri; each value a Cargo
@@ -938,6 +968,17 @@ fn build_entry(
         channels,
         releases,
         sections,
+        license: latest.as_ref().and_then(|v| v.artifact.license.clone()),
+        namespace: latest.as_ref().and_then(|v| v.artifact.namespace.clone()),
+        keywords: project.keywords.clone(),
+        authors: project
+            .authors
+            .iter()
+            .map(|a| CatalogueAuthor {
+                name: a.name.clone(),
+                url: a.url.clone(),
+            })
+            .collect(),
         lifecycle_state: project.lifecycle.state.clone(),
         fingerprint,
         id: project.name,
@@ -1306,6 +1347,69 @@ mod tests {
         );
         assert_eq!(lua.sections.security.as_deref(), Some("Report privately."));
         assert_eq!(lua.sections.changelog.as_deref(), Some("- 1.2.0 notes"));
+        assert_eq!(lua.license.as_deref(), Some("MIT"));
+    }
+
+    #[tokio::test]
+    async fn the_catalogue_carries_the_registry_page_facts() {
+        let server = MockServer::start().await;
+        let mut lua = project(
+            HP,
+            "lua",
+            serde_json::json!({ "latest": channel(HP, "lua", "1.2.0", "active", "available") }),
+        );
+        lua["keywords"] = serde_json::json!(["lua", "interpreter"]);
+        lua["authors"] = serde_json::json!([
+            { "name": "Ada", "url": "https://example.com/ada", "email": "ada@example.com" },
+            { "name": "Grace" },
+        ]);
+        mount_projects(&server, serde_json::json!([lua])).await;
+        let mut latest = version(HP, "lua", "1.2.0", "active", true, "available");
+        latest["artifact"]["namespace"] = "lua-tools".into();
+        latest["artifact"]["license"] = "MIT OR Apache-2.0".into();
+        mount_versions(&server, HP, "lua", serde_json::json!([latest])).await;
+
+        let entries = fetch_catalogue(&reqwest::Client::new(), &source(&server))
+            .await
+            .unwrap();
+        let lua = &entries[0];
+        assert_eq!(lua.keywords, ["lua", "interpreter"]);
+        assert_eq!(
+            lua.authors,
+            [
+                CatalogueAuthor {
+                    name: "Ada".into(),
+                    url: Some("https://example.com/ada".into())
+                },
+                CatalogueAuthor {
+                    name: "Grace".into(),
+                    url: None
+                },
+            ]
+        );
+        assert_eq!(lua.license.as_deref(), Some("MIT OR Apache-2.0"));
+        assert_eq!(lua.namespace.as_deref(), Some("lua-tools"));
+        assert!(
+            !serde_json::to_string(lua)
+                .unwrap()
+                .contains("ada@example.com"),
+            "an author's email is never passed on"
+        );
+    }
+
+    #[test]
+    fn keywords_and_authors_move_the_fingerprint() {
+        let base: ProjectView =
+            serde_json::from_value(project(HP, "lua", serde_json::json!({}))).unwrap();
+        let mut tagged = base.clone();
+        tagged.keywords.push("lua".into());
+        let mut credited = base.clone();
+        credited.authors.push(AuthorView {
+            name: "Ada".into(),
+            url: None,
+        });
+        assert_ne!(base.fingerprint(), tagged.fingerprint());
+        assert_ne!(base.fingerprint(), credited.fingerprint());
     }
 
     #[tokio::test]

@@ -1251,6 +1251,7 @@ mod tests {
             .put_network(
                 &state.db,
                 state.db_backend,
+                NET,
                 LexiconWrite {
                     lexicon_json: net_json("v1"),
                     backfill: false,
@@ -1289,6 +1290,71 @@ mod tests {
             fresh.get(NET).await.unwrap().revision,
             2,
             "the row moved too"
+        );
+    }
+
+    #[tokio::test]
+    async fn a_schema_event_whose_document_names_another_id_changes_nothing() {
+        let state = network_state().await;
+        let mut other = net_json("v2");
+        other["id"] = "com.example.elsewhere".into();
+        let outcome =
+            handle_lexicon_schema_event(&state, AUTHORITY, &net_event("update", Some(other))).await;
+        assert_eq!(outcome, RecordOutcome::Invalid);
+        let net = state.lexicons.get_network(NET).await.unwrap();
+        assert_eq!(
+            (net.parsed.revision, net.parsed.raw["id"].clone()),
+            (1, NET.into())
+        );
+        assert!(state.lexicons.get("com.example.elsewhere").await.is_none());
+    }
+
+    #[tokio::test]
+    async fn an_aligned_authority_is_the_only_one_whose_events_apply() {
+        let state = network_state().await;
+        let resolved = "did:plc:resolvednow";
+        assert!(
+            state
+                .lexicons
+                .align_network_authority(&state.db, state.db_backend, NET, resolved)
+                .await
+                .unwrap()
+        );
+        assert!(
+            !state
+                .lexicons
+                .align_network_authority(&state.db, state.db_backend, NET, resolved)
+                .await
+                .unwrap()
+        );
+        let fresh = crate::catalog::LexiconCatalog::detached();
+        fresh.load_from_db(&state.db).await.unwrap();
+        assert_eq!(
+            fresh
+                .get_network(NET)
+                .await
+                .unwrap()
+                .authority_did
+                .as_deref(),
+            Some(resolved)
+        );
+
+        let mut stale = net_event("update", Some(net_json("from the old authority")));
+        stale.did = AUTHORITY.to_string();
+        assert_eq!(
+            handle_lexicon_schema_event(&state, AUTHORITY, &stale).await,
+            RecordOutcome::SchemaEvent
+        );
+        let mut current = net_event("update", Some(net_json("v2")));
+        current.did = resolved.to_string();
+        assert_eq!(
+            handle_lexicon_schema_event(&state, resolved, &current).await,
+            RecordOutcome::SchemaEvent
+        );
+        let net = state.lexicons.get_network(NET).await.unwrap();
+        assert_eq!(
+            (net.parsed.revision, net.parsed.raw["description"].clone()),
+            (2, "v2".into())
         );
     }
 
@@ -1374,6 +1440,7 @@ mod tests {
             .put_network(
                 &state.db,
                 state.db_backend,
+                "com.example.schema",
                 crate::catalog::LexiconWrite {
                     lexicon_json: schema_event("create").record.unwrap(),
                     backfill: false,

@@ -97,6 +97,14 @@ pub struct CatalogueEntry {
     /// The publisher's long-form prose, from the latest version's artifact,
     /// with that version's changelog.
     pub sections: PluginSections,
+    /// The latest version's licence, as an SPDX expression.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub license: Option<String>,
+    /// The name a library plugin is required by, from the latest version.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub namespace: Option<String>,
+    pub keywords: Vec<String>,
+    pub authors: Vec<CatalogueAuthor>,
     /// The project's own lifecycle state.
     pub lifecycle_state: String,
     /// What the project looked like in `searchProjects` when this entry was
@@ -105,6 +113,14 @@ pub struct CatalogueEntry {
     /// never serialised, so the catalogue's wire shape does not carry it.
     #[serde(skip)]
     pub fingerprint: String,
+}
+
+/// A project author, as the catalogue shows them.
+#[derive(Debug, Clone, Serialize, PartialEq)]
+pub struct CatalogueAuthor {
+    pub name: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub url: Option<String>,
 }
 
 /// The four long-form fields a plugin version's artifact carries. CommonMark
@@ -653,6 +669,10 @@ mod tests {
             fingerprint: String::new(),
             releases: vec![],
             sections: Default::default(),
+            license: None,
+            namespace: None,
+            keywords: Vec::new(),
+            authors: Vec::new(),
             banner_url: None,
         }
     }

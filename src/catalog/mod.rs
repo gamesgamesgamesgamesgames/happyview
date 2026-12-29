@@ -19,7 +19,8 @@ pub mod scripts;
 pub(crate) mod testing;
 
 pub use lexicons::{
-    LexiconCatalog, LexiconListing, LexiconWrite, NetworkLexicon, NetworkWriteError,
+    LexiconCatalog, LexiconHolder, LexiconListing, LexiconWrite, NetworkLexicon, NetworkWriteError,
+    PluginOrigin,
 };
 pub use scripts::{DASHBOARD_CHUNK_NAME, ManualScript, ScriptCatalog, ScriptListing, ScriptWrite};
 

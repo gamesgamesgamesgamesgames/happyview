@@ -7,8 +7,9 @@ use sha2::{Digest, Sha256};
 use std::collections::{HashMap, HashSet};
 
 use crate::AppState;
+use crate::catalog::PluginOrigin;
 use crate::db::{adapt_sql, now_rfc3339};
-use crate::error::AppError;
+use crate::error::{AppError, HeldLexicon};
 use crate::event_log::{EventLog, Severity, log_event};
 use crate::plugin::capabilities;
 use crate::plugin::compat;
@@ -21,7 +22,7 @@ use crate::plugin::official_registry::{
     CatalogueEntry, OFFICIAL_PUBLISHER_DID, OfficialRegistryState, ReleaseEntry,
 };
 use crate::plugin::publisher::Pick;
-use crate::plugin::records::HeldElsewhere;
+use crate::plugin::records::{HeldElsewhere, RecordScriptsError};
 use crate::plugin::reference;
 use crate::plugin::registry_source::{LATEST, RegistrySource, TRACKS, VersionView};
 use crate::plugin::{LoadedPlugin, PluginSource, PluginType, RegistryInstall};
@@ -371,11 +372,13 @@ use super::types::{
     UpdatePluginSettingsBody,
 };
 
-/// The type/namespace/dependency/host/capability fields shared by every
+/// The type/namespace/language/dependency/host/capability fields shared by every
 /// `PluginSummary` and `PluginPreviewResponse` response.
 struct CapabilityFields {
     plugin_type: String,
     namespace: Option<String>,
+    language_id: Option<String>,
+    extensions: Vec<String>,
     dependencies: Vec<crate::plugin::PluginDependency>,
     allowed_hosts: Vec<String>,
     capabilities: capabilities::CapabilityReport,
@@ -410,6 +413,8 @@ fn capability_fields(p: &LoadedPlugin, held: &HeldElsewhere) -> CapabilityFields
     CapabilityFields {
         plugin_type: p.plugin_type().as_str().to_string(),
         namespace: p.namespace().map(String::from),
+        language_id: p.language_id().map(String::from),
+        extensions: p.extensions().into_iter().map(String::from).collect(),
         dependencies: p.dependencies().to_vec(),
         allowed_hosts: p.allowed_hosts().to_vec(),
         capabilities: report,
@@ -518,6 +523,8 @@ fn summarize(
         registry: registry_status(row, &p.info.version, entry),
         plugin_type: cap_fields.plugin_type,
         namespace: cap_fields.namespace,
+        language_id: cap_fields.language_id,
+        extensions: cap_fields.extensions,
         dependencies: cap_fields.dependencies,
         allowed_hosts: cap_fields.allowed_hosts,
         capabilities: cap_fields.capabilities,
@@ -548,7 +555,7 @@ async fn summary_of(
 
 /// The lexicons `p` ships that another source here already holds.
 fn held_elsewhere(state: &AppState, p: &LoadedPlugin) -> HeldElsewhere {
-    HeldElsewhere::of(state, &p.info.id, p.manifest.as_ref())
+    HeldElsewhere::of(state, &p.origin(), p.manifest.as_ref())
 }
 
 /// What `summary` says about `p` on this instance: its lexicons, and what its
@@ -578,6 +585,7 @@ fn shipped_lexicons(
     held: &HeldElsewhere,
     backfills: bool,
 ) -> Vec<ShippedLexicon> {
+    let origin = p.origin();
     p.lexicons()
         .iter()
         .filter_map(|l| {
@@ -586,17 +594,25 @@ fn shipped_lexicons(
                 .pointer("/defs/main/type")
                 .and_then(serde_json::Value::as_str)
                 .map(str::to_string);
-            let status = if held.contains(id) {
+            let status = if held.differs(id) {
                 ShippedStatus::HeldElsewhere
-            } else if state.lexicons.plugin_owner(id).as_deref() == Some(p.info.id.as_str()) {
+            } else if state.lexicons.plugin_owner(id).as_deref() == Some(p.info.id.as_str())
+                || state.lexicons.kept_from(id, &origin)
+            {
                 ShippedStatus::Owned
+            } else if state.lexicons.held_by_other_than(id, &origin) {
+                ShippedStatus::Shared
             } else {
                 ShippedStatus::Adds
+            };
+            let held_by = match status {
+                ShippedStatus::Shared | ShippedStatus::HeldElsewhere => state.lexicons.holder(id),
+                ShippedStatus::Adds | ShippedStatus::Owned => None,
             };
             let record = lexicon_type.as_deref() == Some("record");
             let indexes = match status {
                 ShippedStatus::Adds => record,
-                ShippedStatus::Owned => state.lexicons.is_indexed(id),
+                ShippedStatus::Owned | ShippedStatus::Shared => state.lexicons.is_indexed(id),
                 ShippedStatus::HeldElsewhere => false,
             };
             Some(ShippedLexicon {
@@ -605,6 +621,7 @@ fn shipped_lexicons(
                 status,
                 indexes,
                 backfills: status == ShippedStatus::Adds && indexes && backfills,
+                held_by,
             })
         })
         .collect()
@@ -914,7 +931,7 @@ pub(super) async fn preview(
         .map_err(|e| load_failed(None, e))?;
 
     let held = held_elsewhere(&state, &plugin);
-    check_record_scripts_here(&plugin, &held)?;
+    check_record_scripts_here(&state, &plugin, &held)?;
     let cap_fields = capability_fields(&plugin, &held);
     let pres = presentation_fields(&plugin);
     let sha256 = hex::encode(Sha256::digest(&plugin.wasm_bytes));
@@ -944,6 +961,8 @@ pub(super) async fn preview(
         wasm_url: preview.wasm_url,
         plugin_type: cap_fields.plugin_type,
         namespace: cap_fields.namespace,
+        language_id: cap_fields.language_id,
+        extensions: cap_fields.extensions,
         dependencies: cap_fields.dependencies,
         allowed_hosts: cap_fields.allowed_hosts,
         capabilities: cap_fields.capabilities,
@@ -1003,16 +1022,42 @@ fn check_previewed(
 const PREVIEW_CHANGED: &str =
     "the plugin changed since it was previewed; preview it again and review what it asks for";
 
-/// A record script for a lexicon another source here holds is a named one,
-/// so it needs `record_scripts:named` whatever the manifest ships.
-fn check_record_scripts_here(plugin: &LoadedPlugin, held: &HeldElsewhere) -> Result<(), AppError> {
-    match plugin.manifest.as_ref() {
-        Some(manifest) => {
-            crate::plugin::records::validate(manifest, held).map_err(AppError::BadRequest)
-        }
-        None => Ok(()),
-    }
+/// A record script for a lexicon another source here holds is a named one, so it needs `record_scripts:named` whatever the
+/// manifest ships.
+fn check_record_scripts_here(
+    state: &AppState,
+    plugin: &LoadedPlugin,
+    held: &HeldElsewhere,
+) -> Result<(), AppError> {
+    let Some(manifest) = plugin.manifest.as_ref() else {
+        return Ok(());
+    };
+    let Err(e) = crate::plugin::records::validate(manifest, held) else {
+        return Ok(());
+    };
+    let message = e.to_string();
+    Err(match e {
+        RecordScriptsError::Invalid(_) => AppError::XrpcError {
+            status: StatusCode::BAD_REQUEST,
+            code: NOT_INSTALLABLE_HERE,
+            message,
+        },
+        RecordScriptsError::HeldElsewhere(ids) => AppError::LexiconConflict {
+            message,
+            lexicons: ids
+                .into_iter()
+                .map(|id| HeldLexicon {
+                    held_by: state.lexicons.holder(&id),
+                    id,
+                })
+                .collect(),
+        },
+    })
 }
+
+/// How a refusal for a plugin read fine that this instance won't install is
+/// coded, so a client doesn't say it couldn't read the plugin.
+const NOT_INSTALLABLE_HERE: &str = "NotInstallableHere";
 
 /// What the event log records of what an install granted.
 fn log_grants(detail: &mut serde_json::Value, grants: &Grants) {
@@ -1189,7 +1234,7 @@ pub(super) async fn install(state: &AppState, req: Install<'_>) -> Result<Instal
     // operator's consent is to everything the manifest declares and ships.
     let held = held_elsewhere(state, &plugin);
     check_previewed(preview_digest, &preview, &plugin, &held)?;
-    check_record_scripts_here(&plugin, &held)?;
+    check_record_scripts_here(state, &plugin, &held)?;
     let grants = match consent {
         Consent::Accepted(accepted) => check_consent(&plugin, &held, accepted)?,
         Consent::Operator => {
@@ -1392,6 +1437,10 @@ pub(super) async fn remove(
             .into_response());
     }
     require_disposal_permissions(&auth, &disposals).await?;
+    let mut origins = HashMap::new();
+    for id in &order {
+        origins.insert(id.clone(), origin_of(&state, id).await?);
+    }
 
     // Unloaded first, so nothing runs as the plugins while their lexicons
     // go. Should a release fail after this, the rows stay, and the plugins
@@ -1407,7 +1456,10 @@ pub(super) async fn remove(
 
     let mut outcome = ReleaseOutcome::default();
     for id in &removed {
-        let released = plugin_lexicons::release(&state, id, &disposals).await?;
+        let Some(origin) = origins.remove(id) else {
+            continue;
+        };
+        let released = plugin_lexicons::release(&state, &origin, &disposals, &removed).await?;
         outcome.add(&state, &auth, released).await?;
     }
     let ReleaseOutcome {
@@ -1463,7 +1515,7 @@ pub(super) async fn remove(
         .await;
     }
 
-    if removed == [plugin_id] && !touched_lexicons {
+    if removed == [plugin_id] && !touched_lexicons && warnings.is_empty() {
         Ok(StatusCode::NO_CONTENT.into_response())
     } else {
         Ok((
@@ -1476,6 +1528,22 @@ pub(super) async fn remove(
             })),
         )
             .into_response())
+    }
+}
+
+/// Who `plugin_id` is, as the lexicons it ships remember it: loaded, or as
+/// its row has it.
+async fn origin_of(state: &AppState, plugin_id: &str) -> Result<PluginOrigin, AppError> {
+    if let Some(plugin) = state.plugin_registry.get(plugin_id).await {
+        return Ok(plugin.origin());
+    }
+    match unloaded_plugin(state, plugin_id).await {
+        Ok(plugin) => Ok(plugin.origin()),
+        Err(AppError::NotFound(_)) => Ok(PluginOrigin {
+            plugin_id: plugin_id.to_string(),
+            publisher_did: None,
+        }),
+        Err(e) => Err(e),
     }
 }
 
@@ -1554,6 +1622,12 @@ impl ReleaseOutcome {
     ) -> Result<(), AppError> {
         self.kept.extend(released.kept);
         self.removed.extend(released.removed);
+        for handed in released.handed {
+            self.warnings.push(format!(
+                "'{}' stays, because the plugin '{}' ships the same lexicon, and is now that plugin's",
+                handed.id, handed.plugin
+            ));
+        }
         for collection in released.collections {
             if let Some(reason) = super::lexicons::records_not_locally_deletable(state, &collection)
             {
@@ -1601,7 +1675,8 @@ pub(super) async fn release_dropped(
         )));
     }
     require_disposal_permissions(&auth, &disposals).await?;
-    let released = plugin_lexicons::release_dropped(&state, &plugin_id, &disposals).await?;
+    let origin = origin_of(&state, &plugin_id).await?;
+    let released = plugin_lexicons::release_dropped(&state, &origin, &disposals).await?;
     let mut outcome = ReleaseOutcome::default();
     outcome.add(&state, &auth, released).await?;
     log_event(
@@ -1789,7 +1864,7 @@ pub(super) async fn reload(
     }
     let held = held_elsewhere(&state, &plugin);
     check_previewed(preview_digest.as_ref(), preview, &plugin, &held)?;
-    check_record_scripts_here(&plugin, &held)?;
+    check_record_scripts_here(&state, &plugin, &held)?;
     let grants = check_consent(&plugin, &held, &accepted)?;
     refuse_a_bad_surface(&state, &plugin).await?;
     let registry_publisher = registry_install_of(&plugin).map(|r| r.did.clone());
@@ -2293,6 +2368,10 @@ pub(super) async fn list_official(
             banner_url: p.banner_url.clone(),
             releases: p.releases.clone(),
             sections: p.sections.clone(),
+            license: p.license.clone(),
+            namespace: p.namespace.clone(),
+            keywords: p.keywords.clone(),
+            authors: p.authors.clone(),
         })
         .collect::<Vec<_>>();
 
@@ -2429,6 +2508,10 @@ mod tests {
             fingerprint: String::new(),
             releases: versions.iter().map(|v| release(v)).collect(),
             sections: Default::default(),
+            license: None,
+            namespace: None,
+            keywords: Vec::new(),
+            authors: Vec::new(),
             banner_url: None,
         }
     }

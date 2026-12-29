@@ -15,6 +15,7 @@ use happyview_plugin_sdk::wire::{RecordAction, RecordDecision, RecordScriptEvent
 use serde_json::Value;
 
 use crate::AppState;
+use crate::catalog::PluginOrigin;
 use crate::lua::scripts::{
     DeadLetterEntry, DeadLetterSource, RecordEventPayload, RecordHookOutcome,
 };
@@ -40,31 +41,51 @@ pub enum RecordScope {
 
 /// The lexicons a plugin ships that another source on this instance already
 /// holds. Those stay where they are, so the plugin's script for one is a
-/// named one, not a shipped one.
+/// named one, not a shipped one. One the plugin's own uninstall kept is taken
+/// back.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
-pub struct HeldElsewhere(HashSet<String>);
+pub struct HeldElsewhere {
+    held: HashSet<String>,
+    differs: HashSet<String>,
+}
 
 impl HeldElsewhere {
-    pub fn of(state: &AppState, plugin_id: &str, manifest: Option<&PluginManifest>) -> Self {
-        Self(
-            manifest
-                .into_iter()
-                .flat_map(|m| m.lexicons.iter())
-                .filter_map(|lexicon| lexicon.get("id").and_then(Value::as_str))
-                .filter(|id| state.lexicons.held_by_other_than(id, plugin_id))
-                .map(str::to_string)
-                .collect(),
-        )
+    pub fn of(state: &AppState, plugin: &PluginOrigin, manifest: Option<&PluginManifest>) -> Self {
+        let mut this = Self::default();
+        let shipped = manifest
+            .into_iter()
+            .flat_map(|m| m.lexicons.iter())
+            .filter_map(|lexicon| Some((lexicon.get("id")?.as_str()?, lexicon)));
+        for (id, lexicon) in shipped {
+            if !state.lexicons.held_by_other_than(id, plugin) {
+                continue;
+            }
+            if !state.lexicons.holds_same(id, lexicon) {
+                this.differs.insert(id.to_string());
+            }
+            this.held.insert(id.to_string());
+        }
+        this
     }
 
+    /// Whether another source holds `id`, the same copy or not.
     pub fn contains(&self, id: &str) -> bool {
-        self.0.contains(id)
+        self.held.contains(id)
+    }
+
+    /// Whether another source holds a different copy of `id`.
+    pub fn differs(&self, id: &str) -> bool {
+        self.differs.contains(id)
     }
 }
 
 impl FromIterator<String> for HeldElsewhere {
     fn from_iter<I: IntoIterator<Item = String>>(iter: I) -> Self {
-        Self(iter.into_iter().collect())
+        let held: HashSet<String> = iter.into_iter().collect();
+        Self {
+            differs: held.clone(),
+            held,
+        }
     }
 }
 
@@ -117,10 +138,65 @@ pub fn covers(record_scripts: &[String], collection: &str) -> bool {
         .any(|entry| entry == ANY || entry == collection)
 }
 
+/// Why a manifest's `record_scripts` can't be installed.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum RecordScriptsError {
+    /// Wrong whatever this instance holds.
+    Invalid(String),
+    /// Entries for lexicons another source here holds, which need `record_scripts:named` the plugin doesn't declare.
+    HeldElsewhere(Vec<String>),
+}
+
+impl std::fmt::Display for RecordScriptsError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::Invalid(message) => f.write_str(message),
+            Self::HeldElsewhere(entries) => {
+                let quoted = entries
+                    .iter()
+                    .map(|e| format!("'{e}'"))
+                    .collect::<Vec<_>>()
+                    .join(", ");
+                let (noun, needs, has) = if entries.len() == 1 {
+                    ("entry", "needs", "has it")
+                } else {
+                    ("entries", "need", "has each")
+                };
+                write!(
+                    f,
+                    "record_scripts {noun} {quoted} {needs} the capability '{}', because this \
+                     instance already {has} from another source",
+                    PluginCapability::RecordScriptsNamed.as_str()
+                )
+            }
+        }
+    }
+}
+
 /// Check a manifest's `record_scripts`: a library's; each entry `*` alone,
 /// or an NSID listed once; a shipped one a record lexicon; and each scope's
 /// capability declared, on an instance where `held` are another source's.
-pub fn validate(manifest: &PluginManifest, held: &HeldElsewhere) -> Result<(), String> {
+pub fn validate(manifest: &PluginManifest, held: &HeldElsewhere) -> Result<(), RecordScriptsError> {
+    validate_entries(manifest, held).map_err(RecordScriptsError::Invalid)?;
+    let conflicts: Vec<String> = manifest
+        .record_scripts
+        .iter()
+        .filter(|entry| held.contains(entry))
+        .filter(|entry| {
+            let needs =
+                RecordScope::of(manifest, entry, held).capability_in(&manifest.capabilities);
+            !manifest.capabilities.contains(&needs)
+        })
+        .cloned()
+        .collect();
+    if conflicts.is_empty() {
+        Ok(())
+    } else {
+        Err(RecordScriptsError::HeldElsewhere(conflicts))
+    }
+}
+
+fn validate_entries(manifest: &PluginManifest, held: &HeldElsewhere) -> Result<(), String> {
     if manifest.record_scripts.is_empty() {
         return Ok(());
     }
@@ -161,14 +237,9 @@ pub fn validate(manifest: &PluginManifest, held: &HeldElsewhere) -> Result<(), S
             }
         }
         let needs = scope.capability_in(&manifest.capabilities);
-        if !manifest.capabilities.contains(&needs) {
-            let held_here = if held.contains(entry) {
-                format!(", because this instance already has '{entry}' as another source's lexicon")
-            } else {
-                String::new()
-            };
+        if !manifest.capabilities.contains(&needs) && !held.contains(entry) {
             return Err(format!(
-                "record_scripts entry '{entry}' needs the capability '{}'{held_here}",
+                "record_scripts entry '{entry}' needs the capability '{}'",
                 needs.as_str()
             ));
         }
@@ -404,7 +475,7 @@ mod tests {
     }
 
     fn validate(manifest: &PluginManifest) -> Result<(), String> {
-        super::validate(manifest, &HeldElsewhere::default())
+        super::validate(manifest, &HeldElsewhere::default()).map_err(|e| e.to_string())
     }
 
     #[test]
@@ -419,8 +490,8 @@ mod tests {
             RecordScope::Named(NSID.into())
         );
         let err = super::validate(&m, &held).unwrap_err();
-        assert!(err.contains("record_scripts:named"), "{err}");
-        assert!(err.contains("already has"), "{err}");
+        assert_eq!(err, RecordScriptsError::HeldElsewhere(vec![NSID.into()]));
+        assert!(err.to_string().contains("record_scripts:named"), "{err}");
 
         let m = manifest(serde_json::json!({
             "record_scripts": [NSID],

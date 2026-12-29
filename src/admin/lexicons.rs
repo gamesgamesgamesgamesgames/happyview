@@ -6,6 +6,7 @@ use serde::Deserialize;
 use serde_json::Value;
 
 use crate::AppState;
+use crate::catalog::PluginOrigin;
 use crate::error::AppError;
 use crate::event_log::{EventLog, Severity, log_event};
 use crate::lexicon::LexiconType;
@@ -551,6 +552,22 @@ pub(crate) fn records_not_locally_deletable(state: &AppState, collection: &str) 
     })
 }
 
+/// Why the records of a lexicon installed plugins ship can't be deleted.
+pub(super) fn shared_records(id: &str, sharers: &[(PluginOrigin, Value)]) -> String {
+    let plugins = sharers
+        .iter()
+        .map(|(origin, _)| format!("'{}'", origin.plugin_id))
+        .collect::<Vec<_>>()
+        .join(", ");
+    format!(
+        "'{id}' is shipped by the installed plugin {plugins}, which still uses its records. Delete the lexicon without its records, and that plugin takes it over."
+    )
+}
+
+pub(super) fn handed_to(id: &str, plugin: &str) -> String {
+    format!("the plugin '{plugin}' ships the same '{id}', so it stays, now that plugin's")
+}
+
 /// Why a lexicon has no records of its own to delete. A query or procedure
 /// is an endpoint, and the records its script reads or writes belong to a
 /// record lexicon nobody asked about.
@@ -597,6 +614,10 @@ pub(super) async fn delete_lexicon(
     // still exists: its type, and whether this caller may delete records at
     // all. Removing it first and then refusing would leave the lexicon gone
     // and the records orphaned, which is the state this route exists to stop.
+    let sharers = crate::plugin::lexicons::sharers(&state, &id, &[]).await?;
+    if params.delete_records && !sharers.is_empty() {
+        return Err(AppError::BadRequest(shared_records(&id, &sharers)));
+    }
     let mut counted: Option<i64> = None;
     if params.delete_records {
         // The same pair `DELETE /admin/records/collection` requires. Deleting
@@ -647,6 +668,9 @@ pub(super) async fn delete_lexicon(
         && !declared
     {
         return Err(AppError::NotFound(format!("lexicon '{id}' not found")));
+    }
+    if let Some(plugin) = crate::plugin::lexicons::hand_to_sharer(&state, sharers).await? {
+        warnings.push(handed_to(&id, &plugin));
     }
     // Before the job: this stops live indexing, so the delete is not racing
     // Jetstream putting the same collection's records back as it runs.
