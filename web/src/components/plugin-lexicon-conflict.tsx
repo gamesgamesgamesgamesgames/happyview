@@ -2,10 +2,24 @@ import Link from "next/link";
 
 import { LifecycleNotice } from "@/components/plugin-lifecycle";
 import type { HeldLexicon } from "@/lib/api";
+import { changeText, onlyAdds } from "@/lib/lexicon-changes";
 import { installedPluginHref } from "@/lib/plugin-routes";
 
 function lexiconHref(id: string): string {
   return `/dashboard/lexicons/${encodeURIComponent(id)}`;
+}
+
+function DeleteIt({ lexicon }: { lexicon: HeldLexicon }) {
+  return (
+    <>
+      This instance already has it.{" "}
+      <Link className="underline" href={lexiconHref(lexicon.id)}>
+        Delete it
+      </Link>
+      , leaving its indexed records unticked so they stay, then install this
+      plugin.
+    </>
+  );
 }
 
 function WayForward({ lexicon }: { lexicon: HeldLexicon }) {
@@ -29,19 +43,20 @@ function WayForward({ lexicon }: { lexicon: HeldLexicon }) {
           install this plugin.
         </>
       );
-    case "manual":
     case "network":
+      if (onlyAdds(lexicon.changes)) {
+        return (
+          <>
+            This plugin uses changes the lexicon&apos;s publisher hasn&apos;t
+            published yet. Ask the plugin&apos;s author, or wait for the
+            publisher to update it.
+          </>
+        );
+      }
+      return <DeleteIt lexicon={lexicon} />;
+    case "manual":
     default:
-      return (
-        <>
-          This instance already has it.{" "}
-          <Link className="underline" href={lexiconHref(lexicon.id)}>
-            Delete it
-          </Link>
-          , leaving its indexed records unticked so they stay, then install this
-          plugin.
-        </>
-      );
+      return <DeleteIt lexicon={lexicon} />;
   }
 }
 
@@ -65,6 +80,13 @@ export function LexiconConflictNotice({
           <li key={lexicon.id}>
             <code className="text-xs">{lexicon.id}</code>:{" "}
             <WayForward lexicon={lexicon} />
+            {lexicon.changes && lexicon.changes.length > 0 && (
+              <ul className="mt-1 text-xs text-muted-foreground">
+                {lexicon.changes.map((change) => (
+                  <li key={changeText(change)}>{changeText(change)}</li>
+                ))}
+              </ul>
+            )}
           </li>
         ))}
       </ul>
