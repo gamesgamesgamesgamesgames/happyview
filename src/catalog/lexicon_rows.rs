@@ -311,7 +311,7 @@ pub(crate) async fn refresh_network(
     lexicon_json: &Value,
 ) -> Result<Option<i32>, sqlx::Error> {
     let sql = adapt_sql(
-        "UPDATE happyview_lexicons SET lexicon_json = ?, pending_update = NULL, last_fetched_at = ?, revision = revision + 1, updated_at = ? WHERE id = ? AND source = 'network' RETURNING revision",
+        r#"UPDATE happyview_lexicons SET lexicon_json = ?, pending_update = CASE WHEN pending_update LIKE '{"kind":"authority"%' THEN pending_update END, last_fetched_at = ?, revision = revision + 1, updated_at = ? WHERE id = ? AND source = 'network' RETURNING revision"#,
         backend,
     );
     let now = now_rfc3339();
@@ -538,14 +538,14 @@ pub(crate) async fn set_pending(
     db: &AnyPool,
     backend: DatabaseBackend,
     id: &str,
-    pending: Option<&Value>,
+    pending: Option<&str>,
 ) -> Result<bool, sqlx::Error> {
     let sql = adapt_sql(
         "UPDATE happyview_lexicons SET pending_update = ?, updated_at = ? WHERE id = ? AND source = 'network'",
         backend,
     );
     Ok(crate::db::query(&sql)
-        .bind(pending.map(|p| p.to_string()))
+        .bind(pending)
         .bind(now_rfc3339())
         .bind(id)
         .execute(db)
