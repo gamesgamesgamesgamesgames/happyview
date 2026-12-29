@@ -79,7 +79,7 @@ pub(crate) async fn track_network_lexicon(
     indexed: Option<bool>,
     claims: &[crate::plugin::claims::Claim],
 ) -> Result<TrackedNetworkLexicon, AppError> {
-    let fetched = fetch_network_lexicon(http, plc_url, nsid).await?;
+    let fetched = fetch_network_lexicon(http, plc_url, lexicons, nsid).await?;
     store_network_lexicon(
         db, backend, lexicons, nsid, backfill, indexed, claims, fetched,
     )
@@ -96,8 +96,12 @@ pub(crate) struct Fetched {
 pub(crate) async fn fetch_network_lexicon(
     http: &reqwest::Client,
     plc_url: &str,
+    lexicons: &LexiconCatalog,
     nsid: &str,
 ) -> Result<Fetched, AppError> {
+    if lexicons.plugin_owner(nsid).is_none() {
+        lexicons.check_writable(nsid)?;
+    }
     let (authority_did, pds_endpoint) = resolve_nsid_authority(http, plc_url, nsid).await?;
     let lexicon_json = fetch_lexicon_from_pds(http, &pds_endpoint, &authority_did, nsid).await?;
     Ok(Fetched {
@@ -297,7 +301,8 @@ pub(super) async fn add(
 ) -> Result<(StatusCode, Json<Value>), AppError> {
     auth.require(Permission::LexiconsCreate).await?;
     let nsid = &body.nsid;
-    let fetched = fetch_network_lexicon(&state.http, &state.config.plc_url, nsid).await?;
+    let fetched =
+        fetch_network_lexicon(&state.http, &state.config.plc_url, &state.lexicons, nsid).await?;
     let _changes = state.plugin_registry.lock_changes().await;
     let claims = crate::plugin::claims::claims(&state, nsid).await?;
 
