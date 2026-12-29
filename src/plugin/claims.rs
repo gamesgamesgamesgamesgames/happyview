@@ -125,8 +125,17 @@ pub enum PendingUpdate {
     /// A new copy. `plugins` are those that couldn't use it.
     Update {
         lexicon: Value,
+        plugins: Vec<String>,
+    },
+    /// The lexicon's authority is now `authority`. The row keeps its
+    /// authority and copy until this is accepted. `lexicon` is the new
+    /// authority's copy, when it could be fetched. `plugins` rely on it.
+    Authority {
+        authority: String,
         #[serde(default, skip_serializing_if = "Option::is_none")]
         authority_changed_from: Option<String>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        lexicon: Option<Value>,
         plugins: Vec<String>,
     },
     /// The publisher deleted it. `plugins` are those relying on it.
@@ -142,8 +151,8 @@ pub enum NetworkUpdate {
 }
 
 /// Applies `next` to the network row for `nsid`, unless a plugin relying on
-/// the current copy couldn't use it, or its authority changed while plugins
-/// rely on it. Then it waits on the row as a pending update.
+/// the current copy couldn't use it. Then it waits on the row as a pending
+/// update.
 pub async fn update_network(
     db: &sqlx::AnyPool,
     backend: crate::db::DatabaseBackend,
@@ -151,7 +160,6 @@ pub async fn update_network(
     nsid: &str,
     next: Value,
     claims: &[Claim],
-    authority_changed_from: Option<String>,
 ) -> Result<NetworkUpdate, crate::catalog::NetworkWriteError> {
     let current = lexicons.held_document(nsid);
     let relying: Vec<&Claim> = match &current {
@@ -166,19 +174,14 @@ pub async fn update_network(
         .filter(|c| !uses(&next, &c.copy, true))
         .map(|c| c.origin.plugin_id.clone())
         .collect();
-    if broken.is_empty() && (authority_changed_from.is_none() || relying.is_empty()) {
+    if broken.is_empty() {
         return Ok(NetworkUpdate::Applied(
             lexicons.refresh_network(db, backend, nsid, next).await?,
         ));
     }
-    let plugins = match broken.is_empty() {
-        true => relying.iter().map(|c| c.origin.plugin_id.clone()).collect(),
-        false => broken,
-    };
     let pending = PendingUpdate::Update {
         lexicon: next,
-        authority_changed_from,
-        plugins,
+        plugins: broken,
     };
     lexicons.hold_network(db, backend, nsid, &pending).await?;
     Ok(NetworkUpdate::Held(pending))
