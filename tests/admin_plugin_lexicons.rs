@@ -1921,3 +1921,44 @@ async fn a_lexicon_delete_waits_for_a_plugin_change_in_progress() {
     let lexicon = app.get_json(&path).await;
     assert_eq!(lexicon["plugin_id"], "p", "{lexicon}");
 }
+
+#[tokio::test]
+#[serial]
+async fn updating_a_kept_lexicon_to_a_plugins_copy_makes_it_the_operators() {
+    common::require_db!();
+    let app = TestApp::new().await;
+    let url = serve(&app, "p", json!({}), "").await;
+    install_accepting(&app, &url).await;
+    let (status, body) = app
+        .delete_json(&format!("/admin/plugins/p?keep_lexicons={RECORD},{QUERY}"))
+        .await;
+    assert_eq!(status, 200, "{body}");
+    let origin = happyview::catalog::PluginOrigin {
+        plugin_id: "p".into(),
+        publisher_did: None,
+    };
+    assert!(app.state.lexicons.kept_from(RECORD, &origin));
+
+    let revision = app.state.lexicons.manual_revision(RECORD).unwrap();
+    let updated = app
+        .state
+        .lexicons
+        .update_manual_document(
+            &app.state.db,
+            app.state.db_backend,
+            RECORD,
+            revision,
+            extended(),
+        )
+        .await
+        .unwrap();
+    assert!(updated);
+    assert!(!app.state.lexicons.kept_from(RECORD, &origin));
+
+    let fresh = happyview::catalog::LexiconCatalog::new(happyview::project::shared_empty());
+    fresh.load_from_db(&app.state.db).await.unwrap();
+    assert!(
+        !fresh.kept_from(RECORD, &origin),
+        "cleared in the table too"
+    );
+}

@@ -888,6 +888,7 @@ impl LexiconCatalog {
             .filter(|s| s.layer == Layer::Manual)
         {
             stored.parsed = parsed;
+            stored.kept_from = None;
         }
         Ok(true)
     }
