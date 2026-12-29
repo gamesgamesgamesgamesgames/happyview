@@ -13,6 +13,7 @@ use serde_json::Value;
 use crate::AppState;
 use crate::catalog::{CatalogError, PluginOrigin};
 use crate::event_log::{EventLog, Severity as EventSeverity, log_event};
+use crate::lexicon::compat::{self, Compatibility, LexiconMatch};
 use crate::lexicon::validate::Severity;
 use crate::plugin::{LoadedPlugin, PluginManifest};
 
@@ -243,8 +244,9 @@ pub struct Handed {
     pub plugin: String,
 }
 
-/// Installed plugins, other than those in `except`, that ship the copy of
-/// `id` this instance holds, each with its copy, in id order.
+/// Installed plugins, other than those in `except`, that ship a copy of `id`
+/// compatible with the one this instance holds, each with its copy: the one
+/// whose copy every other's is compatible with first, then in id order.
 pub async fn sharers(
     state: &AppState,
     id: &str,
@@ -256,6 +258,7 @@ pub async fn sharers(
         .await
         .map_err(CatalogError::Invalid)?;
     let loaded = state.plugin_registry.list().await;
+    let here = state.lexicons.held_document(id);
     let mut found: Vec<(PluginOrigin, Value)> = loaded
         .iter()
         .map(|p| p.as_ref())
@@ -263,13 +266,26 @@ pub async fn sharers(
         .filter(|p| !except.contains(&p.info.id))
         .filter_map(|p| {
             let lexicon = p.lexicons().iter().find(|l| id_of(l) == Some(id))?;
-            state
-                .lexicons
-                .holds_same(id, lexicon)
-                .then(|| (p.origin(), lexicon.clone()))
+            matches!(
+                compat::compare(here.as_ref()?, lexicon),
+                LexiconMatch::Compatible(_)
+            )
+            .then(|| (p.origin(), lexicon.clone()))
         })
         .collect();
     found.sort_by(|a, b| a.0.plugin_id.cmp(&b.0.plugin_id));
+    let covers = |copy: &Value| {
+        found.iter().all(|(_, other)| {
+            !matches!(
+                compat::compare(other, copy),
+                LexiconMatch::Incompatible(_) | LexiconMatch::Compatible(Compatibility::ExtendedBy)
+            )
+        })
+    };
+    if let Some(i) = found.iter().position(|(_, copy)| covers(copy)) {
+        let superset = found.remove(i);
+        found.insert(0, superset);
+    }
     Ok(found)
 }
 

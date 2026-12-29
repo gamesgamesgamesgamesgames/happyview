@@ -34,6 +34,7 @@ export type LexiconChange = { path: string } & (
   | {
       kind:
         | "added_definition"
+        | "added_main_definition"
         | "removed_definition"
         | "added_property"
         | "added_required_property"

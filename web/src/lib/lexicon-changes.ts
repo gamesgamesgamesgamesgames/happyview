@@ -1,7 +1,26 @@
 import type { LexiconChange } from "@/types/plugins";
 
+const ADDITIONS: ReadonlySet<LexiconChange["kind"]> = new Set([
+  "added_definition",
+  "added_property",
+  "added_union_ref",
+  "added_known_value",
+  "added_error",
+]);
+
+/** Whether every change only adds to the lexicon, so the plugin's copy
+ * extends the one here. */
+export function onlyAdds(changes: LexiconChange[] | undefined): boolean {
+  return (
+    !!changes &&
+    changes.length > 0 &&
+    changes.every((change) => ADDITIONS.has(change.kind))
+  );
+}
+
 const WORDS: Record<LexiconChange["kind"], string> = {
   added_definition: "adds a definition",
+  added_main_definition: "adds a main definition",
   removed_definition: "removes a definition",
   added_property: "adds an optional property",
   added_required_property: "adds a required property",

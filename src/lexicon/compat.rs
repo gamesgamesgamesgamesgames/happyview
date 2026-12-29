@@ -21,7 +21,7 @@ pub enum LexiconMatch {
 #[serde(rename_all = "snake_case")]
 pub enum Compatibility {
     Identical,
-    /// Differs only in descriptions.
+    /// Differs only in descriptions, or in the order of `enum` or `accept`.
     Equivalent,
     /// The shipped copy adds to the existing one, and breaks nothing.
     Extends,
@@ -41,6 +41,9 @@ pub struct Change {
 #[serde(tag = "kind", rename_all = "snake_case")]
 pub enum ChangeKind {
     AddedDefinition,
+    /// A `main` definition where there was none, which changes what the
+    /// lexicon is.
+    AddedMainDefinition,
     RemovedDefinition,
     AddedProperty,
     AddedRequiredProperty,
@@ -48,7 +51,10 @@ pub enum ChangeKind {
     BecameRequired,
     BecameOptional,
     NullableChanged,
-    TypeChanged { from: String, to: String },
+    TypeChanged {
+        from: String,
+        to: String,
+    },
     KeyChanged,
     RefChanged,
     AddedUnionRef,
@@ -59,13 +65,17 @@ pub enum ChangeKind {
     EnumChanged,
     ConstChanged,
     DefaultChanged,
-    ConstraintChanged { name: String },
+    ConstraintChanged {
+        name: String,
+    },
     AddedError,
     RemovedError,
     AddedBody,
     RemovedBody,
     EncodingChanged,
-    Changed { name: String },
+    Changed {
+        name: String,
+    },
 }
 
 impl ChangeKind {
@@ -214,6 +224,7 @@ fn diff(a: &Value, b: &Value) -> Vec<Change> {
         match (da.get(&name), db.get(&name)) {
             (Some(x), Some(y)) => schema(&mut d, &path, x, y),
             (Some(_), None) => d.push(&path, ChangeKind::RemovedDefinition),
+            (None, Some(_)) if name == "main" => d.push(&path, ChangeKind::AddedMainDefinition),
             (None, Some(_)) => d.push(&path, ChangeKind::AddedDefinition),
             (None, None) => {}
         }
@@ -336,8 +347,10 @@ fn schema(d: &mut Diff, path: &str, a: &Value, b: &Value) {
             if kb.difference(&ka).next().is_some() {
                 d.push(path, ChangeKind::AddedKnownValue);
             }
+            if !same_set(a.get("enum"), b.get("enum")) {
+                d.push(path, ChangeKind::EnumChanged);
+            }
             for (key, kind) in [
-                ("enum", ChangeKind::EnumChanged),
                 ("const", ChangeKind::ConstChanged),
                 ("default", ChangeKind::DefaultChanged),
             ] {
@@ -361,12 +374,30 @@ fn schema(d: &mut Diff, path: &str, a: &Value, b: &Value) {
         if key == "type" || handled.contains(&key.as_str()) || ma.get(&key) == mb.get(&key) {
             continue;
         }
+        if key == "accept" && same_set(ma.get(&key), mb.get(&key)) {
+            continue;
+        }
         let kind = if CONSTRAINTS.contains(&key.as_str()) {
             ChangeKind::ConstraintChanged { name: key }
         } else {
             ChangeKind::Changed { name: key }
         };
         d.push(path, kind);
+    }
+}
+
+/// Whether two arrays hold the same values, in any order. Two absent ones
+/// are the same; an absent one and a present one aren't.
+fn same_set(a: Option<&Value>, b: Option<&Value>) -> bool {
+    let set = |v: &Value| -> Option<BTreeSet<String>> {
+        Some(v.as_array()?.iter().map(Value::to_string).collect())
+    };
+    match (a, b) {
+        (Some(a), Some(b)) => match (set(a), set(b)) {
+            (Some(x), Some(y)) => x == y,
+            _ => a == b,
+        },
+        (a, b) => a == b,
     }
 }
 
@@ -433,14 +464,14 @@ fn object(d: &mut Diff, path: &str, a: &Value, b: &Value) {
                     (true, false) => d.push(&at, ChangeKind::BecameOptional),
                     _ => {}
                 }
+                if na.contains(&name) != nb.contains(&name) {
+                    d.push(&at, ChangeKind::NullableChanged);
+                }
             }
             (Some(_), None) => d.push(&at, ChangeKind::RemovedProperty),
             (None, Some(_)) if rb.contains(&name) => d.push(&at, ChangeKind::AddedRequiredProperty),
             (None, Some(_)) => d.push(&at, ChangeKind::AddedProperty),
             (None, None) => {}
-        }
-        if na.contains(&name) != nb.contains(&name) {
-            d.push(&at, ChangeKind::NullableChanged);
         }
     }
 }
@@ -646,6 +677,63 @@ mod tests {
         assert_eq!(
             kinds(compare(&a, &b)),
             vec![(format!("{P}.a"), ChangeKind::NullableChanged)]
+        );
+    }
+
+    #[test]
+    fn a_main_definition_where_there_was_none_breaks() {
+        let a = json!({ "lexicon": 1, "id": "com.example.thing", "defs": {
+            "other": { "type": "token" },
+        }});
+        let mut b = a.clone();
+        b["defs"]["main"] = json!({ "type": "token" });
+        assert_eq!(
+            kinds(compare(&a, &b)),
+            vec![("defs.main".into(), ChangeKind::AddedMainDefinition)]
+        );
+    }
+
+    #[test]
+    fn enum_and_accept_compare_as_sets() {
+        let a = record(
+            json!({
+                "a": { "type": "string", "enum": ["x", "y"] },
+                "b": { "type": "blob", "accept": ["image/png", "image/jpeg"] },
+            }),
+            json!([]),
+        );
+        let b = record(
+            json!({
+                "a": { "type": "string", "enum": ["y", "x"] },
+                "b": { "type": "blob", "accept": ["image/jpeg", "image/png"] },
+            }),
+            json!([]),
+        );
+        assert_eq!(
+            compare(&a, &b),
+            LexiconMatch::Compatible(Compatibility::Equivalent)
+        );
+        let mut c = b.clone();
+        c["defs"]["main"]["record"]["properties"]["b"]["accept"] = json!(["image/png"]);
+        assert_eq!(
+            kinds(compare(&a, &c)),
+            vec![(
+                format!("{P}.b"),
+                ChangeKind::ConstraintChanged {
+                    name: "accept".into()
+                }
+            )]
+        );
+    }
+
+    #[test]
+    fn a_new_nullable_optional_property_extends() {
+        let a = record(json!({}), json!([]));
+        let mut b = record(json!({ "a": { "type": "string" } }), json!([]));
+        b["defs"]["main"]["record"]["nullable"] = json!(["a"]);
+        assert_eq!(
+            compare(&a, &b),
+            LexiconMatch::Compatible(Compatibility::Extends)
         );
     }
 

@@ -5,6 +5,7 @@ import type {
   CapabilityEntry,
   CapabilityRisk,
   LexiconHolder,
+  LexiconMatch,
   ShippedLexicon,
 } from "@/types/plugins";
 
@@ -91,18 +92,33 @@ function HostList({ hosts }: { hosts?: string[] }) {
   );
 }
 
-function sharedBadge(holder: LexiconHolder | null | undefined): string {
-  switch (holder?.kind) {
-    case "plugin":
-      return `Shared with ${holder.id}`;
-    case "manual":
-      return "Shared, added by hand";
-    case "network":
-      return "Shared, from the network";
-    case "project":
-      return "Shared, from the project";
+function sharedBadge(
+  holder: LexiconHolder | null | undefined,
+  match: LexiconMatch | undefined,
+): string {
+  const from = (() => {
+    switch (holder?.kind) {
+      case "plugin":
+        return `Shared with ${holder.id}`;
+      case "manual":
+        return "Shared, added by hand";
+      case "network":
+        return "Shared, from the network";
+      case "project":
+        return "Shared, from the project";
+      default:
+        return "Shared";
+    }
+  })();
+  switch (match) {
+    case "extends":
+      return `${from}, this instance's copy is older`;
+    case "extended_by":
+      return `${from}, this instance's copy is newer`;
+    case "equivalent":
+      return `${from}, worded differently`;
     default:
-      return "Shared";
+      return from;
   }
 }
 
@@ -111,7 +127,7 @@ function lexiconBadge(lexicon: ShippedLexicon): string | null {
     case "held_elsewhere":
       return "Already on this instance";
     case "shared":
-      return sharedBadge(lexicon.held_by);
+      return sharedBadge(lexicon.held_by, lexicon.match);
     case "owned":
       return lexicon.indexes ? "Installed and indexed" : "Installed";
     case "adds":

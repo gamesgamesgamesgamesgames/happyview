@@ -1512,3 +1512,57 @@ async fn a_copy_extending_a_network_lexicon_is_held_elsewhere() {
         json!([{ "path": "defs.main.record.properties.extra", "kind": "added_property" }])
     );
 }
+
+#[tokio::test]
+#[serial]
+async fn uninstalling_hands_a_lexicon_to_the_compatible_sharer_with_the_superset() {
+    common::require_db!();
+    let app = TestApp::new().await;
+    let url = serve(&app, "a", json!({}), "").await;
+    install_accepting(&app, &url).await;
+    let mut described = record();
+    described["description"] = json!("b's words");
+    let url = serve(&app, "b", json!({ "lexicons": [described, query()] }), "").await;
+    install_accepting(&app, &url).await;
+    let url = serve(&app, "c", json!({ "lexicons": [extended(), query()] }), "").await;
+    let (status, preview) = preview_status(&app, &url).await;
+    assert_eq!(status, 200, "{preview}");
+    assert_eq!(preview["lexicons"][0]["match"], "extends");
+    install_accepting(&app, &url).await;
+
+    let remove = format!("/admin/plugins/a?remove_lexicons={RECORD},{QUERY}");
+    let (status, body) = app.delete_json(&remove).await;
+    assert_eq!(status, 200, "{body}");
+    assert_eq!(body["delete_records_jobs"], json!([]), "{body}");
+    let lexicon = app.get_json(&format!("/admin/lexicons/{RECORD}")).await;
+    assert_eq!(lexicon["layer"], "plugin");
+    assert_eq!(lexicon["plugin_id"], "c", "{lexicon}");
+    assert!(
+        lexicon["lexicon_json"]["defs"]["main"]["record"]["properties"]
+            .get("extra")
+            .is_some(),
+        "the receiver's own copy answers"
+    );
+}
+
+#[tokio::test]
+#[serial]
+async fn a_compatible_sharer_keeps_a_deleted_lexicons_records() {
+    common::require_db!();
+    let app = TestApp::new().await;
+    let (status, body) = app
+        .post_json_status("/admin/lexicons", json!({ "lexicon_json": record() }))
+        .await;
+    assert_eq!(status, 201, "{body}");
+    let url = serve(&app, "b", json!({ "lexicons": [extended(), query()] }), "").await;
+    install_accepting(&app, &url).await;
+
+    let (status, body) = app
+        .delete_json(&format!("/admin/lexicons/{RECORD}?delete_records=true"))
+        .await;
+    assert_eq!(status, 400, "{body}");
+    let (status, body) = app.delete_json(&format!("/admin/lexicons/{RECORD}")).await;
+    assert_eq!(status, 200, "{body}");
+    let lexicon = app.get_json(&format!("/admin/lexicons/{RECORD}")).await;
+    assert_eq!(lexicon["plugin_id"], "b");
+}

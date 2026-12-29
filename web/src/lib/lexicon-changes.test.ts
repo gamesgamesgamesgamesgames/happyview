@@ -1,6 +1,23 @@
 import { describe, expect, it } from "vitest";
 
-import { changeText } from "./lexicon-changes";
+import { changeText, onlyAdds } from "./lexicon-changes";
+
+describe("onlyAdds", () => {
+  it("is true only for a non-empty list of additions", () => {
+    expect(onlyAdds([{ path: "p", kind: "added_property" }])).toBe(true);
+    expect(
+      onlyAdds([
+        { path: "p", kind: "added_property" },
+        { path: "q", kind: "key_changed" },
+      ]),
+    ).toBe(false);
+    expect(
+      onlyAdds([{ path: "defs.main", kind: "added_main_definition" }]),
+    ).toBe(false);
+    expect(onlyAdds([])).toBe(false);
+    expect(onlyAdds(undefined)).toBe(false);
+  });
+});
 
 describe("changeText", () => {
   it("names the path and the change", () => {
