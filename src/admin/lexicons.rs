@@ -54,6 +54,12 @@ async fn refuse_breaking_claims(state: &AppState, id: &str, next: &Value) -> Res
     let claims = crate::plugin::claims::claims(state, id).await?;
     let current = state.lexicons.held_document(id);
     let network = state.lexicons.holder(id) == Some(crate::catalog::LexiconHolder::Network);
+    if network {
+        crate::plugin::claims::refuse_declared(
+            id,
+            &crate::plugin::claims::declarers(state, id).await?,
+        )?;
+    }
     let broken = crate::plugin::claims::broken_by(
         &claims,
         current.as_ref().map(|c| (c, network)),
@@ -518,6 +524,14 @@ pub(super) async fn get_lexicon(
     let mut out = serde_json::to_value(&summary)
         .map_err(|e| AppError::Internal(format!("failed to encode lexicon: {e}")))?;
     out["claims"] = serde_json::json!(claims_of(&state, &id, &lexicon_json).await?);
+    let declared_by: Vec<String> = crate::plugin::claims::declarers(&state, &id)
+        .await?
+        .into_iter()
+        .map(|d| d.plugin_id)
+        .collect();
+    if !declared_by.is_empty() {
+        out["declared_by"] = serde_json::json!(declared_by);
+    }
     if let Some(pending) = state
         .lexicons
         .pending_network(&state.db, state.db_backend, &id)
@@ -663,6 +677,12 @@ pub(super) async fn delete_lexicon(
     // Held to the hand-off, so the plugin chosen can't be uninstalled first.
     let _changes = state.plugin_registry.lock_changes().await;
     let handoff = crate::plugin::lexicons::handoff(&state, &id, &[]).await?;
+    if handoff.is_empty() {
+        crate::plugin::claims::refuse_declared(
+            &id,
+            &crate::plugin::claims::declarers(&state, &id).await?,
+        )?;
+    }
     if params.delete_records && !handoff.is_empty() {
         return Err(AppError::BadRequest(shared_records(&id, &handoff.sharers)));
     }

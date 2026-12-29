@@ -70,7 +70,12 @@ impl Grants {
         if let Some(hosts) = capabilities.get_mut(NETWORK_REQUEST.as_str()) {
             hosts.extend(manifest.allowed_hosts.iter().map(|h| host_key(h)));
         }
-        let lexicons = manifest.lexicons.iter().filter_map(lexicon_id).collect();
+        let lexicons = manifest
+            .lexicons
+            .iter()
+            .filter_map(lexicon_id)
+            .chain(manifest.network_lexicons.iter().map(|n| n.nsid.clone()))
+            .collect();
         Self {
             capabilities,
             lexicons,
@@ -163,6 +168,7 @@ impl PreviewDigest {
         wasm_url: &str,
         plugin: &LoadedPlugin,
         held: &HeldElsewhere,
+        declared: &[crate::plugin::network_lexicons::Resolution],
     ) -> Self {
         #[derive(Serialize)]
         struct Previewed<'a> {
@@ -171,6 +177,7 @@ impl PreviewDigest {
             sha256: String,
             manifest: Option<&'a PluginManifest>,
             grants: Grants,
+            declared: Vec<(&'a str, Option<&'a str>, Option<&'a str>)>,
         }
         let previewed = Previewed {
             manifest_url,
@@ -178,6 +185,17 @@ impl PreviewDigest {
             sha256: hex::encode(Sha256::digest(&plugin.wasm_bytes)),
             manifest: plugin.manifest.as_ref(),
             grants: Grants::of(plugin, held),
+            declared: declared
+                .iter()
+                .map(|r| {
+                    let found = r.found.as_ref().ok();
+                    (
+                        r.declared.nsid.as_str(),
+                        found.map(|f| f.authority_did.as_str()),
+                        found.map(|f| f.cid.as_str()),
+                    )
+                })
+                .collect(),
         };
         let bytes = serde_json::to_vec(&previewed).expect("string-keyed maps always serialize");
         Self(hex::encode(Sha256::digest(bytes)))
@@ -216,6 +234,9 @@ fn restrict(manifest: &mut PluginManifest, ceiling: &Grants) {
     manifest
         .lexicons
         .retain(|l| lexicon_id(l).is_some_and(|id| ceiling.lexicons.contains(&id)));
+    manifest
+        .network_lexicons
+        .retain(|n| ceiling.lexicons.contains(&n.nsid));
     manifest
         .capabilities
         .retain(|c| ceiling.capabilities.contains_key(c.as_str()));
@@ -482,14 +503,14 @@ mod tests {
     fn a_preview_digest_changes_with_anything_the_preview_showed() {
         let held = HeldElsewhere::default();
         let plugin = loaded(manifest(serde_json::json!({})));
-        let digest = PreviewDigest::of("m", "w", &plugin, &held);
-        assert_eq!(digest, PreviewDigest::of("m", "w", &plugin, &held));
-        assert_ne!(digest, PreviewDigest::of("m2", "w", &plugin, &held));
-        assert_ne!(digest, PreviewDigest::of("m", "w2", &plugin, &held));
+        let digest = PreviewDigest::of("m", "w", &plugin, &held, &[]);
+        assert_eq!(digest, PreviewDigest::of("m", "w", &plugin, &held, &[]));
+        assert_ne!(digest, PreviewDigest::of("m2", "w", &plugin, &held, &[]));
+        assert_ne!(digest, PreviewDigest::of("m", "w2", &plugin, &held, &[]));
 
         let mut module = loaded(manifest(serde_json::json!({})));
         module.wasm_bytes = vec![0];
-        assert_ne!(digest, PreviewDigest::of("m", "w", &module, &held));
+        assert_ne!(digest, PreviewDigest::of("m", "w", &module, &held, &[]));
 
         for changed in [
             serde_json::json!({"allowed_hosts": ["api.example.com"]}),
@@ -500,7 +521,7 @@ mod tests {
             let other = loaded(manifest(changed.clone()));
             assert_ne!(
                 digest,
-                PreviewDigest::of("m", "w", &other, &held),
+                PreviewDigest::of("m", "w", &other, &held, &[]),
                 "{changed}"
             );
         }

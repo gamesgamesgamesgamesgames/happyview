@@ -99,6 +99,8 @@ pub async fn apply(state: &AppState) {
                     actor_did: None,
                     if_absent: true,
                     backfill_as: Some("HAPPYVIEW_DEFAULT_PLUGINS"),
+                    // The operator configured it, so no lexicons:create check.
+                    may_track_network: true,
                 },
             ),
         )

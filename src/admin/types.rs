@@ -661,6 +661,9 @@ pub(super) struct PluginPreviewResponse {
     pub(super) capabilities: crate::plugin::capabilities::CapabilityReport,
     /// Every lexicon the plugin ships, and what installing it would do here.
     pub(super) lexicons: Vec<ShippedLexicon>,
+    /// Every lexicon the plugin declares, as its authority publishes it now.
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub(super) network_lexicons: Vec<crate::plugin::network_lexicons::DeclaredLexicon>,
     pub(super) sha256: String,
     /// Sent back with the install or reload, which is refused if any of this changed.
     pub(super) preview_digest: crate::plugin::consent::PreviewDigest,

@@ -43,7 +43,8 @@ pub enum RecordScope {
 /// The lexicons a plugin ships that another source on this instance already
 /// holds. Those stay where they are, so the plugin's script for one is a
 /// named one, not a shipped one. One the plugin's own uninstall kept is taken
-/// back.
+/// back. A declared lexicon tracked as a network row is another source's
+/// unless this plugin's declaration first tracked it.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct HeldElsewhere(HashMap<String, Held>);
 
@@ -62,9 +63,15 @@ impl HeldElsewhere {
             .into_iter()
             .flat_map(|m| m.lexicons.iter())
             .filter_map(|lexicon| Some((lexicon.get("id")?.as_str()?, lexicon)));
+        let declares =
+            |id: &str| manifest.is_some_and(|m| m.network_lexicons.iter().any(|n| n.nsid == id));
+        let tracked_for_it =
+            |id: &str| state.lexicons.declared_by(id).as_deref() == Some(plugin.plugin_id.as_str());
         let mut held = HashMap::new();
         for (id, lexicon) in shipped {
-            if !state.lexicons.held_by_other_than(id, plugin, lexicon) {
+            if !state.lexicons.held_by_other_than(id, plugin, lexicon)
+                || (declares(id) && tracked_for_it(id))
+            {
                 continue;
             }
             let Some(here) = state.lexicons.held_document(id) else {
@@ -79,6 +86,24 @@ impl HeldElsewhere {
                 LexiconMatch::Incompatible(changes) => Held::Elsewhere(changes),
             };
             held.insert(id.to_string(), entry);
+        }
+        let declared_only = manifest.into_iter().flat_map(|m| {
+            m.network_lexicons.iter().filter(|n| {
+                !m.lexicons
+                    .iter()
+                    .any(|l| l.get("id").and_then(Value::as_str) == Some(&n.nsid))
+            })
+        });
+        for declared in declared_only {
+            let other = match state.lexicons.holder(&declared.nsid) {
+                None => false,
+                Some(LexiconHolder::Plugin { id }) => id != plugin.plugin_id,
+                Some(LexiconHolder::Network) => !tracked_for_it(&declared.nsid),
+                Some(_) => true,
+            };
+            if other {
+                held.insert(declared.nsid.clone(), Held::Elsewhere(Vec::new()));
+            }
         }
         Self(held)
     }
@@ -127,7 +152,8 @@ impl RecordScope {
         let ships = manifest
             .lexicons
             .iter()
-            .any(|lexicon| lexicon.get("id").and_then(Value::as_str) == Some(entry));
+            .any(|lexicon| lexicon.get("id").and_then(Value::as_str) == Some(entry))
+            || manifest.network_lexicons.iter().any(|n| n.nsid == entry);
         if ships && !held.contains(entry) {
             Self::Shipped(entry.to_string())
         } else {
@@ -255,11 +281,16 @@ fn validate_entries(manifest: &PluginManifest, held: &HeldElsewhere) -> Result<(
                     .map_err(|e| format!("'{nsid}' is not an NSID: {e}"))?;
             }
             RecordScope::Shipped(nsid) => {
-                let is_record = manifest.lexicons.iter().any(|lexicon| {
-                    lexicon.get("id").and_then(Value::as_str) == Some(nsid)
-                        && lexicon.pointer("/defs/main/type").and_then(Value::as_str)
-                            == Some("record")
-                });
+                let shipped = manifest
+                    .lexicons
+                    .iter()
+                    .find(|lexicon| lexicon.get("id").and_then(Value::as_str) == Some(nsid));
+                let is_record = match shipped {
+                    Some(lexicon) => {
+                        lexicon.pointer("/defs/main/type").and_then(Value::as_str) == Some("record")
+                    }
+                    None => manifest.network_lexicons.iter().any(|n| n.nsid == *nsid),
+                };
                 if !is_record {
                     return Err(format!("'{nsid}' is shipped but not a record lexicon"));
                 }

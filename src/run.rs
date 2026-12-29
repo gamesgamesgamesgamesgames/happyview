@@ -523,8 +523,9 @@ async fn boot(
         let nsid = nsid.as_str();
         let resolved = lookup_nsid_authority(&http, &config.plc_url, nsid).await;
         let claims = crate::plugin::claims::claims_in(&installed, nsid);
+        let declarers = crate::plugin::claims::declarers_in(&installed, nsid);
         crate::admin::network_lexicons::refresh_resolved(
-            &http, &db_pool, db_backend, &lexicons, nsid, resolved, &claims,
+            &http, &db_pool, db_backend, &lexicons, nsid, resolved, &claims, &declarers,
         )
         .await;
     }
@@ -1351,6 +1352,12 @@ async fn boot(
     // Before ingest starts, so a plugin's collections are subscribed from the
     // first event.
     crate::plugin::lexicons::sync_all(&state).await;
+    {
+        let state = state.clone();
+        tokio::spawn(
+            async move { crate::plugin::network_lexicons::upgrade_fallbacks(&state).await },
+        );
+    }
 
     // Where `jetstream::spawn` stood: live ingest starts after the project
     // is installed and before anything else is spawned. Paused, the source
