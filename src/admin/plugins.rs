@@ -234,6 +234,7 @@ struct UpdateInfo {
     latest_version_installable: Option<bool>,
     latest_state: Option<String>,
     pending_releases: Vec<ReleaseEntry>,
+    stable_version: Option<String>,
 }
 
 /// Whether `version` was published on `channel`'s track: `latest` carries
@@ -245,6 +246,32 @@ fn on_track(channel: &str, version: &semver::Version) -> bool {
     } else {
         version.pre.as_str().split('.').next() == Some(channel)
     }
+}
+
+/// The `latest` channel's version, when a plugin following a prerelease
+/// channel could switch to it: it may be installed and is newer than both
+/// the installed version and the followed channel's.
+fn newer_stable(
+    entry: &CatalogueEntry,
+    followed: Option<&str>,
+    installed_version: &str,
+) -> Option<String> {
+    let followed = followed.filter(|c| *c != LATEST)?;
+    let head = entry.channels.get(LATEST).filter(|h| h.installable)?;
+    if entry
+        .releases
+        .iter()
+        .any(|r| r.version == head.version && !r.runs_here())
+    {
+        return None;
+    }
+    let stable = semver::Version::parse(&head.version).ok()?;
+    let installed = semver::Version::parse(installed_version).ok()?;
+    let followed_head = entry
+        .channels
+        .get(followed)
+        .and_then(|h| semver::Version::parse(&h.version).ok());
+    (stable > installed && followed_head.is_none_or(|h| stable > h)).then(|| head.version.clone())
 }
 
 /// What the catalogue offers an installed plugin. A plugin with no registry
@@ -265,9 +292,13 @@ fn compute_update_info(
     let Some(entry) = cache_entry.filter(|e| installed.may_be_updated_by(e)) else {
         return UpdateInfo::default();
     };
+    let stable_version = newer_stable(entry, followed, installed_version);
     let channel = followed.unwrap_or(LATEST);
     let Some(head) = entry.channels.get(channel) else {
-        return UpdateInfo::default();
+        return UpdateInfo {
+            stable_version,
+            ..UpdateInfo::default()
+        };
     };
     // The channel says whether its version may be installed, suspect
     // included; the release, when the catalogue lists it, carries its state.
@@ -313,6 +344,7 @@ fn compute_update_info(
         latest_version_installable: Some(installable),
         latest_state: Some(state),
         pending_releases,
+        stable_version,
     }
 }
 
@@ -523,6 +555,7 @@ fn summarize(
         pending_releases: update.pending_releases,
         latest_version_installable: update.latest_version_installable,
         latest_state: update.latest_state,
+        stable_version: update.stable_version,
         registry: registry_status(row, &p.info.version, entry),
         plugin_type: cap_fields.plugin_type,
         namespace: cap_fields.namespace,
@@ -2840,6 +2873,104 @@ mod tests {
             )
             .update_available,
             "a channel the project doesn't publish offers nothing"
+        );
+    }
+
+    fn with_channels(versions: &[&str], channels: &[(&str, &str)]) -> CatalogueEntry {
+        let mut cached = entry(versions);
+        cached.channels = channels
+            .iter()
+            .map(|(name, version)| (name.to_string(), channel(version)))
+            .collect();
+        cached
+    }
+
+    fn following(installed: &str, channel: Option<&str>, cached: &CatalogueEntry) -> UpdateInfo {
+        compute_update_info(
+            installed,
+            &unrecorded(),
+            Follows::Registry(channel),
+            Some(cached),
+        )
+    }
+
+    #[test]
+    fn a_prerelease_follower_is_shown_a_newer_stable_release() {
+        let cached = with_channels(
+            &["1.0.0", "1.0.0-beta.5"],
+            &[("latest", "1.0.0"), ("beta", "1.0.0-beta.5")],
+        );
+        let info = following("1.0.0-beta.5", Some("beta"), &cached);
+        assert_eq!(info.stable_version.as_deref(), Some("1.0.0"));
+        assert!(!info.update_available);
+        assert_eq!(info.latest_version.as_deref(), Some("1.0.0-beta.5"));
+    }
+
+    #[test]
+    fn a_follower_of_a_channel_the_project_dropped_is_shown_stable() {
+        let cached = with_channels(&["1.0.0", "1.0.0-alpha.7"], &[("latest", "1.0.0")]);
+        let info = following("1.0.0-alpha.7", Some("alpha"), &cached);
+        assert_eq!(info.stable_version.as_deref(), Some("1.0.0"));
+        assert!(!info.update_available);
+    }
+
+    #[test]
+    fn stable_is_not_shown_unless_it_is_newer() {
+        let cached = with_channels(
+            &["1.1.0", "2.0.0-beta.1"],
+            &[("latest", "1.1.0"), ("beta", "2.0.0-beta.1")],
+        );
+        assert_eq!(
+            following("2.0.0-beta.1", Some("beta"), &cached).stable_version,
+            None
+        );
+        assert_eq!(
+            following("1.0.0", Some("beta"), &cached).stable_version,
+            None
+        );
+        assert_eq!(
+            following("1.2.0-beta.1", Some("beta"), &cached).stable_version,
+            None
+        );
+    }
+
+    #[test]
+    fn stable_is_not_shown_when_it_cannot_be_installed() {
+        let mut cached = with_channels(
+            &["1.0.0", "1.0.0-beta.5"],
+            &[("latest", "1.0.0"), ("beta", "1.0.0-beta.5")],
+        );
+        cached.channels.get_mut("latest").unwrap().installable = false;
+        assert_eq!(
+            following("1.0.0-beta.5", Some("beta"), &cached).stable_version,
+            None
+        );
+
+        let mut cached = with_channels(
+            &["1.0.0", "1.0.0-beta.5"],
+            &[("latest", "1.0.0"), ("beta", "1.0.0-beta.5")],
+        );
+        cached.releases[0].incompatible =
+            Some("needs HappyView 9.0.0 or later; this instance runs 3.0.0".into());
+        assert_eq!(
+            following("1.0.0-beta.5", Some("beta"), &cached).stable_version,
+            None
+        );
+    }
+
+    #[test]
+    fn latest_followers_and_pinned_installs_are_not_shown_stable() {
+        let cached = with_channels(
+            &["1.0.0", "1.0.0-beta.5"],
+            &[("latest", "1.0.0"), ("beta", "1.0.0-beta.5")],
+        );
+        assert_eq!(
+            following("1.0.0-beta.5", Some(LATEST), &cached).stable_version,
+            None
+        );
+        assert_eq!(
+            following("1.0.0-beta.5", None, &cached).stable_version,
+            None
         );
     }
 
