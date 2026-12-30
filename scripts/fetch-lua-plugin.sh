@@ -15,8 +15,8 @@
 #   $1   destination directory (default: tests/fixtures/lua-plugin)
 set -euo pipefail
 
-LUA_PLUGIN_VERSION="1.0.0-beta.3"
-LUA_PLUGIN_SHA256="0000afc10ca5510950867378ab3d88de53dce9bc55fa728d1fcf2c191d54ddb9"
+LUA_PLUGIN_VERSION="1.0.0"
+LUA_PLUGIN_SHA256="9ceed19a77f429d9de0f2894fc261f42883fccf6335d87ae26c50a464260376a"
 
 REPO="happyproto/plugins"
 BASE="https://github.com/$REPO/releases/download/happyview-lua-v$LUA_PLUGIN_VERSION"
