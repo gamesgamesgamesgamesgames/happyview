@@ -30,6 +30,10 @@ pub struct FakeStorage {
     pub counts: AtomicUsize,
     /// Whether `raw_route` offers the pool to raw SQL.
     raw: bool,
+    /// What `admit_raw` refuses raw SQL with, when set.
+    pub refuse_raw: Mutex<Option<String>>,
+    /// The raw SQL `admit_raw` was asked about.
+    pub admitted: Mutex<Vec<String>>,
     pub deltas: Mutex<Vec<(RecordKey, Delta, Option<String>)>>,
     pub forgotten: Mutex<Vec<(String, Option<Vec<String>>)>>,
     pub collection_deletes: Mutex<Vec<(String, i64)>>,
@@ -55,6 +59,8 @@ impl FakeStorage {
             counts_canceled: AtomicBool::new(false),
             counts: AtomicUsize::new(0),
             raw: false,
+            refuse_raw: Mutex::new(None),
+            admitted: Mutex::new(Vec::new()),
             deltas: Mutex::new(Vec::new()),
             forgotten: Mutex::new(Vec::new()),
             collection_deletes: Mutex::new(Vec::new()),
@@ -205,6 +211,14 @@ impl RecordStorage for FakeStorage {
 
     fn raw_route(&self) -> Option<ReadRoute> {
         self.raw.then(|| self.read_route(""))
+    }
+
+    async fn admit_raw(&self, sql: &str, _params: &[serde_json::Value]) -> Result<(), String> {
+        self.admitted.lock().unwrap().push(sql.to_string());
+        match self.refuse_raw.lock().unwrap().clone() {
+            Some(reason) => Err(reason),
+            None => Ok(()),
+        }
     }
 
     async fn apply_delta(
