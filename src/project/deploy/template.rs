@@ -73,8 +73,10 @@ where
         let packed = bundle::pack(&next);
         let sha256 = hex::encode(Sha256::digest(&packed));
         let staged = stage(state, bytes::Bytes::from(packed.clone())).await?;
+        let network = network_backfills(state, &next).await;
         if !may_backfill {
-            let would = boot::declared_backfills(state, &staged.report.snapshot).await;
+            let mut would = boot::declared_backfills(state, &staged.report.snapshot).await;
+            would.extend(network.iter().cloned());
             if !would.is_empty() {
                 return Err(EditError::Forbidden(format!(
                     "this would start a backfill of {}, which needs the backfill:create permission",
@@ -124,15 +126,65 @@ where
         }
         let changes = staged.changes.clone();
         let served = serve(state, staged, &sha256, turn).await;
+        let mut backfills = served.backfills;
+        backfills.extend(start_network_backfills(state, network, by).await);
         return Ok(Revision {
             sha256,
             changes,
-            backfills: served.backfills,
+            backfills,
             warnings: problems(&served.warnings),
             outcome,
         });
     }
     Err(EditError::Busy)
+}
+
+/// The network lexicons `files` declares with `backfill = true` that aren't
+/// tracked yet and whose collection has never been backfilled. Settings
+/// apply on first track only, so a lexicon already tracked starts nothing.
+async fn network_backfills(state: &AppState, files: &Files) -> Vec<String> {
+    let Some(config) = files
+        .get(PROJECT_FILE)
+        .and_then(|text| std::str::from_utf8(text).ok())
+        .and_then(|text| {
+            crate::config::project::parse_project_config(text, PROJECT_FILE.as_ref()).ok()
+        })
+    else {
+        return Vec::new();
+    };
+    let mut out = Vec::new();
+    for nsid in &config.network_lexicons.include {
+        let wanted = config
+            .network_lexicon_override(nsid)
+            .and_then(|o| o.backfill)
+            .unwrap_or(false);
+        if wanted && state.lexicons.holder(nsid).is_none() && !state.source.has_backfill(nsid).await
+        {
+            out.push(nsid.clone());
+        }
+    }
+    out
+}
+
+/// Start the backfill of each of `nsids` that serving tracked as an indexed
+/// record collection.
+async fn start_network_backfills(state: &AppState, nsids: Vec<String>, by: &str) -> Vec<String> {
+    let mut started = Vec::new();
+    for nsid in nsids {
+        if !state.lexicons.is_indexed(&nsid) {
+            continue;
+        }
+        match state.start_automatic_backfill(nsid.clone(), by).await {
+            Ok(Some(_)) => started.push(nsid),
+            Ok(None) => {}
+            Err(e) => tracing::warn!(
+                collection = %nsid,
+                error = %e,
+                "failed to start the declared backfill"
+            ),
+        }
+    }
+    started
 }
 
 /// What serving some files would do, worked out without storing or
@@ -161,8 +213,10 @@ pub async fn dry_run(
         }
     };
     let snapshot = &staged.report.snapshot;
+    let mut backfills = boot::declared_backfills(state, snapshot).await;
+    backfills.extend(network_backfills(state, files).await);
     Ok(DryRun {
-        backfills: boot::declared_backfills(state, snapshot).await,
+        backfills,
         scripts: snapshot
             .scripts
             .values()
@@ -239,6 +293,52 @@ pub fn edits(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_writer_landing_first_makes_the_revision_start_again() {
+        let state = crate::test_support::test_state_with_pool(
+            crate::test_support::migrated_memory_pool().await,
+        );
+        let mut calls = 0;
+        let result = revise(&state, "bm", "did:plc:templateadmin", false, |files| {
+            calls += 1;
+            if calls == 1 {
+                let other = Files::from([(PROJECT_FILE.to_string(), b"# other\n".to_vec())]);
+                let packed = bundle::pack(&other);
+                let sha256 = hex::encode(Sha256::digest(&packed));
+                tokio::task::block_in_place(|| {
+                    tokio::runtime::Handle::current().block_on(store::save(
+                        &state.db,
+                        state.db_backend,
+                        NewDeployment {
+                            sha256: &sha256,
+                            bundle: &packed,
+                            deployed_by: "did:plc:other",
+                            origin: Origin::Hpy,
+                            edited: &[],
+                            plugins: None,
+                            parent: None,
+                        },
+                    ))
+                })
+                .unwrap();
+            }
+            let mut next = files.clone();
+            let mut toml = next.get(PROJECT_FILE).cloned().unwrap_or_default();
+            toml.extend_from_slice(b"# bm\n");
+            next.insert(PROJECT_FILE.to_string(), toml);
+            Ok((next, ()))
+        })
+        .await
+        .unwrap();
+        assert_eq!(calls, 2);
+        let files = current_files(&state).await.unwrap();
+        assert_eq!(files[PROJECT_FILE], b"# other\n# bm\n");
+        assert_eq!(
+            hex::encode(Sha256::digest(bundle::pack(&files))),
+            result.sha256
+        );
+    }
 
     #[test]
     fn each_changed_place_is_an_edit() {
