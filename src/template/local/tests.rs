@@ -211,3 +211,29 @@ async fn a_missing_base_is_explained() {
     assert_eq!(code, 2);
     assert!(text.contains("isn't in"), "{text}");
 }
+
+#[tokio::test]
+async fn a_download_past_the_package_limit_is_refused_while_reading() {
+    let chunk = bytes::Bytes::from(vec![0u8; 1024 * 1024]);
+    let app = axum::Router::new().route(
+        "/big.tar.gz",
+        axum::routing::get(move || {
+            let chunk = chunk.clone();
+            async move {
+                use futures_util::StreamExt;
+                let stream = futures_util::stream::repeat_with(move || {
+                    Ok::<_, std::io::Error>(chunk.clone())
+                })
+                .take(64);
+                axum::body::Body::from_stream(stream)
+            }
+        }),
+    );
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
+    let found = fetch(&client(), &format!("http://{addr}/big.tar.gz"), None)
+        .await
+        .unwrap_err();
+    assert!(found.contains("larger than"), "{found}");
+}

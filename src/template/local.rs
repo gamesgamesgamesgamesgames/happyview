@@ -39,37 +39,50 @@ fn cache_path(root: &Path, sha256: &str) -> PathBuf {
     cache_dir(root).join(format!("{sha256}.tar.gz"))
 }
 
+/// How long fetching one package may take, start to finish.
+const FETCH_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(60);
+
+/// A client for fetching packages from the command line.
+pub fn client() -> reqwest::Client {
+    reqwest::Client::builder()
+        .connect_timeout(std::time::Duration::from_secs(10))
+        .timeout(FETCH_TIMEOUT)
+        .build()
+        .unwrap_or_default()
+}
+
 /// Fetch a package from `url`, checking it against `sha256` when given.
 pub async fn fetch(
     http: &reqwest::Client,
     url: &str,
     sha256: Option<&str>,
 ) -> Result<Vec<u8>, String> {
-    let response = http
-        .get(url)
-        .send()
+    let read = async {
+        let response = http
+            .get(url)
+            .timeout(FETCH_TIMEOUT)
+            .send()
+            .await
+            .and_then(|r| r.error_for_status())
+            .map_err(|e| format!("could not fetch {url}: {e}"))?;
+        crate::plugin::registry_source::read_capped(response, MAX_PACKAGE_BYTES)
+            .await
+            .map_err(|e| match e {
+                crate::plugin::registry_source::ReadError::TooLarge { .. } => format!(
+                    "{url} is larger than {} MiB",
+                    MAX_PACKAGE_BYTES / (1024 * 1024)
+                ),
+                other => format!("could not fetch {url}: {other}"),
+            })
+    };
+    let bytes = tokio::time::timeout(FETCH_TIMEOUT, read)
         .await
-        .and_then(|r| r.error_for_status())
-        .map_err(|e| format!("could not fetch {url}: {e}"))?;
-    if response
-        .content_length()
-        .is_some_and(|n| n > MAX_PACKAGE_BYTES as u64)
-    {
-        return Err(format!(
-            "{url} is larger than {} MiB",
-            MAX_PACKAGE_BYTES / (1024 * 1024)
-        ));
-    }
-    let bytes = response
-        .bytes()
-        .await
-        .map_err(|e| format!("could not fetch {url}: {e}"))?;
-    if bytes.len() > MAX_PACKAGE_BYTES {
-        return Err(format!(
-            "{url} is larger than {} MiB",
-            MAX_PACKAGE_BYTES / (1024 * 1024)
-        ));
-    }
+        .map_err(|_| {
+            format!(
+                "fetching {url} took longer than {} seconds",
+                FETCH_TIMEOUT.as_secs()
+            )
+        })??;
     if let Some(expected) = sha256 {
         let actual = hex::encode(Sha256::digest(&bytes));
         if !actual.eq_ignore_ascii_case(expected) {
@@ -78,7 +91,7 @@ pub async fn fetch(
             ));
         }
     }
-    Ok(bytes.to_vec())
+    Ok(bytes)
 }
 
 fn describe(problems: &[crate::project::Diagnostic]) -> String {
@@ -105,7 +118,7 @@ async fn load(origin: &Origin, sha256: Option<&str>) -> Result<(Package, Source)
             Ok((package, Source::default()))
         }
         Origin::Url(url) => {
-            let bytes = fetch(&reqwest::Client::new(), url, sha256).await?;
+            let bytes = fetch(&client(), url, sha256).await?;
             let package = package::read_archive(&bytes).map_err(|p| describe(&p))?;
             Ok((
                 package,
@@ -123,7 +136,7 @@ async fn base(root: &Path, id: &str, entry: &InstalledTemplate) -> Result<Packag
     let bytes = match std::fs::read(cache_path(root, &entry.sha256)) {
         Ok(bytes) => bytes,
         Err(_) => match &entry.url {
-            Some(url) => fetch(&reqwest::Client::new(), url, Some(&entry.sha256)).await?,
+            Some(url) => fetch(&client(), url, Some(&entry.sha256)).await?,
             None => {
                 return Err(format!(
                     "the installed package of '{id}' ({}) isn't in {}; add the same version again from where it came to restore it",
@@ -213,6 +226,9 @@ fn report(plan: &Plan, out: &mut dyn Write) {
     }
     for nsid in &plan.network_removed {
         let _ = writeln!(out, "  network lexicon no longer declared: {nsid}");
+    }
+    for setting in &plan.settings_kept {
+        let _ = writeln!(out, "  your value kept: {setting}");
     }
     for breaking in &plan.breaking {
         let _ = writeln!(
