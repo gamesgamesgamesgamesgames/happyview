@@ -181,6 +181,16 @@ pub(super) struct TemplatePreview {
     breaking: Vec<BreakingChange>,
     network_lexicons_added: Vec<String>,
     network_lexicons_removed: Vec<String>,
+    /// `happyview.toml` settings that keep the operator's value over the
+    /// template's.
+    settings_kept: Vec<String>,
+    /// For an upgrade from another URL than the installed one, that URL.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    source_changed_from: Option<String>,
+    /// Installed templates whose package couldn't be read, so files shared
+    /// with them can't be told apart.
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    unreadable_templates: Vec<String>,
     backfill: Vec<BackfillChoice>,
     build: Build,
     variables: Vec<VariablePlan>,
@@ -280,16 +290,18 @@ async fn base(state: &AppState, id: &str, entry: &InstalledTemplate) -> Result<P
     Ok(package)
 }
 
-async fn others(
-    state: &AppState,
-    config: &ProjectConfig,
-    except: &str,
-) -> Result<Others, AppError> {
+async fn others(state: &AppState, config: &ProjectConfig, except: &str) -> Others {
     let mut out = Others::default();
     for (id, entry) in config.templates.iter().filter(|(id, _)| *id != except) {
-        out.add(id, entry, &base(state, id, entry).await?);
+        match base(state, id, entry).await {
+            Ok(package) => out.add(id, entry, &package),
+            Err(e) => {
+                tracing::warn!(template = %id, error = %e, "could not read an installed template");
+                out.add_unreadable(id, entry);
+            }
+        }
     }
-    Ok(out)
+    out
 }
 
 /// Lexicon paths the instance holds outside the project (ch. 6.1).
@@ -326,6 +338,40 @@ fn occupied_lexicons(
         out.insert(path.clone(), occupied);
     }
     out
+}
+
+/// Refuses a lexicon file the revision writes that an installed plugin
+/// relying on the copy served now couldn't use (ch. 6.1).
+async fn refuse_breaking_claims(
+    state: &AppState,
+    before: &Files,
+    after: &Files,
+) -> Result<(), AppError> {
+    for (path, bytes) in after {
+        if before.get(path) == Some(bytes) {
+            continue;
+        }
+        let Some(nsid) = package::lexicon_id(path) else {
+            continue;
+        };
+        let Ok(next) = serde_json::from_slice::<Value>(bytes) else {
+            continue;
+        };
+        let claims = crate::plugin::claims::claims(state, &nsid).await?;
+        if claims.is_empty() {
+            continue;
+        }
+        let current = state.lexicons.held_document(&nsid);
+        let network = state.lexicons.holder(&nsid) == Some(LexiconHolder::Network);
+        let broken = crate::plugin::claims::broken_by(
+            &claims,
+            current.as_ref().map(|c| (c, network)),
+            &next,
+            false,
+        );
+        crate::plugin::claims::refuse(&nsid, broken)?;
+    }
+    Ok(())
 }
 
 /// Script paths whose trigger has a dashboard script (ch. 6.3), found by
@@ -428,7 +474,7 @@ async fn plan(
         Some(entry) => Some(base(state, &id, entry).await?),
         None => None,
     };
-    let others = others(state, &project.config, &id).await?;
+    let others = others(state, &project.config, &id).await;
     let mut occupied = occupied_lexicons(state, &project.files, &package);
     let mut plan = run_merge(
         &project.files,
@@ -454,6 +500,7 @@ async fn plan(
         )
         .map_err(merge_error)?;
     }
+    refuse_breaking_claims(state, &project.files, &plan.files).await?;
     let plugins = plugin_plans(state, &package, may_backfill).await?;
     Ok(Planned {
         step: if base.is_some() {
@@ -689,6 +736,13 @@ async fn preview_for(
         breaking: breaking(state, &planned.plan).await,
         network_lexicons_added: planned.plan.network_added.clone(),
         network_lexicons_removed: planned.plan.network_removed.clone(),
+        settings_kept: planned.plan.settings_kept.clone(),
+        source_changed_from: planned
+            .installed
+            .as_ref()
+            .and_then(|e| e.url.clone())
+            .filter(|installed| installed != url),
+        unreadable_templates: planned.others.unreadable.iter().cloned().collect(),
         backfill: backfill_choices(package),
         build,
         variables: variable_plans(state, package).await?,
@@ -946,6 +1000,18 @@ pub(super) async fn install(
         )));
     }
 
+    let settled = run_merge(
+        &project.files,
+        package,
+        planned.base.as_ref(),
+        &body.url,
+        &planned.others,
+        &body.resolutions,
+        &planned.occupied,
+    )
+    .map_err(merge_error)?;
+    refuse_breaking_claims(&state, &project.files, &settled.files).await?;
+
     let mut added_plugins: Vec<String> = Vec::new();
     for p in &installing {
         let consent = body.plugins.get(&p.name).ok_or_else(|| {
@@ -1129,7 +1195,8 @@ async fn prune(state: &AppState) {
         .values()
         .map(|e| e.sha256.clone())
         .collect();
-    if let Err(e) = store::prune(&state.db, state.db_backend, &keep).await {
+    let before = (chrono::Utc::now() - chrono::Duration::hours(1)).to_rfc3339();
+    if let Err(e) = store::prune(&state.db, state.db_backend, &keep, &before).await {
         tracing::warn!(error = %e, "could not prune stored template packages");
     }
 }
@@ -1153,7 +1220,7 @@ pub(super) async fn remove(
         .cloned()
         .ok_or_else(|| AppError::NotFound(format!("no template '{id}' is installed")))?;
     let base = base(&state, &id, &entry).await?;
-    let others = others(&state, &project.config, &id).await?;
+    let others = others(&state, &project.config, &id).await;
     let no_occupied = BTreeMap::new();
     let make_plan = |files: &Files| {
         merge::remove(
@@ -1216,6 +1283,7 @@ pub(super) async fn remove(
             "files": plan.changes,
             "conflicts": plan.conflicts,
             "network_lexicons_removed": plan.network_removed,
+            "unreadable_templates": others.unreadable,
             "removable_plugins": removable_plugins,
             "variables": base.manifest.variables.keys().collect::<Vec<_>>(),
         })));

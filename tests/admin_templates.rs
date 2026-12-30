@@ -21,6 +21,8 @@ use serde_json::{Value, json};
 use sha2::{Digest, Sha256};
 use tower::ServiceExt;
 
+use happyview::project::deploy::drift::Files;
+
 const ADMIN: (&str, &str) = ("user-template-admin", "did:plc:templateadmin");
 
 const SAVED: &str = "com.example.bookmarks.saved";
@@ -44,7 +46,11 @@ struct Reply {
 
 impl App {
     async fn send(&self, method: Method, uri: &str, body: Option<Value>) -> Reply {
-        let (name, value) = common::auth::admin_cookie_header(ADMIN.1, &self.state.cookie_key);
+        self.send_as(ADMIN.1, method, uri, body).await
+    }
+
+    async fn send_as(&self, did: &str, method: Method, uri: &str, body: Option<Value>) -> Reply {
+        let (name, value) = common::auth::admin_cookie_header(did, &self.state.cookie_key);
         let request = Request::builder()
             .method(method)
             .uri(uri)
@@ -79,6 +85,45 @@ impl App {
             Some(json!({ "url": url })),
         )
         .await
+    }
+
+    async fn put_project(&self, files: &Files, force: bool) -> Reply {
+        let (name, value) = common::auth::admin_cookie_header(ADMIN.1, &self.state.cookie_key);
+        let uri = if force {
+            "/admin/project?force=true"
+        } else {
+            "/admin/project"
+        };
+        let response = self
+            .router
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method(Method::PUT)
+                    .uri(uri)
+                    .header("host", "127.0.0.1")
+                    .header(name, value)
+                    .header("content-type", "application/gzip")
+                    .body(Body::from(happyview::project::deploy::bundle::pack(files)))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        let status = response.status().as_u16();
+        let bytes = response.into_body().collect().await.unwrap().to_bytes();
+        let body = serde_json::from_slice(&bytes).unwrap_or(Value::Null);
+        Reply { status, body }
+    }
+
+    async fn install(&self, url: &str, extra: Value) -> Reply {
+        let preview = self.preview(url).await;
+        assert_eq!(preview.status, 200, "{}", preview.body);
+        let mut body = json!({"url": url, "preview_digest": preview.body["preview_digest"]});
+        for (k, v) in extra.as_object().unwrap() {
+            body[k] = v.clone();
+        }
+        self.send(Method::POST, "/admin/templates", Some(body))
+            .await
     }
 
     async fn files(&self) -> happyview::project::deploy::drift::Files {
@@ -124,15 +169,26 @@ fn archive(files: &[(&str, &[u8])]) -> Vec<u8> {
 }
 
 fn package(version: &str, extra_manifest: &str, files: &[(&str, &str)]) -> Vec<u8> {
+    package_with(
+        version,
+        extra_manifest,
+        "[lexicons.\"com.example.bookmarks.saved\"]\nbackfill = false\n",
+        files,
+    )
+}
+
+fn package_with(
+    version: &str,
+    extra_manifest: &str,
+    fragment: &str,
+    files: &[(&str, &str)],
+) -> Vec<u8> {
     let manifest = format!(
         "[template]\nid = \"bookmarks\"\nname = \"Bookmarks\"\nversion = \"{version}\"\nlicense = \"MIT\"\nhappyview = \">=3.0.0-beta.1\"\n{extra_manifest}"
     );
     let mut all: Vec<(&str, &[u8])> = vec![
         ("template.toml", manifest.as_bytes()),
-        (
-            "happyview.toml",
-            b"[lexicons.\"com.example.bookmarks.saved\"]\nbackfill = false\n",
-        ),
+        ("happyview.toml", fragment.as_bytes()),
     ];
     all.extend(files.iter().map(|(p, c)| (*p, c.as_bytes())));
     archive(&all)
@@ -395,11 +451,16 @@ async fn a_template_installs_upgrades_and_is_removed() {
         assert_eq!(files[SAVED_PATH], saved2.as_bytes(), "{label}");
         assert!(!files.contains_key(TAG_PATH), "{label}");
 
-        // Only the installed package is kept.
+        // A package no longer installed stays until it ages out.
         let stored = happyview::template::store::get(&app.state.db, backend, &sha256(&v1))
             .await
             .unwrap();
-        assert!(stored.is_none(), "{label}: the old package was pruned");
+        assert!(stored.is_some(), "{label}: a fresh package stays");
+        app.exec(
+            "UPDATE happyview_template_packages SET stored_at = ? WHERE sha256 = ?",
+            &["2026-01-01T00:00:00+00:00", &sha256(&v1)],
+        )
+        .await;
 
         // A removal previews, then takes the files and the entry.
         let reply = app
@@ -433,6 +494,10 @@ async fn a_template_installs_upgrades_and_is_removed() {
         assert!(!toml.contains("[templates"), "{label}: {toml}");
         let list = app.send(Method::GET, "/admin/templates", None).await;
         assert_eq!(list.body, json!([]), "{label}");
+        let stored = happyview::template::store::get(&app.state.db, backend, &sha256(&v1))
+            .await
+            .unwrap();
+        assert!(stored.is_none(), "{label}: the aged package was pruned");
         let reply = app
             .send(Method::DELETE, "/admin/templates/bookmarks", None)
             .await;
@@ -575,6 +640,470 @@ async fn an_instance_serving_a_project_from_disk_refuses() {
         assert!(
             message(&reply.body).contains("HAPPYVIEW_PROJECT"),
             "{backend:?}: {}",
+            reply.body
+        );
+    }
+}
+
+const LIMITED: (&str, &str) = ("user-template-limited", "did:plc:templatelimited");
+const LONG_AGO: &str = "2026-01-01T00:00:00+00:00";
+const VARIABLE: &str =
+    "[variables.BOOKMARKS_SCOPE]\ndescription = \"Who to index.\"\ndefault = \"all\"\n";
+const JOB_PATH: &str = "src/jobs/bookmarks.sweep.lua";
+
+/// A user holding only `permissions`.
+async fn limited(app: &App, permissions: &[&str]) {
+    app.exec(
+        "DELETE FROM happyview_user_permissions WHERE user_id = ?",
+        &[LIMITED.0],
+    )
+    .await;
+    app.exec("DELETE FROM happyview_users WHERE id = ?", &[LIMITED.0])
+        .await;
+    app.exec(
+        "INSERT INTO happyview_users (id, did, is_super, created_at) VALUES (?, ?, 0, ?)",
+        &[LIMITED.0, LIMITED.1, LONG_AGO],
+    )
+    .await;
+    for permission in permissions {
+        app.exec(
+            "INSERT INTO happyview_user_permissions (user_id, permission, granted_at) VALUES (?, ?, ?)",
+            &[LIMITED.0, permission, LONG_AGO],
+        )
+        .await;
+    }
+}
+
+impl App {
+    async fn install_as(&self, did: &str, url: &str, extra: Value) -> Reply {
+        let preview = self
+            .send_as(
+                did,
+                Method::POST,
+                "/admin/templates/preview",
+                Some(json!({ "url": url })),
+            )
+            .await;
+        assert_eq!(preview.status, 200, "{}", preview.body);
+        let mut body = json!({"url": url, "preview_digest": preview.body["preview_digest"]});
+        for (k, v) in extra.as_object().unwrap() {
+            body[k] = v.clone();
+        }
+        self.send_as(did, Method::POST, "/admin/templates", Some(body))
+            .await
+    }
+}
+
+fn forbidden(reply: &Reply, permission: &str, label: &str) {
+    assert_eq!(reply.status, 403, "{label}: {}", reply.body);
+    assert!(
+        message(&reply.body).contains(permission),
+        "{label}: {permission}: {}",
+        reply.body
+    );
+}
+
+#[tokio::test]
+async fn each_part_of_an_install_needs_its_permission() {
+    let _lock = common::db::acquire_test_lock().await;
+    for (pool, backend) in happyview::test_support::test_pools().await {
+        let label = format!("{backend:?}");
+        happyview::db::migrate(&pool, backend).await;
+        let app = app(pool.clone(), backend, None).await;
+        seed(&app).await;
+        let saved = lexicon(SAVED, "one");
+        let plain = app.serve(
+            "plain.tar.gz",
+            package("1.0.0", "", &[(SAVED_PATH, saved.as_str())]),
+        );
+
+        limited(&app, &["project:deploy"]).await;
+        let reply = app.install_as(LIMITED.1, &plain, json!({})).await;
+        forbidden(&reply, "lexicons:create", &label);
+
+        limited(&app, &["project:deploy", "lexicons:create"]).await;
+        let reply = app
+            .install_as(LIMITED.1, &plain, json!({"backfill": {SAVED: true}}))
+            .await;
+        forbidden(&reply, "backfill:create", &label);
+
+        let remote = "com.example.remote.thing";
+        let network = app.serve(
+            "network.tar.gz",
+            package_with(
+                "1.0.0",
+                "",
+                &format!("[network_lexicons]\ninclude = [\"{remote}\"]\n\n[lexicons.\"{remote}\"]\nbackfill = true\n"),
+                &[],
+            ),
+        );
+        let preview = app.preview(&network).await;
+        assert_eq!(preview.status, 200, "{label}: {}", preview.body);
+        assert_eq!(
+            preview.body["build"]["backfills"],
+            json!([remote]),
+            "{label}: {}",
+            preview.body
+        );
+        let reply = app.install_as(LIMITED.1, &network, json!({})).await;
+        forbidden(&reply, "backfill:create", &label);
+
+        let variable = app.serve(
+            "variable.tar.gz",
+            package("1.0.0", VARIABLE, &[(SAVED_PATH, saved.as_str())]),
+        );
+        let reply = app.install_as(LIMITED.1, &variable, json!({})).await;
+        forbidden(&reply, "script-variables:create", &label);
+
+        let reply = app.install(&variable, json!({})).await;
+        assert_eq!(reply.status, 200, "{label}: {}", reply.body);
+        let reply = app
+            .send_as(
+                LIMITED.1,
+                Method::DELETE,
+                "/admin/templates/bookmarks",
+                Some(json!({"resolutions": {SAVED_PATH: "remove"}, "variables": ["BOOKMARKS_SCOPE"]})),
+            )
+            .await;
+        forbidden(&reply, "script-variables:delete", &label);
+
+        limited(&app, &["project:deploy"]).await;
+        let reply = app
+            .send_as(
+                LIMITED.1,
+                Method::DELETE,
+                "/admin/templates/bookmarks",
+                Some(json!({"resolutions": {SAVED_PATH: "remove"}})),
+            )
+            .await;
+        forbidden(&reply, "lexicons:create", &label);
+    }
+}
+
+#[tokio::test]
+async fn an_upgrade_settles_a_conflict_and_a_removal_is_drift_to_an_older_deploy() {
+    let _lock = common::db::acquire_test_lock().await;
+    for (pool, backend) in happyview::test_support::test_pools().await {
+        let label = format!("{backend:?}");
+        happyview::db::migrate(&pool, backend).await;
+        let app = app(pool.clone(), backend, None).await;
+        seed(&app).await;
+        let (saved, tag) = (lexicon(SAVED, "one"), lexicon(TAG, "one"));
+        let v1 = app.serve(
+            "v1.tar.gz",
+            package(
+                "1.0.0",
+                "",
+                &[(SAVED_PATH, saved.as_str()), (TAG_PATH, tag.as_str())],
+            ),
+        );
+        let reply = app.install(&v1, json!({})).await;
+        assert_eq!(reply.status, 200, "{label}: {}", reply.body);
+
+        let mut files = app.files().await;
+        files.insert(SAVED_PATH.into(), lexicon(SAVED, "mine").into_bytes());
+        let reply = app.put_project(&files, true).await;
+        assert_eq!(reply.status, 200, "{label}: {}", reply.body);
+
+        let saved2 = lexicon(SAVED, "two");
+        let v2_bytes = package(
+            "1.1.0",
+            "",
+            &[(SAVED_PATH, saved2.as_str()), (TAG_PATH, tag.as_str())],
+        );
+        let v2 = app.serve("v2.tar.gz", v2_bytes);
+        let preview = app.preview(&v2).await;
+        assert_eq!(preview.status, 200, "{label}: {}", preview.body);
+        assert_eq!(preview.body["step"], "upgrade", "{label}");
+        assert_eq!(
+            preview.body["conflicts"][0]["reason"], "changed_on_both",
+            "{label}: {}",
+            preview.body
+        );
+        assert_eq!(
+            preview.body["conflicts"][0]["choices"],
+            json!(["keep", "replace"]),
+            "{label}"
+        );
+        assert_eq!(preview.body["source_changed_from"], v1, "{label}");
+        let reply = app.install(&v2, json!({})).await;
+        assert_eq!(reply.status, 409, "{label}: {}", reply.body);
+        let reply = app
+            .install(&v2, json!({"resolutions": {SAVED_PATH: "replace"}}))
+            .await;
+        assert_eq!(reply.status, 200, "{label}: {}", reply.body);
+        assert_eq!(app.files().await[SAVED_PATH], saved2.as_bytes(), "{label}");
+
+        let before = app.files().await;
+        let reply = app
+            .send(
+                Method::DELETE,
+                "/admin/templates/bookmarks",
+                Some(json!({"resolutions": {SAVED_PATH: "remove", TAG_PATH: "remove"}})),
+            )
+            .await;
+        assert_eq!(reply.status, 200, "{label}: {}", reply.body);
+        let status = app.send(Method::GET, "/admin/project", None).await;
+        let kinds: Vec<&str> = status.body["drift"]
+            .as_array()
+            .map(|e| e.iter().filter_map(|x| x["kind"].as_str()).collect())
+            .unwrap_or_default();
+        assert!(kinds.contains(&"template"), "{label}: {}", status.body);
+        let reply = app.put_project(&before, false).await;
+        assert_eq!(reply.status, 409, "{label}: {}", reply.body);
+        assert_eq!(reply.body["error"], "ProjectDrift", "{label}");
+    }
+}
+
+#[tokio::test]
+async fn a_dashboard_script_or_a_network_lexicon_needs_a_choice() {
+    if !common::echo_interpreter::is_built() {
+        happyview::test_support::unavailable(common::echo_interpreter::BUILD);
+        return;
+    }
+    let _lock = common::db::acquire_test_lock().await;
+    for (pool, backend) in happyview::test_support::test_pools().await {
+        let label = format!("{backend:?}");
+        happyview::db::migrate(&pool, backend).await;
+        let app = app(pool.clone(), backend, None).await;
+        seed(&app).await;
+        app.state
+            .plugin_registry
+            .register(common::echo_interpreter::plugin_with_extensions(
+                "lua",
+                &["lua"],
+            ))
+            .await;
+        let now = happyview::db::now_rfc3339();
+        app.exec(
+            "DELETE FROM happyview_scripts WHERE id = ?",
+            &["job.run:bookmarks.sweep"],
+        )
+        .await;
+        app.exec(
+            "INSERT INTO happyview_scripts (id, script_type, body, created_at, updated_at) VALUES (?, 'lua', 'return 1', ?, ?)",
+            &["job.run:bookmarks.sweep", &now, &now],
+        )
+        .await;
+        app.exec(
+            "INSERT INTO happyview_lexicons (id, lexicon_json, backfill, source, authority_did, last_fetched_at, created_at) VALUES (?, ?, 0, 'network', ?, ?, ?)",
+            &[SAVED, &lexicon(SAVED, "published"), "did:plc:authority", &now, &now],
+        )
+        .await;
+        app.state
+            .lexicons
+            .load_from_db(&app.state.db)
+            .await
+            .unwrap();
+
+        let saved = lexicon(SAVED, "bundled");
+        let url = app.serve(
+            "t.tar.gz",
+            package(
+                "1.0.0",
+                "",
+                &[(SAVED_PATH, saved.as_str()), (JOB_PATH, "return 2")],
+            ),
+        );
+        let preview = app.preview(&url).await;
+        assert_eq!(preview.status, 200, "{label}: {}", preview.body);
+        let conflicts: Vec<(String, String, Value)> = preview.body["conflicts"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|c| {
+                (
+                    c["path"].as_str().unwrap().to_string(),
+                    c["reason"].as_str().unwrap().to_string(),
+                    c["choices"].clone(),
+                )
+            })
+            .collect();
+        assert_eq!(
+            conflicts,
+            [
+                (
+                    JOB_PATH.to_string(),
+                    "manual_script".to_string(),
+                    json!(["keep", "replace"])
+                ),
+                (
+                    SAVED_PATH.to_string(),
+                    "network_lexicon".to_string(),
+                    json!(["keep"])
+                ),
+            ],
+            "{label}: {}",
+            preview.body
+        );
+        let reply = app
+            .install(
+                &url,
+                json!({"resolutions": {SAVED_PATH: "replace", JOB_PATH: "replace"}}),
+            )
+            .await;
+        assert_eq!(reply.status, 400, "{label}: {}", reply.body);
+        let reply = app
+            .install(
+                &url,
+                json!({"resolutions": {SAVED_PATH: "keep", JOB_PATH: "replace"}}),
+            )
+            .await;
+        assert_eq!(reply.status, 200, "{label}: {}", reply.body);
+        let files = app.files().await;
+        assert!(files.contains_key(JOB_PATH), "{label}");
+        assert!(!files.contains_key(SAVED_PATH), "{label}");
+        let config = String::from_utf8(files["happyview.toml"].clone()).unwrap();
+        assert!(!config.contains("[lexicons."), "{label}: {config}");
+    }
+}
+
+#[tokio::test]
+async fn a_lexicon_an_installed_plugin_relies_on_is_not_replaced_incompatibly() {
+    let _lock = common::db::acquire_test_lock().await;
+    for (pool, backend) in happyview::test_support::test_pools().await {
+        let label = format!("{backend:?}");
+        happyview::db::migrate(&pool, backend).await;
+        let app = app(pool.clone(), backend, None).await;
+        seed(&app).await;
+        let mine: Value = serde_json::from_str(&lexicon(SAVED, "mine")).unwrap();
+        let manifest: happyview::plugin::PluginManifest = serde_json::from_value(json!({
+            "id": "claimer", "name": "claimer", "version": "1.0.0", "api_version": "2",
+            "plugin_type": "library", "capabilities": [], "lexicons": [mine.clone()],
+        }))
+        .unwrap();
+        app.state
+            .plugin_registry
+            .register(happyview::plugin::LoadedPlugin {
+                info: manifest.clone().into(),
+                source: happyview::plugin::PluginSource::File {
+                    path: "claimer".into(),
+                },
+                wasm_bytes: Vec::new(),
+                manifest: Some(manifest),
+            })
+            .await;
+        let reply = app
+            .send(
+                Method::POST,
+                "/admin/lexicons",
+                Some(json!({ "lexicon_json": mine })),
+            )
+            .await;
+        assert_eq!(reply.status, 201, "{label}: {}", reply.body);
+
+        let query =
+            json!({"lexicon": 1, "id": SAVED, "defs": {"main": {"type": "query"}}}).to_string();
+        let url = app.serve(
+            "q.tar.gz",
+            package("1.0.0", "", &[(SAVED_PATH, query.as_str())]),
+        );
+        let reply = app
+            .install(&url, json!({"resolutions": {SAVED_PATH: "replace"}}))
+            .await;
+        assert_eq!(reply.status, 409, "{label}: {}", reply.body);
+        assert_eq!(
+            reply.body["error"], "LexiconClaimed",
+            "{label}: {}",
+            reply.body
+        );
+        assert!(!app.files().await.contains_key(SAVED_PATH), "{label}");
+    }
+}
+
+#[tokio::test]
+async fn a_variable_that_fails_to_save_is_reported() {
+    let _lock = common::db::acquire_test_lock().await;
+    for (pool, backend) in happyview::test_support::test_pools().await {
+        let label = format!("{backend:?}");
+        happyview::db::migrate(&pool, backend).await;
+        let app = app(pool.clone(), backend, None).await;
+        seed(&app).await;
+        let saved = lexicon(SAVED, "one");
+        let url = app.serve(
+            "v.tar.gz",
+            package("1.0.0", VARIABLE, &[(SAVED_PATH, saved.as_str())]),
+        );
+        let preview = app.preview(&url).await;
+        assert_eq!(preview.status, 200, "{label}: {}", preview.body);
+        let (create, drop) = match backend {
+            DatabaseBackend::Postgres => (
+                vec![
+                    "CREATE OR REPLACE FUNCTION refuse_template_variable() RETURNS trigger AS 'BEGIN RAISE EXCEPTION ''refused''; END' LANGUAGE plpgsql",
+                    "CREATE TRIGGER refuse_template_variable BEFORE INSERT ON happyview_script_variables FOR EACH ROW EXECUTE FUNCTION refuse_template_variable()",
+                ],
+                vec![
+                    "DROP TRIGGER IF EXISTS refuse_template_variable ON happyview_script_variables",
+                    "DROP FUNCTION IF EXISTS refuse_template_variable()",
+                ],
+            ),
+            DatabaseBackend::Sqlite => (
+                vec![
+                    "CREATE TRIGGER refuse_template_variable BEFORE INSERT ON happyview_script_variables BEGIN SELECT RAISE(ABORT, 'refused'); END",
+                ],
+                vec!["DROP TRIGGER IF EXISTS refuse_template_variable"],
+            ),
+        };
+        for sql in &create {
+            app.exec(sql, &[]).await;
+        }
+        let reply = app
+            .send(
+                Method::POST,
+                "/admin/templates",
+                Some(json!({"url": url, "preview_digest": preview.body["preview_digest"]})),
+            )
+            .await;
+        for sql in &drop {
+            app.exec(sql, &[]).await;
+        }
+        assert_eq!(reply.status, 200, "{label}: {}", reply.body);
+        assert_eq!(
+            reply.body["unset_variables"],
+            json!(["BOOKMARKS_SCOPE"]),
+            "{label}"
+        );
+        let list = app.send(Method::GET, "/admin/templates", None).await;
+        assert_eq!(list.body[0]["id"], "bookmarks", "{label}");
+    }
+}
+
+#[tokio::test]
+async fn an_oversized_package_is_refused() {
+    let _lock = common::db::acquire_test_lock().await;
+    for (pool, backend) in happyview::test_support::test_pools().await {
+        let label = format!("{backend:?}");
+        happyview::db::migrate(&pool, backend).await;
+        let app = app(pool.clone(), backend, None).await;
+        seed(&app).await;
+        let big = app.serve(
+            "big.tar.gz",
+            vec![0; happyview::template::package::MAX_PACKAGE_BYTES + 1],
+        );
+        let reply = app.preview(&big).await;
+        assert_eq!(reply.status, 400, "{label}: {}", reply.body);
+        assert!(
+            message(&reply.body).contains("larger than"),
+            "{label}: {}",
+            reply.body
+        );
+
+        let mut builder = tar::Builder::new(GzEncoder::new(Vec::new(), Compression::fast()));
+        let mut header = tar::Header::new_gnu();
+        header.set_size(1);
+        header.set_mode(0o644);
+        builder
+            .append_data(&mut header, "a/".repeat(28 * 1024 * 1024), &b"x"[..])
+            .unwrap();
+        let wide = app.serve(
+            "wide.tar.gz",
+            builder.into_inner().unwrap().finish().unwrap(),
+        );
+        let reply = app.preview(&wide).await;
+        assert_eq!(reply.status, 400, "{label}: {}", reply.body);
+        assert!(
+            message(&reply.body).contains("expands past"),
+            "{label}: {}",
             reply.body
         );
     }

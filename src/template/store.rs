@@ -13,7 +13,8 @@ pub async fn put(
 ) -> Result<(), sqlx::Error> {
     crate::db::query(&adapt_sql(
         "INSERT INTO happyview_template_packages (sha256, package, stored_at)
-         VALUES (?, ?, ?) ON CONFLICT (sha256) DO NOTHING",
+         VALUES (?, ?, ?)
+         ON CONFLICT (sha256) DO UPDATE SET stored_at = excluded.stored_at",
         backend,
     ))
     .bind(sha256)
@@ -39,24 +40,29 @@ pub async fn get(
     Ok(row.map(|(p,)| p))
 }
 
-/// Drop every package but those in `keep`.
+/// Drop every package but those in `keep` stored before `before`, an RFC
+/// 3339 time in the form `now_rfc3339` writes. A package an install in
+/// flight just stored is newer, so it stays.
 pub async fn prune(
     db: &AnyPool,
     backend: DatabaseBackend,
     keep: &[String],
+    before: &str,
 ) -> Result<(), sqlx::Error> {
     let rows: Vec<(String,)> = crate::db::query_as(&adapt_sql(
-        "SELECT sha256 FROM happyview_template_packages",
+        "SELECT sha256 FROM happyview_template_packages WHERE stored_at < ?",
         backend,
     ))
+    .bind(before)
     .fetch_all(db)
     .await?;
     for (sha256,) in rows.into_iter().filter(|(s,)| !keep.contains(s)) {
         crate::db::query(&adapt_sql(
-            "DELETE FROM happyview_template_packages WHERE sha256 = ?",
+            "DELETE FROM happyview_template_packages WHERE sha256 = ? AND stored_at < ?",
             backend,
         ))
         .bind(sha256)
+        .bind(before)
         .execute(db)
         .await?;
     }
@@ -79,7 +85,12 @@ mod tests {
             get(&db, b, "aaa").await.unwrap().as_deref(),
             Some(&b"one"[..])
         );
-        prune(&db, b, &["bbb".to_string()]).await.unwrap();
+        let earlier = (chrono::Utc::now() - chrono::Duration::hours(1)).to_rfc3339();
+        prune(&db, b, &[], &earlier).await.unwrap();
+        assert!(get(&db, b, "aaa").await.unwrap().is_some());
+        prune(&db, b, &["bbb".to_string()], &now_rfc3339())
+            .await
+            .unwrap();
         assert_eq!(get(&db, b, "aaa").await.unwrap(), None);
         assert_eq!(
             get(&db, b, "bbb").await.unwrap().as_deref(),
