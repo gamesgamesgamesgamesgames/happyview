@@ -23,8 +23,7 @@ const PROBE_TIMEOUT: Duration = Duration::from_secs(5);
 
 /// The method used to prove the route table carries spaces.
 ///
-/// **Must be auth-gated.** On the reference PDS
-/// (`tests/spaces_reference_interop.rs`), a missing route answers `400
+/// **Must be auth-gated.** On the reference PDS, a missing route answers `400
 /// InvalidRequest`, and so does a present route rejecting missing query
 /// params. `com.atproto.simplespace.getSpace` answers 400 when present, so it
 /// cannot be used here. Only a `401` distinguishes presence from absence.

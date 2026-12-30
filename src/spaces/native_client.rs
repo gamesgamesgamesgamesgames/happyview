@@ -459,8 +459,7 @@ pub async fn get_blob_as_host(
 }
 
 /// [`get_blob_as_host`], asking `pds` rather than the PDS the author's DID
-/// document names, when one is given. For interop tests, where the document
-/// names an address only reachable inside the PDS's own network.
+/// document names, when one is given.
 #[doc(hidden)]
 pub async fn get_blob_as_host_via(
     state: &AppState,
