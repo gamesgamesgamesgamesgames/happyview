@@ -412,6 +412,11 @@ pub(super) struct PluginSummary {
     /// The lifecycle state of `latest_version`.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub(super) latest_state: Option<String>,
+    /// The `latest` channel's version, for a plugin following a prerelease
+    /// channel, when it may be installed and is newer than both the installed
+    /// version and the followed channel's.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub(super) stable_version: Option<String>,
     /// The registry project the plugin is installed from. `None` for a
     /// plugin installed from a URL or a file and not matched to one.
     pub(super) registry: Option<PluginRegistryStatus>,
