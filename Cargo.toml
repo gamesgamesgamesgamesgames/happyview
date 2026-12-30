@@ -163,6 +163,7 @@ wasmtime-wasi = { version = ">=50.0.5, <51", default-features = false, features 
 regex = "1.12.3"
 unicode-segmentation = "1.12"
 semver = "1.0"
+diffy = "0.4"
 async-stream = "0.3.6"
 blake3 = "1"
 fs4 = "0.13"

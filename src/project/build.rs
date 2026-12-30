@@ -337,7 +337,9 @@ pub async fn build_snapshot_with(
         script_modules = loaded.modules;
     }
 
-    diagnostics.extend(lexicons::stale_overrides(&config.lexicons, &lexicon_files));
+    let mut overridable = lexicon_files.clone();
+    overridable.extend(config.network_lexicons.include.iter().cloned());
+    diagnostics.extend(lexicons::stale_overrides(&config.lexicons, &overridable));
     let handled: BTreeSet<String> = handled_by.into_keys().collect();
     diagnostics.extend(describe::stale_overrides(&config.scripts, &handled));
     diagnostics.extend(crate::jobs::schedule::project_diagnostics(
@@ -1099,6 +1101,20 @@ mod tests {
             errors[0].starts_with(&format!("{LEX}/thing.json:1: invalid JSON")),
             "{errors:?}"
         );
+    }
+
+    #[tokio::test]
+    async fn a_declared_network_lexicon_may_carry_settings() {
+        let Some(state) = env().await else { return };
+        let root = project(&[
+            (
+                "happyview.toml",
+                "[network_lexicons]\ninclude = [\"site.standard.document\"]\n\n[lexicons.\"site.standard.document\"]\nbackfill = false\nindexed = true\n",
+            ),
+            ("src/jobs/here.echo", "echo"),
+        ]);
+        let built = build_snapshot(&state, root.path(), BuildOptions::default()).await;
+        assert!(built.is_ok(), "{:?}", built.err().map(|e| shown(&e)));
     }
 
     #[tokio::test]

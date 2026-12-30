@@ -47,17 +47,11 @@ pub(super) async fn list(
     Ok(Json(vars))
 }
 
-/// POST /admin/script-variables — create or update a variable.
-pub(super) async fn upsert(
-    State(state): State<AppState>,
-    auth: UserAuth,
-    Json(body): Json<UpsertScriptVariableBody>,
-) -> Result<StatusCode, AppError> {
-    auth.require(Permission::ScriptVariablesCreate).await?;
-
+/// Store `value` as the variable `key`, sealed when the instance has a key.
+pub(super) async fn put(state: &AppState, key: &str, value: &str) -> Result<(), AppError> {
     let backend = state.db_backend;
     let now = now_rfc3339();
-    let sealed = variables::seal(state.config.keyring().as_ref(), &body.value)
+    let sealed = variables::seal(state.config.keyring().as_ref(), value)
         .map_err(|e| AppError::Internal(format!("failed to encrypt script variable: {e}")))?;
     let sql = adapt_sql(
         r#"
@@ -68,7 +62,7 @@ pub(super) async fn upsert(
         backend,
     );
     crate::db::query(&sql)
-        .bind(&body.key)
+        .bind(key)
         .bind(&sealed.value)
         .bind(sealed.encrypted)
         .bind(&now)
@@ -78,6 +72,45 @@ pub(super) async fn upsert(
         .execute(&state.db)
         .await
         .map_err(|e| AppError::Internal(format!("failed to upsert script variable: {e}")))?;
+    Ok(())
+}
+
+/// Whether the variable `key` is set.
+pub(super) async fn is_set(state: &AppState, key: &str) -> Result<bool, AppError> {
+    let sql = adapt_sql(
+        "SELECT key FROM happyview_script_variables WHERE key = ?",
+        state.db_backend,
+    );
+    let row: Option<(String,)> = crate::db::query_as(&sql)
+        .bind(key)
+        .fetch_optional(&state.db)
+        .await
+        .map_err(|e| AppError::Internal(format!("failed to read script variable: {e}")))?;
+    Ok(row.is_some())
+}
+
+/// Delete the variable `key`, if it is set.
+pub(super) async fn unset(state: &AppState, key: &str) -> Result<(), AppError> {
+    let sql = adapt_sql(
+        "DELETE FROM happyview_script_variables WHERE key = ?",
+        state.db_backend,
+    );
+    crate::db::query(&sql)
+        .bind(key)
+        .execute(&state.db)
+        .await
+        .map_err(|e| AppError::Internal(format!("failed to delete script variable: {e}")))?;
+    Ok(())
+}
+
+/// POST /admin/script-variables — create or update a variable.
+pub(super) async fn upsert(
+    State(state): State<AppState>,
+    auth: UserAuth,
+    Json(body): Json<UpsertScriptVariableBody>,
+) -> Result<StatusCode, AppError> {
+    auth.require(Permission::ScriptVariablesCreate).await?;
+    put(&state, &body.key, &body.value).await?;
 
     log_event(
         &state.db,

@@ -145,6 +145,7 @@ mod tests {
         ];
         let run = vec![
             root.join("src/run.rs"),
+            root.join("src/template/check.rs"),
             root.join("src/testing/runner.rs"),
             root.join("tests/test_runner.rs"),
         ];

@@ -23,6 +23,8 @@ pub enum Kind {
     Script,
     NetworkLexicon,
     Labeler,
+    /// A template's other files, and its `[templates]` entry.
+    Template,
 }
 
 /// One place a dashboard edit wrote, with who wrote it last and when.

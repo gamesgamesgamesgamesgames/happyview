@@ -42,6 +42,7 @@ pub mod spaces_migration;
 mod stats;
 mod storage;
 mod telemetry;
+mod templates;
 pub(crate) mod types;
 mod update_status;
 mod users;
@@ -375,6 +376,9 @@ pub fn admin_routes(state: AppState) -> Router<AppState> {
         .route("/update-status", get(update_status::get))
         .route("/plugins", post(plugins::add).get(plugins::list))
         .route("/plugins/preview", post(plugins::preview))
+        .route("/templates", post(templates::install).get(templates::list))
+        .route("/templates/preview", post(templates::preview))
+        .route("/templates/{id}", delete(templates::remove))
         .route("/plugins/official", get(plugins::list_official))
         .route("/plugins/{id}", delete(plugins::remove))
         .route("/plugins/{id}/reload", post(plugins::reload))

@@ -2,7 +2,8 @@
 //!
 //! Every row is a whole bundle. `hpy happyview deploy` stores one with
 //! origin `hpy`; a dashboard edit to a project resource stores one with
-//! origin `dashboard`. The newest `hpy` row is the base: what the project's
+//! origin `dashboard`, and a template install one with origin `template`.
+//! The newest `hpy` row is the base: what the project's
 //! own files last were on this instance, which a drift check compares with.
 
 use std::collections::BTreeMap;
@@ -22,6 +23,8 @@ const KEEP: i64 = 3;
 pub enum Origin {
     Hpy,
     Dashboard,
+    /// A template install, upgrade, or removal.
+    Template,
 }
 
 impl Origin {
@@ -29,16 +32,17 @@ impl Origin {
         match self {
             Origin::Hpy => "hpy",
             Origin::Dashboard => "dashboard",
+            Origin::Template => "template",
         }
     }
 
-    /// Anything but `dashboard` is `hpy`, which is the column's default and
-    /// what every row stored before the column existed was.
+    /// Anything else is `hpy`, which is the column's default and what every
+    /// row stored before the column existed was.
     fn from_column(value: &str) -> Self {
-        if value == "dashboard" {
-            Origin::Dashboard
-        } else {
-            Origin::Hpy
+        match value {
+            "dashboard" => Origin::Dashboard,
+            "template" => Origin::Template,
+            _ => Origin::Hpy,
         }
     }
 }

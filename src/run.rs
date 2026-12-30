@@ -103,6 +103,17 @@ pub async fn run(command: crate::cli::Command, providers: Providers) -> std::pro
                 crate::project::declarations::command::run(&args, &mut std::io::stdout()).await;
             return std::process::ExitCode::from(code);
         }
+        crate::cli::Command::Template(command) => {
+            tracing_subscriber::fmt()
+                .with_writer(std::io::stderr)
+                .with_env_filter(
+                    tracing_subscriber::EnvFilter::try_from_default_env()
+                        .unwrap_or_else(|_| "warn".parse().unwrap()),
+                )
+                .init();
+            let code = crate::template::cli::run(command, &mut std::io::stdout()).await;
+            return std::process::ExitCode::from(code);
+        }
         crate::cli::Command::Help => {
             println!("{}", crate::cli::USAGE);
             return std::process::ExitCode::SUCCESS;

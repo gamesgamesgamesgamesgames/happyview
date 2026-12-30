@@ -12,6 +12,7 @@ pub mod changes;
 pub mod drift;
 pub mod edit;
 pub mod store;
+pub mod template;
 
 use std::path::{Path, PathBuf};
 use std::sync::Mutex;
@@ -493,6 +494,9 @@ async fn unpack(archive: Bytes) -> Result<tempfile::TempDir, DeployError> {
         .await
         .map_err(|e| DeployError::Internal(format!("unpacking stopped: {e}")))?
         .map_err(DeployError::Invalid)?;
+    // A project whose last file was removed is empty, not missing.
+    std::fs::create_dir_all(staged.path().join("src"))
+        .map_err(|e| DeployError::Internal(format!("could not create the project's src/: {e}")))?;
     Ok(staged)
 }
 
