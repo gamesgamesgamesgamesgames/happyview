@@ -19,6 +19,8 @@ pub const README_FILE: &str = "README.md";
 pub const MAX_PACKAGE_BYTES: usize = 5 * 1024 * 1024;
 const MAX_EXPANDED_BYTES: u64 = 50 * 1024 * 1024;
 const MAX_ENTRIES: usize = 2_000;
+/// Room past the file bytes for tar headers and padding.
+const MAX_HEADER_BYTES: u64 = MAX_ENTRIES as u64 * 1536;
 
 /// The `happyview.toml` tables a fragment may hold.
 pub const FRAGMENT_TABLES: &[&str] = &[
@@ -304,8 +306,35 @@ fn walk(dir: &Path, rel: &str, out: &mut Files, problems: &mut Vec<Diagnostic>) 
     }
 }
 
+/// Reads at most `left` bytes, then fails: every byte the tar reader pulls,
+/// headers and long names included, counts against the package's limit.
+struct Capped<R> {
+    inner: R,
+    left: u64,
+}
+
+impl<R: Read> Read for Capped<R> {
+    fn read(&mut self, buf: &mut [u8]) -> std::io::Result<usize> {
+        if self.left == 0 {
+            return Err(std::io::Error::other(format!(
+                "the package expands past {} MiB",
+                MAX_EXPANDED_BYTES / (1024 * 1024)
+            )));
+        }
+        let want = buf
+            .len()
+            .min(usize::try_from(self.left).unwrap_or(usize::MAX));
+        let read = self.inner.read(&mut buf[..want])?;
+        self.left -= read as u64;
+        Ok(read)
+    }
+}
+
 fn unpack(archive: &[u8]) -> Result<Files, Vec<Diagnostic>> {
-    let mut tar = tar::Archive::new(flate2::read::GzDecoder::new(archive));
+    let mut tar = tar::Archive::new(Capped {
+        inner: flate2::read::GzDecoder::new(archive),
+        left: MAX_EXPANDED_BYTES + MAX_HEADER_BYTES,
+    });
     let unreadable = |e: std::io::Error| {
         Diagnostic::error("", format!("the package is not a readable tar.gz: {e}"))
     };
@@ -636,5 +665,22 @@ pub(crate) mod tests {
         let archive = builder.into_inner().unwrap().finish().unwrap();
         let found = read_archive(&archive).unwrap_err();
         assert!(found[0].message.contains("links are refused"), "{found:?}");
+    }
+
+    #[test]
+    fn a_package_that_expands_past_the_limit_is_refused_while_reading() {
+        let mut builder = tar::Builder::new(flate2::write::GzEncoder::new(
+            Vec::new(),
+            flate2::Compression::fast(),
+        ));
+        let name = "a/".repeat(28 * 1024 * 1024);
+        let mut header = tar::Header::new_gnu();
+        header.set_size(1);
+        header.set_mode(0o644);
+        builder.append_data(&mut header, &name, &b"x"[..]).unwrap();
+        let archive = builder.into_inner().unwrap().finish().unwrap();
+        assert!(archive.len() < MAX_PACKAGE_BYTES, "{}", archive.len());
+        let found = read_archive(&archive).unwrap_err();
+        assert!(found[0].message.contains("expands past"), "{found:?}");
     }
 }
