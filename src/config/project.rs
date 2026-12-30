@@ -77,6 +77,14 @@ pub struct InstalledTemplate {
     pub url: Option<String>,
     /// The package's sha256, which names the upgrade base.
     pub sha256: String,
+    /// The `[network_lexicons] include` members this template added, which
+    /// go with it.
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub network_lexicons: Vec<String>,
+    /// The `[labels] subscribe` members this template added, which go with
+    /// it.
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub labels: Vec<String>,
     /// Project paths kept against the template, which upgrades skip.
     #[serde(skip_serializing_if = "Vec::is_empty")]
     pub detached: Vec<String>,

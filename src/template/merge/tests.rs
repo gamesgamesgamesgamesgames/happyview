@@ -700,3 +700,153 @@ fn a_backfill_choice_and_a_plugin_entry_are_written_to_happyview_toml() {
     assert_eq!(c.interpreters["lua"].version.as_deref(), Some("0.2.0"));
     assert!(text(&files, PROJECT_FILE).starts_with("# mine\n"));
 }
+
+const LABELER: &str = "did:plc:labelerlabelerlabeler00";
+const NETWORK: &str = "community.lexicon.bookmarks.bookmark";
+
+fn labelled() -> Package {
+    package(
+        "1.0.0",
+        &format!("{FRAGMENT}\n[labels]\nsubscribe = [\"{LABELER}\"]\n"),
+        &[(LEX, &lexicon("List", "")), (SCRIPT, "return 1\n")],
+    )
+}
+
+#[test]
+fn removal_drops_only_the_entries_the_template_added() {
+    let base = labelled();
+    let added = installed(&base);
+    let entry = &config(&added).templates["bookmarks"];
+    assert_eq!(entry.network_lexicons, [NETWORK]);
+    assert_eq!(entry.labels, [LABELER]);
+    let choices = BTreeMap::from([(LEX.to_string(), Resolution::Remove)]);
+    let plan = remove(&added, &base, &Others::default(), false, &opts(&choices)).unwrap();
+    let c = config(&plan.files);
+    assert!(c.network_lexicons.include.is_empty());
+    assert!(c.labels.subscribe.is_empty());
+
+    let own = project(
+        &format!(
+            "[network_lexicons]\ninclude = [\"{NETWORK}\"]\n\n[labels]\nsubscribe = [\"{LABELER}\"]\n"
+        ),
+        &[],
+    );
+    let r = none();
+    let added = add(&own, &base, &source(), &Others::default(), &opts(&r))
+        .unwrap()
+        .files;
+    let entry = &config(&added).templates["bookmarks"];
+    assert!(entry.network_lexicons.is_empty() && entry.labels.is_empty());
+    let plan = remove(&added, &base, &Others::default(), false, &opts(&choices)).unwrap();
+    assert!(plan.network_removed.is_empty());
+    let c = config(&plan.files);
+    assert!(c.declares_network_lexicon(NETWORK));
+    assert_eq!(c.labels.subscribe, [LABELER]);
+}
+
+#[test]
+fn removal_keeps_a_labeler_another_template_subscribes_to() {
+    let base = labelled();
+    let added = installed(&base);
+    let mut others = Others::default();
+    others.labels.insert(LABELER.into());
+    let choices = BTreeMap::from([(LEX.to_string(), Resolution::Remove)]);
+    let plan = remove(&added, &base, &others, false, &opts(&choices)).unwrap();
+    assert_eq!(config(&plan.files).labels.subscribe, [LABELER]);
+}
+
+#[test]
+fn a_kept_lexicon_keeps_its_settings() {
+    let base = package(
+        "1.0.0",
+        "[lexicons.\"dev.happyview.bookmarks.listBookmarks\"]\ntoken_cost = 3\n",
+        &[(LEX, &lexicon("List", ""))],
+    );
+    let added = installed(&base);
+    let keep = BTreeMap::from([(LEX.to_string(), Resolution::Keep)]);
+    let plan = remove(&added, &base, &Others::default(), false, &opts(&keep)).unwrap();
+    assert!(plan.files.contains_key(LEX));
+    assert_eq!(
+        config(&plan.files).lexicons["dev.happyview.bookmarks.listBookmarks"].token_cost,
+        Some(3)
+    );
+
+    let gone = BTreeMap::from([(LEX.to_string(), Resolution::Remove)]);
+    let plan = remove(&added, &base, &Others::default(), false, &opts(&gone)).unwrap();
+    assert!(config(&plan.files).lexicons.is_empty());
+}
+
+#[test]
+fn removal_keeps_files_while_another_template_is_unreadable() {
+    let base = v1();
+    let added = installed(&base);
+    let mut others = Others::default();
+    others.add_unreadable("other", &InstalledTemplate::default());
+    let plan = remove(&added, &base, &others, false, &opts(&none())).unwrap();
+    assert!(plan.is_clean(), "{:?}", plan.conflicts);
+    assert!(plan.files.contains_key(MODULE) && plan.files.contains_key(SCRIPT));
+}
+
+#[test]
+fn an_operator_value_kept_over_the_template_is_listed() {
+    let r = none();
+    let plan = add(
+        &project(&format!("[lexicons.\"{NETWORK}\"]\nbackfill = true\n"), &[]),
+        &v1(),
+        &source(),
+        &Others::default(),
+        &opts(&r),
+    )
+    .unwrap();
+    assert_eq!(
+        plan.settings_kept,
+        [format!("[lexicons.\"{NETWORK}\"] backfill")]
+    );
+}
+
+#[test]
+fn an_upgrade_adding_a_file_another_template_tracks_shares_or_detaches_it() {
+    const OTHER: &str = "src/lexicons/dev/happyview/bookmarks/shared.lua";
+    let base = v1();
+    let next = package(
+        "1.1.0",
+        FRAGMENT,
+        &[
+            (LEX, &lexicon("List", "")),
+            (SCRIPT, "return 1\n"),
+            (MODULE, "return {}\n"),
+            (OTHER, "return 'shared'\n"),
+        ],
+    );
+    let mut current = installed(&base);
+    current.insert(OTHER.into(), b"return 'shared'\n".to_vec());
+    let mut others = Others::default();
+    others.files.insert(
+        OTHER.into(),
+        ("other".into(), b"return 'shared'\n".to_vec()),
+    );
+    let r = none();
+    let plan = upgrade(
+        &current,
+        &base,
+        &next,
+        &Source::default(),
+        &others,
+        &opts(&r),
+    )
+    .unwrap();
+    assert!(actions(&plan).contains(&(OTHER.into(), Action::Shared)));
+
+    current.insert(OTHER.into(), b"return 'theirs'\n".to_vec());
+    let plan = upgrade(
+        &current,
+        &base,
+        &next,
+        &Source::default(),
+        &others,
+        &opts(&r),
+    )
+    .unwrap();
+    assert_eq!(plan.conflicts[0].reason, ConflictReason::OtherTemplate);
+    assert_eq!(plan.conflicts[0].choices, [Resolution::Keep]);
+}

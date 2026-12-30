@@ -154,9 +154,21 @@ pub struct Others {
     pub files: BTreeMap<String, (String, Vec<u8>)>,
     /// Each network lexicon another template declares.
     pub network: BTreeSet<String>,
+    /// Each labeler another template subscribes to.
+    pub labels: BTreeSet<String>,
+    /// Other templates whose package couldn't be read. A removal keeps each
+    /// file it would delete, since one of them may track it.
+    pub unreadable: BTreeSet<String>,
 }
 
 impl Others {
+    /// Another template known only by its `[templates]` entry.
+    pub fn add_unreadable(&mut self, id: &str, entry: &InstalledTemplate) {
+        self.unreadable.insert(id.to_string());
+        self.network.extend(entry.network_lexicons.iter().cloned());
+        self.labels.extend(entry.labels.iter().cloned());
+    }
+
     pub fn add(&mut self, id: &str, entry: &InstalledTemplate, package: &Package) {
         for (path, bytes) in &package.files {
             if !entry.detached.contains(path) {
@@ -165,14 +177,10 @@ impl Others {
                     .or_insert_with(|| (id.to_string(), bytes.clone()));
             }
         }
-        self.network.extend(
-            package
-                .fragment_config
-                .network_lexicons
-                .include
-                .iter()
-                .cloned(),
-        );
+        let config = &package.fragment_config;
+        self.network
+            .extend(config.network_lexicons.include.iter().cloned());
+        self.labels.extend(config.labels.subscribe.iter().cloned());
     }
 }
 
@@ -187,6 +195,9 @@ pub struct Plan {
     pub breaking: Vec<Breaking>,
     pub network_added: Vec<String>,
     pub network_removed: Vec<String>,
+    /// `happyview.toml` settings whose operator value stays over the
+    /// template's.
+    pub settings_kept: Vec<String>,
     /// The `[templates]` entry written; `None` after a removal.
     pub entry: Option<InstalledTemplate>,
 }
@@ -422,6 +433,7 @@ fn entry_for(package: &Package, source: &Source, detached: BTreeSet<String>) -> 
         url: source.url.clone(),
         sha256: package.sha256.clone(),
         detached: detached.into_iter().collect(),
+        ..InstalledTemplate::default()
     }
 }
 
@@ -484,11 +496,20 @@ pub fn add(
 
     let empty = Toml::empty();
     let fragment = Toml::parse(&package.fragment)?;
-    let network = toml.merge_fragment(&empty, Some(&fragment), &others.network);
+    let merged = toml.merge_fragment(
+        &empty,
+        Some(&fragment),
+        Scope {
+            others,
+            owned: &Owned::default(),
+            keep: &BTreeSet::new(),
+        },
+    );
     drop_unserved_settings(&mut toml, package, &b.files);
-    let entry = entry_for(package, source, std::mem::take(&mut b.detached));
+    let mut entry = entry_for(package, source, std::mem::take(&mut b.detached));
+    merged.owned.record(&mut entry);
     toml.set_installed(&id, &entry);
-    Ok(finish(b, toml, network, Vec::new(), Some(entry)))
+    Ok(finish(b, toml, merged, Vec::new(), Some(entry)))
 }
 
 /// Upgrade the installed `base` to `package`.
@@ -540,6 +561,23 @@ pub fn upgrade(
             });
         }
         match (before, after) {
+            (None, Some(after)) if others.files.contains_key(path) && ours.is_some() => {
+                let other = &others.files[path].0;
+                match compare(path, ours.as_deref().unwrap_or_default(), after) {
+                    Ok(()) => b.change(path, Action::Shared),
+                    Err(changes) => b.conflict(
+                        Conflict {
+                            path: path.clone(),
+                            reason: ConflictReason::OtherTemplate,
+                            other_template: Some(other.clone()),
+                            changes,
+                            choices: vec![Resolution::Keep],
+                        },
+                        None,
+                        |b, _| b.detach(path),
+                    )?,
+                }
+            }
             (None, Some(after)) => match &ours {
                 None => b.add_new(path, after)?,
                 Some(ours) => match compare(path, ours, after) {
@@ -627,7 +665,15 @@ pub fn upgrade(
 
     let base_fragment = Toml::parse(&base.fragment)?;
     let fragment = Toml::parse(&package.fragment)?;
-    let network = toml.merge_fragment(&base_fragment, Some(&fragment), &others.network);
+    let merged = toml.merge_fragment(
+        &base_fragment,
+        Some(&fragment),
+        Scope {
+            others,
+            owned: &Owned::of(&installed),
+            keep: &BTreeSet::new(),
+        },
+    );
     drop_unserved_settings(&mut toml, package, &b.files);
     let mut entry = entry_for(package, source, std::mem::take(&mut b.detached));
     if source == &Source::default() {
@@ -636,8 +682,9 @@ pub fn upgrade(
         entry.channel = installed.channel.clone();
         entry.url = installed.url.clone();
     }
+    merged.owned.record(&mut entry);
     toml.set_installed(&id, &entry);
-    Ok(finish(b, toml, network, breaking, Some(entry)))
+    Ok(finish(b, toml, merged, breaking, Some(entry)))
 }
 
 /// Take the installed `base` out of `project`. With `keep_files`, every file
@@ -663,7 +710,7 @@ pub fn remove(
             b.change(path, Action::Shared);
             continue;
         }
-        if keep_files {
+        if keep_files || !others.unreadable.is_empty() {
             b.change(path, Action::Kept);
             continue;
         }
@@ -698,18 +745,34 @@ pub fn remove(
         .filter(|c| c.action == Action::Removed)
         .filter_map(|c| lexicon_id(&c.path))
         .collect();
+    let kept_lexicons: BTreeSet<(String, String)> = b
+        .changes
+        .iter()
+        .filter(|c| matches!(c.action, Action::Kept | Action::Shared))
+        .filter_map(|c| lexicon_id(&c.path))
+        .chain(installed.detached.iter().filter_map(|p| lexicon_id(p)))
+        .map(|nsid| ("lexicons".to_string(), nsid))
+        .collect();
     let base_fragment = Toml::parse(&base.fragment)?;
-    let network = if keep_files {
-        (Vec::new(), Vec::new())
+    let merged = if keep_files {
+        Fragment::default()
     } else {
-        toml.merge_fragment(&base_fragment, None, &others.network)
+        toml.merge_fragment(
+            &base_fragment,
+            None,
+            Scope {
+                others,
+                owned: &Owned::of(&installed),
+                keep: &kept_lexicons,
+            },
+        )
     };
     for nsid in removed_lexicons {
         toml.remove_table("lexicons", &nsid);
     }
     toml.remove_installed(&id);
     b.detached.clear();
-    Ok(finish(b, toml, network, Vec::new(), None))
+    Ok(finish(b, toml, merged, Vec::new(), None))
 }
 
 /// A bundled lexicon the project doesn't end up with (kept as a dashboard
@@ -730,7 +793,7 @@ fn drop_unserved_settings(toml: &mut Toml, package: &Package, files: &Files) {
 fn finish(
     mut b: Builder<'_>,
     toml: Toml,
-    (network_added, network_removed): (Vec<String>, Vec<String>),
+    merged: Fragment,
     breaking: Vec<Breaking>,
     entry: Option<InstalledTemplate>,
 ) -> Plan {
@@ -743,8 +806,9 @@ fn finish(
         changes: b.changes,
         conflicts: b.conflicts,
         breaking,
-        network_added,
-        network_removed,
+        network_added: merged.network_added,
+        network_removed: merged.network_removed,
+        settings_kept: merged.kept,
         entry,
     }
 }
@@ -876,9 +940,15 @@ impl Toml {
                 table.insert(key, toml_edit::value(value));
             }
         }
-        if !entry.detached.is_empty() {
-            let list: toml_edit::Array = entry.detached.iter().map(String::as_str).collect();
-            table.insert("detached", toml_edit::value(list));
+        for (key, list) in [
+            ("network_lexicons", &entry.network_lexicons),
+            ("labels", &entry.labels),
+            ("detached", &entry.detached),
+        ] {
+            if !list.is_empty() {
+                let list: toml_edit::Array = list.iter().map(String::as_str).collect();
+                table.insert(key, toml_edit::value(list));
+            }
         }
         table.decor_mut().set_prefix("\n");
         let root = self.doc.as_table_mut();
@@ -1093,18 +1163,21 @@ impl Toml {
     /// Move this document from what `base` sets to what `next` sets: a
     /// setting the operator left as `base` had it follows the template; one
     /// they changed is theirs. `next` of `None` takes the template out.
-    /// Answers the network lexicons added and removed.
-    fn merge_fragment(
-        &mut self,
-        base: &Toml,
-        next: Option<&Toml>,
-        others_network: &BTreeSet<String>,
-    ) -> (Vec<String>, Vec<String>) {
+    /// A set member goes only when this template added it and no other
+    /// template declares it.
+    fn merge_fragment(&mut self, base: &Toml, next: Option<&Toml>, scope: Scope<'_>) -> Fragment {
         let base_leaves = base.leaves();
         let next_leaves = next.map(Toml::leaves).unwrap_or_default();
         let ours = self.leaves();
         let keys: BTreeSet<&Leaf> = base_leaves.keys().chain(next_leaves.keys()).collect();
+        let mut out = Fragment {
+            owned: scope.owned.clone(),
+            ..Fragment::default()
+        };
         for leaf in keys {
+            if scope.keep.contains(&(leaf.0.clone(), leaf.1.clone())) {
+                continue;
+            }
             let before = base_leaves.get(leaf);
             let after = next_leaves.get(leaf);
             let current = ours.get(leaf);
@@ -1112,6 +1185,10 @@ impl Toml {
                 continue;
             }
             if current != before {
+                if after.is_some() && current.is_some() {
+                    out.kept
+                        .push(format!("[{}.\"{}\"] {}", leaf.0, leaf.1, leaf.2));
+                }
                 continue;
             }
             match (after, next.and_then(|n| n.item(leaf))) {
@@ -1120,33 +1197,85 @@ impl Toml {
             }
         }
 
-        let mut added = Vec::new();
-        let mut removed = Vec::new();
         for (table, key) in SETS {
+            let network = *table == "network_lexicons";
             let before: BTreeSet<String> = base.members(table, key).into_iter().collect();
             let after: BTreeSet<String> = next
                 .map(|n| n.members(table, key))
                 .unwrap_or_default()
                 .into_iter()
                 .collect();
+            let owned = if network {
+                &mut out.owned.network_lexicons
+            } else {
+                &mut out.owned.labels
+            };
             for member in after.difference(&before) {
-                if self.add_member(table, key, member) && *table == "network_lexicons" {
-                    added.push(member.clone());
+                if self.add_member(table, key, member) {
+                    owned.insert(member.clone());
+                    if network {
+                        out.network_added.push(member.clone());
+                    }
                 }
             }
+            let elsewhere = if network {
+                &scope.others.network
+            } else {
+                &scope.others.labels
+            };
             for member in before.difference(&after) {
-                let declared_elsewhere =
-                    *table == "network_lexicons" && others_network.contains(member);
-                if !declared_elsewhere
+                let ours = owned.remove(member);
+                if ours
+                    && !elsewhere.contains(member)
                     && self.remove_member(table, key, member)
-                    && *table == "network_lexicons"
+                    && network
                 {
-                    removed.push(member.clone());
+                    out.network_removed.push(member.clone());
                 }
             }
         }
-        (added, removed)
+        out
     }
+}
+
+/// What `merge_fragment` may touch.
+struct Scope<'a> {
+    others: &'a Others,
+    /// The set members this template added earlier.
+    owned: &'a Owned,
+    /// `(table, key)` entries left as they are, such as the settings of a
+    /// lexicon the operator keeps.
+    keep: &'a BTreeSet<(String, String)>,
+}
+
+/// The set members a template added, as `[templates]` records them.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+struct Owned {
+    network_lexicons: BTreeSet<String>,
+    labels: BTreeSet<String>,
+}
+
+impl Owned {
+    fn of(entry: &InstalledTemplate) -> Self {
+        Self {
+            network_lexicons: entry.network_lexicons.iter().cloned().collect(),
+            labels: entry.labels.iter().cloned().collect(),
+        }
+    }
+
+    fn record(&self, entry: &mut InstalledTemplate) {
+        entry.network_lexicons = self.network_lexicons.iter().cloned().collect();
+        entry.labels = self.labels.iter().cloned().collect();
+    }
+}
+
+#[derive(Debug, Default)]
+struct Fragment {
+    network_added: Vec<String>,
+    network_removed: Vec<String>,
+    owned: Owned,
+    /// Settings whose operator value stays over the template's.
+    kept: Vec<String>,
 }
 
 /// The comment lines a file opens with, up to its first blank line or
