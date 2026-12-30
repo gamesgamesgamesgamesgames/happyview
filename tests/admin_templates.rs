@@ -16,6 +16,7 @@ use flate2::Compression;
 use flate2::write::GzEncoder;
 use happyview::AppState;
 use happyview::db::{DatabaseBackend, adapt_sql};
+use happyview::plugin::registry_source::RegistrySource;
 use http_body_util::BodyExt;
 use serde_json::{Value, json};
 use sha2::{Digest, Sha256};
@@ -231,7 +232,11 @@ async fn app(
     config.relay_url = "http://127.0.0.1:1".into();
     config.session_secret = "test-session-secret-0123456789abcdef".into();
     config.project_root = project_root;
-    let state = happyview::state::state_with_pool_on(config, pool, backend);
+    let mut state = happyview::state::state_with_pool_on(config, pool, backend);
+    state.official_registry_config.registry = Some(RegistrySource {
+        base_url: "http://127.0.0.1:1".into(),
+        ..RegistrySource::production()
+    });
     let router = happyview::server::router(state.clone());
     App {
         state,
