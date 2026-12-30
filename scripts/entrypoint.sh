@@ -22,6 +22,13 @@ if [ -n "$TUNNEL_URL_FILE" ]; then
   fi
 fi
 
+# pg_query's build script runs bindgen, which needs libclang. Same packages
+# as the Dockerfile's builder stage.
+if ! command -v clang >/dev/null 2>&1; then
+  echo "Installing clang, libclang-dev and cmake..."
+  apt-get update && apt-get install -y --no-install-recommends clang libclang-dev cmake
+fi
+
 if ! command -v cargo-watch >/dev/null 2>&1; then
   echo "Installing cargo-watch..."
   cargo install cargo-watch
