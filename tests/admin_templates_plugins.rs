@@ -36,12 +36,16 @@ fn module_bytes(name: &str, version: &str) -> Vec<u8> {
     .unwrap()
 }
 
+/// A project named `claimer` ships the lexicon `saved()`.
 fn manifest_bytes(name: &str, version: &str) -> Vec<u8> {
-    serde_json::to_vec(&json!({
+    let mut manifest = json!({
         "id": name, "name": name, "version": version, "api_version": "2",
         "plugin_type": "library", "capabilities": [], "wasm_file": "plugin.wasm",
-    }))
-    .unwrap()
+    });
+    if name == "claimer" {
+        manifest["lexicons"] = json!([serde_json::from_str::<Value>(&saved()).unwrap()]);
+    }
+    serde_json::to_vec(&manifest).unwrap()
 }
 
 fn cid(bytes: &[u8]) -> String {
@@ -467,7 +471,9 @@ async fn a_template_that_fails_to_build_after_its_plugins_install_changes_nothin
             json!({"url": url, "preview_digest": preview["preview_digest"], "plugins": consent(&preview)}),
         )
         .await;
-    assert!((400..500).contains(&status), "{status}: {body}");
+    assert_eq!(status, 422, "{body}");
+    assert_eq!(body["error"], "InvalidProject", "{body}");
+    assert!(message(&body).contains("stay: extra"), "{body}");
     assert!(
         has_plugin(&app, "extra").await,
         "the plugin stays installed"
@@ -477,4 +483,39 @@ async fn a_template_that_fails_to_build_after_its_plugins_install_changes_nothin
         .await
         .unwrap();
     assert!(!files.contains_key(JOB_PATH));
+}
+
+#[tokio::test]
+async fn a_lexicon_a_plugin_the_install_brings_relies_on_is_not_replaced_incompatibly() {
+    let registry = Registry::start(&[("claimer", &["1.0.0"])]).await;
+    let app = TestApp::new_with_persisted_plugins(registry.config()).await;
+    let query = json!({
+        "lexicon": 1,
+        "id": "com.example.bookmarks.saved",
+        "defs": {"main": {"type": "query"}},
+    })
+    .to_string();
+    let url = registry
+        .serve(
+            "query.tar.gz",
+            package(
+                "query",
+                &requires("claimer", ">=1.0.0"),
+                &[(SAVED_PATH, query.as_str())],
+            ),
+        )
+        .await;
+    let preview = preview(&app, &url).await;
+    let mut plugins = consent(&preview);
+    plugins["claimer"]["accepted_lexicons"] = json!(["com.example.bookmarks.saved"]);
+    let (status, body) = app
+        .post_json_status(
+            "/admin/templates",
+            json!({"url": url, "preview_digest": preview["preview_digest"], "plugins": plugins}),
+        )
+        .await;
+    assert_eq!(status, 409, "{body}");
+    assert_eq!(body["error"], "LexiconClaimed", "{body}");
+    assert!(message(&body).contains("stay: claimer"), "{body}");
+    assert!(installed_templates(&app).await.is_empty());
 }

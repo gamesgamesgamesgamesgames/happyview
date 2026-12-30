@@ -1087,6 +1087,9 @@ pub(super) async fn install(
             )));
         }
         planned.occupied.extend(scripts);
+        refuse_breaking_claims(&state, &project.files, &settled.files)
+            .await
+            .map_err(|e| naming_installed(e, &added_plugins))?;
     }
 
     let mut named: Vec<NamedPlugin> = Vec::new();
@@ -1128,7 +1131,8 @@ pub(super) async fn install(
             &named,
         )
     })
-    .await?;
+    .await
+    .map_err(|e| naming_installed(e.into(), &added_plugins))?;
 
     let mut unset: Vec<String> = Vec::new();
     for (name, value) in body
@@ -1182,6 +1186,30 @@ pub(super) async fn install(
         "installed_plugins": added_plugins,
         "unset_variables": unset,
     })))
+}
+
+/// `e`, saying which plugins this request installed, which stay.
+fn naming_installed(e: AppError, installed: &[String]) -> AppError {
+    if installed.is_empty() {
+        return e;
+    }
+    let note = format!(
+        "; the plugins this request installed stay: {}",
+        installed.join(", ")
+    );
+    match e {
+        AppError::InvalidProject { message, problems } => AppError::InvalidProject {
+            message: message + &note,
+            problems,
+        },
+        AppError::LexiconClaimed { message, claims } => AppError::LexiconClaimed {
+            message: message + &note,
+            claims,
+        },
+        AppError::Conflict(message) => AppError::Conflict(message + &note),
+        AppError::Forbidden(message) => AppError::Forbidden(message + &note),
+        other => other,
+    }
 }
 
 /// Drop stored packages no installed template names.
@@ -1338,6 +1366,7 @@ pub(super) async fn remove(
         "network_lexicons_removed": result.outcome.network_removed,
         "changes": result.changes,
         "warnings": result.warnings,
+        "unreadable_templates": others.unreadable,
         "removable_plugins": removable_plugins,
     })))
 }

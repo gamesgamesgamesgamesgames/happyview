@@ -166,12 +166,18 @@ async fn network_backfills(state: &AppState, files: &Files) -> Vec<String> {
     out
 }
 
+/// Held while a network backfill is checked and started, so two revisions
+/// that first track the same lexicon start it once: a started backfill
+/// leaves a job, which `has_backfill` sees.
+static STARTING: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
+
 /// Start the backfill of each of `nsids` that serving tracked as an indexed
 /// record collection.
 async fn start_network_backfills(state: &AppState, nsids: Vec<String>, by: &str) -> Vec<String> {
+    let _starting = STARTING.lock().await;
     let mut started = Vec::new();
     for nsid in nsids {
-        if !state.lexicons.is_indexed(&nsid) {
+        if !state.lexicons.is_indexed(&nsid) || state.source.has_backfill(&nsid).await {
             continue;
         }
         match state.start_automatic_backfill(nsid.clone(), by).await {

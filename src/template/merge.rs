@@ -152,10 +152,10 @@ pub struct Source {
 pub struct Others {
     /// Each file another template tracks, with that template's copy.
     pub files: BTreeMap<String, (String, Vec<u8>)>,
-    /// Each network lexicon another template declares.
-    pub network: BTreeSet<String>,
-    /// Each labeler another template subscribes to.
-    pub labels: BTreeSet<String>,
+    /// Each network lexicon another template declares, with that template.
+    pub network: BTreeMap<String, String>,
+    /// Each labeler another template subscribes to, with that template.
+    pub labels: BTreeMap<String, String>,
     /// Other templates whose package couldn't be read. A removal keeps each
     /// file it would delete, since one of them may track it.
     pub unreadable: BTreeSet<String>,
@@ -165,8 +165,8 @@ impl Others {
     /// Another template known only by its `[templates]` entry.
     pub fn add_unreadable(&mut self, id: &str, entry: &InstalledTemplate) {
         self.unreadable.insert(id.to_string());
-        self.network.extend(entry.network_lexicons.iter().cloned());
-        self.labels.extend(entry.labels.iter().cloned());
+        declare(&mut self.network, id, &entry.network_lexicons);
+        declare(&mut self.labels, id, &entry.labels);
     }
 
     pub fn add(&mut self, id: &str, entry: &InstalledTemplate, package: &Package) {
@@ -178,9 +178,14 @@ impl Others {
             }
         }
         let config = &package.fragment_config;
-        self.network
-            .extend(config.network_lexicons.include.iter().cloned());
-        self.labels.extend(config.labels.subscribe.iter().cloned());
+        declare(&mut self.network, id, &config.network_lexicons.include);
+        declare(&mut self.labels, id, &config.labels.subscribe);
+    }
+}
+
+fn declare(into: &mut BTreeMap<String, String>, id: &str, members: &[String]) {
+    for member in members {
+        into.entry(member.clone()).or_insert_with(|| id.to_string());
     }
 }
 
@@ -423,6 +428,16 @@ fn label(package: &Package) -> String {
     )
 }
 
+/// A file the project has outside this template may belong to a template
+/// whose package couldn't be read, so it is replaced only when none is.
+fn differs_choices(others: &Others) -> Vec<Resolution> {
+    if others.unreadable.is_empty() {
+        vec![Resolution::Keep, Resolution::Replace]
+    } else {
+        vec![Resolution::Keep]
+    }
+}
+
 fn entry_for(package: &Package, source: &Source, detached: BTreeSet<String>) -> InstalledTemplate {
     InstalledTemplate {
         did: source.did.clone(),
@@ -481,7 +496,7 @@ pub fn add(
                             reason: ConflictReason::Differs,
                             other_template: None,
                             changes,
-                            choices: vec![Resolution::Keep, Resolution::Replace],
+                            choices: differs_choices(others),
                         },
                         Some((&ours, None, theirs)),
                         |b, r| match r {
@@ -590,7 +605,7 @@ pub fn upgrade(
                                 reason: ConflictReason::Differs,
                                 other_template: None,
                                 changes,
-                                choices: vec![Resolution::Keep, Resolution::Replace],
+                                choices: differs_choices(others),
                             },
                             Some((&ours, None, after)),
                             |b, r| match r {
@@ -972,6 +987,29 @@ impl Toml {
         self.changed = true;
     }
 
+    /// Record `member` of `table` as added by the installed template `id`,
+    /// so it goes when that template does.
+    fn hand_over(&mut self, id: &str, table: &str, member: &str) {
+        let Some(entry) = self
+            .doc
+            .get_mut("templates")
+            .and_then(|t| t.as_table_like_mut())
+            .and_then(|t| t.get_mut(id))
+            .and_then(|e| e.as_table_like_mut())
+        else {
+            return;
+        };
+        let list = entry
+            .entry(table)
+            .or_insert_with(|| toml_edit::value(toml_edit::Array::new()));
+        if let Some(list) = list.as_array_mut()
+            && !list.iter().any(|m| m.as_str() == Some(member))
+        {
+            list.push(member);
+            self.changed = true;
+        }
+    }
+
     fn remove_installed(&mut self, id: &str) {
         if self.remove_table("templates", id)
             && let Some(t) = self.doc.get("templates").and_then(|t| t.as_table_like())
@@ -1224,13 +1262,16 @@ impl Toml {
                 &scope.others.labels
             };
             for member in before.difference(&after) {
-                let ours = owned.remove(member);
-                if ours
-                    && !elsewhere.contains(member)
-                    && self.remove_member(table, key, member)
-                    && network
-                {
-                    out.network_removed.push(member.clone());
+                if !owned.remove(member) {
+                    continue;
+                }
+                match elsewhere.get(member) {
+                    Some(other) => self.hand_over(other, table, member),
+                    None => {
+                        if self.remove_member(table, key, member) && network {
+                            out.network_removed.push(member.clone());
+                        }
+                    }
                 }
             }
         }

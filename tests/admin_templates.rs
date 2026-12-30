@@ -843,6 +843,7 @@ async fn an_upgrade_settles_a_conflict_and_a_removal_is_drift_to_an_older_deploy
             )
             .await;
         assert_eq!(reply.status, 200, "{label}: {}", reply.body);
+        assert_eq!(reply.body["unreadable_templates"], json!([]), "{label}");
         let status = app.send(Method::GET, "/admin/project", None).await;
         let kinds: Vec<&str> = status.body["drift"]
             .as_array()

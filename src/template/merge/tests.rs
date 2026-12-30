@@ -630,9 +630,10 @@ fn removal_leaves_shared_and_detached_files() {
     others
         .files
         .insert(MODULE.into(), ("other".into(), b"return {}\n".to_vec()));
-    others
-        .network
-        .insert("community.lexicon.bookmarks.bookmark".into());
+    others.network.insert(
+        "community.lexicon.bookmarks.bookmark".into(),
+        "other".into(),
+    );
     let choices = BTreeMap::from([(LEX.to_string(), Resolution::Remove)]);
     let plan = remove(&current, &base, &others, false, &opts(&choices)).unwrap();
     assert!(plan.is_clean(), "{:?}", plan.conflicts);
@@ -749,7 +750,7 @@ fn removal_keeps_a_labeler_another_template_subscribes_to() {
     let base = labelled();
     let added = installed(&base);
     let mut others = Others::default();
-    others.labels.insert(LABELER.into());
+    others.labels.insert(LABELER.into(), "other".into());
     let choices = BTreeMap::from([(LEX.to_string(), Resolution::Remove)]);
     let plan = remove(&added, &base, &others, false, &opts(&choices)).unwrap();
     assert_eq!(config(&plan.files).labels.subscribe, [LABELER]);
@@ -848,5 +849,44 @@ fn an_upgrade_adding_a_file_another_template_tracks_shares_or_detaches_it() {
     )
     .unwrap();
     assert_eq!(plan.conflicts[0].reason, ConflictReason::OtherTemplate);
+    assert_eq!(plan.conflicts[0].choices, [Resolution::Keep]);
+}
+
+#[test]
+fn a_kept_entry_passes_to_the_template_still_declaring_it() {
+    let base = labelled();
+    let mut added = installed(&base);
+    let mut toml = text(&added, PROJECT_FILE);
+    toml.push_str(&format!(
+        "\n[templates.other]\nversion = \"1.0.0\"\nsha256 = \"{}\"\n",
+        "a".repeat(64)
+    ));
+    added.insert(PROJECT_FILE.into(), toml.into_bytes());
+    let mut others = Others::default();
+    others.labels.insert(LABELER.into(), "other".into());
+    others.network.insert(NETWORK.into(), "other".into());
+    let choices = BTreeMap::from([(LEX.to_string(), Resolution::Remove)]);
+    let plan = remove(&added, &base, &others, false, &opts(&choices)).unwrap();
+    let c = config(&plan.files);
+    assert_eq!(c.labels.subscribe, [LABELER]);
+    assert!(c.declares_network_lexicon(NETWORK));
+    assert_eq!(c.templates["other"].labels, [LABELER]);
+    assert_eq!(c.templates["other"].network_lexicons, [NETWORK]);
+}
+
+#[test]
+fn a_project_file_is_only_kept_while_another_template_is_unreadable() {
+    let mut others = Others::default();
+    others.add_unreadable("other", &InstalledTemplate::default());
+    let r = none();
+    let plan = add(
+        &project("", &[(SCRIPT, "return 9\n")]),
+        &v1(),
+        &source(),
+        &others,
+        &opts(&r),
+    )
+    .unwrap();
+    assert_eq!(plan.conflicts[0].reason, ConflictReason::Differs);
     assert_eq!(plan.conflicts[0].choices, [Resolution::Keep]);
 }
