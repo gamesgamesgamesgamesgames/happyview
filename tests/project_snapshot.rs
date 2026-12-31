@@ -389,3 +389,89 @@ async fn a_backfill_of_named_accounts_does_not_stand_in_for_the_declared_one() {
     let started = happyview::project::boot::start_declared_backfills(&app.state).await;
     assert_eq!(started, ["com.example.project.named"]);
 }
+
+async fn seed_network(app: &TestApp, nsid: &str, kind: &str) {
+    let main = if kind == "query" {
+        serde_json::json!({"type": "query", "output": {"encoding": "application/json"}})
+    } else {
+        serde_json::json!({"type": "procedure", "input": {"encoding": "application/json"}})
+    };
+    let doc = serde_json::json!({"lexicon": 1, "id": nsid, "defs": {"main": main}});
+    let now = chrono::Utc::now().to_rfc3339();
+    happyview::db::query(&happyview::db::adapt_sql(
+        "INSERT INTO happyview_lexicons (id, lexicon_json, backfill, source, authority_did, last_fetched_at, created_at) \
+         VALUES (?, ?, 0, 'network', 'did:plc:authority', ?, ?)",
+        app.state.db_backend,
+    ))
+    .bind(nsid)
+    .bind(doc.to_string())
+    .bind(&now)
+    .bind(&now)
+    .execute(&app.state.db)
+    .await
+    .unwrap();
+}
+
+#[tokio::test]
+async fn a_declared_network_query_is_served_by_the_script_its_path_names() {
+    common::require_db!();
+    require_fixture!();
+    let app = TestApp::new().await;
+    app.state
+        .plugin_registry
+        .register(echo_interpreter::plugin_with_extensions("echo", &["echo"]))
+        .await;
+    seed_network(&app, "org.other.getStuff", "query").await;
+    seed_network(&app, "org.other.putStuff", "procedure").await;
+    app.state
+        .lexicons
+        .load_from_db(&app.state.db)
+        .await
+        .unwrap();
+
+    let root = tempfile::tempdir().unwrap();
+    let write = |rel: &str, contents: &str| {
+        let path = root.path().join(rel);
+        std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+        std::fs::write(path, contents).unwrap();
+    };
+    write(
+        "happyview.toml",
+        "[network_lexicons]\ninclude = [\"org.other.getStuff\", \"org.other.putStuff\"]\n",
+    );
+    write("src/lexicons/org/other/getStuff.query.echo", "stuff");
+    let report = build_snapshot(&app.state, root.path(), BuildOptions::default())
+        .await
+        .unwrap_or_else(|d| panic!("{d:?}"));
+    install(&app.state, report.snapshot).await;
+
+    let resp = app
+        .router
+        .clone()
+        .oneshot(
+            Request::builder()
+                .uri("/xrpc/org.other.getStuff")
+                .header("x-client-key", "hvc_test")
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(resp.status(), StatusCode::OK);
+    let sent = json_body(resp).await;
+    assert_eq!(echo_interpreter::script_text(&sent), "stuff");
+    assert_eq!(sent["context"]["trigger"], "xrpc.query:org.other.getStuff");
+
+    // The fetched lexicon is a procedure, so a query script for it is refused.
+    write("src/lexicons/org/other/putStuff.query.echo", "wrong");
+    let errors = build_snapshot(&app.state, root.path(), BuildOptions::default())
+        .await
+        .err()
+        .expect("a kind the network lexicon contradicts");
+    assert!(
+        errors.iter().any(|d| d
+            .to_string()
+            .contains("org.other.putStuff is a procedure lexicon on the network")),
+        "{errors:?}"
+    );
+}

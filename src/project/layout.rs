@@ -1,6 +1,6 @@
 //! Which role each file under `src/` plays, decided from its path alone.
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 
 use crate::lexicon::LexiconType;
 use crate::lua::{ParsedTrigger, TriggerKind};
@@ -82,10 +82,12 @@ pub struct IndexedLexicon {
 }
 
 /// The lexicons of a build, by the directory and stem of their file, which is
-/// how a script finds the lexicon beside it.
+/// how a script finds the lexicon beside it, and the network lexicons the
+/// project declares, which a script can name by path instead.
 #[derive(Debug, Clone, Default)]
 pub struct LexiconIndex {
     by_file: BTreeMap<(Vec<String>, String), IndexedLexicon>,
+    network: BTreeSet<String>,
 }
 
 impl LexiconIndex {
@@ -98,6 +100,10 @@ impl LexiconIndex {
 
     pub fn sibling(&self, dir: &[String], stem: &str) -> Option<&IndexedLexicon> {
         self.by_file.get(&(dir.to_vec(), stem.to_string()))
+    }
+
+    pub fn declare_network<I: IntoIterator<Item = String>>(&mut self, ids: I) {
+        self.network.extend(ids);
     }
 }
 
@@ -291,6 +297,14 @@ fn module_or_ignored(claim: Option<Claim>) -> Role {
     claim.map_or(Role::Ignored, |claim| Role::Module { claim })
 }
 
+fn xrpc_kind(segment: &str) -> Option<TriggerKind> {
+    match segment {
+        "query" => Some(TriggerKind::XrpcQuery),
+        "procedure" => Some(TriggerKind::XrpcProcedure),
+        _ => None,
+    }
+}
+
 fn record_kind(segment: &str) -> Option<TriggerKind> {
     match segment {
         "index" => Some(TriggerKind::RecordIndex),
@@ -330,6 +344,16 @@ fn beside_lexicons(
 ) -> Result<Role, Diagnostic> {
     let dir = file.dir();
     let documentation = claim.is_none() && is_document(extension);
+
+    if let Some((stem, action)) = base.rsplit_once('.')
+        && let Some(kind) = xrpc_kind(action)
+    {
+        if documentation {
+            return Ok(Role::Ignored);
+        }
+        let claim = require_claim(file, extension, claim, claims)?;
+        return network_handler(file, stem, action, kind, extension, claim, lexicons);
+    }
 
     if let Some((stem, action)) = base.rsplit_once('.')
         && let Some(kind) = record_kind(action)
@@ -393,6 +417,47 @@ fn beside_lexicons(
     let claim = require_claim(file, extension, claim, claims)?;
     Ok(Role::Handler {
         trigger: ParsedTrigger::new(kind, lexicon.id.clone()),
+        claim,
+    })
+}
+
+/// `<stem>.query.<ext>` or `<stem>.procedure.<ext>` runs for the network
+/// lexicon its path names. The kind is in the name because a network
+/// lexicon's document may not be fetched yet, and `check` fetches nothing.
+fn network_handler(
+    file: &SrcFile,
+    stem: &str,
+    action: &str,
+    kind: TriggerKind,
+    extension: &str,
+    claim: Claim,
+    lexicons: &LexiconIndex,
+) -> Result<Role, Diagnostic> {
+    let dir = file.dir();
+    if lexicons.sibling(dir, stem).is_some() {
+        return Err(Diagnostic::error(
+            file.rel_path(),
+            format!(
+                "{stem}.json is beside this file and says what kind of lexicon it is; name this file {stem}.{extension}"
+            ),
+        ));
+    }
+    let nsid = dir[1..]
+        .iter()
+        .map(String::as_str)
+        .chain([stem])
+        .collect::<Vec<_>>()
+        .join(".");
+    if !lexicons.network.contains(&nsid) {
+        return Err(Diagnostic::error(
+            file.rel_path(),
+            format!(
+                "'.{action}.' runs a script for a network lexicon, but {nsid} is not in [network_lexicons] include"
+            ),
+        ));
+    }
+    Ok(Role::Handler {
+        trigger: ParsedTrigger::new(kind, nsid),
         claim,
     })
 }
@@ -512,6 +577,52 @@ mod tests {
                 language_id: "typescript".into()
             }
         );
+    }
+
+    #[test]
+    fn a_declared_network_lexicon_takes_a_script_named_for_its_kind() {
+        let mut index = index();
+        index.declare_network([
+            "org.other.getStuff".to_string(),
+            "org.other.putStuff".to_string(),
+        ]);
+        let role = |path: &str| classify(&file(path), &claims(), &index);
+        let trigger = |path: &str| match role(path) {
+            Ok(Role::Handler { trigger, .. }) => trigger.id(),
+            other => panic!("{path}: expected a handler, got {other:?}"),
+        };
+        assert_eq!(
+            trigger("lexicons/org/other/getStuff.query.ts"),
+            "xrpc.query:org.other.getStuff"
+        );
+        assert_eq!(
+            trigger("lexicons/org/other/putStuff.procedure.lua"),
+            "xrpc.procedure:org.other.putStuff"
+        );
+        assert!(matches!(
+            role("lexicons/org/other/getStuff.query.md"),
+            Ok(Role::Ignored)
+        ));
+        let Err(undeclared) = role("lexicons/org/other/listStuff.query.ts") else {
+            panic!("an undeclared network lexicon")
+        };
+        assert!(
+            undeclared
+                .message
+                .contains("org.other.listStuff is not in [network_lexicons]"),
+            "{undeclared}"
+        );
+        let Err(beside) = role("lexicons/com/example/getThing.query.ts") else {
+            panic!("a project lexicon beside it")
+        };
+        assert!(
+            beside.message.contains("name this file getThing.ts"),
+            "{beside}"
+        );
+        assert!(matches!(
+            role("lexicons/org/other/getStuff.ts"),
+            Ok(Role::Module { .. })
+        ));
     }
 
     #[test]

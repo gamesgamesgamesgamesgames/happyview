@@ -8,6 +8,7 @@ use std::sync::Arc;
 use crate::AppState;
 use crate::catalog::{Layer, LexiconCatalog};
 use crate::config::project::{PROJECT_FILE, ProjectConfigError, load_project_config};
+use crate::lexicon::LexiconType;
 use crate::lua::ParsedTrigger;
 use crate::plugin::{PluginExecutor, PluginRegistry};
 use crate::script::checks;
@@ -103,6 +104,7 @@ pub async fn build_snapshot_with(
     let mut lexicon_files = BTreeSet::new();
     let mut project_lexicons: BTreeMap<String, ProjectLexicon> = BTreeMap::new();
     let mut index = LexiconIndex::default();
+    index.declare_network(config.network_lexicons.include.iter().cloned());
     for file in lexicon_paths {
         lexicon_files.insert(lexicons::expected_id(file));
         match lexicons::load_lexicon(file, &config.lexicons, opts.lexicons, &mut diagnostics) {
@@ -134,6 +136,13 @@ pub async fn build_snapshot_with(
         match role {
             Role::Lexicon | Role::Ignored => {}
             Role::Handler { trigger, claim } => {
+                if !project_lexicons.contains_key(&trigger.suffix)
+                    && let Some(d) =
+                        network_kind_mismatch(file, &trigger, env.catalog.as_ref()).await
+                {
+                    diagnostics.push(d);
+                    continue;
+                }
                 let id = trigger.id();
                 // Not a precedence rule: which of two files answers would
                 // otherwise depend on the order they were found in.
@@ -437,6 +446,32 @@ fn passes_checks(
         return false;
     }
     true
+}
+
+/// A `.query.` or `.procedure.` script whose network lexicon the instance
+/// has fetched, and found to be the other kind or neither.
+async fn network_kind_mismatch(
+    file: &SrcFile,
+    trigger: &ParsedTrigger,
+    catalog: Option<&LexiconCatalog>,
+) -> Option<Diagnostic> {
+    let expected = match trigger.kind {
+        crate::lua::TriggerKind::XrpcQuery => LexiconType::Query,
+        crate::lua::TriggerKind::XrpcProcedure => LexiconType::Procedure,
+        _ => return None,
+    };
+    let entry = catalog?.get_entry(&trigger.suffix).await?;
+    if entry.layer == Layer::Project || entry.value.lexicon_type == expected {
+        return None;
+    }
+    Some(Diagnostic::error(
+        file.rel_path(),
+        format!(
+            "{} is a {} lexicon on the network, so this script's name does not match it",
+            trigger.suffix,
+            format!("{:?}", entry.value.lexicon_type).to_lowercase()
+        ),
+    ))
 }
 
 /// A test file whose name, without its extension, is a lexicon the instance
