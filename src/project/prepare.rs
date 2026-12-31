@@ -215,6 +215,17 @@ pub async fn rebuild(state: &AppState, root: &Path) -> Result<Installed, Vec<Dia
     crate::project::boot::build_and_install(state, root).await
 }
 
+/// `rebuild` for a dev save: a script beside a declared network lexicon
+/// that doesn't build fails the build instead of running as a module.
+pub async fn rebuild_strict(state: &AppState, root: &Path) -> Result<Installed, Vec<Diagnostic>> {
+    crate::project::boot::build_and_install_with(
+        state,
+        root,
+        crate::project::lexicons::Leniency::Strict,
+    )
+    .await
+}
+
 /// Rebuild the served project whenever an interpreter registers or leaves.
 /// The changes arrive on a `watch`, which keeps only the latest, and this
 /// task rebuilds one at a time, so a burst of changes during a rebuild

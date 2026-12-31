@@ -60,6 +60,16 @@ pub async fn build_and_install(
     state: &AppState,
     root: &Path,
 ) -> Result<Installed, Vec<Diagnostic>> {
+    build_and_install_with(state, root, crate::project::lexicons::Leniency::Lenient).await
+}
+
+/// `build_and_install`, with scripts beside declared network lexicons held
+/// to `network_scripts`: strict for a dev save, which someone is watching.
+pub async fn build_and_install_with(
+    state: &AppState,
+    root: &Path,
+    network_scripts: crate::project::lexicons::Leniency,
+) -> Result<Installed, Vec<Diagnostic>> {
     let turn = INSTALL.lock().await;
     // Lenient: upgrading HappyView must never turn an instance that served
     // yesterday into one that exits 1 over a lexicon file it already
@@ -70,6 +80,7 @@ pub async fn build_and_install(
         root,
         BuildOptions {
             lexicons: crate::project::lexicons::Leniency::Lenient,
+            network_scripts,
             ..BuildOptions::default()
         },
     )

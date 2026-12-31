@@ -646,3 +646,64 @@ async fn declaring_a_network_lexicon_turns_its_module_into_a_script_and_says_so(
         shown(&report.warnings)
     );
 }
+
+#[tokio::test]
+async fn the_boot_build_demotes_every_network_script_when_the_named_ones_are_not_enough() {
+    common::require_db!();
+    require_fixture!();
+    let app = echo_app().await;
+    let root = tempfile::tempdir().unwrap();
+    let write = writer(root.path());
+    write(
+        "happyview.toml",
+        "[network_lexicons]\ninclude = [\"org.other.getStuff\", \"org.other.putStuff\"]\n",
+    );
+    // A module other files import, which the declaration turned into a
+    // script: the error is on the importer, not on it.
+    write("src/lexicons/org/other/putStuff.procedure.echo", "shared");
+    write(
+        "src/lib/use.echo",
+        "import ../lexicons/org/other/putStuff.procedure",
+    );
+    let strict = happyview::project::boot::build_and_install_with(
+        &app.state,
+        root.path(),
+        happyview::project::lexicons::Leniency::Strict,
+    )
+    .await;
+    assert!(strict.is_err(), "a dev save refuses it");
+    let installed = happyview::project::boot::build_and_install(&app.state, root.path())
+        .await
+        .unwrap_or_else(|d| panic!("{}", shown(&d)));
+    assert!(
+        shown(&installed.warnings)
+            .contains("src/lexicons/org/other/putStuff.procedure.echo did not build as scripts"),
+        "{}",
+        shown(&installed.warnings)
+    );
+
+    // Mixed: one network script fails on its own, and once it's a module,
+    // the other's importer fails, so only demoting both builds.
+    write(
+        "src/lexicons/org/other/getStuff.query.echo",
+        "no-handle, a module",
+    );
+    let installed = happyview::project::boot::build_and_install(&app.state, root.path())
+        .await
+        .unwrap_or_else(|d| panic!("{}", shown(&d)));
+    let warnings = shown(&installed.warnings);
+    assert!(
+        warnings.contains(
+            "src/lexicons/org/other/getStuff.query.echo, src/lexicons/org/other/putStuff.procedure.echo did not build as scripts"
+        ),
+        "{warnings}"
+    );
+    let served = app.state.project.load();
+    assert!(served.scripts.keys().all(|k| !k.starts_with("xrpc.")));
+    for path in [
+        "src/lexicons/org/other/getStuff.query.echo",
+        "src/lexicons/org/other/putStuff.procedure.echo",
+    ] {
+        assert!(served.modules.contains_key(path), "{path}");
+    }
+}

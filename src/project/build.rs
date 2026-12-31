@@ -30,6 +30,10 @@ pub struct BuildOptions {
     /// Whether a lexicon's spec violations stop this build. Defaults to
     /// `Strict`, so only the one caller that must not fail — boot — opts out.
     pub lexicons: super::lexicons::Leniency,
+    /// Whether a script beside a declared network lexicon that doesn't
+    /// build as one stops this build, or runs as a module instead. Lenient
+    /// at boot and on an interpreter change, never on a deploy or a dev save.
+    pub network_scripts: super::lexicons::Leniency,
 }
 
 pub struct BuildReport {
@@ -90,16 +94,20 @@ pub async fn build_snapshot_with(
 ) -> Result<BuildReport, Vec<Diagnostic>> {
     let mut network = Vec::new();
     let errors = match build_once(env, root, opts, &BTreeSet::new(), &mut network).await {
-        Err(errors) if opts.lexicons == lexicons::Leniency::Lenient && !network.is_empty() => {
+        Err(errors)
+            if opts.network_scripts == lexicons::Leniency::Lenient && !network.is_empty() =>
+        {
             errors
         }
         built => return built,
     };
     // At boot, a file beside a declared network lexicon may have been a
     // module in the project that was deployed, and must not stop HappyView
-    // from starting. The ones the errors name go back to being modules, or
-    // every one of them when the errors are elsewhere, such as an import.
-    let named: BTreeSet<PathBuf> = network
+    // from starting. The ones the errors name go back to being modules
+    // first; when that isn't enough, because an error elsewhere comes from
+    // another of them (an import, say), every one of them does.
+    let all: BTreeSet<PathBuf> = network.into_iter().collect();
+    let named: BTreeSet<PathBuf> = all
         .iter()
         .filter(|p| {
             errors
@@ -108,12 +116,19 @@ pub async fn build_snapshot_with(
         })
         .cloned()
         .collect();
-    let demote = if named.is_empty() {
-        network.into_iter().collect()
-    } else {
-        named
-    };
-    let Ok(mut report) = build_once(env, root, opts, &demote, &mut Vec::new()).await else {
+    let mut attempts = Vec::new();
+    if !named.is_empty() && named != all {
+        attempts.push(named);
+    }
+    attempts.push(all);
+    let mut built = None;
+    for demote in attempts {
+        if let Ok(report) = build_once(env, root, opts, &demote, &mut Vec::new()).await {
+            built = Some((demote, report));
+            break;
+        }
+    }
+    let Some((demote, mut report)) = built else {
         return Err(errors);
     };
     let listed: Vec<String> = demote.iter().map(|p| p.display().to_string()).collect();
@@ -212,7 +227,7 @@ async fn build_once(
                             "{} is {kind} lexicon on this instance, so a script named for a {} doesn't match it",
                             trigger.suffix, word
                         );
-                        if opts.lexicons == lexicons::Leniency::Lenient {
+                        if opts.network_scripts == lexicons::Leniency::Lenient {
                             diagnostics.push(Diagnostic::warning(
                                 file.rel_path(),
                                 format!("{message}; it runs as a module until it's renamed"),
