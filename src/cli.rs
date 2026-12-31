@@ -22,6 +22,8 @@ usage:
                                               check a template package and build it
   happyview template test <package> [--plugin <dir>]... [filter]
                                               run a template package's tests/
+  happyview template pack <package> --out <file> [--plugin <dir>]...
+                                              check and build a package, write its tar.gz, and print what it holds as JSON
   happyview template add <root> <package|url> [--sha256 <hex>] [--keep|--replace <path>]...
                                               install a template into the project at <root>
   happyview template upgrade <root> <package|url> [--sha256 <hex>] [--keep|--replace|--remove <path>]...
@@ -51,6 +53,11 @@ pub enum TemplateCommand {
         package: PathBuf,
         plugin_dirs: Vec<PathBuf>,
         filter: Option<String>,
+    },
+    Pack {
+        package: PathBuf,
+        out: PathBuf,
+        plugin_dirs: Vec<PathBuf>,
     },
     Add {
         root: PathBuf,
@@ -224,16 +231,18 @@ fn parse_inner(mut args: impl Iterator<Item = OsString>) -> Result<Command, Stri
 fn parse_template(mut args: impl Iterator<Item = OsString>) -> Result<TemplateCommand, String> {
     let sub = args
         .next()
-        .ok_or("template needs a subcommand: check, test, add, upgrade, remove, or list")?;
+        .ok_or("template needs a subcommand: check, test, pack, add, upgrade, remove, or list")?;
     let sub = sub.to_string_lossy().into_owned();
     let mut plugin_dirs = Vec::new();
     let mut sha256 = None;
+    let mut out = None;
     let mut keep_files = false;
     let mut resolutions = BTreeMap::new();
     let mut positional: Vec<OsString> = Vec::new();
     let takes = |flag: &str| -> bool {
         match sub.as_str() {
             "check" | "test" => flag == "--plugin",
+            "pack" => matches!(flag, "--plugin" | "--out"),
             "add" => matches!(flag, "--sha256" | "--keep" | "--replace"),
             "upgrade" => matches!(flag, "--sha256" | "--keep" | "--replace" | "--remove"),
             "remove" => matches!(flag, "--keep-files" | "--keep" | "--remove"),
@@ -257,6 +266,7 @@ fn parse_template(mut args: impl Iterator<Item = OsString>) -> Result<TemplateCo
         match text.as_str() {
             "--plugin" => plugin_dirs.push(PathBuf::from(value("a directory")?)),
             "--sha256" => sha256 = Some(value("a hash")?),
+            "--out" => out = Some(PathBuf::from(value("a file")?)),
             "--keep-files" => keep_files = true,
             "--keep" | "--replace" | "--remove" => {
                 let resolution = match text.as_str() {
@@ -284,6 +294,11 @@ fn parse_template(mut args: impl Iterator<Item = OsString>) -> Result<TemplateCo
             package: next("a package: happyview template test <package>")?.into(),
             plugin_dirs,
             filter: positional.next().map(|f| f.to_string_lossy().into_owned()),
+        },
+        "pack" => TemplateCommand::Pack {
+            package: next("a package: happyview template pack <package> --out <file>")?.into(),
+            out: out.ok_or("template pack needs --out <file>")?,
+            plugin_dirs,
         },
         "add" | "upgrade" => {
             let root = next("a project root and a package")?.into();
@@ -375,6 +390,21 @@ mod tests {
                 plugin_dirs: vec![],
                 filter: Some("list".into()),
             }))
+        );
+        assert_eq!(
+            parse_args(&[
+                "template", "pack", "pkg", "--out", "p.tar.gz", "--plugin", "p/ts"
+            ]),
+            Ok(Command::Template(TemplateCommand::Pack {
+                package: "pkg".into(),
+                out: "p.tar.gz".into(),
+                plugin_dirs: vec!["p/ts".into()],
+            }))
+        );
+        assert!(
+            parse_args(&["template", "pack", "pkg"])
+                .unwrap_err()
+                .contains("needs --out")
         );
         assert!(
             parse_args(&["template"])

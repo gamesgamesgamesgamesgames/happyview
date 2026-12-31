@@ -15,6 +15,11 @@ pub async fn run(command: TemplateCommand, out: &mut (dyn Write + Send)) -> u8 {
             plugin_dirs,
             filter,
         } => super::check::test(&package, &plugin_dirs, filter, out).await,
+        TemplateCommand::Pack {
+            package,
+            out: file,
+            plugin_dirs,
+        } => super::check::pack(&package, &file, &plugin_dirs, out).await,
         TemplateCommand::Add {
             root,
             package,

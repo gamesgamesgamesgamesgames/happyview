@@ -15,6 +15,8 @@ use crate::project::deploy::drift::Files;
 use super::manifest::{self, MANIFEST_FILE, TemplateManifest};
 
 pub const README_FILE: &str = "README.md";
+/// `hpy`'s release settings, kept beside a package and never packed.
+pub const PUBLISHER_FILE: &str = "hpy.toml";
 /// Largest package accepted, compressed.
 pub const MAX_PACKAGE_BYTES: usize = 5 * 1024 * 1024;
 const MAX_EXPANDED_BYTES: u64 = 50 * 1024 * 1024;
@@ -320,6 +322,11 @@ fn walk(dir: &Path, rel: &str, out: &mut Files, problems: &mut Vec<Diagnostic>) 
         if name == ".git" || name == ".DS_Store" || name == ".gitignore" {
             continue;
         }
+        // The publisher's `hpy` settings for registry releases, never part
+        // of what is installed.
+        if rel.is_empty() && name == PUBLISHER_FILE {
+            continue;
+        }
         let path = if rel.is_empty() {
             name
         } else {
@@ -561,9 +568,21 @@ pub(crate) mod tests {
         }
         std::fs::create_dir_all(dir.path().join(".git")).unwrap();
         std::fs::write(dir.path().join(".git/HEAD"), "ref").unwrap();
+        std::fs::write(dir.path().join(PUBLISHER_FILE), "[project]\n").unwrap();
         let from_dir = read_dir(dir.path()).unwrap();
         assert_eq!(from_dir.files, read(package_files(&[])).unwrap().files);
         assert_eq!(from_dir.sha256, read(package_files(&[])).unwrap().sha256);
+    }
+
+    #[test]
+    fn hpy_toml_is_read_only_beside_the_package() {
+        let found = problems(package_files(&[(PUBLISHER_FILE, "[project]\n")]));
+        assert!(
+            found
+                .iter()
+                .any(|p| p.starts_with("hpy.toml: is outside src/")),
+            "{found:?}"
+        );
     }
 
     #[test]
