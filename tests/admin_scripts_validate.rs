@@ -128,7 +128,7 @@ async fn a_body_with_no_handle_is_refused_by_the_sentence_that_names_it() {
     let error = refusal(
         post_script(
             &app,
-            &json!({ "id": LUA_ID, "body": "function other() return {} end\n" }),
+            &json!({ "script_type": "lua", "id": LUA_ID, "body": "function other() return {} end\n" }),
         )
         .await,
     )
@@ -149,7 +149,11 @@ async fn a_body_that_will_not_parse_is_refused_at_its_line() {
         return;
     }
 
-    let resp = post_script(&app, &json!({ "id": LUA_ID, "body": "function handle(" })).await;
+    let resp = post_script(
+        &app,
+        &json!({ "script_type": "lua", "id": LUA_ID, "body": "function handle(" }),
+    )
+    .await;
     let status = resp.status();
     let body = json_body(resp).await;
     assert_eq!(status, StatusCode::BAD_REQUEST, "{body}");
@@ -182,6 +186,7 @@ async fn a_file_scope_read_of_a_removed_global_the_scanner_passes_is_refused_by_
         post_script(
             &app,
             &json!({
+                "script_type": "lua",
                 "id": LUA_ID,
                 "body": "local carried = input\nfunction handle() return carried end\n",
             }),
@@ -208,7 +213,11 @@ async fn a_v3_body_saves() {
         return;
     }
 
-    let resp = post_script(&app, &json!({ "id": LUA_ID, "body": VALID })).await;
+    let resp = post_script(
+        &app,
+        &json!({ "script_type": "lua", "id": LUA_ID, "body": VALID }),
+    )
+    .await;
     assert_eq!(resp.status(), StatusCode::CREATED);
     assert_eq!(json_body(resp).await["runnable"], true);
 }
@@ -250,7 +259,11 @@ async fn every_editor_template_saves() {
             other => panic!("no trigger kind mapped for the {other} template"),
         };
         let source = std::fs::read_to_string(&path).unwrap();
-        let resp = post_script(&app, &json!({ "id": trigger, "body": source })).await;
+        let resp = post_script(
+            &app,
+            &json!({ "script_type": "lua", "id": trigger, "body": source }),
+        )
+        .await;
         let status = resp.status();
         assert_eq!(
             status,
@@ -274,6 +287,7 @@ async fn the_codemod_scanner_answers_ahead_of_any_interpreter() {
     let resp = post_script(
         &app,
         &json!({
+            "script_type": "lua",
             "id": "xrpc.procedure:com.example.do",
             "body": "function handle()\n  return { db, json, input }\nend\n",
         }),
@@ -536,7 +550,14 @@ async fn a_dashboard_lua_script_that_requires_a_file_is_refused() {
     }
 
     let body = "local x = require('./x')\nfunction handle() return x end\n";
-    let error = refusal(post_script(&app, &json!({ "id": LUA_ID, "body": body })).await).await;
+    let error = refusal(
+        post_script(
+            &app,
+            &json!({ "script_type": "lua", "id": LUA_ID, "body": body }),
+        )
+        .await,
+    )
+    .await;
     assert_eq!(
         error,
         "dashboard scripts can't import files, only project scripts can: ./x (line 1)"

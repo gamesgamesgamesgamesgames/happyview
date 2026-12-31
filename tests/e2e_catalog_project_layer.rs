@@ -301,7 +301,7 @@ async fn creating_a_script_a_project_file_owns_is_a_409_naming_the_file() {
     let (status, body) = app
         .post_json_status(
             "/admin/scripts",
-            json!({ "id": SCRIPT, "body": "function handle() end" }),
+            json!({ "script_type": "lua", "id": SCRIPT, "body": "function handle() end" }),
         )
         .await;
     assert_eq!(status, 409, "{body}");

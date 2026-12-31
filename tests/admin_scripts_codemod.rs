@@ -653,6 +653,7 @@ async fn create_refuses_an_unmigrated_body_naming_its_globals_in_order() {
             "/admin/scripts",
             app.admin_cookie(),
             &json!({
+                "script_type": "lua",
                 "id": id,
                 "body": "function handle()\n  return db.get(params.uri)\nend\n",
             }),
@@ -689,7 +690,7 @@ async fn a_file_scope_read_is_refused_as_unmigrated_rather_than_as_a_compile_fai
         .oneshot(admin_post(
             "/admin/scripts",
             app.admin_cookie(),
-            &json!({ "id": id, "body": unmigrated }),
+            &json!({ "script_type": "lua", "id": id, "body": unmigrated }),
         ))
         .await
         .unwrap();
@@ -734,7 +735,7 @@ async fn an_interpreters_refusal_carries_no_globals_field() {
         .oneshot(admin_post(
             "/admin/scripts",
             app.admin_cookie(),
-            &json!({ "id": "xrpc.query:com.example.list", "body": "invalid, says the body" }),
+            &json!({ "script_type": "lua", "id": "xrpc.query:com.example.list", "body": "invalid, says the body" }),
         ))
         .await
         .unwrap();
@@ -766,7 +767,7 @@ async fn create_stores_a_migrated_body() {
         .oneshot(admin_post(
             "/admin/scripts",
             app.admin_cookie(),
-            &json!({ "id": id, "body": CLEAN_SOURCE }),
+            &json!({ "script_type": "lua", "id": id, "body": CLEAN_SOURCE }),
         ))
         .await
         .unwrap();
@@ -790,7 +791,7 @@ async fn create_refuses_to_replace_a_stored_script_with_an_unmigrated_body() {
         .oneshot(admin_post(
             "/admin/scripts",
             app.admin_cookie(),
-            &json!({ "id": id, "body": "function handle()\n  return params.q\nend\n" }),
+            &json!({ "script_type": "lua", "id": id, "body": "function handle()\n  return params.q\nend\n" }),
         ))
         .await
         .unwrap();
