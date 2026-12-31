@@ -105,6 +105,24 @@ impl LexiconIndex {
     pub fn declare_network<I: IntoIterator<Item = String>>(&mut self, ids: I) {
         self.network.extend(ids);
     }
+
+    /// The network lexicon a `<stem>.query.<ext>` or `<stem>.procedure.<ext>`
+    /// file names by its path, when the project declares it and has no
+    /// lexicon file of that name. The kind is in the file's name because
+    /// `check` fetches nothing and a deploy can come before the fetch.
+    fn declared_network(&self, dir: &[String], stem: &str) -> Option<String> {
+        if self.sibling(dir, stem).is_some() {
+            return None;
+        }
+        let nsid = dir
+            .get(1..)?
+            .iter()
+            .map(String::as_str)
+            .chain([stem])
+            .collect::<Vec<_>>()
+            .join(".");
+        self.network.contains(&nsid).then_some(nsid)
+    }
 }
 
 #[derive(Debug, Clone)]
@@ -347,12 +365,16 @@ fn beside_lexicons(
 
     if let Some((stem, action)) = base.rsplit_once('.')
         && let Some(kind) = xrpc_kind(action)
+        && let Some(nsid) = lexicons.declared_network(dir, stem)
     {
         if documentation {
             return Ok(Role::Ignored);
         }
         let claim = require_claim(file, extension, claim, claims)?;
-        return network_handler(file, stem, action, kind, extension, claim, lexicons);
+        return Ok(Role::Handler {
+            trigger: ParsedTrigger::new(kind, nsid),
+            claim,
+        });
     }
 
     if let Some((stem, action)) = base.rsplit_once('.')
@@ -417,47 +439,6 @@ fn beside_lexicons(
     let claim = require_claim(file, extension, claim, claims)?;
     Ok(Role::Handler {
         trigger: ParsedTrigger::new(kind, lexicon.id.clone()),
-        claim,
-    })
-}
-
-/// `<stem>.query.<ext>` or `<stem>.procedure.<ext>` runs for the network
-/// lexicon its path names. The kind is in the name because a network
-/// lexicon's document may not be fetched yet, and `check` fetches nothing.
-fn network_handler(
-    file: &SrcFile,
-    stem: &str,
-    action: &str,
-    kind: TriggerKind,
-    extension: &str,
-    claim: Claim,
-    lexicons: &LexiconIndex,
-) -> Result<Role, Diagnostic> {
-    let dir = file.dir();
-    if lexicons.sibling(dir, stem).is_some() {
-        return Err(Diagnostic::error(
-            file.rel_path(),
-            format!(
-                "{stem}.json is beside this file and says what kind of lexicon it is; name this file {stem}.{extension}"
-            ),
-        ));
-    }
-    let nsid = dir[1..]
-        .iter()
-        .map(String::as_str)
-        .chain([stem])
-        .collect::<Vec<_>>()
-        .join(".");
-    if !lexicons.network.contains(&nsid) {
-        return Err(Diagnostic::error(
-            file.rel_path(),
-            format!(
-                "'.{action}.' runs a script for a network lexicon, but {nsid} is not in [network_lexicons] include"
-            ),
-        ));
-    }
-    Ok(Role::Handler {
-        trigger: ParsedTrigger::new(kind, nsid),
         claim,
     })
 }
@@ -603,22 +584,16 @@ mod tests {
             role("lexicons/org/other/getStuff.query.md"),
             Ok(Role::Ignored)
         ));
-        let Err(undeclared) = role("lexicons/org/other/listStuff.query.ts") else {
-            panic!("an undeclared network lexicon")
-        };
-        assert!(
-            undeclared
-                .message
-                .contains("org.other.listStuff is not in [network_lexicons]"),
-            "{undeclared}"
-        );
-        let Err(beside) = role("lexicons/com/example/getThing.query.ts") else {
-            panic!("a project lexicon beside it")
-        };
-        assert!(
-            beside.message.contains("name this file getThing.ts"),
-            "{beside}"
-        );
+        // Undeclared, or beside a lexicon file, the name is a module's, as
+        // it was before.
+        assert!(matches!(
+            role("lexicons/org/other/listStuff.query.ts"),
+            Ok(Role::Module { .. })
+        ));
+        assert!(matches!(
+            role("lexicons/com/example/getThing.query.ts"),
+            Ok(Role::Module { .. })
+        ));
         assert!(matches!(
             role("lexicons/org/other/getStuff.ts"),
             Ok(Role::Module { .. })
