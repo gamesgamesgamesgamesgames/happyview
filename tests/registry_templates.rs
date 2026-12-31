@@ -425,7 +425,7 @@ async fn a_default_template_is_installed_once_and_stays_removed() {
 }
 
 #[tokio::test]
-async fn a_default_template_installs_the_plugins_it_needs_with_the_operators_consent() {
+async fn a_default_template_installs_only_the_plugins_the_default_plugins_name() {
     let registry = Registry::start().await;
     let mut app = TestApp::new_with_persisted_plugins(registry.config()).await;
     registry.plugin("extra").await;
@@ -438,12 +438,20 @@ async fn a_default_template_installs_the_plugins_it_needs_with_the_operators_con
             ),
         )
         .await;
-    app.state.config.default_templates = vec![format!("{PUBLISHER}/bookmarks@1.0.0")];
-    assert!(app.state.plugin_registry.get("extra").await.is_none());
+    let source = format!("{PUBLISHER}/bookmarks@1.0.0");
+    app.state.config.default_templates = vec![source.clone()];
 
+    // Not named in HAPPYVIEW_DEFAULT_PLUGINS, the plugin has no consent.
+    apply(&app.state).await;
+    assert!(app.state.plugin_registry.get("extra").await.is_none());
+    assert_eq!(installed(&app).await, json!([]));
+    assert_eq!(applied(&app).await, None, "nothing is recorded");
+
+    app.state.config.default_plugins = vec![format!("{PUBLISHER}/extra@1.0.0")];
     apply(&app.state).await;
 
     assert!(app.state.plugin_registry.get("extra").await.is_some());
+    assert_eq!(applied(&app).await, Some(vec![source]));
     assert_eq!(installed(&app).await[0]["id"], "bookmarks");
     let files = happyview::project::deploy::template::current_files(&app.state)
         .await
@@ -488,5 +496,130 @@ async fn a_default_template_already_installed_is_only_marked_applied() {
     apply(&app.state).await;
 
     assert_eq!(installed(&app).await[0]["version"], "1.0.0");
+    assert_eq!(applied(&app).await, Some(vec![source]));
+}
+
+#[tokio::test]
+async fn a_registry_answer_for_another_project_is_refused() {
+    let registry = Registry::start().await;
+    let app = TestApp::new_with_persisted_plugins(registry.config()).await;
+    let bytes = package("other", "1.0.0", "");
+    registry.serve(&cid(&bytes), bytes.clone()).await;
+    registry
+        .publish(
+            "bookmarks",
+            "1.0.0",
+            version_view("other", "1.0.0", &cid(&bytes)),
+        )
+        .await;
+
+    let (status, body) = preview(&app, reference("bookmarks", None)).await;
+    assert_eq!(status, 502, "{body}");
+    assert!(message(&body).contains("when asked for"), "{body}");
+}
+
+#[tokio::test]
+async fn an_install_needs_the_digest_of_its_preview() {
+    let registry = Registry::start().await;
+    let app = TestApp::new_with_persisted_plugins(registry.config()).await;
+    registry.template("bookmarks", "1.0.0", "").await;
+
+    let (name, value) = app.admin_cookie();
+    let response = app
+        .router
+        .clone()
+        .oneshot(
+            Request::builder()
+                .method("POST")
+                .uri("/admin/templates")
+                .header(name, value)
+                .header("content-type", "application/json")
+                .body(Body::from(
+                    json!({ "registry": reference("bookmarks", None) }).to_string(),
+                ))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(response.status().as_u16(), 422);
+    let (status, body) = app
+        .post_json_status(
+            "/admin/templates",
+            json!({ "registry": reference("bookmarks", None), "preview_digest": "stale" }),
+        )
+        .await;
+    assert_eq!(status, 409, "{body}");
+    assert_eq!(installed(&app).await, json!([]));
+}
+
+#[tokio::test]
+async fn a_default_template_that_conflicts_with_the_project_is_not_installed() {
+    let registry = Registry::start().await;
+    let mut app = TestApp::new_with_persisted_plugins(registry.config()).await;
+    registry.template("bookmarks", "1.0.0", "").await;
+    // A dashboard lexicon with the template's NSID needs a choice.
+    let (status, body) = app
+        .post_json_status(
+            "/admin/lexicons",
+            json!({ "lexicon_json": {
+                "lexicon": 1,
+                "id": "com.example.bookmarks.saved",
+                "defs": {"main": {"type": "record", "key": "tid", "description": "mine", "record": {"type": "object", "properties": {}}}},
+            }}),
+        )
+        .await;
+    assert_eq!(status, 201, "{body}");
+    app.state.config.default_templates = vec![format!("{PUBLISHER}/bookmarks@1.0.0")];
+
+    apply(&app.state).await;
+
+    assert_eq!(installed(&app).await, json!([]));
+    assert_eq!(applied(&app).await, None, "nothing is recorded");
+}
+
+#[tokio::test]
+async fn an_installed_default_template_gets_its_unset_defaults_before_it_is_recorded() {
+    let registry = Registry::start().await;
+    let mut app = TestApp::new_with_persisted_plugins(registry.config()).await;
+    registry
+        .template(
+            "bookmarks",
+            "1.0.0",
+            "[variables.BOOKMARKS_SCOPE]\ndescription = \"Who to index.\"\ndefault = \"all\"\n",
+        )
+        .await;
+    let (_, first) = preview(&app, reference("bookmarks", Some("1.0.0"))).await;
+    let (status, body) = app
+        .post_json_status(
+            "/admin/templates",
+            json!({ "registry": reference("bookmarks", Some("1.0.0")), "preview_digest": first["preview_digest"] }),
+        )
+        .await;
+    assert_eq!(status, 200, "{body}");
+    // As if an install were cut short before it stored the default.
+    let sql = happyview::db::adapt_sql(
+        "DELETE FROM happyview_script_variables WHERE key = ?",
+        app.state.db_backend,
+    );
+    happyview::db::query(&sql)
+        .bind("BOOKMARKS_SCOPE")
+        .execute(&app.state.db)
+        .await
+        .unwrap();
+    let source = format!("{PUBLISHER}/bookmarks@1.0.0");
+    app.state.config.default_templates = vec![source.clone()];
+
+    apply(&app.state).await;
+
+    let sql = happyview::db::adapt_sql(
+        "SELECT key FROM happyview_script_variables WHERE key = ?",
+        app.state.db_backend,
+    );
+    let row: Option<(String,)> = happyview::db::query_as(&sql)
+        .bind("BOOKMARKS_SCOPE")
+        .fetch_optional(&app.state.db)
+        .await
+        .unwrap();
+    assert!(row.is_some(), "the default is stored");
     assert_eq!(applied(&app).await, Some(vec![source]));
 }

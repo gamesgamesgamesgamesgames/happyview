@@ -1116,11 +1116,13 @@ fn revised(
 }
 
 /// Who an install is for: a signed-in user, whose permissions and consent
-/// it checks, or the operator, through `HAPPYVIEW_DEFAULT_TEMPLATES`, whose
-/// configuration is consent to the template and every plugin it needs.
+/// it checks, or the operator, through `HAPPYVIEW_DEFAULT_TEMPLATES`. The
+/// operator's configuration is consent to the template, and to the plugins
+/// it installs only when `plugins` names them: the `(did, name)` of each
+/// registry reference in `HAPPYVIEW_DEFAULT_PLUGINS`.
 pub(super) enum Installer<'a> {
     User(&'a UserAuth),
-    Operator,
+    Operator { plugins: &'a [(String, String)] },
 }
 
 /// Who the revision and the backfills an operator install starts name.
@@ -1130,21 +1132,21 @@ impl Installer<'_> {
     async fn require(&self, permission: Permission) -> Result<(), AppError> {
         match self {
             Installer::User(auth) => auth.require(permission).await,
-            Installer::Operator => Ok(()),
+            Installer::Operator { .. } => Ok(()),
         }
     }
 
     fn has(&self, permission: Permission) -> bool {
         match self {
             Installer::User(auth) => auth.has(permission),
-            Installer::Operator => true,
+            Installer::Operator { .. } => true,
         }
     }
 
     fn user_did(&self) -> Option<&str> {
         match self {
             Installer::User(auth) => Some(&auth.did),
-            Installer::Operator => None,
+            Installer::Operator { .. } => None,
         }
     }
 
@@ -1172,6 +1174,34 @@ pub(super) struct InstallRequest<'a> {
 pub(super) enum InstallOutcome {
     Installed(Value),
     AlreadyInstalled(String),
+}
+
+/// The variables `preview` reports unset, not given, and with a default,
+/// each with its default.
+fn unset_defaults<'a>(
+    preview: &'a TemplatePreview,
+    given: &BTreeMap<String, String>,
+) -> Vec<(&'a String, &'a String)> {
+    preview
+        .variables
+        .iter()
+        .filter(|v| !v.set && !given.contains_key(&v.name))
+        .filter_map(|v| v.default.as_ref().map(|d| (&v.name, d)))
+        .collect()
+}
+
+/// Store each of `variables`, returning the names that failed.
+async fn write_variables(state: &AppState, variables: &[(&String, &String)]) -> Vec<String> {
+    let mut unset = Vec::new();
+    for (name, value) in variables {
+        if super::script_variables::put(state, name, value)
+            .await
+            .is_err()
+        {
+            unset.push((*name).clone());
+        }
+    }
+    unset
 }
 
 /// POST /admin/templates: install, or upgrade when installed.
@@ -1217,6 +1247,16 @@ pub(super) async fn install_as(
     )
     .await?;
     if request.if_absent && preview.step == Step::Upgrade {
+        // An install cut short after its revision may not have written its
+        // variables' defaults; writing them now finishes it.
+        let unset = write_variables(state, &unset_defaults(&preview, request.variables)).await;
+        if !unset.is_empty() {
+            return Err(AppError::Internal(format!(
+                "'{}' is installed, and its variables {} could not be set to their defaults",
+                preview.id,
+                unset.join(", ")
+            )));
+        }
         return Ok(InstallOutcome::AlreadyInstalled(preview.id));
     }
     if let Some(digest) = request.preview_digest
@@ -1252,6 +1292,23 @@ pub(super) async fn install_as(
             p.installed_version.as_deref().unwrap_or_default()
         )));
     }
+    if let Installer::Operator { plugins } = installer {
+        let unnamed: Vec<String> = installing
+            .iter()
+            .filter(|p| {
+                !plugins
+                    .iter()
+                    .any(|(did, name)| *did == p.did && *name == p.name)
+            })
+            .map(|p| format!("'{}' from {}", p.name, p.did))
+            .collect();
+        if !unnamed.is_empty() {
+            return Err(AppError::Conflict(format!(
+                "this template would install {}, which HAPPYVIEW_DEFAULT_PLUGINS doesn't name; name them there to consent to them",
+                unnamed.join(", ")
+            )));
+        }
+    }
     if request.backfill.values().any(|on| *on) {
         installer.require(Permission::BackfillCreate).await?;
     }
@@ -1262,7 +1319,7 @@ pub(super) async fn install_as(
             &preview.variables,
             request.variables,
         )?,
-        Installer::Operator => {
+        Installer::Operator { .. } => {
             let needed: Vec<&str> = preview
                 .variables
                 .iter()
@@ -1274,12 +1331,7 @@ pub(super) async fn install_as(
             }
         }
     }
-    let defaults: Vec<(&String, &String)> = preview
-        .variables
-        .iter()
-        .filter(|v| !v.set && !request.variables.contains_key(&v.name))
-        .filter_map(|v| v.default.as_ref().map(|d| (&v.name, d)))
-        .collect();
+    let defaults = unset_defaults(&preview, request.variables);
     if !request.variables.is_empty() || !defaults.is_empty() {
         installer.require(Permission::ScriptVariablesCreate).await?;
     }
@@ -1338,7 +1390,19 @@ pub(super) async fn install_as(
                     Consent::Accepted(&consent.accepted),
                 )
             }
-            Installer::Operator => (None, Consent::Operator),
+            Installer::Operator { .. } => {
+                if let Some(plugin) = &p.preview {
+                    tracing::info!(
+                        template = %preview.id,
+                        plugin = %p.name,
+                        publisher = %p.did,
+                        version = %plugin.version,
+                        capabilities = %serde_json::to_string(&plugin.capabilities.declared).unwrap_or_default(),
+                        "HAPPYVIEW_DEFAULT_PLUGINS consents to a plugin a default template installs"
+                    );
+                }
+                (None, Consent::Operator)
+            }
         };
         let version = p.preview.as_ref().map(|v| v.version.clone());
         let reference = registry_ref(
@@ -1358,7 +1422,7 @@ pub(super) async fn install_as(
                 consent,
                 update_lexicons: &[],
                 actor_did: installer.user_did(),
-                if_absent: matches!(installer, Installer::Operator),
+                if_absent: matches!(installer, Installer::Operator { .. }),
                 backfill_as: may_backfill.then_some(installer.by()),
                 may_track_network: installer.has(Permission::LexiconsCreate),
             },
@@ -1448,19 +1512,9 @@ pub(super) async fn install_as(
     .await
     .map_err(|e| naming_installed(e.into(), &added_plugins))?;
 
-    let mut unset: Vec<String> = Vec::new();
-    for (name, value) in request
-        .variables
-        .iter()
-        .chain(defaults.iter().map(|(n, v)| (*n, *v)))
-    {
-        if super::script_variables::put(state, name, value)
-            .await
-            .is_err()
-        {
-            unset.push(name.clone());
-        }
-    }
+    let given: Vec<(&String, &String)> = request.variables.iter().collect();
+    let mut unset = write_variables(state, &given).await;
+    unset.extend(write_variables(state, &defaults).await);
 
     prune(state).await;
     let step = preview.step;

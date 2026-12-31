@@ -556,12 +556,6 @@ impl VersionView {
                 .is_none_or(|t| t == "at.happyproto.plugin.v1")
     }
 
-    /// Whether this version may be installed: its lifecycle allows it, the
-    /// registry holds its bytes, and it isn't suspect. One the registry has
-    /// not copied yet, or has lost at the source, has nothing to fetch. A
-    /// suspect one had its records changed after publication, which is what
-    /// a compromised publisher account looks like, so it is not offered even
-    /// though its bytes still match the CIDs it now names.
     /// Whether the version is a template's: its artifact is an
     /// `at.happyproto.template.v1`, and it claims no other kind.
     pub fn is_template(&self) -> bool {
@@ -569,6 +563,12 @@ impl VersionView {
             && self.artifact.kind.as_deref() == Some(TEMPLATE_ARTIFACT)
     }
 
+    /// Whether this version may be installed: its lifecycle allows it, the
+    /// registry holds its bytes, and it isn't suspect. One the registry has
+    /// not copied yet, or has lost at the source, has nothing to fetch. A
+    /// suspect one had its records changed after publication, which is what
+    /// a compromised publisher account looks like, so it is not offered even
+    /// though its bytes still match the CIDs it now names.
     pub fn installable(&self) -> bool {
         self.lifecycle.installable && self.availability == "available" && !self.suspect
     }
