@@ -24,6 +24,9 @@ pub mod query;
 pub mod sqlite_functions;
 pub mod upgrade;
 
+#[cfg(test)]
+mod pruning_tests;
+
 use std::collections::HashMap;
 use std::sync::Arc;
 
@@ -53,6 +56,77 @@ const LABEL_GC_PAGE: i64 = 500;
 pub(crate) const DID_ID: &str = "(SELECT id FROM happyview_dids WHERE did = ?)";
 /// The id of a collection, bound by NSID; NULL when never interned.
 pub(crate) const COLLECTION_ID: &str = "(SELECT id FROM happyview_collections WHERE nsid = ?)";
+
+/// How a read names its collection. SQLite looks the NSID up inside the
+/// statement. Postgres binds the id, looked up first, so the planner keeps
+/// only that collection's partition of a partitioned store and locks no
+/// other (HAP-860); through a subquery it locks every partition.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum CollectionKey {
+    Nsid(String),
+    Id(i64),
+}
+
+impl CollectionKey {
+    /// `nsid`'s key on `pool`. A collection Postgres never interned keeps
+    /// the NSID, which matches nothing.
+    pub async fn resolve(
+        pool: &AnyPool,
+        backend: DatabaseBackend,
+        nsid: &str,
+    ) -> Result<Self, sqlx::Error> {
+        let id = match backend {
+            DatabaseBackend::Sqlite => None,
+            DatabaseBackend::Postgres => {
+                crate::db::query_scalar::<i64>(
+                    "SELECT id FROM happyview_collections WHERE nsid = $1",
+                )
+                .bind(nsid)
+                .fetch_optional(pool)
+                .await?
+            }
+        };
+        Ok(id.map_or_else(|| Self::Nsid(nsid.to_string()), Self::Id))
+    }
+
+    /// What the collection column is compared with.
+    pub fn sql(&self) -> &'static str {
+        match self {
+            Self::Nsid(_) => COLLECTION_ID,
+            Self::Id(_) => "?",
+        }
+    }
+
+    /// The value [`Self::sql`] binds.
+    pub fn bind(&self) -> Value {
+        match self {
+            Self::Nsid(nsid) => Value::String(nsid.clone()),
+            Self::Id(id) => Value::from(*id),
+        }
+    }
+}
+
+/// The Postgres collection ids each route has answered, one map per
+/// route since the local database and the external storage number their
+/// collections apart. Only found ids are kept: an id never changes once
+/// committed (see [`intern`]), but a collection missing now may be interned
+/// later.
+#[derive(Default)]
+struct CollectionIds {
+    local: std::sync::RwLock<HashMap<String, i64>>,
+    external: std::sync::RwLock<HashMap<String, i64>>,
+}
+
+/// `query` with `key` bound to its [`CollectionKey::sql`].
+pub(crate) fn bind_collection<'q, O>(
+    query: sqlx::query::QueryAs<'q, sqlx::Any, O, sqlx::any::AnyArguments>,
+    key: &CollectionKey,
+) -> sqlx::query::QueryAs<'q, sqlx::Any, O, sqlx::any::AnyArguments> {
+    match key {
+        CollectionKey::Nsid(nsid) => query.bind(nsid.clone()),
+        CollectionKey::Id(id) => query.bind(*id),
+    }
+}
 
 /// The records as every read sees them: the legacy columns under their
 /// legacy names, plus `id`, the interned ids and the raw microsecond
@@ -98,16 +172,21 @@ pub(crate) fn records_relation(backend: DatabaseBackend) -> String {
 
 /// The collection listing, newest arrival first, by offset; pinned to
 /// `idx_records_v2_collection_indexed_at` by a test.
-pub(crate) fn list_recent_sql(backend: DatabaseBackend, by_did: bool) -> String {
+pub(crate) fn list_recent_sql(
+    backend: DatabaseBackend,
+    collection: &CollectionKey,
+    by_did: bool,
+) -> String {
     let did = if by_did {
         format!(" AND rec.did_id = {DID_ID}")
     } else {
         String::new()
     };
     format!(
-        "SELECT {STORED_COLUMNS} FROM {} WHERE rec.collection_id = {COLLECTION_ID}{did} \
+        "SELECT {STORED_COLUMNS} FROM {} WHERE rec.collection_id = {}{did} \
          ORDER BY rec.indexed_at_us DESC LIMIT ? OFFSET ?",
-        records_relation(backend)
+        records_relation(backend),
+        collection.sql()
     )
 }
 
@@ -133,10 +212,11 @@ pub struct RecordListFilter {
 /// offset, each only when the filter has it.
 pub(crate) fn list_filtered_sql(
     backend: DatabaseBackend,
+    collection: &CollectionKey,
     filter: &RecordListFilter,
     field_sql: Option<&str>,
 ) -> String {
-    let mut conditions = format!("rec.collection_id = {COLLECTION_ID}");
+    let mut conditions = format!("rec.collection_id = {}", collection.sql());
     if filter.did.is_some() {
         conditions.push_str(&format!(" AND rec.did_id = {DID_ID}"));
     }
@@ -271,6 +351,7 @@ pub struct RecordStore {
     interner: Arc<Interner>,
     bodies: Arc<compression::BodyCodec>,
     external: Option<Arc<dyn RecordStorage>>,
+    collection_ids: Arc<CollectionIds>,
     /// Makes [`Self::count_collection`] fail, so a test can see what its
     /// callers do without the count.
     #[cfg(test)]
@@ -375,6 +456,7 @@ impl RecordStore {
             interner: Arc::new(Interner::new(DID_CACHE_CAPACITY)),
             bodies: Arc::new(bodies),
             external: None,
+            collection_ids: Arc::default(),
             #[cfg(test)]
             fail_counts: Arc::default(),
         }
@@ -410,6 +492,30 @@ impl RecordStore {
             pool: self.db.clone(),
             backend: self.backend,
         }
+    }
+
+    /// Where reads of `collection` run, as [`Self::read_route`], and its key
+    /// there, from the route's cache when Postgres has answered it before.
+    async fn routed(&self, collection: &str) -> Result<(ReadRoute, CollectionKey), sqlx::Error> {
+        let (route, ids) = match self.external_route(collection) {
+            Some(ext) => (ext.read_route(collection), &self.collection_ids.external),
+            None => (self.local_route(), &self.collection_ids.local),
+        };
+        let cached = ids
+            .read()
+            .expect("collection id cache poisoned")
+            .get(collection)
+            .copied();
+        if let Some(id) = cached {
+            return Ok((route, CollectionKey::Id(id)));
+        }
+        let key = CollectionKey::resolve(&route.pool, route.backend, collection).await?;
+        if let CollectionKey::Id(id) = key {
+            ids.write()
+                .expect("collection id cache poisoned")
+                .insert(collection.to_string(), id);
+        }
+        Ok((route, key))
     }
 
     /// The store the server shares: on SQLite its codec holds each
@@ -968,7 +1074,8 @@ impl RecordStore {
         let mut tx = crate::db::begin_write(pool, backend).await?;
         crate::tombstones::lock_dids(&mut tx, backend, &[did]).await?;
         crate::tombstones::lock_uris(&mut tx, backend, &[uri]).await?;
-        let sql = adapt_sql(&Self::get_sql(backend), backend);
+        let key = CollectionKey::Nsid(collection.to_string());
+        let sql = adapt_sql(&Self::get_sql(backend, &key), backend);
         let stored = crate::db::query_as::<StoredRow>(&sql)
             .bind(did)
             .bind(collection)
@@ -1355,50 +1462,56 @@ impl RecordStore {
             return Err(sqlx::Error::PoolTimedOut);
         }
         match self.external_route(collection) {
-            Some(ext) => Self::count_claimed(ext, collection).await,
-            None => Self::count_collection_on(&self.local_route(), collection).await,
+            Some(ext) => self.count_claimed(ext, collection).await,
+            None => self.count_routed(collection).await,
         }
     }
 
     /// A claimed collection's count: the storage's own when it gives one,
     /// otherwise counted on its read route.
     async fn count_claimed(
+        &self,
         ext: &Arc<dyn RecordStorage>,
         collection: &str,
     ) -> Result<i64, sqlx::Error> {
         match ext.count(collection).await? {
             Some(n) => Ok(n),
-            None => Self::count_collection_on(&ext.read_route(collection), collection).await,
+            None => self.count_routed(collection).await,
         }
     }
 
-    async fn count_collection_on(route: &ReadRoute, collection: &str) -> Result<i64, sqlx::Error> {
-        crate::db::query_scalar::<i64>(&adapt_sql(
+    async fn count_routed(&self, collection: &str) -> Result<i64, sqlx::Error> {
+        let (route, key) = self.routed(collection).await?;
+        let sql = adapt_sql(
             &format!(
-                "SELECT COUNT(*) FROM happyview_records_v2 WHERE collection_id = {COLLECTION_ID}"
+                "SELECT COUNT(*) FROM happyview_records_v2 WHERE collection_id = {}",
+                key.sql()
             ),
             route.backend,
-        ))
-        .bind(collection)
-        .fetch_one(&route.pool)
-        .await
+        );
+        let (n,) = bind_collection(crate::db::query_as::<(i64,)>(&sql), &key)
+            .fetch_one(&route.pool)
+            .await?;
+        Ok(n)
     }
 
     /// The SQL of [`Self::get`]: one row by identity, through the identity
     /// index (pinned by a test).
-    pub(crate) fn get_sql(backend: DatabaseBackend) -> String {
+    pub(crate) fn get_sql(backend: DatabaseBackend, collection: &CollectionKey) -> String {
         format!(
             "SELECT {STORED_COLUMNS} FROM {} \
-             WHERE rec.did_id = {DID_ID} AND rec.collection_id = {COLLECTION_ID} AND rec.rkey = ?",
-            records_relation(backend)
+             WHERE rec.did_id = {DID_ID} AND rec.collection_id = {} AND rec.rkey = ?",
+            records_relation(backend),
+            collection.sql()
         )
     }
 
     pub async fn get(&self, uri: &str) -> Result<Option<StoredRecord>, sqlx::Error> {
-        let Some((_, collection, _)) = codec::parse_record_uri(uri) else {
+        let Some((did, collection, rkey)) = codec::parse_record_uri(uri) else {
             return Ok(None);
         };
-        Self::get_on(&self.read_route(Some(collection)), uri).await
+        let (route, key) = self.routed(collection).await?;
+        Self::get_keyed(&route, &key, did, rkey).await
     }
 
     /// [`Self::get`] on `route`, unrouted: the plugin query DSL runs it on
@@ -1410,10 +1523,19 @@ impl RecordStore {
         let Some((did, collection, rkey)) = codec::parse_record_uri(uri) else {
             return Ok(None);
         };
-        let sql = adapt_sql(&Self::get_sql(route.backend), route.backend);
-        Ok(crate::db::query_as::<StoredRow>(&sql)
-            .bind(did)
-            .bind(collection)
+        let key = CollectionKey::resolve(&route.pool, route.backend, collection).await?;
+        Self::get_keyed(route, &key, did, rkey).await
+    }
+
+    async fn get_keyed(
+        route: &ReadRoute,
+        key: &CollectionKey,
+        did: &str,
+        rkey: &str,
+    ) -> Result<Option<StoredRecord>, sqlx::Error> {
+        let sql = adapt_sql(&Self::get_sql(route.backend, key), route.backend);
+        let query = crate::db::query_as::<StoredRow>(&sql).bind(did);
+        Ok(bind_collection(query, key)
             .bind(rkey)
             .fetch_optional(&route.pool)
             .await?
@@ -1429,6 +1551,7 @@ impl RecordStore {
         let Some((did, collection, rkey)) = codec::parse_record_uri(uri) else {
             return Ok(None);
         };
+        let key = CollectionKey::resolve(&route.pool, route.backend, collection).await?;
         let record = match route.backend {
             DatabaseBackend::Sqlite => "hv_record(body, body_dict)",
             DatabaseBackend::Postgres => "record",
@@ -1436,13 +1559,13 @@ impl RecordStore {
         let sql = adapt_sql(
             &format!(
                 "SELECT {record}, rev FROM happyview_records_v2 \
-                 WHERE did_id = {DID_ID} AND collection_id = {COLLECTION_ID} AND rkey = ?"
+                 WHERE did_id = {DID_ID} AND collection_id = {} AND rkey = ?",
+                key.sql()
             ),
             route.backend,
         );
-        crate::db::query_as::<(String, Option<String>)>(&sql)
-            .bind(did)
-            .bind(collection)
+        let query = crate::db::query_as::<(String, Option<String>)>(&sql).bind(did);
+        bind_collection(query, &key)
             .bind(rkey)
             .fetch_optional(&route.pool)
             .await
@@ -1452,17 +1575,17 @@ impl RecordStore {
         let Some((did, collection, rkey)) = codec::parse_record_uri(uri) else {
             return Ok(None);
         };
-        let route = self.read_route(Some(collection));
+        let (route, key) = self.routed(collection).await?;
         let sql = adapt_sql(
             &format!(
                 "SELECT hv_cid_text(cid) FROM happyview_records_v2 \
-                 WHERE did_id = {DID_ID} AND collection_id = {COLLECTION_ID} AND rkey = ?"
+                 WHERE did_id = {DID_ID} AND collection_id = {} AND rkey = ?",
+                key.sql()
             ),
             route.backend,
         );
-        Ok(crate::db::query_as::<(Option<String>,)>(&sql)
-            .bind(did)
-            .bind(collection)
+        let query = crate::db::query_as::<(Option<String>,)>(&sql).bind(did);
+        Ok(bind_collection(query, &key)
             .bind(rkey)
             .fetch_optional(&route.pool)
             .await?
@@ -1478,12 +1601,12 @@ impl RecordStore {
         limit: i64,
         offset: i64,
     ) -> Result<Vec<StoredRecord>, sqlx::Error> {
-        let route = self.read_route(Some(collection));
+        let (route, key) = self.routed(collection).await?;
         let sql = adapt_sql(
-            &list_recent_sql(route.backend, did.is_some()),
+            &list_recent_sql(route.backend, &key, did.is_some()),
             route.backend,
         );
-        let mut query = crate::db::query_as::<StoredRow>(&sql).bind(collection);
+        let mut query = bind_collection(crate::db::query_as::<StoredRow>(&sql), &key);
         if let Some(did) = did {
             query = query.bind(did);
         }
@@ -1505,7 +1628,7 @@ impl RecordStore {
         limit: i64,
         offset: i64,
     ) -> Result<Vec<StoredRecord>, sqlx::Error> {
-        let route = self.read_route(Some(collection));
+        let (route, key) = self.routed(collection).await?;
         let field = match &filter.field {
             Some((path, value)) => Some(
                 query::record_equals(path, value.clone(), route.backend)
@@ -1516,12 +1639,13 @@ impl RecordStore {
         let sql = adapt_sql(
             &list_filtered_sql(
                 route.backend,
+                &key,
                 filter,
                 field.as_ref().map(|(sql, _)| sql.as_str()),
             ),
             route.backend,
         );
-        let mut query = crate::db::query_as::<StoredRow>(&sql).bind(collection);
+        let mut query = bind_collection(crate::db::query_as::<StoredRow>(&sql), &key);
         if let Some(did) = &filter.did {
             query = query.bind(did.as_str());
         }
@@ -1589,7 +1713,8 @@ impl RecordStore {
         let claimed = ext.claimed();
         counts.retain(|(nsid, _)| !claimed.contains(nsid));
         for collection in claimed {
-            let n = Self::count_claimed(ext, &collection)
+            let n = self
+                .count_claimed(ext, &collection)
                 .await
                 .map_err(|error| CountError {
                     claimed: Some(collection.clone()),
@@ -1612,17 +1737,17 @@ impl RecordStore {
         field_sql: &str,
         value: &str,
     ) -> Result<Option<(String, String)>, sqlx::Error> {
-        let route = self.read_route(Some(collection));
+        let (route, key) = self.routed(collection).await?;
         let sql = adapt_sql(
             &format!(
                 "SELECT rec.uri, rec.cid FROM {} \
-                 WHERE rec.collection_id = {COLLECTION_ID} AND {field_sql} = ? LIMIT 1",
-                records_relation(route.backend)
+                 WHERE rec.collection_id = {} AND {field_sql} = ? LIMIT 1",
+                records_relation(route.backend),
+                key.sql()
             ),
             route.backend,
         );
-        crate::db::query_as::<(String, String)>(&sql)
-            .bind(collection)
+        bind_collection(crate::db::query_as::<(String, String)>(&sql), &key)
             .bind(value)
             .fetch_optional(&route.pool)
             .await
@@ -2657,14 +2782,18 @@ mod tests {
     #[tokio::test]
     async fn the_xrpc_listing_walks_the_collection_indexed_at_index() {
         for (pool, backend) in crate::test_support::test_pools().await {
+            let (key, collection) =
+                crate::test_support::collection_key(&pool, backend, "app.test.post").await;
             for by_did in [false, true] {
                 let literals: &[&str] = if by_did {
-                    &["'app.test.post'", "'did:plc:a'", "50", "0"]
+                    &[&collection, "'did:plc:a'", "50", "0"]
                 } else {
-                    &["'app.test.post'", "50", "0"]
+                    &[&collection, "50", "0"]
                 };
-                let sql =
-                    crate::test_support::inline_binds(&list_recent_sql(backend, by_did), literals);
+                let sql = crate::test_support::inline_binds(
+                    &list_recent_sql(backend, &key, by_did),
+                    literals,
+                );
                 let plan = crate::test_support::query_plan(&pool, backend, &sql).await;
                 crate::test_support::assert_index_without_sort(
                     &plan,
@@ -2688,10 +2817,12 @@ mod tests {
                 };
                 let (field_sql, _) =
                     query::record_equals("title", serde_json::json!("x"), backend).unwrap();
+                let (key, collection) =
+                    crate::test_support::collection_key(&pool, backend, "app.test.post").await;
                 let sql = crate::test_support::inline_binds(
-                    &list_filtered_sql(backend, &filter, Some(&field_sql)),
+                    &list_filtered_sql(backend, &key, &filter, Some(&field_sql)),
                     &[
-                        "'app.test.post'",
+                        &collection,
                         "'did:plc:a'",
                         "1",
                         "2",
@@ -2758,9 +2889,11 @@ mod tests {
                 .execute(pool)
                 .await
                 .expect("analyze");
+            let (key, collection) =
+                crate::test_support::collection_key(pool, backend, "app.test.plan1").await;
             let sql = crate::test_support::inline_binds(
-                &RecordStore::get_sql(backend),
-                &["'did:plc:plan7'", "'app.test.plan1'", "'r7'"],
+                &RecordStore::get_sql(backend, &key),
+                &["'did:plc:plan7'", &collection, "'r7'"],
             );
             let plan = crate::test_support::query_plan(pool, backend, &sql).await;
             assert!(

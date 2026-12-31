@@ -372,6 +372,24 @@ pub fn inline_binds(sql: &str, literals: &[&str]) -> String {
     out
 }
 
+/// `nsid`'s key on `pool`, as a read resolves it, and the literal that
+/// inlines it.
+pub async fn collection_key(
+    pool: &sqlx::AnyPool,
+    backend: crate::db::DatabaseBackend,
+    nsid: &str,
+) -> (crate::record_store::CollectionKey, String) {
+    use crate::record_store::CollectionKey;
+    let key = CollectionKey::resolve(pool, backend, nsid)
+        .await
+        .expect("resolve the collection");
+    let literal = match &key {
+        CollectionKey::Nsid(nsid) => format!("'{nsid}'"),
+        CollectionKey::Id(id) => id.to_string(),
+    };
+    (key, literal)
+}
+
 /// [`inline_binds`] for SQL already adapted to `backend`: on Postgres the
 /// literals replace `$1`, `$2`, … by number.
 pub fn inline_binds_on(

@@ -14,7 +14,10 @@ use crate::plugin::host::records::{
     MAX_LIMIT, RecordsError, bind_as_text, bind_value_as, clamp_limit, column_sql, direction_sql,
     filter_sql, invalid, invalid_field, is_text_op, normalize_op, order_by,
 };
-use crate::record_store::{COLLECTION_ID, DID_ID, RecordStore, StoredRecord, records_relation};
+use crate::record_store::{
+    COLLECTION_ID, CollectionKey, DID_ID, RecordStore, StoredRecord, bind_collection,
+    records_relation,
+};
 
 /// Columns `records_query`'s sort accepts bare, as opposed to a JSON path
 /// evaluated inside `record`.
@@ -237,10 +240,11 @@ fn stored_envelope(
 /// `LIMIT`/`OFFSET` integers themselves are appended by `records_query`.
 pub fn records_query_sql(
     spec: &RecordsQuery,
+    collection: &CollectionKey,
     backend: DatabaseBackend,
 ) -> Result<(String, Vec<Value>), RecordsError> {
-    let mut binds = vec![Value::String(spec.collection.clone())];
-    let mut where_clause = format!("WHERE rec.collection_id = {COLLECTION_ID}");
+    let mut binds = vec![collection.bind()];
+    let mut where_clause = format!("WHERE rec.collection_id = {}", collection.sql());
     if let Some(did) = &spec.did {
         where_clause.push_str(&format!(" AND rec.did_id = {DID_ID}"));
         binds.push(Value::String(did.clone()));
@@ -301,7 +305,8 @@ pub async fn records_query(
 ) -> Result<RecordsPage, RecordsError> {
     let limit = clamp_limit(spec.limit);
     let custom_sort = spec.sort.is_some();
-    let (sql, binds) = records_query_sql(&spec, backend)?;
+    let collection = CollectionKey::resolve(db, backend, &spec.collection).await?;
+    let (sql, binds) = records_query_sql(&spec, &collection, backend)?;
 
     let mut q = crate::db::query_as::<RecordRow>(&sql);
     for bind in &binds {
@@ -341,12 +346,14 @@ fn keyset_page(rows: Vec<RecordRow>, limit: i64) -> RecordsPage {
 
 pub fn records_count_sql(
     spec: &RecordsCount,
+    collection: &CollectionKey,
     backend: DatabaseBackend,
 ) -> Result<(String, Vec<Value>), RecordsError> {
-    let mut binds = vec![Value::String(spec.collection.clone())];
+    let mut binds = vec![collection.bind()];
     let mut sql = format!(
-        "SELECT COUNT(*) FROM {} WHERE rec.collection_id = {COLLECTION_ID}",
-        records_relation(backend)
+        "SELECT COUNT(*) FROM {} WHERE rec.collection_id = {}",
+        records_relation(backend),
+        collection.sql()
     );
     if let Some(did) = &spec.did {
         sql.push_str(&format!(" AND rec.did_id = {DID_ID}"));
@@ -365,7 +372,8 @@ pub async fn records_count(
     backend: DatabaseBackend,
     spec: RecordsCount,
 ) -> Result<i64, RecordsError> {
-    let (sql, binds) = records_count_sql(&spec, backend)?;
+    let collection = CollectionKey::resolve(db, backend, &spec.collection).await?;
+    let (sql, binds) = records_count_sql(&spec, &collection, backend)?;
     let mut q = crate::db::query_as::<(i64,)>(&sql);
     for bind in &binds {
         q = bind_value_as(q, bind);
@@ -407,10 +415,11 @@ pub async fn records_search(
     // spell differently, and `normalize_op` already knows which.
     let field = record_field_sql(&spec.field)?;
     let ilike = normalize_op("ilike", backend)?;
+    let collection = CollectionKey::resolve(db, backend, &spec.collection).await?;
     let sql = adapt_sql(
         &format!(
             "SELECT {columns} FROM {} \
-             WHERE rec.collection_id = {COLLECTION_ID} \
+             WHERE rec.collection_id = {} \
                AND {field} {ilike} ? \
              ORDER BY \
                CASE \
@@ -420,12 +429,12 @@ pub async fn records_search(
                END, \
                {field} \
              LIMIT ?",
-            records_relation(backend)
+            records_relation(backend),
+            collection.sql()
         ),
         backend,
     );
-    let rows: Vec<RecordRow> = crate::db::query_as(&sql)
-        .bind(&spec.collection)
+    let rows: Vec<RecordRow> = bind_collection(crate::db::query_as(&sql), &collection)
         .bind(&like_pattern)
         .bind(&spec.query)
         .bind(&spec.query)
@@ -441,6 +450,7 @@ pub async fn records_search(
 /// interned id on the refs target index, never by the derived `target_uri`.
 pub fn backlinks_query_sql(
     spec: &BacklinksQuery,
+    collection: &CollectionKey,
     backend: DatabaseBackend,
 ) -> Result<(String, Vec<Value>), RecordsError> {
     let target = crate::record_store::codec::RefTarget::parse(&spec.uri);
@@ -453,11 +463,18 @@ pub fn backlinks_query_sql(
         None => target.kind().to_string(),
     };
     binds.push(json!(target.rkey()));
-    binds.push(json!(spec.collection));
+    binds.push(collection.bind());
     let mut where_clause = format!(
         "WHERE f.target_did_id = {DID_ID} AND f.target_collection_id = {target_collection} \
-         AND f.target_rkey = ? AND f.collection_id = {COLLECTION_ID}"
+         AND f.target_rkey = ? AND f.collection_id = {}",
+        collection.sql()
     );
+    // The records side by id too, or Postgres reads every partition for the
+    // sources the refs name.
+    if let CollectionKey::Id(_) = collection {
+        where_clause.push_str(" AND rec.collection_id = ?");
+        binds.push(collection.bind());
+    }
     if let Some(did) = &spec.did {
         where_clause.push_str(&format!(" AND rec.did_id = {DID_ID}"));
         binds.push(json!(did));
@@ -482,7 +499,8 @@ pub async fn backlinks_query(
     spec: BacklinksQuery,
 ) -> Result<RecordsPage, RecordsError> {
     let limit = clamp_limit(spec.limit);
-    let (sql, binds) = backlinks_query_sql(&spec, backend)?;
+    let collection = CollectionKey::resolve(db, backend, &spec.collection).await?;
+    let (sql, binds) = backlinks_query_sql(&spec, &collection, backend)?;
     let mut q = crate::db::query_as::<RecordRow>(&sql);
     for bind in &binds {
         q = bind_value_as(q, bind);
@@ -510,8 +528,10 @@ mod tests {
                     limit: Some(50),
                     cursor: Some(encode_cursor("1767225600000000", "42")),
                 };
-                let (sql, binds) = records_query_sql(&spec, backend).unwrap();
-                let mut literals = vec!["'app.test.post'"];
+                let (key, collection) =
+                    crate::test_support::collection_key(&pool, backend, "app.test.post").await;
+                let (sql, binds) = records_query_sql(&spec, &key, backend).unwrap();
+                let mut literals = vec![collection.as_str()];
                 if did.is_some() {
                     literals.push("'did:plc:a'");
                 }
@@ -549,7 +569,11 @@ mod tests {
             )),
         };
         assert!(matches!(
-            records_query_sql(&spec, DatabaseBackend::Sqlite),
+            records_query_sql(
+                &spec,
+                &CollectionKey::Nsid(spec.collection.clone()),
+                DatabaseBackend::Sqlite
+            ),
             Err(RecordsError::InvalidSpec(_))
         ));
     }
@@ -586,6 +610,14 @@ mod tests {
                 .execute(pool)
                 .await
                 .expect("analyze");
+            let (key, like) =
+                crate::test_support::collection_key(pool, backend, "app.test.like").await;
+            // Postgres names the source collection by id twice, once for
+            // the refs and once for the records.
+            let sources = match key {
+                CollectionKey::Nsid(_) => vec![like.as_str()],
+                CollectionKey::Id(_) => vec![like.as_str(), like.as_str()],
+            };
             let cursor = Some(encode_cursor("1767225600000000", "42"));
             for (target, did, cursor, literals) in [
                 (
@@ -629,7 +661,14 @@ mod tests {
                     limit: Some(50),
                     cursor,
                 };
-                let (sql, binds) = backlinks_query_sql(&spec, backend).unwrap();
+                let literals: Vec<&str> = literals
+                    .into_iter()
+                    .flat_map(|l| match l {
+                        "'app.test.like'" => sources.clone(),
+                        l => vec![l],
+                    })
+                    .collect();
+                let (sql, binds) = backlinks_query_sql(&spec, &key, backend).unwrap();
                 assert_eq!(binds.len() + 1, literals.len(), "{backend:?} {target}");
                 let sql = crate::test_support::inline_binds_on(&sql, backend, &literals);
                 let plan = crate::test_support::query_plan(pool, backend, &sql).await;
@@ -681,7 +720,7 @@ mod tests {
                 .execute(&pool)
                 .await
                 .expect("analyze");
-            let collection = format!("'{NSID}'");
+            let (key, collection) = crate::test_support::collection_key(&pool, backend, NSID).await;
 
             let spec = RecordsQuery {
                 collection: NSID.into(),
@@ -694,7 +733,7 @@ mod tests {
                 limit: Some(20),
                 cursor: None,
             };
-            let (sql, _) = records_query_sql(&spec, backend).unwrap();
+            let (sql, _) = records_query_sql(&spec, &key, backend).unwrap();
             let sql =
                 crate::test_support::inline_binds_on(&sql, backend, &[&collection, "20", "0"]);
             let plan = verbose_plan(&pool, &sql).await;
@@ -724,6 +763,7 @@ mod tests {
                     did: None,
                     filter: None,
                 },
+                &key,
                 backend,
             )
             .unwrap();

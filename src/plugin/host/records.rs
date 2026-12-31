@@ -649,6 +649,7 @@ mod tests {
         assert!(!names("https://did:plc:a/app.test.rec/1", None));
     }
     use crate::db::DatabaseBackend::{Postgres, Sqlite};
+    use crate::record_store::CollectionKey;
     use happyview_plugin_sdk::wire::{
         BacklinksQuery, Condition, Filter, RecordsCount, RecordsQuery, RecordsSearch, Sort,
         TableQuery,
@@ -701,7 +702,9 @@ mod tests {
             limit: Some(10),
             cursor: Some(crate::db::encode_cursor("1767225600000000", "42")),
         };
-        let (sql, binds) = records_query_sql(&spec, Sqlite).unwrap();
+        let (sql, binds) =
+            records_query_sql(&spec, &CollectionKey::Nsid(spec.collection.clone()), Sqlite)
+                .unwrap();
         assert!(
             sql.contains(
                 "WHERE rec.collection_id = (SELECT id FROM happyview_collections WHERE nsid = ?) \
@@ -739,7 +742,7 @@ mod tests {
             ..spec
         };
         assert!(matches!(
-            records_query_sql(&old, Sqlite),
+            records_query_sql(&old, &CollectionKey::Nsid(old.collection.clone()), Sqlite),
             Err(RecordsError::InvalidSpec(_))
         ));
     }
@@ -757,7 +760,9 @@ mod tests {
             limit: None,
             cursor: None,
         };
-        let (sql, binds) = records_query_sql(&spec, Sqlite).unwrap();
+        let (sql, binds) =
+            records_query_sql(&spec, &CollectionKey::Nsid(spec.collection.clone()), Sqlite)
+                .unwrap();
         assert!(
             sql.ends_with(
                 "ORDER BY json_extract(record, '$.createdAt') ASC NULLS FIRST LIMIT ? OFFSET ?"
@@ -786,7 +791,9 @@ mod tests {
                 limit: None,
                 cursor: None,
             };
-            records_query_sql(&spec, Sqlite).unwrap().0
+            records_query_sql(&spec, &CollectionKey::Nsid(spec.collection.clone()), Sqlite)
+                .unwrap()
+                .0
         };
 
         for (field, direction) in [("uri", "asc"), ("did", "asc"), ("uri", "desc")] {
@@ -825,7 +832,9 @@ mod tests {
             limit: None,
             cursor: None,
         };
-        let (sql, _) = records_query_sql(&spec, Sqlite).unwrap();
+        let (sql, _) =
+            records_query_sql(&spec, &CollectionKey::Nsid(spec.collection.clone()), Sqlite)
+                .unwrap();
         assert!(sql.contains("ORDER BY rec.indexed_at_us DESC"), "{sql}");
     }
 
@@ -843,7 +852,11 @@ mod tests {
             cursor: None,
         };
         assert!(matches!(
-            records_query_sql(&bad_field, Sqlite),
+            records_query_sql(
+                &bad_field,
+                &CollectionKey::Nsid(bad_field.collection.clone()),
+                Sqlite
+            ),
             Err(RecordsError::InvalidSpec(_))
         ));
         let bad_dir = RecordsQuery {
@@ -858,7 +871,11 @@ mod tests {
             cursor: None,
         };
         assert!(matches!(
-            records_query_sql(&bad_dir, Sqlite),
+            records_query_sql(
+                &bad_dir,
+                &CollectionKey::Nsid(bad_dir.collection.clone()),
+                Sqlite
+            ),
             Err(RecordsError::InvalidSpec(_))
         ));
     }
@@ -2367,7 +2384,7 @@ mod tests {
                 };
                 assert!(
                     matches!(
-                        records_query_sql(&spec, backend),
+                        records_query_sql(&spec, &CollectionKey::Id(1), backend),
                         Err(RecordsError::InvalidSpec(_))
                     ),
                     "sort on {field:?} should be refused on {backend:?}"
