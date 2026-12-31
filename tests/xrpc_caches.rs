@@ -140,7 +140,7 @@ async fn set_script(app: &TestApp, body: &str) {
     let (status, saved) = app
         .post_json_status(
             "/admin/scripts",
-            json!({ "id": format!("xrpc.query:{NSID}"), "body": body }),
+            json!({ "script_type": "lua", "id": format!("xrpc.query:{NSID}"), "body": body }),
         )
         .await;
     assert!(status < 300, "{status} {saved}");
@@ -539,7 +539,7 @@ async fn a_warm_cache_whose_query_requires_parameters_refreshes_only_answers_it_
     let (status, saved) = app
         .post_json_status(
             "/admin/scripts",
-            json!({ "id": format!("xrpc.query:{nsid}"), "body": "returns:{\"v\":1}" }),
+            json!({ "script_type": "lua", "id": format!("xrpc.query:{nsid}"), "body": "returns:{\"v\":1}" }),
         )
         .await;
     assert!(status < 300, "{status} {saved}");
@@ -809,7 +809,7 @@ async fn run_cache_import(app: &TestApp, directive: &str, input: Value) -> Value
     let (status, saved) = app
         .post_json_status(
             "/admin/scripts",
-            json!({ "id": trigger, "body": format!("host:{directive}") }),
+            json!({ "script_type": "lua", "id": trigger, "body": format!("host:{directive}") }),
         )
         .await;
     assert!(status < 300, "{status} {saved}");

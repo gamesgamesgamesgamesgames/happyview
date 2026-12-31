@@ -135,11 +135,14 @@ impl ScriptResponse {
     }
 }
 
+/// A new script's language when `POST /admin/scripts` names none.
+const DEFAULT_LANGUAGE: &str = "typescript";
+
 /// Body for `POST /admin/scripts` (create or replace by `id`).
 #[derive(Debug, Deserialize)]
 pub(super) struct UpsertBody {
     pub id: String,
-    /// Defaults to [`NATIVE_LANGUAGE`] server-side if omitted.
+    /// If omitted, the replaced script's language, or [`DEFAULT_LANGUAGE`] for a new one.
     #[serde(default)]
     pub script_type: Option<String>,
     pub body: String,
@@ -353,9 +356,14 @@ pub(super) async fn upsert(
         )));
     }
 
-    let script_type = body
-        .script_type
-        .unwrap_or_else(|| NATIVE_LANGUAGE.to_string());
+    let script_type = match body.script_type {
+        Some(script_type) => script_type,
+        None => state
+            .scripts
+            .get(&body.id)
+            .await?
+            .map_or_else(|| DEFAULT_LANGUAGE.to_string(), |s| s.script_type),
+    };
     refuse_unmigrated(&body.id, &script_type, &body.body)?;
     validate_body_for_type(&state, &body.body, &script_type).await?;
 

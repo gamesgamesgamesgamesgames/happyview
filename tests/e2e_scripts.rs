@@ -162,7 +162,7 @@ async fn create_script(app: &TestApp, id: &str, body: &str) -> Value {
         .oneshot(admin_post(
             "/admin/scripts",
             app.admin_cookie(),
-            &json!({ "id": id, "body": body }),
+            &json!({ "script_type": "lua", "id": id, "body": body }),
         ))
         .await
         .unwrap();
@@ -320,6 +320,7 @@ async fn create_rejects_invalid_trigger_prefix() {
             "/admin/scripts",
             app.admin_cookie(),
             &json!({
+                "script_type": "lua",
                 "id": "garbage:com.example.thing",
                 "body": "function handle() end",
             }),
@@ -348,6 +349,7 @@ async fn create_rejects_invalid_nsid_suffix() {
             "/admin/scripts",
             app.admin_cookie(),
             &json!({
+                "script_type": "lua",
                 "id": "record.create:foo",
                 "body": "function handle() end",
             }),
@@ -374,6 +376,7 @@ async fn create_allows_labeler_apply_actor_special_case() {
             "/admin/scripts",
             app.admin_cookie(),
             &json!({
+                "script_type": "lua",
                 "id": "labeler.apply:_actor",
                 "body": "function handle(input) return input end",
             }),
@@ -403,6 +406,7 @@ async fn create_rejects_a_body_the_interpreter_refuses() {
             "/admin/scripts",
             app.admin_cookie(),
             &json!({
+                "script_type": "lua",
                 "id": "record.create:com.example.thing",
                 "body": "invalid, says the body",
             }),

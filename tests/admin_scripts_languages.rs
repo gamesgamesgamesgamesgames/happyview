@@ -195,6 +195,69 @@ async fn installing_the_interpreter_lets_the_same_body_save() {
     assert_eq!(row["runnable"], true);
 }
 
+/// A create that names no language is TypeScript, so without TypeScript's
+/// interpreter it is refused for that, not saved as some other language.
+#[tokio::test]
+#[serial]
+async fn a_create_naming_no_language_is_typescript_and_refused_without_its_interpreter() {
+    common::require_db!();
+    let app = TestApp::new().await;
+
+    let resp = post_script(&app, &json!({ "id": ID, "body": BODY })).await;
+    assert_eq!(resp.status(), StatusCode::BAD_REQUEST);
+    let error = json_body(resp).await["error"]
+        .as_str()
+        .expect("a message")
+        .to_string();
+    assert!(error.contains("typescript"), "{error}");
+    assert!(error.contains("plugins page"), "{error}");
+
+    assert_eq!(get_script(&app, ID).await.status(), StatusCode::NOT_FOUND);
+}
+
+#[tokio::test]
+#[serial]
+async fn a_create_naming_no_language_saves_as_typescript() {
+    common::require_db!();
+    if !echo_interpreter::is_built() {
+        happyview::test_support::unavailable(echo_interpreter::BUILD);
+        return;
+    }
+    let app = TestApp::new().await;
+    app.state
+        .plugin_registry
+        .register(echo_interpreter::plugin("typescript"))
+        .await;
+
+    let resp = post_script(&app, &json!({ "id": ID, "body": BODY })).await;
+    assert_eq!(resp.status(), StatusCode::CREATED);
+    assert_eq!(json_body(resp).await["script_type"], "typescript");
+}
+
+/// Replacing a script without naming a language keeps the one it has.
+#[tokio::test]
+#[serial]
+async fn a_replace_naming_no_language_keeps_the_script_s_language() {
+    common::require_db!();
+    if !echo_interpreter::is_built() {
+        happyview::test_support::unavailable(echo_interpreter::BUILD);
+        return;
+    }
+    let app = TestApp::new().await;
+    app.state
+        .plugin_registry
+        .register(echo_interpreter::plugin("lua"))
+        .await;
+    seed_row(&app, ID, "lua").await;
+
+    let replaced = "function handle(input, ctx)\n  return input.r\nend\n";
+    let resp = post_script(&app, &json!({ "id": ID, "body": replaced })).await;
+    assert_eq!(resp.status(), StatusCode::OK);
+    let row = json_body(resp).await;
+    assert_eq!(row["script_type"], "lua");
+    assert_eq!(row["body"], replaced);
+}
+
 // ---------------------------------------------------------------------------
 // Reading a row the instance cannot run
 // ---------------------------------------------------------------------------
