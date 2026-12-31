@@ -19,10 +19,10 @@ const DID: &str = "did:plc:prune";
 /// Past the five custom plans after which Postgres weighs a generic one.
 const EXECUTIONS: usize = 8;
 
-const LOCKED: &str = "SELECT DISTINCT c.relname::text FROM pg_locks l \
-     JOIN pg_class c ON c.oid = l.relation \
-     WHERE l.pid = pg_backend_pid() AND c.relkind = 'r' \
-       AND c.relname LIKE 'happyview\\_records\\_v2\\_%' ORDER BY 1";
+const LOCKED: &str = "SELECT DISTINCT l.relation::regclass::text FROM pg_locks l \
+     JOIN pg_inherits i ON i.inhrelid = l.relation \
+     WHERE l.pid = pg_backend_pid() AND i.inhparent = 'happyview_records_v2'::regclass \
+     ORDER BY 1";
 
 /// Rebuild `happyview_records_v2` as a table partitioned by collection, with
 /// a partition for each of `nsids` and a default one. Returns each NSID's
@@ -47,8 +47,7 @@ async fn partition(pool: &AnyPool, nsids: &[&str]) -> Vec<String> {
         "CREATE INDEX idx_records_v2_collection_created_at_id \
          ON happyview_records_v2 (collection_id, created_at DESC, id DESC)"
             .to_string(),
-        "CREATE TABLE happyview_records_v2_default PARTITION OF happyview_records_v2 DEFAULT"
-            .to_string(),
+        "CREATE TABLE records_default PARTITION OF happyview_records_v2 DEFAULT".to_string(),
     ];
     let mut leaves = Vec::new();
     for nsid in nsids {
@@ -59,7 +58,7 @@ async fn partition(pool: &AnyPool, nsids: &[&str]) -> Vec<String> {
         .fetch_one(pool)
         .await
         .expect("intern a collection");
-        let leaf = format!("happyview_records_v2_c{id}");
+        let leaf = format!("records_c{id}");
         statements.push(format!(
             "CREATE TABLE {leaf} PARTITION OF happyview_records_v2 FOR VALUES IN ({id})"
         ));
