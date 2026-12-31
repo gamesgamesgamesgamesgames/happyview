@@ -207,6 +207,23 @@ fn packed(package: &Package, report: &BuildReport) -> Packed {
 /// `{ ok: false, diagnostics }`, and a check that can't run
 /// `{ ok: false, error }`. Exits as `run` does.
 pub async fn pack(root: &Path, file: &Path, plugin_dirs: &[PathBuf], out: &mut dyn Write) -> u8 {
+    let cant = |out: &mut dyn Write, error: String| {
+        let _ = writeln!(
+            out,
+            "{}",
+            serde_json::json!({ "ok": false, "error": error })
+        );
+        2
+    };
+    if inside(file, root) {
+        return cant(
+            out,
+            format!(
+                "--out {} is inside the package; write it elsewhere",
+                file.display()
+            ),
+        );
+    }
     let (package, report) = match read_and_build(root, plugin_dirs).await {
         Built::Ok(built) => *built,
         Built::Refused(problems) => {
@@ -228,14 +245,8 @@ pub async fn pack(root: &Path, file: &Path, plugin_dirs: &[PathBuf], out: &mut d
             return code;
         }
     };
-    if let Err(e) = std::fs::write(file, &package.archive) {
-        let error = format!("could not write {}: {e}", file.display());
-        let _ = writeln!(
-            out,
-            "{}",
-            serde_json::json!({ "ok": false, "error": error })
-        );
-        return 2;
+    if let Err(e) = write_atomically(file, &package.archive) {
+        return cant(out, format!("could not write {}: {e}", file.display()));
     }
     let _ = writeln!(
         out,
@@ -243,6 +254,37 @@ pub async fn pack(root: &Path, file: &Path, plugin_dirs: &[PathBuf], out: &mut d
         serde_json::to_string(&packed(&package, &report)).expect("the facts serialize")
     );
     0
+}
+
+/// Whether `file` would land inside the package directory `root`.
+fn inside(file: &Path, root: &Path) -> bool {
+    let Ok(root) = root.canonicalize() else {
+        return false;
+    };
+    if !root.is_dir() {
+        return false;
+    }
+    let parent = match file.parent() {
+        Some(p) if !p.as_os_str().is_empty() => p,
+        _ => Path::new("."),
+    };
+    parent
+        .canonicalize()
+        .is_ok_and(|parent| parent.starts_with(&root))
+}
+
+/// Writes `bytes` to `file` through a temporary file beside it, so a reader
+/// never sees half an archive.
+fn write_atomically(file: &Path, bytes: &[u8]) -> std::io::Result<()> {
+    let dir = match file.parent() {
+        Some(p) if !p.as_os_str().is_empty() => p,
+        _ => Path::new("."),
+    };
+    let mut temp = tempfile::NamedTempFile::new_in(dir)?;
+    temp.write_all(bytes)?;
+    temp.as_file().sync_all()?;
+    temp.persist(file).map_err(|e| e.error)?;
+    Ok(())
 }
 
 /// Run the package's `tests/` against it, as `happyview test` runs a
@@ -327,7 +369,8 @@ mod tests {
         ]);
         files.remove("src/lib/templates/bookmarks/util.lua");
         write_package(dir.path(), &files);
-        let file = dir.path().join("out.tar.gz");
+        let elsewhere = tempfile::tempdir().unwrap();
+        let file = elsewhere.path().join("out.tar.gz");
         let mut out = Vec::new();
         let code = pack(dir.path(), &file, &[echo], &mut out).await;
         let text = String::from_utf8(out).unwrap();
@@ -369,7 +412,8 @@ mod tests {
     async fn pack_refuses_an_invalid_package_as_json_and_writes_nothing() {
         let dir = tempfile::tempdir().unwrap();
         write_package(dir.path(), &package_files(&[("notes/x.txt", "x")]));
-        let file = dir.path().join("out.tar.gz");
+        let elsewhere = tempfile::tempdir().unwrap();
+        let file = elsewhere.path().join("out.tar.gz");
         let mut out = Vec::new();
         let code = pack(dir.path(), &file, &[], &mut out).await;
         let text = String::from_utf8(out).unwrap();
@@ -377,6 +421,26 @@ mod tests {
         let refused: serde_json::Value = serde_json::from_str(&text).unwrap();
         assert_eq!(refused["ok"], false);
         assert_eq!(refused["diagnostics"][0]["path"], "notes/x.txt");
+        assert!(!file.exists());
+    }
+
+    #[tokio::test]
+    async fn pack_refuses_an_out_inside_the_package() {
+        let dir = tempfile::tempdir().unwrap();
+        write_package(dir.path(), &package_files(&[]));
+        let file = dir.path().join("src").join("out.tar.gz");
+        let mut out = Vec::new();
+        let code = pack(dir.path(), &file, &[], &mut out).await;
+        let text = String::from_utf8(out).unwrap();
+        assert_eq!(code, 2, "{text}");
+        let refused: serde_json::Value = serde_json::from_str(&text).unwrap();
+        assert!(
+            refused["error"]
+                .as_str()
+                .unwrap()
+                .contains("is inside the package"),
+            "{text}"
+        );
         assert!(!file.exists());
     }
 
