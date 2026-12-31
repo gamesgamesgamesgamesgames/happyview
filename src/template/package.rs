@@ -171,6 +171,18 @@ fn from_files(mut raw: Files, archive: Vec<u8>) -> Result<Package, Vec<Diagnosti
             ));
         }
     }
+    for path in files.keys() {
+        if let Some(nsid) = xrpc_script_nsid(path, &files)
+            && !fragment_config.declares_network_lexicon(&nsid)
+        {
+            problems.push(Diagnostic::error(
+                path.clone(),
+                format!(
+                    "names {nsid}, which the template neither bundles nor declares; add it to [network_lexicons] include, or the file is a module rather than its script"
+                ),
+            ));
+        }
+    }
     for nsid in &bundled {
         if fragment_config.declares_network_lexicon(nsid) {
             problems.push(Diagnostic::error(
@@ -218,6 +230,26 @@ fn src_problem(path: &str, id: &str) -> Option<String> {
     Some(format!(
         "is a module outside src/lib/templates/{id}/; a template's shared modules go there so two templates can't collide"
     ))
+}
+
+/// The NSID a `src/lexicons/<nsid path>.query.<ext>` or `.procedure.<ext>`
+/// file names, when no lexicon file of that name is beside it.
+fn xrpc_script_nsid(path: &str, files: &Files) -> Option<String> {
+    let rest = path.strip_prefix("src/lexicons/")?;
+    let (dir, name) = rest.rsplit_once('/')?;
+    let (base, _) = name.rsplit_once('.')?;
+    let (stem, action) = base.rsplit_once('.')?;
+    if !matches!(action, "query" | "procedure") {
+        return None;
+    }
+    let segments: Vec<&str> = dir.split('/').chain([stem]).collect();
+    if segments.len() < 3 || segments.iter().any(|s| s.is_empty() || s.contains('.')) {
+        return None;
+    }
+    if files.contains_key(&format!("src/lexicons/{dir}/{stem}.json")) {
+        return None;
+    }
+    Some(segments.join("."))
 }
 
 fn is_root_document(path: &str) -> bool {
@@ -553,6 +585,29 @@ pub(crate) mod tests {
             ),
             "{found:?}"
         );
+    }
+
+    #[test]
+    fn a_query_or_procedure_script_needs_its_network_lexicon_declared() {
+        let mut files = package_files(&[
+            ("src/lexicons/org/other/getStuff.query.ts", "x"),
+            (
+                "src/lexicons/dev/happyview/bookmarks/listBookmarks.query.ts",
+                "x",
+            ),
+        ]);
+        let found = problems(files.clone());
+        assert_eq!(
+            found,
+            [
+                "src/lexicons/org/other/getStuff.query.ts: names org.other.getStuff, which the template neither bundles nor declares; add it to [network_lexicons] include, or the file is a module rather than its script"
+            ],
+        );
+        files.insert(
+            PROJECT_FILE.to_string(),
+            b"[network_lexicons]\ninclude = [\"community.lexicon.bookmarks.bookmark\", \"org.other.getStuff\"]\n".to_vec(),
+        );
+        read(files).unwrap();
     }
 
     #[test]
