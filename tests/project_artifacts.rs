@@ -277,6 +277,56 @@ async fn build_snapshot_prepares_what_it_builds_and_refuses_a_broken_import() {
     std::fs::remove_dir_all(root).ok();
 }
 
+/// A name the project's tsconfig.json maps is checked as a relative path is,
+/// and a bare name nothing maps is still left to the libraries.
+#[tokio::test]
+async fn build_snapshot_checks_an_aliased_import_against_the_project() {
+    let Some(app) = app().await else { return };
+    app.state
+        .plugin_registry
+        .register(echo_interpreter::plugin_with_extensions(
+            "typescript",
+            &["ts"],
+        ))
+        .await;
+    let root = project_dir(&[
+        (
+            "tsconfig.json",
+            "{\n  // the editor's aliases\n  \"compilerOptions\": { \"paths\": { \"@/*\": [\"./src/*\"], }, },\n}\n",
+        ),
+        (
+            "src/jobs/tick.ts",
+            "import @/lib/format\nimport happyview.db\nvalue:none",
+        ),
+        ("src/lib/format.ts", "no-handle, a module"),
+    ]);
+    let report = build_snapshot(&app.state, &root, BuildOptions::default())
+        .await
+        .unwrap_or_else(|d| panic!("{d:?}"));
+    assert_eq!(
+        report.snapshot.aliases.as_ref().map(|a| a.config.as_str()),
+        Some("tsconfig.json")
+    );
+
+    std::fs::write(
+        root.join("src/jobs/tick.ts"),
+        "import @/lib/nothing\nvalue:none",
+    )
+    .unwrap();
+    let errors = build_snapshot(&app.state, &root, BuildOptions::default())
+        .await
+        .err()
+        .expect("an alias naming nothing fails the build");
+    assert!(
+        errors.iter().any(|d| d.path == Path::new("src/jobs/tick.ts")
+            && d.line == Some(1)
+            && d.message
+                == "no module '@/lib/nothing' from src/jobs/tick.ts: it matches the alias '@/*' in tsconfig.json, and looked for src/lib/nothing.ts"),
+        "{errors:?}"
+    );
+    std::fs::remove_dir_all(root).ok();
+}
+
 /// The caller hears the outcome rather than a log line: the caller prints it.
 #[tokio::test]
 async fn rebuild_answers_what_it_installed_or_why_it_could_not() {

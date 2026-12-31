@@ -12,6 +12,7 @@ use crate::lua::ParsedTrigger;
 use crate::plugin::{PluginExecutor, PluginRegistry};
 use crate::script::checks;
 
+use super::aliases;
 use super::describe;
 use super::diagnostic;
 use super::layout::{self, Claim, ExtensionClaims, LexiconIndex, Role};
@@ -92,6 +93,8 @@ pub async fn build_snapshot_with(
         Err(e) => return Err(vec![config_diagnostic(e)]),
     };
     let (files, mut diagnostics) = walk::walk_src(root);
+    let (aliases, alias_diagnostics) = aliases::load(root);
+    diagnostics.extend(alias_diagnostics);
     let claims = ExtensionClaims::from_registry(&env.plugins).await;
 
     // Lexicons first, because a script's trigger is read off the lexicon
@@ -358,6 +361,7 @@ pub async fn build_snapshot_with(
         modules,
         tests,
         script_modules,
+        aliases,
     };
     // The interpreters see the files only now that every module exists, so
     // an import can be checked in the same pass that prepares it. Every file
