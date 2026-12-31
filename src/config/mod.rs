@@ -419,10 +419,8 @@ pub struct Config {
     /// on the first boot that sees it (see `admin::default_plugins`).
     pub default_plugins: Vec<String>,
     /// Template sources from `HAPPYVIEW_DEFAULT_TEMPLATES`, each installed
-    /// once on the first boot that sees it (see `admin::default_templates`).
-    /// A template that would install a plugin is installed only when
-    /// `HAPPYVIEW_DEFAULT_PLUGINS` names that plugin by a registry reference
-    /// to the same publisher and project.
+    /// once on the first boot that sees it (see `admin::default_templates`),
+    /// with the plugins it requires.
     pub default_templates: Vec<String>,
 }
 

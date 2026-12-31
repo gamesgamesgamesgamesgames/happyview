@@ -1122,12 +1122,11 @@ fn revised(
 
 /// Who an install is for: a signed-in user, whose permissions and consent
 /// it checks, or the operator, through `HAPPYVIEW_DEFAULT_TEMPLATES`. The
-/// operator's configuration is consent to the template, and to the plugins
-/// it installs only when `plugins` names them: the `(did, name)` of each
-/// registry reference in `HAPPYVIEW_DEFAULT_PLUGINS`.
+/// operator's configuration is consent to the template and to every plugin
+/// it installs.
 pub(super) enum Installer<'a> {
     User(&'a UserAuth),
-    Operator { plugins: &'a [(String, String)] },
+    Operator,
 }
 
 /// Who the revision and the backfills an operator install starts name.
@@ -1137,21 +1136,21 @@ impl Installer<'_> {
     async fn require(&self, permission: Permission) -> Result<(), AppError> {
         match self {
             Installer::User(auth) => auth.require(permission).await,
-            Installer::Operator { .. } => Ok(()),
+            Installer::Operator => Ok(()),
         }
     }
 
     fn has(&self, permission: Permission) -> bool {
         match self {
             Installer::User(auth) => auth.has(permission),
-            Installer::Operator { .. } => true,
+            Installer::Operator => true,
         }
     }
 
     fn user_did(&self) -> Option<&str> {
         match self {
             Installer::User(auth) => Some(&auth.did),
-            Installer::Operator { .. } => None,
+            Installer::Operator => None,
         }
     }
 
@@ -1297,23 +1296,6 @@ pub(super) async fn install_as(
             p.installed_version.as_deref().unwrap_or_default()
         )));
     }
-    if let Installer::Operator { plugins } = installer {
-        let unnamed: Vec<String> = installing
-            .iter()
-            .filter(|p| {
-                !plugins
-                    .iter()
-                    .any(|(did, name)| *did == p.did && *name == p.name)
-            })
-            .map(|p| format!("'{}' from {}", p.name, p.did))
-            .collect();
-        if !unnamed.is_empty() {
-            return Err(AppError::Conflict(format!(
-                "this template would install {}, which HAPPYVIEW_DEFAULT_PLUGINS doesn't name; name them there to consent to them",
-                unnamed.join(", ")
-            )));
-        }
-    }
     if request.backfill.values().any(|on| *on) {
         installer.require(Permission::BackfillCreate).await?;
     }
@@ -1324,7 +1306,7 @@ pub(super) async fn install_as(
             &preview.variables,
             request.variables,
         )?,
-        Installer::Operator { .. } => {
+        Installer::Operator => {
             let needed: Vec<&str> = preview
                 .variables
                 .iter()
@@ -1395,7 +1377,7 @@ pub(super) async fn install_as(
                     Consent::Accepted(&consent.accepted),
                 )
             }
-            Installer::Operator { .. } => {
+            Installer::Operator => {
                 if let Some(plugin) = &p.preview {
                     tracing::info!(
                         template = %preview.id,
@@ -1403,7 +1385,7 @@ pub(super) async fn install_as(
                         publisher = %p.did,
                         version = %plugin.version,
                         capabilities = %serde_json::to_string(&plugin.capabilities.declared).unwrap_or_default(),
-                        "HAPPYVIEW_DEFAULT_PLUGINS consents to a plugin a default template installs"
+                        "HAPPYVIEW_DEFAULT_TEMPLATES consents to a plugin a default template installs"
                     );
                 }
                 (None, Consent::Operator)
@@ -1427,7 +1409,7 @@ pub(super) async fn install_as(
                 consent,
                 update_lexicons: &[],
                 actor_did: installer.user_did(),
-                if_absent: matches!(installer, Installer::Operator { .. }),
+                if_absent: matches!(installer, Installer::Operator),
                 backfill_as: may_backfill.then_some(installer.by()),
                 may_track_network: installer.has(Permission::LexiconsCreate),
             },

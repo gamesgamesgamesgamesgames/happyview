@@ -425,7 +425,7 @@ async fn a_default_template_is_installed_once_and_stays_removed() {
 }
 
 #[tokio::test]
-async fn a_default_template_installs_only_the_plugins_the_default_plugins_name() {
+async fn a_default_template_installs_the_plugins_it_needs() {
     let registry = Registry::start().await;
     let mut app = TestApp::new_with_persisted_plugins(registry.config()).await;
     registry.plugin("extra").await;
@@ -441,13 +441,8 @@ async fn a_default_template_installs_only_the_plugins_the_default_plugins_name()
     let source = format!("{PUBLISHER}/bookmarks@1.0.0");
     app.state.config.default_templates = vec![source.clone()];
 
-    // Not named in HAPPYVIEW_DEFAULT_PLUGINS, the plugin has no consent.
-    apply(&app.state).await;
-    assert!(app.state.plugin_registry.get("extra").await.is_none());
-    assert_eq!(installed(&app).await, json!([]));
-    assert_eq!(applied(&app).await, None, "nothing is recorded");
-
-    app.state.config.default_plugins = vec![format!("{PUBLISHER}/extra@1.0.0")];
+    // Naming the template consents to the plugins it installs, with no
+    // HAPPYVIEW_DEFAULT_PLUGINS entry for them.
     apply(&app.state).await;
 
     assert!(app.state.plugin_registry.get("extra").await.is_some());

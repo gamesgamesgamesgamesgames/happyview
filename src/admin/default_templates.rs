@@ -9,11 +9,9 @@
 //! template already installed under the same id is left alone, apart from
 //! storing any of its variables' defaults still unset, and recorded.
 //!
-//! Naming a source is the operator's consent to the template. It is consent
-//! to a plugin the template installs only when `HAPPYVIEW_DEFAULT_PLUGINS`
-//! names that plugin by a registry reference to the same publisher and
-//! project. A template that would install any other plugin is not installed,
-//! and is tried again on the next boot. The template's own defaults stand:
+//! Naming a source is the operator's consent to the template and to every
+//! plugin it installs; each such plugin and its capabilities are logged.
+//! The template's own defaults stand:
 //! its backfills, its variables' default values, and no conflict
 //! resolutions, so a template that conflicts with the project is not
 //! installed. Required variables with no default are left for the owner to
@@ -66,7 +64,6 @@ pub async fn apply(state: &AppState) {
         }
     };
 
-    let consented = consented_plugins(state).await;
     let none = Default::default();
     let no_variables = Default::default();
     let no_backfill = Default::default();
@@ -108,13 +105,7 @@ pub async fn apply(state: &AppState) {
         };
         let attempt = tokio::time::timeout(
             PER_SOURCE_TIMEOUT,
-            install_as(
-                state,
-                Installer::Operator {
-                    plugins: &consented,
-                },
-                request,
-            ),
+            install_as(state, Installer::Operator, request),
         )
         .await;
         match attempt {
@@ -148,22 +139,4 @@ pub async fn apply(state: &AppState) {
             tracing::warn!(source = %source, error = %e, "a default template installed but was not recorded as applied");
         }
     }
-}
-
-/// The `(did, name)` of each plugin `HAPPYVIEW_DEFAULT_PLUGINS` names by a
-/// registry reference, whose publisher resolves.
-async fn consented_plugins(state: &AppState) -> Vec<(String, String)> {
-    let mut out = Vec::new();
-    for source in &state.config.default_plugins {
-        let Some(Ok(reference)) = RegistryRef::parse(source) else {
-            continue;
-        };
-        match project_of(&reference).await {
-            Ok(project) => out.push((project.did, project.name)),
-            Err(e) => {
-                tracing::warn!(source = %source, error = %e, "a default plugin's publisher did not resolve, so default templates may not install it");
-            }
-        }
-    }
-    out
 }
