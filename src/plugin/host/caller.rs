@@ -1552,10 +1552,15 @@ mod tests {
         .await
         .unwrap();
 
-        let got = crate::plugin::host::records_get(&state.db, state.db_backend, &reference.uri)
-            .await
-            .unwrap()
-            .expect("the mirrored row is readable");
+        let got = crate::plugin::host::records_get(
+            &state.db,
+            state.db_backend,
+            &crate::record_store::CollectionIds::default(),
+            &reference.uri,
+        )
+        .await
+        .unwrap()
+        .expect("the mirrored row is readable");
         assert_eq!(got["cid"], reference.cid.as_str());
         assert_eq!(got["record"]["text"], "hi");
 
