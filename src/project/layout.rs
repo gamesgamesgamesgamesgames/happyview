@@ -1,6 +1,6 @@
 //! Which role each file under `src/` plays, decided from its path alone.
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 
 use crate::lexicon::LexiconType;
 use crate::lua::{ParsedTrigger, TriggerKind};
@@ -82,10 +82,12 @@ pub struct IndexedLexicon {
 }
 
 /// The lexicons of a build, by the directory and stem of their file, which is
-/// how a script finds the lexicon beside it.
+/// how a script finds the lexicon beside it, and the network lexicons the
+/// project declares, which a script can name by path instead.
 #[derive(Debug, Clone, Default)]
 pub struct LexiconIndex {
     by_file: BTreeMap<(Vec<String>, String), IndexedLexicon>,
+    network: BTreeSet<String>,
 }
 
 impl LexiconIndex {
@@ -99,6 +101,51 @@ impl LexiconIndex {
     pub fn sibling(&self, dir: &[String], stem: &str) -> Option<&IndexedLexicon> {
         self.by_file.get(&(dir.to_vec(), stem.to_string()))
     }
+
+    pub fn declare_network<I: IntoIterator<Item = String>>(&mut self, ids: I) {
+        self.network.extend(ids);
+    }
+
+    /// The network lexicon a `<stem>.query.<ext>` or `<stem>.procedure.<ext>`
+    /// file names by its path, when the project declares it and has no
+    /// lexicon file of that name. The kind is in the file's name because
+    /// `check` fetches nothing and a deploy can come before the fetch.
+    fn declared_network(&self, dir: &[String], stem: &str) -> Option<String> {
+        let nsid = self.path_nsid(dir, stem)?;
+        self.network.contains(&nsid).then_some(nsid)
+    }
+
+    /// The NSID a file's directory and stem spell, one segment per
+    /// directory, when no lexicon file sits beside it. A dot inside a
+    /// segment would give one NSID a second spelling.
+    fn path_nsid(&self, dir: &[String], stem: &str) -> Option<String> {
+        if self.sibling(dir, stem).is_some() {
+            return None;
+        }
+        let segments: Vec<&str> = dir
+            .get(1..)?
+            .iter()
+            .map(String::as_str)
+            .chain([stem])
+            .collect();
+        if segments.len() < 3 || segments.iter().any(|s| s.is_empty() || s.contains('.')) {
+            return None;
+        }
+        Some(segments.join("."))
+    }
+}
+
+/// The NSID a `.query.` or `.procedure.` module under `src/lexicons/` names
+/// without the project declaring it, which would have made it a script.
+pub fn undeclared_network_script(file: &SrcFile, lexicons: &LexiconIndex) -> Option<String> {
+    if file.segments.first().map(String::as_str) != Some("lexicons") {
+        return None;
+    }
+    let (base, _) = split_name(file.name())?;
+    let (stem, action) = base.rsplit_once('.')?;
+    xrpc_kind(action)?;
+    let nsid = lexicons.path_nsid(file.dir(), stem)?;
+    (!lexicons.network.contains(&nsid)).then_some(nsid)
 }
 
 #[derive(Debug, Clone)]
@@ -291,6 +338,14 @@ fn module_or_ignored(claim: Option<Claim>) -> Role {
     claim.map_or(Role::Ignored, |claim| Role::Module { claim })
 }
 
+fn xrpc_kind(segment: &str) -> Option<TriggerKind> {
+    match segment {
+        "query" => Some(TriggerKind::XrpcQuery),
+        "procedure" => Some(TriggerKind::XrpcProcedure),
+        _ => None,
+    }
+}
+
 fn record_kind(segment: &str) -> Option<TriggerKind> {
     match segment {
         "index" => Some(TriggerKind::RecordIndex),
@@ -330,6 +385,20 @@ fn beside_lexicons(
 ) -> Result<Role, Diagnostic> {
     let dir = file.dir();
     let documentation = claim.is_none() && is_document(extension);
+
+    if let Some((stem, action)) = base.rsplit_once('.')
+        && let Some(kind) = xrpc_kind(action)
+        && let Some(nsid) = lexicons.declared_network(dir, stem)
+    {
+        if documentation {
+            return Ok(Role::Ignored);
+        }
+        let claim = require_claim(file, extension, claim, claims)?;
+        return Ok(Role::Handler {
+            trigger: ParsedTrigger::new(kind, nsid),
+            claim,
+        });
+    }
 
     if let Some((stem, action)) = base.rsplit_once('.')
         && let Some(kind) = record_kind(action)
@@ -511,6 +580,69 @@ mod tests {
                 plugin_id: "happyview-ts".into(),
                 language_id: "typescript".into()
             }
+        );
+    }
+
+    #[test]
+    fn a_declared_network_lexicon_takes_a_script_named_for_its_kind() {
+        let mut index = index();
+        index.declare_network([
+            "org.other.getStuff".to_string(),
+            "org.other.putStuff".to_string(),
+        ]);
+        let role = |path: &str| classify(&file(path), &claims(), &index);
+        let trigger = |path: &str| match role(path) {
+            Ok(Role::Handler { trigger, .. }) => trigger.id(),
+            other => panic!("{path}: expected a handler, got {other:?}"),
+        };
+        assert_eq!(
+            trigger("lexicons/org/other/getStuff.query.ts"),
+            "xrpc.query:org.other.getStuff"
+        );
+        assert_eq!(
+            trigger("lexicons/org/other/putStuff.procedure.lua"),
+            "xrpc.procedure:org.other.putStuff"
+        );
+        assert!(matches!(
+            role("lexicons/org/other/getStuff.query.md"),
+            Ok(Role::Ignored)
+        ));
+        // Undeclared, or beside a lexicon file, the name is a module's, as
+        // it was before.
+        assert!(matches!(
+            role("lexicons/org/other/listStuff.query.ts"),
+            Ok(Role::Module { .. })
+        ));
+        assert!(matches!(
+            role("lexicons/com/example/getThing.query.ts"),
+            Ok(Role::Module { .. })
+        ));
+        assert!(matches!(
+            role("lexicons/org/other/getStuff.ts"),
+            Ok(Role::Module { .. })
+        ));
+        // One spelling only: dots inside a segment don't name the NSID.
+        for aliased in [
+            "lexicons/org.other/getStuff.query.ts",
+            "lexicons/org/other.getStuff.query.ts",
+        ] {
+            assert!(
+                matches!(role(aliased), Ok(Role::Module { .. })),
+                "{aliased}"
+            );
+            assert_eq!(undeclared_network_script(&file(aliased), &index), None);
+        }
+        assert_eq!(
+            undeclared_network_script(&file("lexicons/org/other/listStuff.query.ts"), &index),
+            Some("org.other.listStuff".to_string())
+        );
+        assert_eq!(
+            undeclared_network_script(&file("lexicons/org/other/getStuff.query.ts"), &index),
+            None
+        );
+        assert_eq!(
+            undeclared_network_script(&file("lexicons/com/example/getThing.query.ts"), &index),
+            None
         );
     }
 

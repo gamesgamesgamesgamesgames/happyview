@@ -10,6 +10,7 @@ use std::path::Path;
 
 use serde::Serialize;
 
+use crate::config::project::load_project_config;
 use crate::lexicon::LexiconType;
 use crate::lua::TriggerKind;
 use crate::plugin::{PluginRegistry, PluginType};
@@ -99,6 +100,9 @@ pub async fn outline(registry: &PluginRegistry, root: &Path) -> Outline {
     // that does not parse is the build's diagnostic to give.
     let no_overrides = BTreeMap::new();
     let mut index = LexiconIndex::default();
+    if let Ok(Some(config)) = load_project_config(root) {
+        index.declare_network(config.network_lexicons.include);
+    }
     let mut lexicon_entries = Vec::new();
     let mut project_ids = BTreeSet::new();
     for file in files.iter().filter(|f| layout::is_lexicon(f)) {
