@@ -106,6 +106,17 @@ impl CollectionKey {
     }
 }
 
+/// The Postgres collection ids each route has answered, one map per
+/// route since the local database and the external storage number their
+/// collections apart. Only found ids are kept: an id never changes once
+/// committed (see [`intern`]), but a collection missing now may be interned
+/// later.
+#[derive(Default)]
+struct CollectionIds {
+    local: std::sync::RwLock<HashMap<String, i64>>,
+    external: std::sync::RwLock<HashMap<String, i64>>,
+}
+
 /// `query` with `key` bound to its [`CollectionKey::sql`].
 pub(crate) fn bind_collection<'q, O>(
     query: sqlx::query::QueryAs<'q, sqlx::Any, O, sqlx::any::AnyArguments>,
@@ -340,6 +351,7 @@ pub struct RecordStore {
     interner: Arc<Interner>,
     bodies: Arc<compression::BodyCodec>,
     external: Option<Arc<dyn RecordStorage>>,
+    collection_ids: Arc<CollectionIds>,
     /// Makes [`Self::count_collection`] fail, so a test can see what its
     /// callers do without the count.
     #[cfg(test)]
@@ -444,6 +456,7 @@ impl RecordStore {
             interner: Arc::new(Interner::new(DID_CACHE_CAPACITY)),
             bodies: Arc::new(bodies),
             external: None,
+            collection_ids: Arc::default(),
             #[cfg(test)]
             fail_counts: Arc::default(),
         }
@@ -479,6 +492,30 @@ impl RecordStore {
             pool: self.db.clone(),
             backend: self.backend,
         }
+    }
+
+    /// Where reads of `collection` run, as [`Self::read_route`], and its key
+    /// there, from the route's cache when Postgres has answered it before.
+    async fn routed(&self, collection: &str) -> Result<(ReadRoute, CollectionKey), sqlx::Error> {
+        let (route, ids) = match self.external_route(collection) {
+            Some(ext) => (ext.read_route(collection), &self.collection_ids.external),
+            None => (self.local_route(), &self.collection_ids.local),
+        };
+        let cached = ids
+            .read()
+            .expect("collection id cache poisoned")
+            .get(collection)
+            .copied();
+        if let Some(id) = cached {
+            return Ok((route, CollectionKey::Id(id)));
+        }
+        let key = CollectionKey::resolve(&route.pool, route.backend, collection).await?;
+        if let CollectionKey::Id(id) = key {
+            ids.write()
+                .expect("collection id cache poisoned")
+                .insert(collection.to_string(), id);
+        }
+        Ok((route, key))
     }
 
     /// The store the server shares: on SQLite its codec holds each
@@ -1425,25 +1462,26 @@ impl RecordStore {
             return Err(sqlx::Error::PoolTimedOut);
         }
         match self.external_route(collection) {
-            Some(ext) => Self::count_claimed(ext, collection).await,
-            None => Self::count_collection_on(&self.local_route(), collection).await,
+            Some(ext) => self.count_claimed(ext, collection).await,
+            None => self.count_routed(collection).await,
         }
     }
 
     /// A claimed collection's count: the storage's own when it gives one,
     /// otherwise counted on its read route.
     async fn count_claimed(
+        &self,
         ext: &Arc<dyn RecordStorage>,
         collection: &str,
     ) -> Result<i64, sqlx::Error> {
         match ext.count(collection).await? {
             Some(n) => Ok(n),
-            None => Self::count_collection_on(&ext.read_route(collection), collection).await,
+            None => self.count_routed(collection).await,
         }
     }
 
-    async fn count_collection_on(route: &ReadRoute, collection: &str) -> Result<i64, sqlx::Error> {
-        let key = CollectionKey::resolve(&route.pool, route.backend, collection).await?;
+    async fn count_routed(&self, collection: &str) -> Result<i64, sqlx::Error> {
+        let (route, key) = self.routed(collection).await?;
         let sql = adapt_sql(
             &format!(
                 "SELECT COUNT(*) FROM happyview_records_v2 WHERE collection_id = {}",
@@ -1469,10 +1507,11 @@ impl RecordStore {
     }
 
     pub async fn get(&self, uri: &str) -> Result<Option<StoredRecord>, sqlx::Error> {
-        let Some((_, collection, _)) = codec::parse_record_uri(uri) else {
+        let Some((did, collection, rkey)) = codec::parse_record_uri(uri) else {
             return Ok(None);
         };
-        Self::get_on(&self.read_route(Some(collection)), uri).await
+        let (route, key) = self.routed(collection).await?;
+        Self::get_keyed(&route, &key, did, rkey).await
     }
 
     /// [`Self::get`] on `route`, unrouted: the plugin query DSL runs it on
@@ -1485,9 +1524,18 @@ impl RecordStore {
             return Ok(None);
         };
         let key = CollectionKey::resolve(&route.pool, route.backend, collection).await?;
-        let sql = adapt_sql(&Self::get_sql(route.backend, &key), route.backend);
+        Self::get_keyed(route, &key, did, rkey).await
+    }
+
+    async fn get_keyed(
+        route: &ReadRoute,
+        key: &CollectionKey,
+        did: &str,
+        rkey: &str,
+    ) -> Result<Option<StoredRecord>, sqlx::Error> {
+        let sql = adapt_sql(&Self::get_sql(route.backend, key), route.backend);
         let query = crate::db::query_as::<StoredRow>(&sql).bind(did);
-        Ok(bind_collection(query, &key)
+        Ok(bind_collection(query, key)
             .bind(rkey)
             .fetch_optional(&route.pool)
             .await?
@@ -1527,8 +1575,7 @@ impl RecordStore {
         let Some((did, collection, rkey)) = codec::parse_record_uri(uri) else {
             return Ok(None);
         };
-        let route = self.read_route(Some(collection));
-        let key = CollectionKey::resolve(&route.pool, route.backend, collection).await?;
+        let (route, key) = self.routed(collection).await?;
         let sql = adapt_sql(
             &format!(
                 "SELECT hv_cid_text(cid) FROM happyview_records_v2 \
@@ -1554,8 +1601,7 @@ impl RecordStore {
         limit: i64,
         offset: i64,
     ) -> Result<Vec<StoredRecord>, sqlx::Error> {
-        let route = self.read_route(Some(collection));
-        let key = CollectionKey::resolve(&route.pool, route.backend, collection).await?;
+        let (route, key) = self.routed(collection).await?;
         let sql = adapt_sql(
             &list_recent_sql(route.backend, &key, did.is_some()),
             route.backend,
@@ -1582,8 +1628,7 @@ impl RecordStore {
         limit: i64,
         offset: i64,
     ) -> Result<Vec<StoredRecord>, sqlx::Error> {
-        let route = self.read_route(Some(collection));
-        let key = CollectionKey::resolve(&route.pool, route.backend, collection).await?;
+        let (route, key) = self.routed(collection).await?;
         let field = match &filter.field {
             Some((path, value)) => Some(
                 query::record_equals(path, value.clone(), route.backend)
@@ -1668,7 +1713,8 @@ impl RecordStore {
         let claimed = ext.claimed();
         counts.retain(|(nsid, _)| !claimed.contains(nsid));
         for collection in claimed {
-            let n = Self::count_claimed(ext, &collection)
+            let n = self
+                .count_claimed(ext, &collection)
                 .await
                 .map_err(|error| CountError {
                     claimed: Some(collection.clone()),
@@ -1691,8 +1737,7 @@ impl RecordStore {
         field_sql: &str,
         value: &str,
     ) -> Result<Option<(String, String)>, sqlx::Error> {
-        let route = self.read_route(Some(collection));
-        let key = CollectionKey::resolve(&route.pool, route.backend, collection).await?;
+        let (route, key) = self.routed(collection).await?;
         let sql = adapt_sql(
             &format!(
                 "SELECT rec.uri, rec.cid FROM {} \

@@ -2,7 +2,8 @@
 //! store's is, a read of one collection locks only that collection's
 //! partition. The store forces custom plans, so this holds past the fifth
 //! run of a statement, where Postgres would otherwise plan it generically
-//! and lock every partition.
+//! and lock every partition. Ids found are kept per route, so the lookup
+//! runs once.
 
 use happyview_plugin_sdk::wire::{BacklinksQuery, RecordsCount, RecordsQuery, RecordsSearch, Sort};
 use serde_json::json;
@@ -335,6 +336,38 @@ async fn a_read_of_one_collection_locks_only_its_partition() {
             assert_eq!(&locked, expected, "{read}");
         }
         pool.close().await;
+        db.finish().await;
+    }
+}
+
+/// A read looks a collection's id up once per route; a collection not yet
+/// interned is looked up again on the next read.
+#[tokio::test]
+async fn a_found_collection_id_is_kept_and_a_missing_one_is_not() {
+    for db in crate::test_support::isolated_pools().await {
+        if db.backend != DatabaseBackend::Postgres {
+            db.finish().await;
+            continue;
+        }
+        let store = RecordStore::new(db.pool.clone(), db.backend);
+        store
+            .write_network(&db.pool, &[record(POST, "p0", json!({}))])
+            .await
+            .expect("seed");
+        assert_eq!(store.count_collection(POST).await.unwrap(), 1);
+        assert_eq!(store.count_collection(LIKE).await.unwrap(), 0);
+        crate::db::query("UPDATE happyview_collections SET nsid = $1 WHERE nsid = $2")
+            .bind(OTHERS[0])
+            .bind(POST)
+            .execute(&db.pool)
+            .await
+            .expect("rename");
+        assert_eq!(store.count_collection(POST).await.unwrap(), 1);
+        store
+            .write_network(&db.pool, &[record(LIKE, "l0", json!({}))])
+            .await
+            .expect("seed");
+        assert_eq!(store.count_collection(LIKE).await.unwrap(), 1);
         db.finish().await;
     }
 }
