@@ -114,6 +114,13 @@ async fn add_gives_the_projects_own_paths_the_default_alias() {
         )],
     );
     let pkg = package_dir("1.0.0", "return {}\n");
+    write_tree(
+        pkg.path(),
+        &[(
+            "src/lib/templates/bookmarks/feed.ts",
+            "import { x } from '@/lib/templates/bookmarks/x';\n",
+        )],
+    );
     let (code, out) = add_dir(project.path(), pkg.path(), &BTreeMap::new()).await;
     assert_eq!(code, 0, "{out}");
     assert!(out.contains("updated: tsconfig.json"), "{out}");

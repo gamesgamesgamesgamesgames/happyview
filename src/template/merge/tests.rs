@@ -893,12 +893,30 @@ fn a_project_file_is_only_kept_while_another_template_is_unreadable() {
 
 const OWN_PATHS: &str = "{\n  \"compilerOptions\": {\n    \"paths\": {\n      \"~/*\": [\"src/lib/*\"]\n    }\n  }\n}\n";
 
+const ALIASED: &str = "src/lib/templates/bookmarks/feed.ts";
+
+fn aliased(version: &str) -> Package {
+    package(
+        version,
+        FRAGMENT,
+        &[
+            (LEX, &lexicon("List", "")),
+            (SCRIPT, "return 1\n"),
+            (MODULE, "return {}\n"),
+            (
+                ALIASED,
+                "import { x } from \"@/lib/templates/bookmarks/x\";\n",
+            ),
+        ],
+    )
+}
+
 #[test]
 fn an_add_gives_a_config_with_its_own_paths_the_default_alias() {
     let r = none();
     let plan = add(
         &project("", &[("tsconfig.json", OWN_PATHS)]),
-        &v1(),
+        &aliased("1.0.0"),
         &source(),
         &Others::default(),
         &opts(&r),
@@ -917,12 +935,26 @@ fn an_add_gives_a_config_with_its_own_paths_the_default_alias() {
 }
 
 #[test]
+fn an_add_of_a_package_that_never_imports_the_alias_leaves_the_config_alone() {
+    let r = none();
+    let plan = add(
+        &project("", &[("tsconfig.json", OWN_PATHS)]),
+        &v1(),
+        &source(),
+        &Others::default(),
+        &opts(&r),
+    )
+    .unwrap();
+    assert_eq!(text(&plan.files, "tsconfig.json"), OWN_PATHS);
+}
+
+#[test]
 fn an_add_leaves_a_config_without_paths_alone() {
     let r = none();
     let config = "{ \"compilerOptions\": { \"strict\": true } }\n";
     let plan = add(
         &project("", &[("tsconfig.json", config)]),
-        &v1(),
+        &aliased("1.0.0"),
         &source(),
         &Others::default(),
         &opts(&r),
@@ -936,15 +968,7 @@ fn an_add_leaves_a_config_without_paths_alone() {
 fn an_upgrade_gives_a_config_with_its_own_paths_the_default_alias() {
     let mut current = installed(&v1());
     current.insert("jsconfig.json".into(), OWN_PATHS.as_bytes().to_vec());
-    let next = package(
-        "1.1.0",
-        FRAGMENT,
-        &[
-            (LEX, &lexicon("List", "")),
-            (SCRIPT, "return 2\n"),
-            (MODULE, "return {}\n"),
-        ],
-    );
+    let next = aliased("1.1.0");
     let plan = upgrade_with(&current, &v1(), &next, &none());
     assert!(plan.is_clean(), "{:?}", plan.conflicts);
     assert!(text(&plan.files, "jsconfig.json").contains("\"@/*\": [\"src/*\"]"));

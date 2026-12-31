@@ -52,6 +52,8 @@ pub struct Aliases {
     /// The file whose `paths` these are, `config` or one it extends. `None`
     /// for the default.
     pub declared_in: Option<String>,
+    /// Whether `config` exists but can't be used, so the default stands in.
+    unusable: bool,
     paths: Vec<Mapping>,
     /// Relative to the project root, `""` for the root itself.
     base_url: Option<String>,
@@ -87,6 +89,7 @@ impl Aliases {
             config,
             default_paths: true,
             declared_in: None,
+            unusable: false,
             paths: vec![Mapping {
                 pattern: DEFAULT_PATTERN.to_string(),
                 targets: vec![DEFAULT_TARGET.to_string()],
@@ -99,6 +102,9 @@ impl Aliases {
     /// sentence.
     pub fn origin(&self) -> String {
         match (&self.config, self.default_paths) {
+            (Some(config), _) if self.unusable => {
+                format!(", the default since {config} can't be used")
+            }
             (Some(config), false) => format!(" in {config}"),
             (Some(config), true) => format!(", the default since {config} declares no paths"),
             (None, _) => {
@@ -268,12 +274,15 @@ pub fn load_lenient(root: &Path) -> (Aliases, Vec<Diagnostic>) {
         let config = CONFIG_FILES
             .iter()
             .find(|name| root.join(name).is_file())
-            .map_or("the config", |name| name);
+            .map(|name| name.to_string());
         diagnostics.push(Diagnostic::warning(
-            config,
+            config.as_deref().unwrap_or("the config"),
             format!("can't be used, so imports take the default '{DEFAULT_PATTERN}' alias until it is fixed"),
         ));
-        Aliases::fallback(None, None)
+        Aliases {
+            unusable: config.is_some(),
+            ..Aliases::fallback(config, None)
+        }
     });
     (aliases, diagnostics)
 }
@@ -333,6 +342,7 @@ fn load_from(source: Source<'_>) -> (Option<Aliases>, Vec<Diagnostic>) {
             config: Some(config),
             default_paths: false,
             declared_in: Some(file),
+            unusable: false,
             paths,
             base_url,
         }),
@@ -1167,6 +1177,10 @@ mod tests {
             "{diagnostics:?}"
         );
         assert_eq!(aliases.expand("@/x").unwrap().inside, ["src/x"]);
+        assert_eq!(
+            aliases.origin(),
+            ", the default since tsconfig.json can't be used"
+        );
     }
 
     #[test]

@@ -10,7 +10,10 @@ use crate::project::deploy::drift::Files;
 /// Adds [`DEFAULT_PATTERN`] to the project's `paths` when they don't map it,
 /// and names the file it changed. `None` when nothing needs changing, or the
 /// config can't be read or edited safely.
-pub fn add_default(files: &mut Files) -> Option<String> {
+pub fn add_default(files: &mut Files, package: &Files) -> Option<String> {
+    if !imports_the_alias(package) {
+        return None;
+    }
     let (Some(before), _) = aliases::load_files(files) else {
         return None;
     };
@@ -31,6 +34,20 @@ pub fn add_default(files: &mut Files) -> Option<String> {
     }
     *files = after;
     Some(file)
+}
+
+/// Whether a package file names a module through the default alias.
+fn imports_the_alias(package: &Files) -> bool {
+    let prefix = DEFAULT_PATTERN.trim_end_matches('*');
+    package
+        .iter()
+        .filter(|(path, _)| !path.ends_with(".json"))
+        .filter_map(|(_, bytes)| std::str::from_utf8(bytes).ok())
+        .any(|text| {
+            ['"', '\'', '`']
+                .iter()
+                .any(|q| text.contains(&format!("{q}{prefix}")))
+        })
 }
 
 fn maps_into_src(aliases: &Aliases) -> bool {
@@ -176,9 +193,16 @@ mod tests {
             .collect()
     }
 
+    fn importing() -> Files {
+        files(&[(
+            "src/lib/templates/x/feed.ts",
+            "import { COLLECTION } from \"@/lib/templates/x/collection\";\n",
+        )])
+    }
+
     fn added(entries: &[(&str, &str)]) -> Option<(String, String)> {
         let mut f = files(entries);
-        let path = add_default(&mut f)?;
+        let path = add_default(&mut f, &importing())?;
         let text = String::from_utf8(f[&path].clone()).unwrap();
         Some((path, text))
     }
@@ -194,6 +218,18 @@ mod tests {
             )]),
             None
         );
+    }
+
+    #[test]
+    fn a_package_that_never_imports_the_alias_changes_nothing() {
+        let config = r#"{ "compilerOptions": { "paths": { "~/*": ["src/lib/*"] } } }"#;
+        let mut f = files(&[("tsconfig.json", config)]);
+        let package = files(&[
+            ("src/jobs/a.lua", "local x = require('lib.x')\n"),
+            ("src/lexicons/a.json", "{\"x\": \"@/not-an-import\"}"),
+        ]);
+        assert_eq!(add_default(&mut f, &package), None);
+        assert_eq!(f["tsconfig.json"], config.as_bytes());
     }
 
     #[test]

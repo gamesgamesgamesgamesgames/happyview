@@ -524,7 +524,7 @@ pub fn add(
     let mut entry = entry_for(package, source, std::mem::take(&mut b.detached));
     merged.owned.record(&mut entry);
     toml.set_installed(&id, &entry);
-    keep_default_alias(&mut b);
+    keep_default_alias(&mut b, package);
     Ok(finish(b, toml, merged, Vec::new(), Some(entry)))
 }
 
@@ -700,7 +700,7 @@ pub fn upgrade(
     }
     merged.owned.record(&mut entry);
     toml.set_installed(&id, &entry);
-    keep_default_alias(&mut b);
+    keep_default_alias(&mut b, package);
     Ok(finish(b, toml, merged, breaking, Some(entry)))
 }
 
@@ -807,10 +807,10 @@ fn drop_unserved_settings(toml: &mut Toml, package: &Package, files: &Files) {
     }
 }
 
-/// The `@/*` alias added to a config whose own `paths` lack it, so the
-/// template's `@/` imports resolve.
-fn keep_default_alias(b: &mut Builder<'_>) {
-    if let Some(path) = super::aliases::add_default(&mut b.files) {
+/// The `@/*` alias added to a config whose own `paths` lack it, when the
+/// template imports through it.
+fn keep_default_alias(b: &mut Builder<'_>, package: &Package) {
+    if let Some(path) = super::aliases::add_default(&mut b.files, &package.files) {
         b.change(&path, Action::Updated);
     }
 }
