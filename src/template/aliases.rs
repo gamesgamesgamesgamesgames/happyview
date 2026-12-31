@@ -50,7 +50,7 @@ fn imports_the_alias(package: &Files) -> bool {
         })
 }
 
-fn maps_into_src(aliases: &Aliases) -> bool {
+pub(super) fn maps_into_src(aliases: &Aliases) -> bool {
     aliases.expand("@/x").is_some_and(|e| {
         e.pattern.as_deref() == Some(DEFAULT_PATTERN)
             && e.inside.first().map(String::as_str) == Some("src/x")

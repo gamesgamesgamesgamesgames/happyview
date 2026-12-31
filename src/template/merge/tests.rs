@@ -973,3 +973,148 @@ fn an_upgrade_gives_a_config_with_its_own_paths_the_default_alias() {
     assert!(plan.is_clean(), "{:?}", plan.conflicts);
     assert!(text(&plan.files, "jsconfig.json").contains("\"@/*\": [\"src/*\"]"));
 }
+
+const OPTED_OUT: &str = "{ \"compilerOptions\": { \"paths\": {} } }\n";
+const HANDLER: &str = "src/lexicons/dev/happyview/bookmarks/listBookmarks.ts";
+const HELPER: &str = "src/lib/templates/bookmarks/x.ts";
+
+fn importing(version: &str, body: &str) -> Package {
+    package(
+        version,
+        FRAGMENT,
+        &[
+            (LEX, &lexicon("List", "")),
+            (
+                HANDLER,
+                &format!(
+                    "import {{ x }} from \"@/lib/templates/bookmarks/x\";\nexport default () => x{body};\n"
+                ),
+            ),
+            (HELPER, "export const x = 1;\n"),
+        ],
+    )
+}
+
+fn add_into(files: &Files, package: &Package) -> Plan {
+    add(
+        files,
+        package,
+        &source(),
+        &Others::default(),
+        &opts(&none()),
+    )
+    .unwrap()
+}
+
+/// The path a relative import in `from` names.
+fn joined(from: &str, specifier: &str) -> String {
+    let mut parts: Vec<&str> = from.split('/').collect();
+    parts.pop();
+    for part in specifier.split('/') {
+        match part {
+            "." => {}
+            ".." => {
+                parts.pop();
+            }
+            p => parts.push(p),
+        }
+    }
+    parts.join("/")
+}
+
+#[test]
+fn an_opted_out_project_gets_relative_imports_and_its_config_stays() {
+    let plan = add_into(
+        &project("", &[("tsconfig.json", OPTED_OUT)]),
+        &importing("1.0.0", ""),
+    );
+    assert!(plan.is_clean(), "{:?}", plan.conflicts);
+    let handler = text(&plan.files, HANDLER);
+    assert_eq!(
+        handler,
+        "import { x } from \"../../../../lib/templates/bookmarks/x\";\nexport default () => x;\n"
+    );
+    assert_eq!(
+        format!(
+            "{}.ts",
+            joined(HANDLER, "../../../../lib/templates/bookmarks/x")
+        ),
+        HELPER
+    );
+    assert!(plan.files.contains_key(HELPER));
+    assert_eq!(text(&plan.files, "tsconfig.json"), OPTED_OUT);
+    assert_eq!(
+        plan.rewritten,
+        [crate::template::imports::RewrittenImports {
+            path: HANDLER.into(),
+            imports: 1
+        }]
+    );
+}
+
+#[test]
+fn a_project_mapping_the_alias_elsewhere_gets_relative_imports() {
+    let config = r#"{ "compilerOptions": { "paths": { "@/*": ["src/vendor/*"] } } }"#;
+    let plan = add_into(
+        &project("", &[("tsconfig.json", config)]),
+        &importing("1.0.0", ""),
+    );
+    assert!(text(&plan.files, HANDLER).contains("\"../../../../lib/templates/bookmarks/x\""));
+    assert_eq!(text(&plan.files, "tsconfig.json"), config);
+}
+
+#[test]
+fn a_project_with_the_default_or_an_addable_alias_keeps_the_imports() {
+    for files in [
+        project("", &[]),
+        project("", &[("tsconfig.json", "{}")]),
+        project("", &[("tsconfig.json", OWN_PATHS)]),
+    ] {
+        let plan = add_into(&files, &importing("1.0.0", ""));
+        assert!(text(&plan.files, HANDLER).contains("\"@/lib/templates/bookmarks/x\""));
+        assert!(plan.rewritten.is_empty());
+    }
+}
+
+#[test]
+fn an_upgrade_after_a_rewrite_merges_cleanly() {
+    let base = importing("1.0.0", "");
+    let installed = add_into(&project("", &[("tsconfig.json", OPTED_OUT)]), &base).files;
+    let next = importing("1.1.0", " + 1");
+    let plan = upgrade_with(&installed, &base, &next, &none());
+    assert!(plan.is_clean(), "{:?}", plan.conflicts);
+    assert_eq!(actions(&plan), [(HANDLER.to_string(), Action::Updated)]);
+    assert_eq!(
+        text(&plan.files, HANDLER),
+        "import { x } from \"../../../../lib/templates/bookmarks/x\";\nexport default () => x + 1;\n"
+    );
+    assert_eq!(plan.rewritten.len(), 1);
+}
+
+#[test]
+fn an_operator_edit_after_a_rewrite_still_conflicts() {
+    let base = importing("1.0.0", "");
+    let mut installed = add_into(&project("", &[("tsconfig.json", OPTED_OUT)]), &base).files;
+    installed.insert(HANDLER.into(), b"export default () => 2;\n".to_vec());
+    let plan = upgrade_with(&installed, &base, &importing("1.1.0", " + 1"), &none());
+    assert_eq!(plan.conflicts.len(), 1, "{:?}", plan.conflicts);
+    assert_eq!(plan.conflicts[0].path, HANDLER);
+}
+
+#[test]
+fn a_removal_after_a_rewrite_takes_the_files() {
+    let base = importing("1.0.0", "");
+    let installed = add_into(&project("", &[("tsconfig.json", OPTED_OUT)]), &base).files;
+    let choices = BTreeMap::from([(LEX.to_string(), Resolution::Remove)]);
+    let plan = remove(
+        &installed,
+        &base,
+        &Others::default(),
+        false,
+        &opts(&choices),
+    )
+    .unwrap();
+    assert!(plan.is_clean(), "{:?}", plan.conflicts);
+    assert!(!plan.files.contains_key(HANDLER));
+    assert!(!plan.files.contains_key(HELPER));
+}

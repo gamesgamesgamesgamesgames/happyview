@@ -4,6 +4,7 @@
 pub mod aliases;
 pub mod check;
 pub mod cli;
+pub mod imports;
 pub mod local;
 pub mod manifest;
 pub mod merge;
