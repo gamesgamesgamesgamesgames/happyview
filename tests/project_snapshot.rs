@@ -471,7 +471,178 @@ async fn a_declared_network_query_is_served_by_the_script_its_path_names() {
     assert!(
         errors.iter().any(|d| d
             .to_string()
-            .contains("org.other.putStuff is a procedure lexicon on the network")),
+            .contains("org.other.putStuff is a procedure lexicon on this instance")),
         "{errors:?}"
+    );
+}
+
+fn writer(root: &Path) -> impl Fn(&str, &str) + '_ {
+    move |rel: &str, contents: &str| {
+        let path = root.join(rel);
+        std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+        std::fs::write(path, contents).unwrap();
+    }
+}
+
+async fn echo_app() -> TestApp {
+    let app = TestApp::new().await;
+    app.state
+        .plugin_registry
+        .register(echo_interpreter::plugin_with_extensions("echo", &["echo"]))
+        .await;
+    app
+}
+
+async fn get(app: &TestApp, nsid: &str) -> StatusCode {
+    app.router
+        .clone()
+        .oneshot(
+            Request::builder()
+                .uri(format!("/xrpc/{nsid}"))
+                .header("x-client-key", "hvc_test")
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap()
+        .status()
+}
+
+fn shown(diagnostics: &[happyview::project::Diagnostic]) -> String {
+    diagnostics
+        .iter()
+        .map(ToString::to_string)
+        .collect::<Vec<_>>()
+        .join("\n")
+}
+
+#[tokio::test]
+async fn a_script_deployed_before_its_network_lexicon_serves_once_it_arrives() {
+    common::require_db!();
+    require_fixture!();
+    let app = echo_app().await;
+    let root = tempfile::tempdir().unwrap();
+    let write = writer(root.path());
+    write(
+        "happyview.toml",
+        "[network_lexicons]\ninclude = [\"org.other.getStuff\"]\n",
+    );
+    write("src/lexicons/org/other/getStuff.query.echo", "stuff");
+    let report = build_snapshot(&app.state, root.path(), BuildOptions::default())
+        .await
+        .unwrap_or_else(|d| panic!("{}", shown(&d)));
+    install(&app.state, report.snapshot).await;
+    assert_ne!(get(&app, "org.other.getStuff").await, StatusCode::OK);
+
+    seed_network(&app, "org.other.getStuff", "query").await;
+    app.state
+        .lexicons
+        .load_from_db(&app.state.db)
+        .await
+        .unwrap();
+    assert_eq!(get(&app, "org.other.getStuff").await, StatusCode::OK);
+}
+
+#[tokio::test]
+async fn the_boot_build_keeps_a_mismatched_or_broken_network_script_as_a_module() {
+    common::require_db!();
+    require_fixture!();
+    let app = echo_app().await;
+    seed_network(&app, "org.other.putStuff", "procedure").await;
+    app.state
+        .lexicons
+        .load_from_db(&app.state.db)
+        .await
+        .unwrap();
+    let root = tempfile::tempdir().unwrap();
+    let write = writer(root.path());
+    write(
+        "happyview.toml",
+        "[network_lexicons]\ninclude = [\"org.other.getStuff\", \"org.other.putStuff\"]\n",
+    );
+    // A procedure on the instance, named for a query.
+    write("src/lexicons/org/other/putStuff.query.echo", "wrong kind");
+    let installed = happyview::project::boot::build_and_install(&app.state, root.path())
+        .await
+        .unwrap_or_else(|d| panic!("{}", shown(&d)));
+    let warnings = shown(&installed.warnings);
+    assert!(
+        warnings.contains("org.other.putStuff is a procedure lexicon on this instance")
+            && warnings.contains("it runs as a module until it's renamed"),
+        "{warnings}"
+    );
+    let served = app.state.project.load();
+    assert!(!served.scripts.contains_key("xrpc.query:org.other.putStuff"));
+    assert!(
+        served
+            .modules
+            .contains_key("src/lexicons/org/other/putStuff.query.echo")
+    );
+
+    // A module from before the NSID named a script has no `handle`.
+    std::fs::remove_file(
+        root.path()
+            .join("src/lexicons/org/other/putStuff.query.echo"),
+    )
+    .unwrap();
+    write(
+        "src/lexicons/org/other/getStuff.query.echo",
+        "no-handle, a module",
+    );
+    let errors = build_snapshot(&app.state, root.path(), BuildOptions::default())
+        .await
+        .err()
+        .expect("a deploy refuses a script without a handle");
+    assert!(!errors.is_empty());
+    let installed = happyview::project::boot::build_and_install(&app.state, root.path())
+        .await
+        .unwrap_or_else(|d| panic!("{}", shown(&d)));
+    let warnings = shown(&installed.warnings);
+    assert!(
+        warnings.contains("src/lexicons/org/other/getStuff.query.echo did not build as scripts"),
+        "{warnings}"
+    );
+    let served = app.state.project.load();
+    assert!(!served.scripts.contains_key("xrpc.query:org.other.getStuff"));
+    assert!(
+        served
+            .modules
+            .contains_key("src/lexicons/org/other/getStuff.query.echo")
+    );
+}
+
+#[tokio::test]
+async fn declaring_a_network_lexicon_turns_its_module_into_a_script_and_says_so() {
+    common::require_db!();
+    require_fixture!();
+    let app = echo_app().await;
+    let root = tempfile::tempdir().unwrap();
+    let write = writer(root.path());
+    write("happyview.toml", "");
+    write("src/lexicons/org/other/getStuff.query.echo", "stuff");
+    let report = build_snapshot(&app.state, root.path(), BuildOptions::default())
+        .await
+        .unwrap_or_else(|d| panic!("{}", shown(&d)));
+    assert!(
+        shown(&report.warnings).contains(
+            "is a module; declare org.other.getStuff in [network_lexicons] include to make it a script"
+        ),
+        "{}",
+        shown(&report.warnings)
+    );
+    install(&app.state, report.snapshot).await;
+
+    write(
+        "happyview.toml",
+        "[network_lexicons]\ninclude = [\"org.other.getStuff\"]\n",
+    );
+    let report = build_snapshot(&app.state, root.path(), BuildOptions::default())
+        .await
+        .unwrap_or_else(|d| panic!("{}", shown(&d)));
+    assert!(
+        shown(&report.warnings)
+            .contains("was a module and now runs as the xrpc.query:org.other.getStuff script"),
+        "{}",
+        shown(&report.warnings)
     );
 }

@@ -9,7 +9,7 @@ use crate::AppState;
 use crate::catalog::{Layer, LexiconCatalog};
 use crate::config::project::{PROJECT_FILE, ProjectConfigError, load_project_config};
 use crate::lexicon::LexiconType;
-use crate::lua::ParsedTrigger;
+use crate::lua::{ParsedTrigger, TriggerKind};
 use crate::plugin::{PluginExecutor, PluginRegistry};
 use crate::script::checks;
 
@@ -88,6 +88,61 @@ pub async fn build_snapshot_with(
     root: &Path,
     opts: BuildOptions,
 ) -> Result<BuildReport, Vec<Diagnostic>> {
+    let mut network = Vec::new();
+    let errors = match build_once(env, root, opts, &BTreeSet::new(), &mut network).await {
+        Err(errors) if opts.lexicons == lexicons::Leniency::Lenient && !network.is_empty() => {
+            errors
+        }
+        built => return built,
+    };
+    // At boot, a file beside a declared network lexicon may have been a
+    // module in the project that was deployed, and must not stop HappyView
+    // from starting. The ones the errors name go back to being modules, or
+    // every one of them when the errors are elsewhere, such as an import.
+    let named: BTreeSet<PathBuf> = network
+        .iter()
+        .filter(|p| {
+            errors
+                .iter()
+                .any(|d| d.severity == Severity::Error && &d.path == *p)
+        })
+        .cloned()
+        .collect();
+    let demote = if named.is_empty() {
+        network.into_iter().collect()
+    } else {
+        named
+    };
+    let Ok(mut report) = build_once(env, root, opts, &demote, &mut Vec::new()).await else {
+        return Err(errors);
+    };
+    let listed: Vec<String> = demote.iter().map(|p| p.display().to_string()).collect();
+    report.warnings.push(Diagnostic::warning(
+        PathBuf::from("src"),
+        format!(
+            "{} did not build as scripts, so they run as modules until the next deploy: {}",
+            listed.join(", "),
+            errors
+                .iter()
+                .filter(|d| d.severity == Severity::Error)
+                .map(ToString::to_string)
+                .collect::<Vec<_>>()
+                .join("; ")
+        ),
+    ));
+    diagnostic::sort(&mut report.warnings);
+    Ok(report)
+}
+
+/// One build. Files in `demote` are modules whatever their names say, and
+/// `network` collects the scripts beside declared network lexicons.
+async fn build_once(
+    env: &BuildEnv,
+    root: &Path,
+    opts: BuildOptions,
+    demote: &BTreeSet<PathBuf>,
+    network: &mut Vec<PathBuf>,
+) -> Result<BuildReport, Vec<Diagnostic>> {
     let config = match load_project_config(root) {
         Ok(config) => config.unwrap_or_default(),
         Err(e) => return Err(vec![config_diagnostic(e)]),
@@ -136,12 +191,42 @@ pub async fn build_snapshot_with(
         match role {
             Role::Lexicon | Role::Ignored => {}
             Role::Handler { trigger, claim } => {
-                if !project_lexicons.contains_key(&trigger.suffix)
-                    && let Some(d) =
-                        network_kind_mismatch(file, &trigger, env.catalog.as_ref()).await
-                {
-                    diagnostics.push(d);
-                    continue;
+                let beside_network = match trigger.kind {
+                    TriggerKind::XrpcQuery => Some("query"),
+                    TriggerKind::XrpcProcedure => Some("procedure"),
+                    _ => None,
+                }
+                .filter(|_| !project_lexicons.contains_key(&trigger.suffix));
+                if let Some(word) = beside_network {
+                    if demote.contains(&file.rel_path()) {
+                        pending.push(Pending {
+                            file,
+                            claim,
+                            unit: Unit::Module,
+                        });
+                        continue;
+                    }
+                    if let Some(kind) = network_kind_mismatch(&trigger, env.catalog.as_ref()).await
+                    {
+                        let message = format!(
+                            "{} is {kind} lexicon on this instance, so a script named for a {} doesn't match it",
+                            trigger.suffix, word
+                        );
+                        if opts.lexicons == lexicons::Leniency::Lenient {
+                            diagnostics.push(Diagnostic::warning(
+                                file.rel_path(),
+                                format!("{message}; it runs as a module until it's renamed"),
+                            ));
+                            pending.push(Pending {
+                                file,
+                                claim,
+                                unit: Unit::Module,
+                            });
+                        } else {
+                            diagnostics.push(Diagnostic::error(file.rel_path(), message));
+                        }
+                        continue;
+                    }
                 }
                 let id = trigger.id();
                 // Not a precedence rule: which of two files answers would
@@ -156,11 +241,15 @@ pub async fn build_snapshot_with(
                     ));
                     continue;
                 }
-                // Files named after an event in these directories were modules
-                // before they named scripts: listed at boot, and named where a
-                // deploy turns a module into one.
-                if trigger.kind.is_repo_event() {
+                // Files named after an event in these directories, or for a
+                // declared network lexicon, were modules before they named
+                // scripts: listed at boot, and named where a deploy turns a
+                // module into one.
+                if trigger.kind.is_repo_event() || beside_network.is_some() {
                     let path = file.rel_path().to_string_lossy().replace('\\', "/");
+                    if beside_network.is_some() {
+                        network.push(file.rel_path());
+                    }
                     if env.current.generation == 0 {
                         event_scripts.push(path);
                     } else if env.current.modules.contains_key(&path) {
@@ -179,11 +268,21 @@ pub async fn build_snapshot_with(
                     unit: Unit::Handler(trigger),
                 });
             }
-            Role::Module { claim } => pending.push(Pending {
-                file,
-                claim,
-                unit: Unit::Module,
-            }),
+            Role::Module { claim } => {
+                if let Some(nsid) = layout::undeclared_network_script(file, &index) {
+                    diagnostics.push(Diagnostic::warning(
+                        file.rel_path(),
+                        format!(
+                            "is a module; declare {nsid} in [network_lexicons] include to make it a script"
+                        ),
+                    ));
+                }
+                pending.push(Pending {
+                    file,
+                    claim,
+                    unit: Unit::Module,
+                });
+            }
             Role::Test { claim } => {
                 if let Some(warning) =
                     test_names_a_lexicon(file, &project_lexicons, env.catalog.as_ref()).await
@@ -214,7 +313,7 @@ pub async fn build_snapshot_with(
         diagnostics.push(Diagnostic::warning(
             PathBuf::from("src"),
             format!(
-                "files named after an event in src/identity/, src/account/ or src/repo/ run as scripts: {}",
+                "files named after an event in src/identity/, src/account/ or src/repo/, or after a declared network query or procedure, run as scripts: {}",
                 event_scripts.join(", ")
             ),
         ));
@@ -448,30 +547,28 @@ fn passes_checks(
     true
 }
 
-/// A `.query.` or `.procedure.` script whose network lexicon the instance
-/// has fetched, and found to be the other kind or neither.
+/// The kind, with its article, of the lexicon the instance has for a
+/// `.query.` or `.procedure.` script's NSID, when it's another kind.
 async fn network_kind_mismatch(
-    file: &SrcFile,
     trigger: &ParsedTrigger,
     catalog: Option<&LexiconCatalog>,
-) -> Option<Diagnostic> {
+) -> Option<&'static str> {
     let expected = match trigger.kind {
-        crate::lua::TriggerKind::XrpcQuery => LexiconType::Query,
-        crate::lua::TriggerKind::XrpcProcedure => LexiconType::Procedure,
+        TriggerKind::XrpcQuery => LexiconType::Query,
+        TriggerKind::XrpcProcedure => LexiconType::Procedure,
         _ => return None,
     };
     let entry = catalog?.get_entry(&trigger.suffix).await?;
     if entry.layer == Layer::Project || entry.value.lexicon_type == expected {
         return None;
     }
-    Some(Diagnostic::error(
-        file.rel_path(),
-        format!(
-            "{} is a {} lexicon on the network, so this script's name does not match it",
-            trigger.suffix,
-            format!("{:?}", entry.value.lexicon_type).to_lowercase()
-        ),
-    ))
+    Some(match entry.value.lexicon_type {
+        LexiconType::Record => "a record",
+        LexiconType::Query => "a query",
+        LexiconType::Procedure => "a procedure",
+        LexiconType::Space => "a space",
+        LexiconType::Definitions => "a definitions-only",
+    })
 }
 
 /// A test file whose name, without its extension, is a lexicon the instance
