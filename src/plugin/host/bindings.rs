@@ -637,6 +637,13 @@ pub(crate) fn define_host_functions(
     )?;
 
     imports.define(
+        "host_caller_space_get_blob",
+        |caller, (req_ptr, req_len): (i32, i32)| {
+            Box::pin(async move { host_caller_space_get_blob_impl(caller, req_ptr, req_len).await })
+        },
+    )?;
+
+    imports.define(
         "host_caller_space_list_records",
         |caller, (req_ptr, req_len): (i32, i32)| {
             Box::pin(async move {
@@ -3577,6 +3584,71 @@ async fn host_atproto_blob_download_impl(
         .await;
     }
 
+    let response = serde_json::to_vec(&serde_json::json!({"ok": blob})).unwrap_or_default();
+    write_guest_response(caller, &response).await
+}
+
+/// `host_caller_space_get_blob`, counted against the same request and transfer
+/// budget as `host_atproto_blob_download`.
+async fn host_caller_space_get_blob_impl(
+    caller: &mut wasmtime::Caller<'_, PluginState>,
+    req_ptr: i32,
+    req_len: i32,
+) -> i64 {
+    const IMPORT: &str = "host_caller_space_get_blob";
+    let (_state, spec) = match host_app_gate::<happyview_plugin_sdk::wire::CallerSpaceGetBlob>(
+        caller, IMPORT, req_ptr, req_len,
+    )
+    .await
+    {
+        Ok(pair) => pair,
+        Err(early_return) => return early_return,
+    };
+    let refused = {
+        let usage = &mut caller.data_mut().usage;
+        usage.http_requests += 1;
+        if usage.http_requests > super::MAX_HTTP_REQUESTS {
+            Some(format!(
+                "too many requests: {} > {}",
+                usage.http_requests,
+                super::MAX_HTTP_REQUESTS
+            ))
+        } else if usage.http_bytes_transferred > super::MAX_HTTP_TOTAL_TRANSFER {
+            Some(format!(
+                "transfer limit exceeded: {} > {}",
+                usage.http_bytes_transferred,
+                super::MAX_HTTP_TOTAL_TRANSFER
+            ))
+        } else {
+            None
+        }
+    };
+    if let Some(message) = refused {
+        return write_guest_response(caller, &error_envelope("BLOB_ERROR", message)).await;
+    }
+    let session = caller.data().caller.clone();
+    let blob = match super::remote_spaces::get_blob(session, spec).await {
+        Ok(blob) => blob,
+        Err(e) => return write_guest_response(caller, &error_envelope(e.code(), e)).await,
+    };
+    let transferred = {
+        let usage = &mut caller.data_mut().usage;
+        usage.http_bytes_transferred += blob.as_ref().map_or(0, |b| b.size);
+        usage.http_bytes_transferred
+    };
+    if transferred > super::MAX_HTTP_TOTAL_TRANSFER {
+        return write_guest_response(
+            caller,
+            &error_envelope(
+                "BLOB_ERROR",
+                format!(
+                    "transfer limit exceeded: {transferred} > {}",
+                    super::MAX_HTTP_TOTAL_TRANSFER
+                ),
+            ),
+        )
+        .await;
+    }
     let response = serde_json::to_vec(&serde_json::json!({"ok": blob})).unwrap_or_default();
     write_guest_response(caller, &response).await
 }

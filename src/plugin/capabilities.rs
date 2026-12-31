@@ -531,6 +531,10 @@ const IMPORT_REQUIREMENTS: &[Requirement] = &[
         any_of: &[PluginCapability::SpacesRead],
     },
     Requirement {
+        import: "host_caller_space_get_blob",
+        any_of: &[PluginCapability::SpacesRead],
+    },
+    Requirement {
         import: "host_caller_space_list_records",
         any_of: &[PluginCapability::SpacesRead],
     },
@@ -1022,6 +1026,7 @@ mod tests {
             "host_jobs_list_any",
             "host_caller_spaces_list",
             "host_caller_space_get_record",
+            "host_caller_space_get_blob",
             "host_caller_space_list_records",
             "host_caller_space_list_writers",
             "host_caller_space_create_record",
@@ -1446,6 +1451,7 @@ mod tests {
             "host_spaces_access",
             "host_caller_spaces_list",
             "host_caller_space_get_record",
+            "host_caller_space_get_blob",
             "host_caller_space_list_records",
             "host_caller_space_list_writers",
         ] {

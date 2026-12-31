@@ -1255,6 +1255,17 @@ pub struct CallerSpaceGetRecord {
     pub rkey: String,
 }
 
+/// An image blob from `repo`'s copy of a space, read as the caller
+/// (`com.atproto.space.getBlob`). Answers a [`BlobData`], or null when the
+/// space holds no such blob. Refuses anything but a PNG, JPEG, GIF, WebP, or
+/// AVIF image of at most 1 MiB. Needs `spaces:read` and the caller's session.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct CallerSpaceGetBlob {
+    pub space: String,
+    pub repo: String,
+    pub cid: String,
+}
+
 /// A page of `repo`'s records in one collection of a space, read as the
 /// caller (`com.atproto.space.listRecords`). Answers the host's JSON. Needs
 /// `spaces:read` and the caller's session.
