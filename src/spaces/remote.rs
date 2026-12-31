@@ -632,7 +632,7 @@ pub struct SpaceBlob {
 
 /// An image blob from `repo`'s copy of `space`, as the caller, checked
 /// against `cid`. `None` when the space holds no such blob. Refuses anything
-/// but a raster image, and anything past [`MAX_IMAGE_BYTES`].
+/// but PNG, JPEG, GIF, WebP, and AVIF, and anything past [`MAX_IMAGE_BYTES`].
 pub async fn get_image(
     caller: Option<&CallerSession>,
     space: &str,
@@ -682,9 +682,10 @@ pub async fn get_image(
 }
 
 fn is_raster_image(mime_type: &str) -> bool {
-    mime_type
-        .strip_prefix("image/")
-        .is_some_and(|subtype| !subtype.is_empty() && !subtype.starts_with("svg"))
+    matches!(
+        mime_type,
+        "image/png" | "image/jpeg" | "image/gif" | "image/webp" | "image/avif"
+    )
 }
 
 /// A page of `repo`'s records in one collection of `space`, as the caller.
@@ -1231,7 +1232,10 @@ mod tests {
     fn only_a_raster_image_is_an_image() {
         assert!(is_raster_image("image/png"));
         assert!(is_raster_image("image/webp"));
+        assert!(is_raster_image("image/avif"));
         assert!(!is_raster_image("image/svg+xml"));
+        assert!(!is_raster_image("image/bmp"));
+        assert!(!is_raster_image("image/x-icon"));
         assert!(!is_raster_image("image/"));
         assert!(!is_raster_image("text/html"));
         assert!(!is_raster_image(""));
