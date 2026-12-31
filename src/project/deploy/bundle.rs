@@ -63,7 +63,7 @@ pub fn unpack(archive: &[u8], dest: &Path) -> Result<(), Vec<Diagnostic>> {
         if !allowed(&path) {
             problems.push(Diagnostic::error(
                 path,
-                "is not part of a project; a bundle holds happyview.toml, src/ and .happyview/build/<module>.wasm",
+                "is not part of a project; a bundle holds happyview.toml, its tsconfig.json or jsconfig.json, src/, and .happyview/build/<module>.wasm",
             ));
             continue;
         }
@@ -190,7 +190,8 @@ fn normalize(raw: &str) -> Result<String, &'static str> {
 }
 
 fn allowed(path: &str) -> bool {
-    if path == crate::config::project::PROJECT_FILE {
+    if path == crate::config::project::PROJECT_FILE || crate::project::aliases::is_root_config(path)
+    {
         return true;
     }
     if path.starts_with("src/") {
@@ -301,6 +302,22 @@ mod tests {
         assert_eq!(read("src/lexicons/com/example/thing.json"), b"{}");
         assert_eq!(read("src/thing.lua"), b"return 1");
         assert_eq!(read(".happyview/build/format.wasm"), b"\0asm");
+    }
+
+    #[test]
+    fn the_editor_configs_beside_happyview_toml_are_part_of_a_project() {
+        let (dir, result) = unpacked(&[
+            Entry::File("tsconfig.json", b"{}"),
+            Entry::File("jsconfig.json", b"{}"),
+            Entry::File("tsconfig.base.json", b"{}"),
+        ]);
+        result.unwrap();
+        assert!(dir.path().join("tsconfig.base.json").is_file());
+        let found = problems(&[
+            Entry::File("package.json", b"{}"),
+            Entry::File("config/tsconfig.json", b"{}"),
+        ]);
+        assert_eq!(found.len(), 2, "{found:?}");
     }
 
     #[test]

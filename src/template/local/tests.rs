@@ -104,6 +104,33 @@ async fn add_writes_the_files_keeps_the_package_and_says_what_it_needs() {
 }
 
 #[tokio::test]
+async fn add_gives_the_projects_own_paths_the_default_alias() {
+    let project = fixture_project();
+    write_tree(
+        project.path(),
+        &[(
+            "tsconfig.json",
+            "{ \"compilerOptions\": { \"paths\": { \"~/*\": [\"src/lib/*\"] } } }\n",
+        )],
+    );
+    let pkg = package_dir("1.0.0", "return {}\n");
+    write_tree(
+        pkg.path(),
+        &[(
+            "src/lib/templates/bookmarks/feed.ts",
+            "import { x } from '@/lib/templates/bookmarks/x';\n",
+        )],
+    );
+    let (code, out) = add_dir(project.path(), pkg.path(), &BTreeMap::new()).await;
+    assert_eq!(code, 0, "{out}");
+    assert!(out.contains("updated: tsconfig.json"), "{out}");
+    assert_eq!(
+        read(project.path(), "tsconfig.json"),
+        "{ \"compilerOptions\": { \"paths\": { \"@/*\": [\"src/*\"], \"~/*\": [\"src/lib/*\"] } } }\n"
+    );
+}
+
+#[tokio::test]
 async fn a_conflicting_file_gets_markers_or_the_choice_given() {
     let project = fixture_project();
     write_tree(project.path(), &[(SCRIPT, "return 'mine'\n")]);

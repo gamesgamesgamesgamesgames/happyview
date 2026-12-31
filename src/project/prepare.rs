@@ -1,15 +1,19 @@
 //! Preparing a project snapshot: every handler, module and test through its
 //! interpreter's `validate`, kept as the artifact a run loads, and every
-//! literal relative import checked against the result.
+//! literal local import checked against the result.
 
+use std::collections::BTreeSet;
 use std::path::Path;
 
 use crate::AppState;
 use crate::catalog::path_string;
-use crate::plugin::{ChunkRole, ImportRef, PreparedArtifact, ScriptErrorKind};
+use crate::plugin::loader::BUILTIN_PREFIX;
+use crate::plugin::{ChunkRole, ImportRef, PluginType, PreparedArtifact, ScriptErrorKind};
+use crate::project::aliases::Aliases;
 use crate::project::boot::Installed;
 use crate::project::build::{BuildEnv, Diagnostic};
-use crate::project::modules::{is_relative, resolve_module};
+use crate::project::lexicons::Leniency;
+use crate::project::modules::{ModuleError, is_relative, resolve_module};
 use crate::project::snapshot::{ProjectScript, ProjectSnapshot, ScriptBody};
 use crate::script::checks::{self, InterpreterCheck};
 
@@ -158,9 +162,11 @@ pub async fn prepare_files(
     (diagnostics, found)
 }
 
-/// Each literal relative import must name a module `snapshot` holds, inside
-/// `src/`, in a language the importing file's interpreter claims. A bare
-/// name is a library and is not the build's to resolve.
+/// Each literal relative import, and each name an alias matches, must name
+/// a module `snapshot` holds, inside `src/`, in a language the importing
+/// file's interpreter claims. Any other name is a built-in's or a library's
+/// and is not the build's to resolve, and so is an aliased name that misses
+/// when an installed library answers to it, as one would at run time.
 ///
 /// Only meaningful once every file that should be in `snapshot` is: run
 /// against a build that has already dropped a file for its own error, a
@@ -169,15 +175,23 @@ pub async fn check_imports(
     env: &BuildEnv,
     snapshot: &ProjectSnapshot,
     found: &[FileImports],
+    leniency: Leniency,
 ) -> Vec<Diagnostic> {
+    let libraries: BTreeSet<String> = env
+        .plugins
+        .list_by_type(PluginType::Library)
+        .await
+        .iter()
+        .filter_map(|plugin| plugin.namespace().map(str::to_string))
+        .collect();
     let mut out = Vec::new();
     for file in found {
-        let relative: Vec<&ImportRef> = file
+        let local: Vec<&ImportRef> = file
             .imports
             .iter()
-            .filter(|i| is_relative(&i.specifier))
+            .filter(|i| is_local(snapshot, &file.language_id, &i.specifier))
             .collect();
-        if relative.is_empty() {
+        if local.is_empty() {
             continue;
         }
         let extensions: Vec<String> = env
@@ -186,21 +200,66 @@ pub async fn check_imports(
             .await
             .map(|p| p.extensions().into_iter().map(str::to_string).collect())
             .unwrap_or_default();
-        for import in relative {
-            if let Err(e) = resolve_module(
+        for import in local {
+            match resolve_module(
                 snapshot,
                 &import.specifier,
                 &file.path,
                 &extensions,
                 &file.language_id,
             ) {
-                out.push(
+                Ok(_) => {}
+                Err(ModuleError::NotFound(_))
+                    if !is_relative(&import.specifier) && libraries.contains(&import.specifier) => {
+                }
+                Err(ModuleError::NotRelative { .. }) => {}
+                Err(e) if is_relative(&import.specifier) => out.push(
                     Diagnostic::error(file.path.as_str(), e.to_string()).at_line(Some(import.line)),
-                );
+                ),
+                Err(e) => {
+                    let message = if catch_all(snapshot, &import.specifier) {
+                        format!(
+                            "{e}; no installed library is named '{}' either",
+                            import.specifier
+                        )
+                    } else {
+                        e.to_string()
+                    };
+                    let diagnostic = match leniency {
+                        Leniency::Strict => Diagnostic::error(file.path.as_str(), message),
+                        Leniency::Lenient => Diagnostic::warning(file.path.as_str(), message),
+                    };
+                    out.push(diagnostic.at_line(Some(import.line)));
+                }
             }
         }
     }
     out
+}
+
+/// Whether the alias `specifier` matches begins with its wildcard, so it
+/// takes library names too.
+fn catch_all(snapshot: &ProjectSnapshot, specifier: &str) -> bool {
+    snapshot
+        .aliases
+        .as_ref()
+        .and_then(|aliases| aliases.expand(specifier))
+        .and_then(|expansion| expansion.pattern)
+        .is_some_and(|pattern| pattern.starts_with('*'))
+}
+
+/// Whether the build checks `specifier`: a relative path, or a name one of
+/// the project's aliases maps for this language. A built-in's name never
+/// reaches the aliases at run time, so it is not checked against them.
+fn is_local(snapshot: &ProjectSnapshot, language: &str, specifier: &str) -> bool {
+    is_relative(specifier)
+        || (Aliases::applies_to(language)
+            && !specifier.starts_with(BUILTIN_PREFIX)
+            && snapshot
+                .aliases
+                .as_ref()
+                .and_then(|aliases| aliases.expand(specifier))
+                .is_some())
 }
 
 /// Build the project at `root` and serve it: the one path every build that

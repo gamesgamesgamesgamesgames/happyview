@@ -77,7 +77,7 @@ async fn prepare_snapshot(app: &TestApp, snap: &mut ProjectSnapshot) -> Vec<Diag
     let env = BuildEnv::from_state(&app.state);
     let (mut diagnostics, found) = prepare_files(&env, snap).await;
     if !has_errors(&diagnostics) {
-        diagnostics.extend(check_imports(&env, snap, &found).await);
+        diagnostics.extend(check_imports(&env, snap, &found, Default::default()).await);
     }
     diagnostics
 }
@@ -272,6 +272,165 @@ async fn build_snapshot_prepares_what_it_builds_and_refuses_a_broken_import() {
         errors
             .iter()
             .any(|d| d.path == Path::new("src/jobs/tick.echo") && d.line == Some(1)),
+        "{errors:?}"
+    );
+    std::fs::remove_dir_all(root).ok();
+}
+
+/// A name the project's tsconfig.json maps is checked as a relative path is,
+/// and a bare name nothing maps is still left to the libraries.
+#[tokio::test]
+async fn build_snapshot_checks_an_aliased_import_against_the_project() {
+    let Some(app) = app().await else { return };
+    app.state
+        .plugin_registry
+        .register(echo_interpreter::plugin_with_extensions(
+            "typescript",
+            &["ts"],
+        ))
+        .await;
+    let root = project_dir(&[
+        (
+            "tsconfig.json",
+            "{\n  // the editor's aliases\n  \"compilerOptions\": { \"paths\": { \"@/*\": [\"./src/*\"], }, },\n}\n",
+        ),
+        (
+            "src/jobs/tick.ts",
+            "import @/lib/format\nimport happyview.db\nvalue:none",
+        ),
+        ("src/lib/format.ts", "no-handle, a module"),
+    ]);
+    let report = build_snapshot(&app.state, &root, BuildOptions::default())
+        .await
+        .unwrap_or_else(|d| panic!("{d:?}"));
+    assert_eq!(
+        report
+            .snapshot
+            .aliases
+            .as_ref()
+            .and_then(|a| a.config.as_deref()),
+        Some("tsconfig.json")
+    );
+
+    std::fs::write(
+        root.join("src/jobs/tick.ts"),
+        "import @/lib/nothing\nvalue:none",
+    )
+    .unwrap();
+    let errors = build_snapshot(&app.state, &root, BuildOptions::default())
+        .await
+        .err()
+        .expect("an alias naming nothing fails the build");
+    assert!(
+        errors.iter().any(|d| d.path == Path::new("src/jobs/tick.ts")
+            && d.line == Some(1)
+            && d.message
+                == "no module '@/lib/nothing' from src/jobs/tick.ts: it matches the alias '@/*' in tsconfig.json, and looked for src/lib/nothing.ts"),
+        "{errors:?}"
+    );
+    std::fs::remove_dir_all(root).ok();
+}
+
+/// Boot must keep serving a project that built before aliases existed: a
+/// miss through the default alias and a config the aliases can't use are
+/// warnings there, and still errors for a check or a deploy.
+#[tokio::test]
+async fn the_boot_build_serves_through_alias_problems_that_fail_a_check() {
+    let Some(app) = app().await else { return };
+    app.state
+        .plugin_registry
+        .register(echo_interpreter::plugin_with_extensions(
+            "typescript",
+            &["ts"],
+        ))
+        .await;
+    let root = project_dir(&[("src/jobs/tick.ts", "import @/lib/nothing\nvalue:none")]);
+    let errors = build_snapshot(&app.state, &root, BuildOptions::default())
+        .await
+        .err()
+        .expect("a check refuses the miss");
+    assert!(has_errors(&errors), "{errors:?}");
+    let installed = happyview::project::boot::build_and_install(&app.state, &root)
+        .await
+        .unwrap_or_else(|d| panic!("boot must serve it: {d:?}"));
+    assert!(
+        installed
+            .warnings
+            .iter()
+            .any(|d| d.path == Path::new("src/jobs/tick.ts")
+                && d.message.starts_with("no module '@/lib/nothing'")),
+        "{:?}",
+        installed.warnings
+    );
+
+    std::fs::write(
+        root.join("tsconfig.json"),
+        r#"{ "extends": "./tsconfig.gone.json", "compilerOptions": { "paths": { "~/*": ["src\\*", "src/*/*"] } } }"#,
+    )
+    .unwrap();
+    std::fs::write(root.join("src/jobs/tick.ts"), "value:none").unwrap();
+    std::fs::create_dir_all(root.join("src/lib")).unwrap();
+    std::fs::write(root.join("src/lib/format.ts"), "no-handle, a module").unwrap();
+    std::fs::write(
+        root.join("src/jobs/tock.ts"),
+        "import @/lib/format\nvalue:none",
+    )
+    .unwrap();
+    assert!(
+        build_snapshot(&app.state, &root, BuildOptions::default())
+            .await
+            .is_err(),
+        "a check refuses the config"
+    );
+    let installed = happyview::project::boot::build_and_install(&app.state, &root)
+        .await
+        .unwrap_or_else(|d| panic!("boot must serve it: {d:?}"));
+    assert!(
+        installed
+            .warnings
+            .iter()
+            .any(|d| d.path == Path::new("tsconfig.json")
+                && d.message.contains("imports take the default '@/*' alias")),
+        "{:?}",
+        installed.warnings
+    );
+    assert!(
+        !installed
+            .warnings
+            .iter()
+            .any(|d| d.message.contains("@/lib/format")),
+        "the default alias still finds the module: {:?}",
+        installed.warnings
+    );
+    std::fs::remove_dir_all(root).ok();
+}
+
+/// A catch-all alias takes library names too, so a miss says the library
+/// is missing as well.
+#[tokio::test]
+async fn a_catch_all_alias_miss_names_the_missing_library() {
+    let Some(app) = app().await else { return };
+    app.state
+        .plugin_registry
+        .register(echo_interpreter::plugin_with_extensions(
+            "typescript",
+            &["ts"],
+        ))
+        .await;
+    let root = project_dir(&[
+        (
+            "tsconfig.json",
+            r#"{ "compilerOptions": { "paths": { "*": ["src/lib/*"] } } }"#,
+        ),
+        ("src/jobs/tick.ts", "import happyview.db\nvalue:none"),
+    ]);
+    let errors = build_snapshot(&app.state, &root, BuildOptions::default())
+        .await
+        .err()
+        .expect("an uninstalled library fails the build");
+    assert!(
+        errors.iter().any(|d| d.message
+            == "no module 'happyview.db' from src/jobs/tick.ts: it matches the alias '*' in tsconfig.json, and looked for src/lib/happyview.db.ts; no installed library is named 'happyview.db' either"),
         "{errors:?}"
     );
     std::fs::remove_dir_all(root).ok();

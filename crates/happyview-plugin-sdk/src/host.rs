@@ -1639,11 +1639,15 @@ pub fn test_report(report: &TestReport) -> Result<(), PluginError> {
     }
 }
 
-/// Resolve a relative import against the project the running script belongs
-/// to. A miss is an error whose code is `NOT_FOUND` and whose message names
-/// the specifier, the importer, and a same-named file in another language if
-/// one exists; a dashboard script hears that local modules come from a
-/// project. Needs `script:host`.
+/// Resolve an import against the project the running script belongs to: a
+/// relative path, or a bare name the project's `tsconfig.json` or
+/// `jsconfig.json` maps for a JavaScript or TypeScript script. A miss is an
+/// error whose code is `NOT_FOUND` and whose message names the specifier, the
+/// importer, and what was looked for. A bare name no alias maps is
+/// `BAD_INPUT`, as it is from a host that predates aliases, and the
+/// interpreter looks among the libraries for it; a dashboard script hears
+/// `UNSUPPORTED`, since local modules come from a project. Needs
+/// `script:host`.
 pub fn module_resolve(request: &ModuleResolve) -> Result<ResolvedModule, PluginError> {
     #[cfg(target_arch = "wasm32")]
     {
