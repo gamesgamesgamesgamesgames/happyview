@@ -28,14 +28,18 @@ pub const APPLIED_KEY: &str = "default_plugins.applied";
 /// on until the next boot.
 const PER_SOURCE_TIMEOUT: Duration = Duration::from_secs(120);
 
-/// Apply the configured default plugins in the background, so a slow or
-/// unreachable source never holds up boot or the HTTP server.
+/// Apply the configured default plugins, then the default templates (which
+/// may need them), in the background, so a slow or unreachable source never
+/// holds up boot or the HTTP server.
 pub fn spawn(state: &AppState) {
-    if state.config.default_plugins.is_empty() {
+    if state.config.default_plugins.is_empty() && state.config.default_templates.is_empty() {
         return;
     }
     let state = state.clone();
-    tokio::spawn(async move { apply(&state).await });
+    tokio::spawn(async move {
+        apply(&state).await;
+        super::default_templates::apply(&state).await;
+    });
 }
 
 /// Install each configured source not yet applied, recording each one that
@@ -131,7 +135,7 @@ pub async fn apply(state: &AppState) {
     }
 }
 
-async fn project_of(reference: &RegistryRef) -> Result<RegistryProjectRef, LookupError> {
+pub(super) async fn project_of(reference: &RegistryRef) -> Result<RegistryProjectRef, LookupError> {
     let (channel, version) = match &reference.pick {
         Pick::Channel(channel) => (Some(channel.clone()), None),
         Pick::Version(version) => (None, Some(version.clone())),

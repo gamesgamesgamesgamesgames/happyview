@@ -80,6 +80,7 @@ pub async fn time_on_version(
 const INTERNAL_SETTING_KEYS: &[&str] = &[
     crate::feature_flags::FeatureFlag::SPACES_PDS_MIGRATION,
     crate::admin::default_plugins::APPLIED_KEY,
+    crate::admin::default_templates::APPLIED_KEY,
     "happyview.require.loaded",
     "jetstream_cursor",
     "jetstream_host",

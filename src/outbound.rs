@@ -273,6 +273,7 @@ pub fn install_for(config: &crate::config::Config, dev: bool) {
         config.telemetry_collector_url.clone(),
     ];
     urls.extend(config.default_plugins.iter().cloned());
+    urls.extend(config.default_templates.iter().cloned());
     for var in ["PLUGIN_REGISTRY_URL", "PLUGIN_URLS"] {
         if let Some(value) = crate::config::vars::var(var) {
             urls.extend(value.split(',').map(str::to_string));

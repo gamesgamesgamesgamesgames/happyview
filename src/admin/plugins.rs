@@ -786,7 +786,7 @@ pub(super) async fn list(
 // ---------------------------------------------------------------------------
 
 /// The registry installs resolve against: the one the catalogue reads.
-fn registry_source(state: &AppState) -> Result<&RegistrySource, AppError> {
+pub(super) fn registry_source(state: &AppState) -> Result<&RegistrySource, AppError> {
     let config = &state.official_registry_config;
     match &config.registry {
         Some(source) if !config.disabled => Ok(source),
@@ -796,7 +796,7 @@ fn registry_source(state: &AppState) -> Result<&RegistrySource, AppError> {
     }
 }
 
-fn check_selector(selector: &RegistrySelector) -> Result<(), AppError> {
+pub(super) fn check_selector(selector: &RegistrySelector) -> Result<(), AppError> {
     match (&selector.channel, &selector.version) {
         (Some(_), Some(_)) => Err(AppError::BadRequest(
             "name a channel or a version, not both".into(),
@@ -811,7 +811,7 @@ fn check_selector(selector: &RegistrySelector) -> Result<(), AppError> {
 /// Why a version may not be installed, or `None` when it may. Says what an
 /// operator would act on: the publisher's state and reason, the registry
 /// not holding the files, or the version being suspect.
-fn not_installable_because(view: &VersionView) -> Option<String> {
+pub(super) fn not_installable_because(view: &VersionView) -> Option<String> {
     if view.installable() {
         return None;
     }

@@ -1403,8 +1403,9 @@ async fn boot(
     if state.project.load().root.is_some() {
         crate::project::boot::start_declared_backfills(&state).await;
     }
-    // `HAPPYVIEW_DEFAULT_PLUGINS`, in a task of its own: its sources are
-    // fetched over the network, and none of them may hold up serving.
+    // `HAPPYVIEW_DEFAULT_PLUGINS` and `HAPPYVIEW_DEFAULT_TEMPLATES`, in a task
+    // of their own: their sources are fetched over the network, and none of
+    // them may hold up serving.
     crate::admin::default_plugins::spawn(&state);
     drop(collections_rx);
 

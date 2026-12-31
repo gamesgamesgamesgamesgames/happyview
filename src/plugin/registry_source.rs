@@ -14,6 +14,10 @@ use serde::Deserialize;
 use super::official_registry::{
     CatalogueAuthor, CatalogueEntry, ChannelEntry, PluginSections, ReleaseEntry,
 };
+use super::publisher::Pick;
+
+/// The artifact type a template version carries.
+pub const TEMPLATE_ARTIFACT: &str = "at.happyproto.template.v1";
 
 /// How many versions one `listVersions` page asks for: the registry's own
 /// ceiling, so a project's whole history is usually one request.
@@ -220,6 +224,48 @@ impl RegistrySource {
         name: &str,
         version: &str,
     ) -> Result<Option<VersionView>, SourceError> {
+        self.version(client, did, name, version)
+            .await
+            .map(|v| v.filter(VersionView::is_plugin))
+    }
+
+    /// The version a channel points at, or `None` when the channel or the
+    /// version it names does not exist.
+    pub async fn resolve_channel(
+        &self,
+        client: &reqwest::Client,
+        did: &str,
+        name: &str,
+        channel: &str,
+    ) -> Result<Option<VersionView>, SourceError> {
+        self.channel(client, did, name, channel)
+            .await
+            .map(|v| v.filter(VersionView::is_plugin))
+    }
+
+    /// The template version `pick` names, or `None` when there is no such
+    /// version, or it isn't a template's.
+    pub async fn template_version(
+        &self,
+        client: &reqwest::Client,
+        did: &str,
+        name: &str,
+        pick: &Pick,
+    ) -> Result<Option<VersionView>, SourceError> {
+        let view = match pick {
+            Pick::Version(version) => self.version(client, did, name, version).await?,
+            Pick::Channel(channel) => self.channel(client, did, name, channel).await?,
+        };
+        Ok(view.filter(VersionView::is_template))
+    }
+
+    async fn version(
+        &self,
+        client: &reqwest::Client,
+        did: &str,
+        name: &str,
+        version: &str,
+    ) -> Result<Option<VersionView>, SourceError> {
         get_opt(
             client,
             "getVersion",
@@ -233,12 +279,9 @@ impl RegistrySource {
             &["VersionNotFound", "ProjectNotFound"],
         )
         .await
-        .map(|v: Option<VersionView>| v.filter(VersionView::is_plugin))
     }
 
-    /// The version a channel points at, or `None` when the channel or the
-    /// version it names does not exist.
-    pub async fn resolve_channel(
+    async fn channel(
         &self,
         client: &reqwest::Client,
         did: &str,
@@ -258,7 +301,6 @@ impl RegistrySource {
             &["ChannelNotFound", "VersionNotFound", "ProjectNotFound"],
         )
         .await
-        .map(|v: Option<VersionView>| v.filter(VersionView::is_plugin))
     }
 }
 
@@ -514,6 +556,13 @@ impl VersionView {
                 .is_none_or(|t| t == "at.happyproto.plugin.v1")
     }
 
+    /// Whether the version is a template's: its artifact is an
+    /// `at.happyproto.template.v1`, and it claims no other kind.
+    pub fn is_template(&self) -> bool {
+        self.kind.as_deref().is_none_or(|k| k == "template")
+            && self.artifact.kind.as_deref() == Some(TEMPLATE_ARTIFACT)
+    }
+
     /// Whether this version may be installed: its lifecycle allows it, the
     /// registry holds its bytes, and it isn't suspect. One the registry has
     /// not copied yet, or has lost at the source, has nothing to fetch. A
@@ -533,7 +582,8 @@ pub struct StrongRef {
     pub cid: String,
 }
 
-/// An `at.happyproto.plugin.v1`, as published.
+/// An `at.happyproto.plugin.v1`, as published. A template's
+/// `at.happyproto.template.v1` is read through it for its type and package.
 #[derive(Debug, Clone, Default, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct PluginArtifact {

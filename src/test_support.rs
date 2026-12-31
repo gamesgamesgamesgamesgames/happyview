@@ -318,6 +318,7 @@ pub fn test_config(backend: crate::db::DatabaseBackend) -> Config {
         auto_backfill: true,
         script_env_file: None,
         default_plugins: Vec::new(),
+        default_templates: Vec::new(),
     }
 }
 
