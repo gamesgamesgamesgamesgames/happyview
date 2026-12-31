@@ -7,4 +7,5 @@ pub mod local;
 pub mod manifest;
 pub mod merge;
 pub mod package;
+pub mod registry;
 pub mod store;

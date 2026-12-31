@@ -5,6 +5,7 @@ pub(crate) mod auth;
 mod database;
 mod dead_letters;
 pub mod default_plugins;
+pub mod default_templates;
 mod domains;
 mod editor;
 mod encryption;
