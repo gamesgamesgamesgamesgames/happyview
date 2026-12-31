@@ -237,7 +237,10 @@ fn src_problem(path: &str, id: &str) -> Option<String> {
 fn xrpc_script_nsid(path: &str, files: &Files) -> Option<String> {
     let rest = path.strip_prefix("src/lexicons/")?;
     let (dir, name) = rest.rsplit_once('/')?;
-    let (base, _) = name.rsplit_once('.')?;
+    let (base, extension) = name.rsplit_once('.')?;
+    if crate::project::layout::is_document(extension) {
+        return None;
+    }
     let (stem, action) = base.rsplit_once('.')?;
     if !matches!(action, "query" | "procedure") {
         return None;
@@ -591,6 +594,7 @@ pub(crate) mod tests {
     fn a_query_or_procedure_script_needs_its_network_lexicon_declared() {
         let mut files = package_files(&[
             ("src/lexicons/org/other/getStuff.query.ts", "x"),
+            ("src/lexicons/org/other/getStuff.query.md", "x"),
             (
                 "src/lexicons/dev/happyview/bookmarks/listBookmarks.query.ts",
                 "x",
