@@ -176,6 +176,18 @@ fn project_files(root: &Path) -> Result<Files, String> {
     if let Ok(bytes) = std::fs::read(root.join(PROJECT_FILE)) {
         files.insert(PROJECT_FILE.to_string(), bytes);
     }
+    let names =
+        std::fs::read_dir(root).map_err(|e| format!("could not read {}: {e}", root.display()))?;
+    for name in names
+        .flatten()
+        .filter_map(|e| e.file_name().into_string().ok())
+    {
+        if crate::project::aliases::is_root_config(&name)
+            && let Ok(bytes) = std::fs::read(root.join(&name))
+        {
+            files.insert(name, bytes);
+        }
+    }
     let src = root.join("src");
     if src.is_dir() {
         let under = crate::project::deploy::bundle::files_under(&src)

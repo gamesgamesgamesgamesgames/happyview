@@ -7,6 +7,7 @@ use std::path::Path;
 use serde::Deserialize;
 use serde::de::{Deserializer, MapAccess, Visitor};
 
+use super::deploy::drift::Files;
 use super::diagnostic::Diagnostic;
 
 /// Tried in this order at the project root; the first that exists is the
@@ -48,6 +49,9 @@ pub struct Aliases {
     pub config: Option<String>,
     /// Whether `paths` is [`DEFAULT_PATTERN`]'s, because no file declared any.
     pub default_paths: bool,
+    /// The file whose `paths` these are, `config` or one it extends. `None`
+    /// for the default.
+    pub declared_in: Option<String>,
     paths: Vec<Mapping>,
     /// Relative to the project root, `""` for the root itself.
     base_url: Option<String>,
@@ -82,6 +86,7 @@ impl Aliases {
         Self {
             config,
             default_paths: true,
+            declared_in: None,
             paths: vec![Mapping {
                 pattern: DEFAULT_PATTERN.to_string(),
                 targets: vec![DEFAULT_TARGET.to_string()],
@@ -105,6 +110,19 @@ impl Aliases {
     /// `baseUrl`, relative to the project root.
     pub fn base_url(&self) -> Option<&str> {
         self.base_url.as_deref()
+    }
+
+    /// The directory `paths` targets are relative to, from the project root:
+    /// `baseUrl`, else the directory of the file that declared them.
+    pub fn targets_base(&self) -> &str {
+        self.base_url
+            .as_deref()
+            .unwrap_or_else(|| self.declared_in.as_deref().map_or("", dir_of))
+    }
+
+    /// Whether `paths` declares `pattern` itself.
+    pub fn declares(&self, pattern: &str) -> bool {
+        self.paths.iter().any(|mapping| mapping.pattern == pattern)
     }
 
     /// Each pattern with the targets an import can use, relative to the
@@ -226,15 +244,24 @@ fn dir_of(path: &str) -> &str {
 /// error that fails the build: imports would otherwise resolve differently
 /// than the editor shows.
 pub fn load(root: &Path) -> (Option<Aliases>, Vec<Diagnostic>) {
+    load_from(Source::Dir(root))
+}
+
+/// [`load`] over a project's files as a bundle holds them.
+pub fn load_files(files: &Files) -> (Option<Aliases>, Vec<Diagnostic>) {
+    load_from(Source::Files(files))
+}
+
+fn load_from(source: Source<'_>) -> (Option<Aliases>, Vec<Diagnostic>) {
     let Some(config) = CONFIG_FILES
         .iter()
-        .find(|name| root.join(name).is_file())
+        .find(|name| source.exists(name))
         .map(|name| name.to_string())
     else {
         return (Some(Aliases::fallback(None, None)), Vec::new());
     };
     let mut reader = Reader {
-        root,
+        source,
         stack: Vec::new(),
         diagnostics: Vec::new(),
     };
@@ -272,6 +299,7 @@ pub fn load(root: &Path) -> (Option<Aliases>, Vec<Diagnostic>) {
         Some(Aliases {
             config: Some(config),
             default_paths: false,
+            declared_in: Some(file),
             paths,
             base_url,
         }),
@@ -293,8 +321,33 @@ struct Declared {
     mappings: Vec<Mapping>,
 }
 
+#[derive(Clone, Copy)]
+enum Source<'a> {
+    Dir(&'a Path),
+    Files(&'a Files),
+}
+
+impl Source<'_> {
+    fn exists(&self, rel: &str) -> bool {
+        match self {
+            Source::Dir(root) => root.join(rel).is_file(),
+            Source::Files(files) => files.contains_key(rel),
+        }
+    }
+
+    fn read(&self, rel: &str) -> Result<String, String> {
+        match self {
+            Source::Dir(root) => std::fs::read_to_string(root.join(rel)).map_err(|e| e.to_string()),
+            Source::Files(files) => match files.get(rel) {
+                None => Err("no such file".to_string()),
+                Some(bytes) => String::from_utf8(bytes.clone()).map_err(|e| e.to_string()),
+            },
+        }
+    }
+}
+
 struct Reader<'a> {
-    root: &'a Path,
+    source: Source<'a>,
     /// The files being read, outermost first, to catch a cycle.
     stack: Vec<String>,
     diagnostics: Vec<Diagnostic>,
@@ -313,7 +366,7 @@ impl Reader<'_> {
             ));
             return None;
         }
-        let text = match std::fs::read_to_string(self.root.join(rel)) {
+        let text = match self.source.read(rel) {
             Ok(text) => text,
             Err(e) => {
                 self.diagnostics
@@ -373,7 +426,7 @@ impl Reader<'_> {
             return None;
         }
         let path = normalize(&join(dir_of(rel), base));
-        let path = if path.ends_with(".json") || self.root.join(&path).is_file() {
+        let path = if path.ends_with(".json") || self.source.exists(&path) {
             path
         } else {
             format!("{path}.json")
