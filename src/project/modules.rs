@@ -166,8 +166,8 @@ fn resolve_alias<'s>(
         });
     };
     let mut message = format!(
-        "no module '{specifier}' from {referrer}: it matches the alias '{pattern}' in {}",
-        aliases.config
+        "no module '{specifier}' from {referrer}: it matches the alias '{pattern}'{}",
+        aliases.origin()
     );
     if !tried.is_empty() {
         message.push_str(&format!(", and looked for {}", tried.join(", ")));
@@ -649,5 +649,28 @@ mod tests {
         )
         .unwrap_err();
         assert!(matches!(err, ModuleError::NotFound(_)), "{err}");
+    }
+
+    #[test]
+    fn with_no_config_the_default_alias_resolves_and_its_miss_says_why() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut snap = snapshot(&[("src/lib/format.ts", "typescript")]);
+        snap.aliases = crate::project::aliases::load(dir.path()).0;
+        assert_eq!(
+            id_of(resolve_module(
+                &snap,
+                "@/lib/format",
+                "src/jobs/tick.ts",
+                &ts(),
+                "typescript"
+            )),
+            "src/lib/format.ts"
+        );
+        let err = resolve_module(&snap, "@/lib/nope", "src/jobs/tick.ts", &ts(), "typescript")
+            .unwrap_err();
+        assert_eq!(
+            err.to_string(),
+            "no module '@/lib/nope' from src/jobs/tick.ts: it matches the alias '@/*', the default since the project has no tsconfig.json or jsconfig.json, and looked for src/lib/nope.ts"
+        );
     }
 }

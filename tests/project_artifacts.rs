@@ -304,7 +304,11 @@ async fn build_snapshot_checks_an_aliased_import_against_the_project() {
         .await
         .unwrap_or_else(|d| panic!("{d:?}"));
     assert_eq!(
-        report.snapshot.aliases.as_ref().map(|a| a.config.as_str()),
+        report
+            .snapshot
+            .aliases
+            .as_ref()
+            .and_then(|a| a.config.as_deref()),
         Some("tsconfig.json")
     );
 

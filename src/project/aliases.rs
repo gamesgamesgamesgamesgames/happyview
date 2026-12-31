@@ -36,10 +36,18 @@ pub fn is_root_config(path: &str) -> bool {
     })
 }
 
+/// The alias a project has when no config file declares `paths`, which is
+/// also what the dashboard's editor and `hpy`'s scaffold assume.
+pub const DEFAULT_PATTERN: &str = "@/*";
+const DEFAULT_TARGET: &str = "src/*";
+
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Aliases {
-    /// The file read, relative to the project root.
-    pub config: String,
+    /// The file read, relative to the project root. `None` when there is
+    /// none.
+    pub config: Option<String>,
+    /// Whether `paths` is [`DEFAULT_PATTERN`]'s, because no file declared any.
+    pub default_paths: bool,
     paths: Vec<Mapping>,
     /// Relative to the project root, `""` for the root itself.
     base_url: Option<String>,
@@ -68,6 +76,51 @@ pub struct Expansion {
 impl Aliases {
     pub fn applies_to(language: &str) -> bool {
         LANGUAGES.contains(&language)
+    }
+
+    fn fallback(config: Option<String>, base_url: Option<String>) -> Self {
+        Self {
+            config,
+            default_paths: true,
+            paths: vec![Mapping {
+                pattern: DEFAULT_PATTERN.to_string(),
+                targets: vec![DEFAULT_TARGET.to_string()],
+            }],
+            base_url,
+        }
+    }
+
+    /// Where an alias comes from, as the words that follow its name in a
+    /// sentence.
+    pub fn origin(&self) -> String {
+        match (&self.config, self.default_paths) {
+            (Some(config), false) => format!(" in {config}"),
+            (Some(config), true) => format!(", the default since {config} declares no paths"),
+            (None, _) => {
+                ", the default since the project has no tsconfig.json or jsconfig.json".to_string()
+            }
+        }
+    }
+
+    /// `baseUrl`, relative to the project root.
+    pub fn base_url(&self) -> Option<&str> {
+        self.base_url.as_deref()
+    }
+
+    /// Each pattern with the targets an import can use, relative to the
+    /// project root, in the order they are tried.
+    pub fn usable_paths(&self) -> impl Iterator<Item = (&str, Vec<&str>)> {
+        self.paths.iter().map(|mapping| {
+            (
+                mapping.pattern.as_str(),
+                mapping
+                    .targets
+                    .iter()
+                    .map(String::as_str)
+                    .filter(|target| in_src(&target.replace('*', "x")))
+                    .collect(),
+            )
+        })
     }
 
     /// The paths `specifier` may name: the targets of the `paths` pattern it
@@ -166,17 +219,19 @@ fn dir_of(path: &str) -> &str {
     path.rsplit_once('/').map_or("", |(dir, _)| dir)
 }
 
-/// The project's aliases and what reading them raised. `None` when there is
-/// no config file, or it declares neither `paths` nor `baseUrl`. An error
-/// among the diagnostics fails the build: imports would otherwise resolve
-/// differently than the editor shows.
+/// The project's aliases and what reading them raised. Where neither the
+/// config file nor anything it extends declares `paths`, and where there is
+/// no config file, the project has [`DEFAULT_PATTERN`] mapped to `src/*`.
+/// `None` only when the config file could not be read, which comes with an
+/// error that fails the build: imports would otherwise resolve differently
+/// than the editor shows.
 pub fn load(root: &Path) -> (Option<Aliases>, Vec<Diagnostic>) {
     let Some(config) = CONFIG_FILES
         .iter()
         .find(|name| root.join(name).is_file())
         .map(|name| name.to_string())
     else {
-        return (None, Vec::new());
+        return (Some(Aliases::fallback(None, None)), Vec::new());
     };
     let mut reader = Reader {
         root,
@@ -189,38 +244,34 @@ pub fn load(root: &Path) -> (Option<Aliases>, Vec<Diagnostic>) {
         return (None, diagnostics);
     };
     let base_url = options.base_url;
-    let paths = match options.paths {
-        Some(Declared { file, mappings }) => {
-            let base = base_url
-                .clone()
-                .unwrap_or_else(|| dir_of(&file).to_string());
-            mappings
-                .into_iter()
-                .map(|Mapping { pattern, targets }| {
-                    let targets: Vec<String> = targets
-                        .iter()
-                        .map(|target| normalize(&join(&base, target)))
-                        .collect();
-                    for target in targets.iter().filter(|t| !in_src(&t.replace('*', "x"))) {
-                        diagnostics.push(Diagnostic::warning(
-                            file.as_str(),
-                            format!(
-                                "the alias '{pattern}' maps to {target}, which is outside src/; local modules can only come from inside it, so imports never use that target"
-                            ),
-                        ));
-                    }
-                    Mapping { pattern, targets }
-                })
-                .collect()
-        }
-        None => Vec::new(),
+    let Some(Declared { file, mappings }) = options.paths else {
+        return (Some(Aliases::fallback(Some(config), base_url)), diagnostics);
     };
-    if paths.is_empty() && base_url.is_none() {
-        return (None, diagnostics);
-    }
+    let base = base_url
+        .clone()
+        .unwrap_or_else(|| dir_of(&file).to_string());
+    let paths = mappings
+        .into_iter()
+        .map(|Mapping { pattern, targets }| {
+            let targets: Vec<String> = targets
+                .iter()
+                .map(|target| normalize(&join(&base, target)))
+                .collect();
+            for target in targets.iter().filter(|t| !in_src(&t.replace('*', "x"))) {
+                diagnostics.push(Diagnostic::warning(
+                    file.as_str(),
+                    format!(
+                        "the alias '{pattern}' maps to {target}, which is outside src/; local modules can only come from inside it, so imports never use that target"
+                    ),
+                ));
+            }
+            Mapping { pattern, targets }
+        })
+        .collect();
     (
         Some(Aliases {
-            config,
+            config: Some(config),
+            default_paths: false,
             paths,
             base_url,
         }),
@@ -586,13 +637,82 @@ mod tests {
         }
     }
 
+    fn at(aliases: &Aliases) -> Option<Expansion> {
+        aliases.expand("@/lib/format")
+    }
+
+    fn default_expansion() -> Option<Expansion> {
+        Some(Expansion {
+            pattern: Some(DEFAULT_PATTERN.into()),
+            inside: vec!["src/lib/format".into()],
+            outside: Vec::new(),
+        })
+    }
+
     #[test]
-    fn no_config_and_a_config_without_aliases_are_both_none() {
-        assert_eq!(loaded(&[]), (None, Vec::new()));
+    fn with_no_config_the_default_alias_maps_into_src() {
+        let a = aliases(&[]);
+        assert!(a.default_paths);
+        assert_eq!(a.config, None);
+        assert_eq!(at(&a), default_expansion());
+        assert_eq!(a.expand("lodash"), None);
         assert_eq!(
-            loaded(&[("tsconfig.json", r#"{"compilerOptions":{"strict":true}}"#)]),
-            (None, Vec::new())
+            a.origin(),
+            ", the default since the project has no tsconfig.json or jsconfig.json"
         );
+    }
+
+    #[test]
+    fn a_config_declaring_no_paths_gets_the_default_and_keeps_its_base_url() {
+        let a = aliases(&[("tsconfig.json", r#"{"compilerOptions":{"strict":true}}"#)]);
+        assert!(a.default_paths);
+        assert_eq!(at(&a), default_expansion());
+        assert_eq!(
+            a.origin(),
+            ", the default since tsconfig.json declares no paths"
+        );
+
+        let a = aliases(&[(
+            "jsconfig.json",
+            r#"{"compilerOptions":{"baseUrl":"./src"}}"#,
+        )]);
+        assert!(a.default_paths);
+        assert_eq!(a.base_url(), Some("src"));
+        assert_eq!(
+            inside(&a, "@/lib/format"),
+            ["src/lib/format", "src/@/lib/format"]
+        );
+    }
+
+    #[test]
+    fn paths_from_a_base_count_as_declared() {
+        let a = aliases(&[
+            (
+                "tsconfig.base.json",
+                r#"{"compilerOptions":{"paths":{"~/*":["src/*"]}}}"#,
+            ),
+            ("tsconfig.json", r#"{"extends":"./tsconfig.base.json"}"#),
+        ]);
+        assert!(!a.default_paths);
+        assert_eq!(at(&a), None);
+    }
+
+    #[test]
+    fn empty_paths_turn_the_default_off() {
+        let a = aliases(&[("tsconfig.json", r#"{"compilerOptions":{"paths":{}}}"#)]);
+        assert!(!a.default_paths);
+        assert_eq!(at(&a), None);
+    }
+
+    #[test]
+    fn usable_paths_leave_out_targets_outside_src() {
+        let (aliases, _) = loaded(&[(
+            "tsconfig.json",
+            r#"{"compilerOptions":{"paths":{"@/*":["src/*","lib/*"],"~x":["src/x"]}}}"#,
+        )]);
+        let aliases = aliases.unwrap();
+        let usable: Vec<(&str, Vec<&str>)> = aliases.usable_paths().collect();
+        assert_eq!(usable, [("@/*", vec!["src/*"]), ("~x", vec!["src/x"])]);
     }
 
     #[test]
@@ -601,7 +721,7 @@ mod tests {
             "tsconfig.json",
             r#"{"compilerOptions":{"paths":{"@/*":["./src/*"]}}}"#,
         )]);
-        assert_eq!(a.config, "tsconfig.json");
+        assert_eq!(a.config.as_deref(), Some("tsconfig.json"));
         assert_eq!(
             a.expand("@/lib/format"),
             Some(Expansion {
@@ -668,7 +788,7 @@ mod tests {
     #[test]
     fn base_url_alone_resolves_bare_names_beneath_it_and_a_miss_is_no_error() {
         let a = aliases(&[("jsconfig.json", r#"{"compilerOptions":{"baseUrl":"src"}}"#)]);
-        assert_eq!(a.config, "jsconfig.json");
+        assert_eq!(a.config.as_deref(), Some("jsconfig.json"));
         assert_eq!(
             a.expand("lib/format"),
             Some(Expansion {
@@ -691,7 +811,7 @@ mod tests {
                 r#"{"compilerOptions":{"paths":{"@js/*":["src/*"]}}}"#,
             ),
         ]);
-        assert_eq!(a.config, "tsconfig.json");
+        assert_eq!(a.config.as_deref(), Some("tsconfig.json"));
         assert!(a.expand("@ts/x").is_some());
         assert!(a.expand("@js/x").is_none());
     }
