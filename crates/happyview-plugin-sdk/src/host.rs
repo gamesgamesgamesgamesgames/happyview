@@ -29,10 +29,10 @@ use crate::wire::{
     CacheInvalidated, CacheRefreshed, CacheTarget, CallerAccount, CallerAssertion,
     CallerAssertionRequest, CallerBlobUpload, CallerEmail, CallerPdsProcedure, CallerRecordCreate,
     CallerRecordDelete, CallerRecordPut, CallerSpaceCreateRecord, CallerSpaceDeleteRecord,
-    CallerSpaceGetRecord, CallerSpaceListRecords, CallerSpaceListWriters, CallerSpacePutRecord,
-    CallerSpacesList, CallerXrpcProcedure, CallerXrpcQuery, HookCall, HookResult, IndexDelete,
-    IndexPut, JobCreate, JobGet, JobListAny, JobProgressRequest, JobView, Label, LabelsGet,
-    LinkedRepoBlobUpload, LinkedRepoCall, LinkedRepoInfo, LinkedRepoRecordCreate,
+    CallerSpaceGetBlob, CallerSpaceGetRecord, CallerSpaceListRecords, CallerSpaceListWriters,
+    CallerSpacePutRecord, CallerSpacesList, CallerXrpcProcedure, CallerXrpcQuery, HookCall,
+    HookResult, IndexDelete, IndexPut, JobCreate, JobGet, JobListAny, JobProgressRequest, JobView,
+    Label, LabelsGet, LinkedRepoBlobUpload, LinkedRepoCall, LinkedRepoInfo, LinkedRepoRecordCreate,
     LinkedRepoRecordDelete, LinkedRepoRecordPut, PanicReport, PluginError, RecordRef, RecordsCount,
     RecordsPage, RecordsQuery, RecordsSearch, ResolvedIdentity, ScriptLogRequest, SpaceDelete,
     SpaceInfo, SpaceInviteCreate, SpaceInviteInfo, SpaceMemberAdd, SpaceMemberInfo,
@@ -142,6 +142,7 @@ extern "C" {
     fn host_spaces_info(req_ptr: i32, req_len: i32) -> i64;
     fn host_caller_spaces_list(req_ptr: i32, req_len: i32) -> i64;
     fn host_caller_space_get_record(req_ptr: i32, req_len: i32) -> i64;
+    fn host_caller_space_get_blob(req_ptr: i32, req_len: i32) -> i64;
     fn host_caller_space_list_records(req_ptr: i32, req_len: i32) -> i64;
     fn host_caller_space_list_writers(req_ptr: i32, req_len: i32) -> i64;
     fn host_caller_space_create_record(req_ptr: i32, req_len: i32) -> i64;
@@ -1053,6 +1054,21 @@ pub fn caller_space_get_record(spec: &CallerSpaceGetRecord) -> Result<Option<Val
     #[cfg(target_arch = "wasm32")]
     {
         call_spec(host_caller_space_get_record, spec)
+    }
+    #[cfg(not(target_arch = "wasm32"))]
+    {
+        let _ = spec;
+        Err(HostError::NotWasm.into())
+    }
+}
+
+/// An image blob from a member's copy of a space, read as the caller
+/// wherever the space lives. `Ok(None)` means no such blob. Needs
+/// `spaces:read` and the caller's session.
+pub fn caller_space_get_blob(spec: &CallerSpaceGetBlob) -> Result<Option<BlobData>, PluginError> {
+    #[cfg(target_arch = "wasm32")]
+    {
+        call_spec(host_caller_space_get_blob, spec)
     }
     #[cfg(not(target_arch = "wasm32"))]
     {

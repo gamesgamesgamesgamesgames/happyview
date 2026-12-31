@@ -185,9 +185,8 @@ fn refusal(what: &str, status: reqwest::StatusCode, body: &str) -> RemoteSpaceEr
         | (_, "AuthRequired" | "InvalidToken" | "ExpiredToken" | "InsufficientScope") => {
             RemoteSpaceError::NotAuthorized(message)
         }
-        (_, "SpaceNotFound" | "RecordNotFound" | "RepoNotFound" | "NotFound") | (404, _) => {
-            RemoteSpaceError::NotFound(message)
-        }
+        (_, "SpaceNotFound" | "RecordNotFound" | "RepoNotFound" | "BlobNotFound" | "NotFound")
+        | (404, _) => RemoteSpaceError::NotFound(message),
         _ => RemoteSpaceError::Upstream(message),
     }
 }
@@ -516,6 +515,31 @@ async fn signed_answer(
     method: &str,
     extra: &[(&str, String)],
 ) -> Result<Answer, RemoteSpaceError> {
+    match signed_response(caller, space, base, audience, method, extra).await? {
+        Reply::Ok(response) => {
+            let body = bounded_text(method, response, MAX_READ_ANSWER).await?;
+            serde_json::from_str(&body).map(Answer::Json).map_err(|e| {
+                RemoteSpaceError::Upstream(format!("{method} answered with bad JSON: {e}"))
+            })
+        }
+        Reply::Refused(status, body) => Ok(Answer::Refused(status, body)),
+    }
+}
+
+/// What a host answered a signed read, before its body is read.
+enum Reply {
+    Ok(reqwest::Response),
+    Refused(reqwest::StatusCode, String),
+}
+
+async fn signed_response(
+    caller: &CallerSession,
+    space: &SpaceUri,
+    base: &str,
+    audience: &str,
+    method: &str,
+    extra: &[(&str, String)],
+) -> Result<Reply, RemoteSpaceError> {
     let state = &caller.app_state;
     let url = format!("{base}/xrpc/{method}");
 
@@ -535,12 +559,10 @@ async fn signed_answer(
             .await
             .map_err(|e| RemoteSpaceError::Upstream(format!("{method}: {e}")))?;
         let status = response.status();
-        let body = bounded_text(method, response, MAX_READ_ANSWER).await?;
         if status.is_success() {
-            return serde_json::from_str(&body).map(Answer::Json).map_err(|e| {
-                RemoteSpaceError::Upstream(format!("{method} answered with bad JSON: {e}"))
-            });
+            return Ok(Reply::Ok(response));
         }
+        let body = bounded_text(method, response, MAX_READ_ANSWER).await?;
         if attempt == 0
             && matches!(
                 refusal(method, status, &body),
@@ -550,7 +572,7 @@ async fn signed_answer(
             forget(&key);
             continue;
         }
-        return Ok(Answer::Refused(status, body));
+        return Ok(Reply::Refused(status, body));
     }
     unreachable!("the loop returns on its second attempt")
 }
@@ -597,6 +619,72 @@ pub async fn get_record(
         Err(RemoteSpaceError::NotFound(message)) if message.contains("RecordNotFound") => Ok(None),
         Err(e) => Err(e),
     }
+}
+
+/// The largest blob [`get_image`] takes.
+pub const MAX_IMAGE_BYTES: usize = 1024 * 1024;
+
+/// A blob read from a space, with the media type its host gave it.
+pub struct SpaceBlob {
+    pub bytes: bytes::Bytes,
+    pub mime_type: String,
+}
+
+/// An image blob from `repo`'s copy of `space`, as the caller, checked
+/// against `cid`. `None` when the space holds no such blob. Refuses anything
+/// but a raster image, and anything past [`MAX_IMAGE_BYTES`].
+pub async fn get_image(
+    caller: Option<&CallerSession>,
+    space: &str,
+    repo: &str,
+    cid: &str,
+) -> Result<Option<SpaceBlob>, RemoteSpaceError> {
+    const METHOD: &str = "com.atproto.space.getBlob";
+    let caller = require_session(caller)?;
+    let space = parse_space(space)?;
+    cid.parse::<cid::Cid>()
+        .map_err(|_| RemoteSpaceError::BadInput(format!("not a CID: {cid}")))?;
+    let pds = pds_of(&caller.app_state, repo).await?;
+    let params = [("repo", repo.to_string()), ("cid", cid.to_string())];
+    let response = match signed_response(caller, &space, &pds, repo, METHOD, &params).await? {
+        Reply::Ok(response) => response,
+        Reply::Refused(status, body) => {
+            return match refusal(METHOD, status, &body) {
+                RemoteSpaceError::NotFound(m) if m.contains("BlobNotFound") => Ok(None),
+                e => Err(e),
+            };
+        }
+    };
+    let mime_type = response
+        .headers()
+        .get(reqwest::header::CONTENT_TYPE)
+        .and_then(|v| v.to_str().ok())
+        .and_then(|v| v.split(';').next())
+        .map(|v| v.trim().to_ascii_lowercase())
+        .unwrap_or_default();
+    if !is_raster_image(&mime_type) {
+        return Err(RemoteSpaceError::Upstream(format!(
+            "blob {cid} is not a raster image: {mime_type:?}"
+        )));
+    }
+    let bytes = match crate::http_retry::read_limited(response, MAX_IMAGE_BYTES).await {
+        Ok(bytes) => bytes,
+        Err(crate::http_retry::BodyReadError::TooLarge(_)) => {
+            return Err(RemoteSpaceError::Upstream(format!(
+                "blob {cid} is larger than {MAX_IMAGE_BYTES} bytes"
+            )));
+        }
+        Err(e) => return Err(RemoteSpaceError::Upstream(format!("{METHOD}: {e}"))),
+    };
+    crate::spaces::native_client::check_blob_cid(&bytes, cid)
+        .map_err(|e| RemoteSpaceError::Upstream(e.to_string()))?;
+    Ok(Some(SpaceBlob { bytes, mime_type }))
+}
+
+fn is_raster_image(mime_type: &str) -> bool {
+    mime_type
+        .strip_prefix("image/")
+        .is_some_and(|subtype| !subtype.is_empty() && !subtype.starts_with("svg"))
 }
 
 /// A page of `repo`'s records in one collection of `space`, as the caller.
@@ -1132,6 +1220,111 @@ mod tests {
         .await
         .unwrap();
         assert!(missing.is_none());
+        forget(&cache_key(
+            member,
+            &caller.pds_auth,
+            &SpaceUri::parse(&space).unwrap(),
+        ));
+    }
+
+    #[test]
+    fn only_a_raster_image_is_an_image() {
+        assert!(is_raster_image("image/png"));
+        assert!(is_raster_image("image/webp"));
+        assert!(!is_raster_image("image/svg+xml"));
+        assert!(!is_raster_image("image/"));
+        assert!(!is_raster_image("text/html"));
+        assert!(!is_raster_image(""));
+    }
+
+    /// An image blob comes from the repo's PDS with the caller's credential,
+    /// checked against its CID; anything else is refused.
+    #[tokio::test]
+    async fn a_member_reads_an_image_blob_as_themselves() {
+        use serde_json::json;
+        use wiremock::matchers::{header, method, path, query_param};
+        use wiremock::{Mock, MockServer, ResponseTemplate};
+
+        let member = "did:plc:blobmember";
+        let group = "did:plc:blobgroup";
+        let (mut caller, member_pds) = caller_on_mock_pds(member).await;
+        let host = MockServer::start().await;
+        let plc = MockServer::start().await;
+        caller.app_state.config.plc_url = plc.uri();
+        Mock::given(method("GET"))
+            .and(path(format!("/{group}")))
+            .respond_with(ResponseTemplate::new(200).set_body_json(json!({
+                "id": group,
+                "service": [{
+                    "id": "#atproto_pds",
+                    "type": "AtprotoPersonalDataServer",
+                    "serviceEndpoint": host.uri(),
+                }],
+            })))
+            .mount(&plc)
+            .await;
+        Mock::given(method("GET"))
+            .and(path("/xrpc/com.atproto.space.getDelegationToken"))
+            .respond_with(ResponseTemplate::new(200).set_body_json(json!({ "token": "dt" })))
+            .expect(1)
+            .mount(&member_pds)
+            .await;
+        Mock::given(method("POST"))
+            .and(path("/xrpc/com.atproto.space.authorizeSpaceSync"))
+            .respond_with(ResponseTemplate::new(200).set_body_json(json!({ "credential": "cred" })))
+            .expect(1)
+            .mount(&host)
+            .await;
+
+        let png = b"\x89PNG fixture".to_vec();
+        let svg = b"<svg/>".to_vec();
+        let big = vec![0u8; MAX_IMAGE_BYTES + 1];
+        let cid_of = |bytes: &[u8]| crate::cid_verify::raw_cid(bytes).unwrap().to_string();
+        let (png_cid, svg_cid, big_cid) = (cid_of(&png), cid_of(&svg), cid_of(&big));
+        let wrong_cid = cid_of(b"other bytes");
+        let missing_cid = cid_of(b"missing");
+        for (cid, body, mime) in [
+            (&png_cid, png.clone(), "image/png"),
+            (&wrong_cid, png.clone(), "image/png"),
+            (&svg_cid, svg, "image/svg+xml"),
+            (&big_cid, big, "image/png"),
+        ] {
+            Mock::given(method("GET"))
+                .and(path("/xrpc/com.atproto.space.getBlob"))
+                .and(header("authorization", "Atproto-Space-Credential cred"))
+                .and(query_param("repo", group))
+                .and(query_param("cid", cid.as_str()))
+                .respond_with(ResponseTemplate::new(200).set_body_raw(body, mime))
+                .mount(&host)
+                .await;
+        }
+        Mock::given(method("GET"))
+            .and(path("/xrpc/com.atproto.space.getBlob"))
+            .and(query_param("cid", missing_cid.as_str()))
+            .respond_with(ResponseTemplate::new(400).set_body_json(json!({
+                "error": "BlobNotFound",
+            })))
+            .mount(&host)
+            .await;
+
+        let space = format!("at://{group}/space/org.atgrp.meta/self");
+        let read = async |cid: &str| get_image(Some(&caller), &space, group, cid).await;
+        let found = read(&png_cid).await.unwrap().unwrap();
+        assert_eq!(found.bytes.as_ref(), png.as_slice());
+        assert_eq!(found.mime_type, "image/png");
+        assert!(read(&missing_cid).await.unwrap().is_none());
+        for refused in [&wrong_cid, &svg_cid, &big_cid] {
+            assert_eq!(read(refused).await.err().unwrap().code(), "PDS_ERROR");
+        }
+        assert_eq!(read("not-a-cid").await.err().unwrap().code(), "BAD_INPUT");
+        assert_eq!(
+            get_image(None, &space, group, &png_cid)
+                .await
+                .err()
+                .unwrap()
+                .code(),
+            "NO_SESSION"
+        );
         forget(&cache_key(
             member,
             &caller.pds_auth,

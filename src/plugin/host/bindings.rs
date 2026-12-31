@@ -637,6 +637,28 @@ pub(crate) fn define_host_functions(
     )?;
 
     imports.define(
+        "host_caller_space_get_blob",
+        |caller, (req_ptr, req_len): (i32, i32)| {
+            Box::pin(async move {
+                host_app_caller_impl(
+                    caller,
+                    "host_caller_space_get_blob",
+                    req_ptr,
+                    req_len,
+                    crate::spaces::remote::RemoteSpaceError::code,
+                    |_state,
+                     _did,
+                     session,
+                     spec: happyview_plugin_sdk::wire::CallerSpaceGetBlob| async move {
+                        super::remote_spaces::get_blob(session, spec).await
+                    },
+                )
+                .await
+            })
+        },
+    )?;
+
+    imports.define(
         "host_caller_space_list_records",
         |caller, (req_ptr, req_len): (i32, i32)| {
             Box::pin(async move {

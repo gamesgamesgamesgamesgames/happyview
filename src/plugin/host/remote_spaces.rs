@@ -7,8 +7,9 @@ use std::sync::Arc;
 use serde_json::Value;
 
 use happyview_plugin_sdk::wire::{
-    CallerSpaceCreateRecord, CallerSpaceDeleteRecord, CallerSpaceGetRecord, CallerSpaceListRecords,
-    CallerSpaceListWriters, CallerSpacePutRecord, CallerSpacesList,
+    BlobData, CallerSpaceCreateRecord, CallerSpaceDeleteRecord, CallerSpaceGetBlob,
+    CallerSpaceGetRecord, CallerSpaceListRecords, CallerSpaceListWriters, CallerSpacePutRecord,
+    CallerSpacesList,
 };
 
 use crate::plugin::caller::CallerSession;
@@ -40,6 +41,18 @@ pub async fn get_record(
         &spec.rkey,
     )
     .await
+}
+
+pub async fn get_blob(
+    session: Option<Arc<CallerSession>>,
+    spec: CallerSpaceGetBlob,
+) -> Result<Option<BlobData>, RemoteSpaceError> {
+    let blob = remote::get_image(session.as_deref(), &spec.space, &spec.repo, &spec.cid).await?;
+    Ok(blob.map(|blob| BlobData {
+        size: blob.bytes.len() as u64,
+        bytes: blob.bytes.to_vec(),
+        mime_type: blob.mime_type,
+    }))
 }
 
 pub async fn list_records(
