@@ -1,6 +1,7 @@
 //! Templates: versioned project fragments an instance installs, upgrades,
 //! and removes.
 
+pub mod aliases;
 pub mod check;
 pub mod cli;
 pub mod local;

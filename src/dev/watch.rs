@@ -95,7 +95,11 @@ pub fn classify(root: &Path, plugins: Option<&Path>, path: &Path) -> Option<Chan
     if rel == Path::new("src") {
         return Some(Change::SrcDir);
     }
-    if rel.starts_with("src") {
+    if rel.starts_with("src")
+        || rel
+            .to_str()
+            .is_some_and(crate::project::aliases::is_root_config)
+    {
         return Some(Change::Source);
     }
     let build = Path::new(".happyview").join("build");
@@ -542,6 +546,15 @@ mod tests {
             None
         );
         assert_eq!(classify(root, None, Path::new("/p/.env")), None);
+        assert_eq!(
+            classify(root, None, Path::new("/p/tsconfig.json")),
+            Some(Change::Source)
+        );
+        assert_eq!(
+            classify(root, None, Path::new("/p/jsconfig.base.json")),
+            Some(Change::Source)
+        );
+        assert_eq!(classify(root, None, Path::new("/p/package.json")), None);
         assert_eq!(
             classify(root, None, Path::new("/p/.env.test")),
             Some(Change::TestEnv)

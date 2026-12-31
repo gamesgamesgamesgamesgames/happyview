@@ -1,14 +1,18 @@
-//! Resolving a relative import to a module in the project snapshot.
+//! Resolving an import to a module in the project snapshot: a relative path
+//! against its importer, or a name through the project's aliases.
 //!
 //! Pure over a snapshot: the run pins one when it starts, and resolving
 //! against that rather than the live one is what stops a rebuild mid-run
 //! mixing an old handler with a new module.
 
 use crate::catalog::path_string;
+use crate::project::aliases::{Aliases, Expansion};
 use crate::project::snapshot::{ProjectModule, ProjectSnapshot};
 
 #[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
 pub enum ModuleError {
+    /// Not a project module at all, which an interpreter takes as its cue
+    /// to look among the libraries.
     #[error(
         "'{specifier}' is not a relative path: a local module is named with './' or '../', and a bare name is a library"
     )]
@@ -96,6 +100,11 @@ fn strip_extension(path: &str) -> &str {
     }
 }
 
+/// The module `specifier` names from `referrer`. A relative path resolves
+/// against the referrer's directory. Any other name resolves through the
+/// project's aliases, for the languages they apply to, and is
+/// [`ModuleError::NotRelative`] when none applies: a built-in's or a
+/// library's name, which the interpreter looks up itself.
 pub fn resolve_module<'s>(
     snapshot: &'s ProjectSnapshot,
     specifier: &str,
@@ -103,6 +112,16 @@ pub fn resolve_module<'s>(
     extensions: &[String],
     language: &str,
 ) -> Result<&'s ProjectModule, ModuleError> {
+    if !is_relative(specifier)
+        && !specifier.contains('\\')
+        && let Some(aliases) = &snapshot.aliases
+        && Aliases::applies_to(language)
+        && let Some(expansion) = aliases.expand(specifier)
+    {
+        return resolve_alias(
+            snapshot, aliases, &expansion, specifier, referrer, extensions, language,
+        );
+    }
     let base = join(specifier, referrer)?;
     let tried = candidates(&base, extensions);
     // The extensions are the caller's today, but a file was claimed by the
@@ -118,6 +137,53 @@ pub fn resolve_module<'s>(
     Err(ModuleError::NotFound(not_found(
         snapshot, specifier, referrer, &base, &tried, extensions, language,
     )))
+}
+
+fn resolve_alias<'s>(
+    snapshot: &'s ProjectSnapshot,
+    aliases: &Aliases,
+    expansion: &Expansion,
+    specifier: &str,
+    referrer: &str,
+    extensions: &[String],
+    language: &str,
+) -> Result<&'s ProjectModule, ModuleError> {
+    let tried: Vec<String> = expansion
+        .inside
+        .iter()
+        .flat_map(|base| candidates(base, extensions))
+        .collect();
+    if let Some(module) = tried
+        .iter()
+        .filter_map(|path| snapshot.modules.get(path))
+        .find(|module| module.language_id == language)
+    {
+        return Ok(module);
+    }
+    let Some(pattern) = &expansion.pattern else {
+        return Err(ModuleError::NotRelative {
+            specifier: specifier.to_string(),
+        });
+    };
+    let mut message = format!(
+        "no module '{specifier}' from {referrer}: it matches the alias '{pattern}'{}",
+        aliases.origin()
+    );
+    if !tried.is_empty() {
+        message.push_str(&format!(", and looked for {}", tried.join(", ")));
+    }
+    if !expansion.outside.is_empty() {
+        message.push_str(&format!(
+            "; {} {} outside src/, and local modules can only come from inside it",
+            expansion.outside.join(", "),
+            if expansion.outside.len() == 1 {
+                "is"
+            } else {
+                "are"
+            }
+        ));
+    }
+    Err(ModuleError::NotFound(message))
 }
 
 fn not_found(
@@ -400,5 +466,211 @@ mod tests {
             "{message}"
         );
         assert!(message.contains("handler"), "{message}");
+    }
+
+    fn ts() -> Vec<String> {
+        vec!["ts".to_string()]
+    }
+
+    fn aliased(modules: &[(&str, &str)], tsconfig: &str) -> ProjectSnapshot {
+        let dir = tempfile::tempdir().unwrap();
+        std::fs::write(dir.path().join("tsconfig.json"), tsconfig).unwrap();
+        let (aliases, diagnostics) = crate::project::aliases::load(dir.path());
+        assert!(diagnostics.iter().all(|d| !d.is_error()), "{diagnostics:?}");
+        let mut snap = snapshot(modules);
+        snap.aliases = aliases;
+        snap
+    }
+
+    const AT: &str = r#"{"compilerOptions":{"paths":{"@/*":["src/*"]}}}"#;
+
+    #[test]
+    fn an_alias_resolves_to_the_same_module_as_its_relative_path() {
+        let snap = aliased(&[("src/lib/format.ts", "typescript")], AT);
+        for specifier in ["@/lib/format", "@/lib/format.ts", "../lib/format"] {
+            assert_eq!(
+                id_of(resolve_module(
+                    &snap,
+                    specifier,
+                    "src/jobs/tick.ts",
+                    &ts(),
+                    "typescript"
+                )),
+                "src/lib/format.ts",
+                "{specifier}"
+            );
+        }
+    }
+
+    #[test]
+    fn a_missing_target_falls_back_to_the_next() {
+        let snap = aliased(
+            &[("src/lib/format.ts", "typescript")],
+            r#"{"compilerOptions":{"paths":{"~/*":["src/generated/*","src/lib/*"]}}}"#,
+        );
+        assert_eq!(
+            id_of(resolve_module(
+                &snap,
+                "~/format",
+                "src/jobs/tick.ts",
+                &ts(),
+                "typescript"
+            )),
+            "src/lib/format.ts"
+        );
+    }
+
+    #[test]
+    fn an_alias_miss_names_the_alias_the_config_and_every_path_tried() {
+        let snap = aliased(
+            &[],
+            r#"{"compilerOptions":{"paths":{"@/*":["src/generated/*","src/*"]}}}"#,
+        );
+        let err = resolve_module(
+            &snap,
+            "@/lib/format",
+            "src/jobs/tick.ts",
+            &ts(),
+            "typescript",
+        )
+        .unwrap_err();
+        let ModuleError::NotFound(message) = &err else {
+            panic!("expected not found, got {err}");
+        };
+        assert_eq!(
+            message,
+            "no module '@/lib/format' from src/jobs/tick.ts: it matches the alias '@/*' in tsconfig.json, and looked for src/generated/lib/format.ts, src/lib/format.ts"
+        );
+    }
+
+    #[test]
+    fn an_alias_that_lands_outside_src_is_refused_and_says_why() {
+        let snap = aliased(
+            &[],
+            r#"{"compilerOptions":{"paths":{"@/*":["src/*"],"~config":["happyview.toml"]}}}"#,
+        );
+        let err =
+            resolve_module(&snap, "~config", "src/jobs/tick.ts", &ts(), "typescript").unwrap_err();
+        let ModuleError::NotFound(message) = &err else {
+            panic!("expected not found, got {err}");
+        };
+        assert_eq!(
+            message,
+            "no module '~config' from src/jobs/tick.ts: it matches the alias '~config' in tsconfig.json; happyview.toml is outside src/, and local modules can only come from inside it"
+        );
+        let err = resolve_module(
+            &snap,
+            "@/../../etc/passwd",
+            "src/jobs/tick.ts",
+            &ts(),
+            "typescript",
+        )
+        .unwrap_err();
+        assert!(
+            err.to_string().contains("../etc/passwd is outside src/"),
+            "{err}"
+        );
+    }
+
+    #[test]
+    fn a_name_no_alias_matches_is_still_not_a_project_module() {
+        let snap = aliased(&[("src/lib/format.ts", "typescript")], AT);
+        let err = resolve_module(
+            &snap,
+            "happyview.db",
+            "src/jobs/tick.ts",
+            &ts(),
+            "typescript",
+        )
+        .unwrap_err();
+        assert!(matches!(err, ModuleError::NotRelative { .. }), "{err}");
+    }
+
+    #[test]
+    fn a_base_url_miss_is_a_library_name_rather_than_an_error() {
+        let snap = aliased(
+            &[("src/lib/format.ts", "typescript")],
+            r#"{"compilerOptions":{"baseUrl":"src"}}"#,
+        );
+        assert_eq!(
+            id_of(resolve_module(
+                &snap,
+                "lib/format",
+                "src/jobs/tick.ts",
+                &ts(),
+                "typescript"
+            )),
+            "src/lib/format.ts"
+        );
+        let err = resolve_module(
+            &snap,
+            "happyview.db",
+            "src/jobs/tick.ts",
+            &ts(),
+            "typescript",
+        )
+        .unwrap_err();
+        assert!(matches!(err, ModuleError::NotRelative { .. }), "{err}");
+    }
+
+    #[test]
+    fn aliases_apply_to_javascript_and_typescript_only() {
+        let snap = aliased(
+            &[
+                ("src/lib/format.lua", "lua"),
+                ("src/lib/format.js", "javascript"),
+            ],
+            AT,
+        );
+        let err =
+            resolve_module(&snap, "@/lib/format", "src/jobs/tick.lua", &lua(), "lua").unwrap_err();
+        assert!(matches!(err, ModuleError::NotRelative { .. }), "{err}");
+        assert_eq!(
+            id_of(resolve_module(
+                &snap,
+                "@/lib/format",
+                "src/jobs/tick.js",
+                &["js".to_string()],
+                "javascript"
+            )),
+            "src/lib/format.js"
+        );
+    }
+
+    #[test]
+    fn an_aliased_module_in_another_language_is_not_resolved() {
+        let snap = aliased(&[("src/lib/format.ts", "javascript")], AT);
+        let err = resolve_module(
+            &snap,
+            "@/lib/format",
+            "src/jobs/tick.ts",
+            &ts(),
+            "typescript",
+        )
+        .unwrap_err();
+        assert!(matches!(err, ModuleError::NotFound(_)), "{err}");
+    }
+
+    #[test]
+    fn with_no_config_the_default_alias_resolves_and_its_miss_says_why() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut snap = snapshot(&[("src/lib/format.ts", "typescript")]);
+        snap.aliases = crate::project::aliases::load(dir.path()).0;
+        assert_eq!(
+            id_of(resolve_module(
+                &snap,
+                "@/lib/format",
+                "src/jobs/tick.ts",
+                &ts(),
+                "typescript"
+            )),
+            "src/lib/format.ts"
+        );
+        let err = resolve_module(&snap, "@/lib/nope", "src/jobs/tick.ts", &ts(), "typescript")
+            .unwrap_err();
+        assert_eq!(
+            err.to_string(),
+            "no module '@/lib/nope' from src/jobs/tick.ts: it matches the alias '@/*', the default since the project has no tsconfig.json or jsconfig.json, and looked for src/lib/nope.ts"
+        );
     }
 }

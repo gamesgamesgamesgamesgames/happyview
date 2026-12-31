@@ -249,7 +249,10 @@ async fn a_read_of_one_collection_locks_only_its_partition() {
                         limit: Some(10),
                         cursor: None,
                     };
-                    let page = query::records_query(&pool, backend, spec).await.unwrap();
+                    let page =
+                        query::records_query(&pool, backend, &CollectionIds::default(), spec)
+                            .await
+                            .unwrap();
                     assert_eq!(page.records.len(), 3);
                 })
                 .await,
@@ -269,7 +272,10 @@ async fn a_read_of_one_collection_locks_only_its_partition() {
                         limit: Some(10),
                         cursor: None,
                     };
-                    let page = query::records_query(&pool, backend, spec).await.unwrap();
+                    let page =
+                        query::records_query(&pool, backend, &CollectionIds::default(), spec)
+                            .await
+                            .unwrap();
                     assert_eq!(page.records.len(), 3);
                 })
                 .await,
@@ -283,7 +289,12 @@ async fn a_read_of_one_collection_locks_only_its_partition() {
                         did: None,
                         filter: None,
                     };
-                    assert_eq!(query::records_count(&pool, backend, spec).await.unwrap(), 3);
+                    assert_eq!(
+                        query::records_count(&pool, backend, &CollectionIds::default(), spec)
+                            .await
+                            .unwrap(),
+                        3
+                    );
                 })
                 .await,
             ),
@@ -297,7 +308,10 @@ async fn a_read_of_one_collection_locks_only_its_partition() {
                         query: "t".into(),
                         limit: None,
                     };
-                    let found = query::records_search(&pool, backend, spec).await.unwrap();
+                    let found =
+                        query::records_search(&pool, backend, &CollectionIds::default(), spec)
+                            .await
+                            .unwrap();
                     assert_eq!(found.len(), 3);
                 })
                 .await,
@@ -307,7 +321,7 @@ async fn a_read_of_one_collection_locks_only_its_partition() {
                 &post_leaf,
                 leaves_locked(&pool, async || {
                     assert!(
-                        query::records_get(&pool, backend, &uri)
+                        query::records_get(&pool, backend, &CollectionIds::default(), &uri)
                             .await
                             .unwrap()
                             .is_some()
@@ -326,7 +340,10 @@ async fn a_read_of_one_collection_locks_only_its_partition() {
                         limit: Some(10),
                         cursor: None,
                     };
-                    let page = query::backlinks_query(&pool, backend, spec).await.unwrap();
+                    let page =
+                        query::backlinks_query(&pool, backend, &CollectionIds::default(), spec)
+                            .await
+                            .unwrap();
                     assert_eq!(page.records.len(), 1);
                 })
                 .await,
@@ -350,12 +367,25 @@ async fn a_found_collection_id_is_kept_and_a_missing_one_is_not() {
             continue;
         }
         let store = RecordStore::new(db.pool.clone(), db.backend);
+        let ids = CollectionIds::default();
+        let count = async |collection: &str| {
+            let spec = RecordsCount {
+                collection: collection.to_string(),
+                filter: None,
+                did: None,
+            };
+            query::records_count(&db.pool, db.backend, &ids, spec)
+                .await
+                .unwrap()
+        };
         store
             .write_network(&db.pool, &[record(POST, "p0", json!({}))])
             .await
             .expect("seed");
         assert_eq!(store.count_collection(POST).await.unwrap(), 1);
         assert_eq!(store.count_collection(LIKE).await.unwrap(), 0);
+        assert_eq!(count(POST).await, 1);
+        assert_eq!(count(LIKE).await, 0);
         crate::db::query("UPDATE happyview_collections SET nsid = $1 WHERE nsid = $2")
             .bind(OTHERS[0])
             .bind(POST)
@@ -363,11 +393,13 @@ async fn a_found_collection_id_is_kept_and_a_missing_one_is_not() {
             .await
             .expect("rename");
         assert_eq!(store.count_collection(POST).await.unwrap(), 1);
+        assert_eq!(count(POST).await, 1);
         store
             .write_network(&db.pool, &[record(LIKE, "l0", json!({}))])
             .await
             .expect("seed");
         assert_eq!(store.count_collection(LIKE).await.unwrap(), 1);
+        assert_eq!(count(LIKE).await, 1);
         db.finish().await;
     }
 }

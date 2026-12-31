@@ -92,6 +92,7 @@ async fn renders_the_instances_lexicons_and_revalidates() {
     let etag = resp.headers()[header::ETAG].to_str().unwrap().to_string();
     let body = json_body(resp).await;
     assert_eq!(body["language_id"], "echo");
+    assert!(body["paths"].is_null(), "{body}");
     let input = rendered_input(&body);
     let nsids: Vec<&str> = input["lexicons"]
         .as_array()

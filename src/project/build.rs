@@ -13,6 +13,7 @@ use crate::lua::{ParsedTrigger, TriggerKind};
 use crate::plugin::{PluginExecutor, PluginRegistry};
 use crate::script::checks;
 
+use super::aliases;
 use super::describe;
 use super::diagnostic;
 use super::layout::{self, Claim, ExtensionClaims, LexiconIndex, Role};
@@ -27,7 +28,8 @@ pub use super::diagnostic::{Diagnostic, Severity};
 #[derive(Debug, Clone, Copy, Default)]
 pub struct BuildOptions {
     pub include_tests: bool,
-    /// Whether a lexicon's spec violations stop this build. Defaults to
+    /// Whether a lexicon's spec violations, a config the aliases can't use,
+    /// and an aliased import that names nothing stop this build. Defaults to
     /// `Strict`, so only the one caller that must not fail — boot — opts out.
     pub lexicons: super::lexicons::Leniency,
     /// Whether a script beside a declared network lexicon that doesn't
@@ -163,6 +165,14 @@ async fn build_once(
         Err(e) => return Err(vec![config_diagnostic(e)]),
     };
     let (files, mut diagnostics) = walk::walk_src(root);
+    let (aliases, alias_diagnostics) = match opts.lexicons {
+        lexicons::Leniency::Strict => aliases::load(root),
+        lexicons::Leniency::Lenient => {
+            let (aliases, diagnostics) = aliases::load_lenient(root);
+            (Some(aliases), diagnostics)
+        }
+    };
+    diagnostics.extend(alias_diagnostics);
     let claims = ExtensionClaims::from_registry(&env.plugins).await;
 
     // Lexicons first, because a script's trigger is read off the lexicon
@@ -481,6 +491,7 @@ async fn build_once(
         modules,
         tests,
         script_modules,
+        aliases,
     };
     // The interpreters see the files only now that every module exists, so
     // an import can be checked in the same pass that prepares it. Every file
@@ -490,7 +501,7 @@ async fn build_once(
     let (prepared, imports) = prepare::prepare_files(env, &mut snapshot).await;
     diagnostics.extend(prepared);
     if !diagnostic::has_errors(&diagnostics) {
-        diagnostics.extend(prepare::check_imports(env, &snapshot, &imports).await);
+        diagnostics.extend(prepare::check_imports(env, &snapshot, &imports, opts.lexicons).await);
     }
 
     diagnostic::sort(&mut diagnostics);

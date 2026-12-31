@@ -444,6 +444,20 @@ mod tests {
         assert!(!file.exists());
     }
 
+    #[test]
+    fn a_package_checks_with_the_default_alias() {
+        let mut files = package_files(&[]);
+        files.remove("src/lib/templates/bookmarks/util.lua");
+        let dir = tempfile::tempdir().unwrap();
+        write_package(dir.path(), &files);
+        let project = materialize(&read(dir.path()).unwrap(), false).unwrap();
+        let (aliases, diagnostics) = crate::project::aliases::load(project.path());
+        assert!(diagnostics.is_empty(), "{diagnostics:?}");
+        let aliases = aliases.unwrap();
+        assert!(aliases.default_paths);
+        assert_eq!(aliases.expand("@/lib/x").unwrap().inside, ["src/lib/x"]);
+    }
+
     #[tokio::test]
     async fn each_refusal_names_its_file() {
         let dir = tempfile::tempdir().unwrap();
