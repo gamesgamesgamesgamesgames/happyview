@@ -233,6 +233,14 @@ fn report(plan: &Plan, out: &mut dyn Write) {
         };
         let _ = writeln!(out, "  {what}: {}", change.path);
     }
+    for r in &plan.rewritten {
+        let imports = if r.imports == 1 { "import" } else { "imports" };
+        let _ = writeln!(
+            out,
+            "  rewrote {} {imports} in {} to relative paths, since the project doesn't map @/",
+            r.imports, r.path
+        );
+    }
     for nsid in &plan.network_added {
         let _ = writeln!(out, "  network lexicon declared: {nsid}");
     }

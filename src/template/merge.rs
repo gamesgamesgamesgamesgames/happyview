@@ -14,6 +14,7 @@ use crate::config::project::{InstalledTemplate, PROJECT_FILE};
 use crate::lexicon::compat::{self, Change, Compatibility, LexiconMatch};
 use crate::project::deploy::drift::Files;
 
+use super::imports::{self, RewrittenImports};
 use super::package::{Package, lexicon_id};
 
 /// How a conflict is settled.
@@ -203,6 +204,9 @@ pub struct Plan {
     /// `happyview.toml` settings whose operator value stays over the
     /// template's.
     pub settings_kept: Vec<String>,
+    /// The template files whose `@/` imports were made relative, for a
+    /// project that opted out of the default alias.
+    pub rewritten: Vec<RewrittenImports>,
     /// The `[templates]` entry written; `None` after a removal.
     pub entry: Option<InstalledTemplate>,
 }
@@ -465,6 +469,9 @@ pub fn add(
     if toml.installed(&id).is_some() {
         return Err(MergeError::AlreadyInstalled(id));
     }
+    let (package, rewritten) = for_project(project, package);
+    let package = &package;
+    let others = &others_as_installed(project, others);
     let mut b = Builder::new(project, opts, label(package), &[]);
     for (path, theirs) in &package.files {
         if let Some((other, shared)) = others.files.get(path) {
@@ -525,7 +532,9 @@ pub fn add(
     merged.owned.record(&mut entry);
     toml.set_installed(&id, &entry);
     keep_default_alias(&mut b, package);
-    Ok(finish(b, toml, merged, Vec::new(), Some(entry)))
+    let mut plan = finish(b, toml, merged, Vec::new(), Some(entry));
+    plan.rewritten = written(&plan, package, rewritten);
+    Ok(plan)
 }
 
 /// Upgrade the installed `base` to `package`.
@@ -554,6 +563,10 @@ pub fn upgrade(
             found: format!("{} ({})", base.id(), base.sha256),
         });
     }
+    let base = &imports::as_installed(project, base);
+    let (package, rewritten) = for_project(project, package);
+    let package = &package;
+    let others = &others_as_installed(project, others);
     let mut b = Builder::new(project, opts, label(package), &installed.detached);
     let paths: BTreeSet<&String> = base.files.keys().chain(package.files.keys()).collect();
     let mut breaking = Vec::new();
@@ -701,7 +714,9 @@ pub fn upgrade(
     merged.owned.record(&mut entry);
     toml.set_installed(&id, &entry);
     keep_default_alias(&mut b, package);
-    Ok(finish(b, toml, merged, breaking, Some(entry)))
+    let mut plan = finish(b, toml, merged, breaking, Some(entry));
+    plan.rewritten = written(&plan, package, rewritten);
+    Ok(plan)
 }
 
 /// Take the installed `base` out of `project`. With `keep_files`, every file
@@ -718,6 +733,8 @@ pub fn remove(
     let installed = toml
         .installed(&id)
         .ok_or_else(|| MergeError::NotInstalled(id.clone()))?;
+    let base = &imports::as_installed(project, base);
+    let others = &others_as_installed(project, others);
     let mut b = Builder::new(project, opts, label(base), &installed.detached);
     for (path, before) in &base.files {
         if b.detached.contains(path) || !project.contains_key(path) {
@@ -834,8 +851,47 @@ fn finish(
         network_added: merged.network_added,
         network_removed: merged.network_removed,
         settings_kept: merged.kept,
+        rewritten: Vec::new(),
         entry,
     }
+}
+
+/// `package` as it installs into `project`, its `@/` imports relative when
+/// the project opted out of the default alias.
+fn for_project(project: &Files, package: &Package) -> (Package, Vec<RewrittenImports>) {
+    if imports::needed(project, package) {
+        imports::relative(package)
+    } else {
+        (package.clone(), Vec::new())
+    }
+}
+
+/// The rewrites this plan writes into the project.
+fn written(
+    plan: &Plan,
+    package: &Package,
+    rewritten: Vec<RewrittenImports>,
+) -> Vec<RewrittenImports> {
+    rewritten
+        .into_iter()
+        .filter(|r| {
+            plan.changes.iter().any(|c| {
+                c.path == r.path
+                    && matches!(c.action, Action::Added | Action::Updated | Action::Adopted)
+            }) && plan.files.get(&r.path) == package.files.get(&r.path)
+        })
+        .collect()
+}
+
+/// `others` with each file the project holds rewritten taken in that form.
+fn others_as_installed(project: &Files, others: &Others) -> Others {
+    let mut out = others.clone();
+    for (path, (_, bytes)) in out.files.iter_mut() {
+        if let Some(text) = imports::installed_form(project, path, bytes) {
+            *bytes = text;
+        }
+    }
+    out
 }
 
 /// Set `[lexicons."<nsid>"] backfill` in `files`' happyview.toml.

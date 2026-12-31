@@ -131,6 +131,35 @@ async fn add_gives_the_projects_own_paths_the_default_alias() {
 }
 
 #[tokio::test]
+async fn add_makes_the_imports_relative_for_a_project_that_opted_out() {
+    let project = fixture_project();
+    let config = "{ \"compilerOptions\": { \"paths\": {} } }\n";
+    write_tree(project.path(), &[("tsconfig.json", config)]);
+    let pkg = package_dir("1.0.0", "return {}\n");
+    write_tree(
+        pkg.path(),
+        &[
+            (
+                "src/lib/templates/bookmarks/feed.ts",
+                "import { x } from '@/lib/templates/bookmarks/x';\n",
+            ),
+            ("src/lib/templates/bookmarks/x.ts", "export const x = 1;\n"),
+        ],
+    );
+    let (code, out) = add_dir(project.path(), pkg.path(), &BTreeMap::new()).await;
+    assert_eq!(code, 0, "{out}");
+    assert!(
+        out.contains("rewrote 1 import in src/lib/templates/bookmarks/feed.ts to relative paths"),
+        "{out}"
+    );
+    assert_eq!(
+        read(project.path(), "src/lib/templates/bookmarks/feed.ts"),
+        "import { x } from './x';\n"
+    );
+    assert_eq!(read(project.path(), "tsconfig.json"), config);
+}
+
+#[tokio::test]
 async fn a_conflicting_file_gets_markers_or_the_choice_given() {
     let project = fixture_project();
     write_tree(project.path(), &[(SCRIPT, "return 'mine'\n")]);

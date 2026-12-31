@@ -1171,3 +1171,95 @@ async fn a_template_script_for_a_declared_network_query_is_served_once_installed
         assert_eq!(handler.path, std::path::PathBuf::from(script), "{label}");
     }
 }
+
+/// A project that opted out of the default alias gets a template's `@/`
+/// imports as relative paths, and the upgrade after merges cleanly.
+#[tokio::test]
+async fn an_opted_out_project_installs_relative_imports_and_upgrades_cleanly() {
+    let _lock = common::db::acquire_test_lock().await;
+    const FEED: &str = "src/lib/templates/bookmarks/feed.ts";
+    const HELPER: &str = "src/lib/templates/bookmarks/x.ts";
+    for (pool, backend) in happyview::test_support::test_pools().await {
+        let label = format!("{backend:?}");
+        happyview::db::migrate(&pool, backend).await;
+        let app = app(pool.clone(), backend, None).await;
+        seed(&app).await;
+        let opted_out = Files::from([
+            ("happyview.toml".to_string(), Vec::new()),
+            (
+                "tsconfig.json".to_string(),
+                b"{ \"compilerOptions\": { \"paths\": {} } }\n".to_vec(),
+            ),
+        ]);
+        let reply = app.put_project(&opted_out, true).await;
+        assert_eq!(reply.status, 200, "{label}: {}", reply.body);
+
+        let saved = lexicon(SAVED, "one");
+        let feed = |n: u8| {
+            format!(
+                "import {{ x }} from \"@/lib/templates/bookmarks/x\";\nexport const feed = () => x + {n};\n"
+            )
+        };
+        let v1 = app.serve(
+            "v1.tar.gz",
+            package(
+                "1.0.0",
+                "",
+                &[
+                    (SAVED_PATH, saved.as_str()),
+                    (FEED, feed(1).as_str()),
+                    (HELPER, "export const x = 1;\n"),
+                ],
+            ),
+        );
+        let preview = app.preview(&v1).await;
+        assert_eq!(preview.status, 200, "{label}: {}", preview.body);
+        assert_eq!(
+            preview.body["imports_rewritten"],
+            json!([{ "path": FEED, "imports": 1 }]),
+            "{label}: {}",
+            preview.body
+        );
+        let reply = app.install(&v1, json!({})).await;
+        assert_eq!(reply.status, 200, "{label}: {}", reply.body);
+        let files = app.files().await;
+        assert_eq!(
+            String::from_utf8(files[FEED].clone()).unwrap(),
+            "import { x } from \"./x\";\nexport const feed = () => x + 1;\n",
+            "{label}"
+        );
+        assert_eq!(
+            files["tsconfig.json"], opted_out["tsconfig.json"],
+            "{label}"
+        );
+
+        let v2 = app.serve(
+            "v2.tar.gz",
+            package(
+                "1.1.0",
+                "",
+                &[
+                    (SAVED_PATH, saved.as_str()),
+                    (FEED, feed(2).as_str()),
+                    (HELPER, "export const x = 1;\n"),
+                ],
+            ),
+        );
+        let preview = app.preview(&v2).await;
+        assert_eq!(preview.status, 200, "{label}: {}", preview.body);
+        assert_eq!(preview.body["step"], "upgrade", "{label}");
+        assert_eq!(
+            preview.body["conflicts"],
+            json!([]),
+            "{label}: {}",
+            preview.body
+        );
+        let reply = app.install(&v2, json!({})).await;
+        assert_eq!(reply.status, 200, "{label}: {}", reply.body);
+        assert_eq!(
+            String::from_utf8(app.files().await[FEED].clone()).unwrap(),
+            "import { x } from \"./x\";\nexport const feed = () => x + 2;\n",
+            "{label}"
+        );
+    }
+}

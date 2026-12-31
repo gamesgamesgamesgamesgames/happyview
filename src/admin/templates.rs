@@ -26,6 +26,7 @@ use crate::project::deploy::changes::Changes;
 use crate::project::deploy::drift::Files;
 use crate::project::deploy::edit::EditError;
 use crate::project::deploy::{Problem, template as revision};
+use crate::template::imports::RewrittenImports;
 use crate::template::manifest::{RequiredKind, Requirement, Variable};
 use crate::template::merge::{
     self, Breaking, Conflict, ConflictReason, FileChange, Markers, Occupied, Options, Others, Plan,
@@ -195,6 +196,9 @@ pub(super) struct TemplatePreview {
     /// `happyview.toml` settings that keep the operator's value over the
     /// template's.
     settings_kept: Vec<String>,
+    /// The template files whose `@/` imports were made relative, since the
+    /// project doesn't map `@/`.
+    imports_rewritten: Vec<RewrittenImports>,
     /// For an upgrade from another source than the installed one, that
     /// source: its URL, or `<did>/<name>` for a registry install.
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -938,6 +942,7 @@ async fn preview_for(
         network_lexicons_added: planned.plan.network_added.clone(),
         network_lexicons_removed: planned.plan.network_removed.clone(),
         settings_kept: planned.plan.settings_kept.clone(),
+        imports_rewritten: planned.plan.rewritten.clone(),
         source_changed_from: planned
             .installed
             .as_ref()
