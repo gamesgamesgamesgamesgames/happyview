@@ -12,6 +12,7 @@ use crate::plugin::{ChunkRole, ImportRef, PluginType, PreparedArtifact, ScriptEr
 use crate::project::aliases::Aliases;
 use crate::project::boot::Installed;
 use crate::project::build::{BuildEnv, Diagnostic};
+use crate::project::lexicons::Leniency;
 use crate::project::modules::{ModuleError, is_relative, resolve_module};
 use crate::project::snapshot::{ProjectScript, ProjectSnapshot, ScriptBody};
 use crate::script::checks::{self, InterpreterCheck};
@@ -174,6 +175,7 @@ pub async fn check_imports(
     env: &BuildEnv,
     snapshot: &ProjectSnapshot,
     found: &[FileImports],
+    leniency: Leniency,
 ) -> Vec<Diagnostic> {
     let libraries: BTreeSet<String> = env
         .plugins
@@ -211,13 +213,39 @@ pub async fn check_imports(
                     if !is_relative(&import.specifier) && libraries.contains(&import.specifier) => {
                 }
                 Err(ModuleError::NotRelative { .. }) => {}
-                Err(e) => out.push(
+                Err(e) if is_relative(&import.specifier) => out.push(
                     Diagnostic::error(file.path.as_str(), e.to_string()).at_line(Some(import.line)),
                 ),
+                Err(e) => {
+                    let message = if catch_all(snapshot, &import.specifier) {
+                        format!(
+                            "{e}; no installed library is named '{}' either",
+                            import.specifier
+                        )
+                    } else {
+                        e.to_string()
+                    };
+                    let diagnostic = match leniency {
+                        Leniency::Strict => Diagnostic::error(file.path.as_str(), message),
+                        Leniency::Lenient => Diagnostic::warning(file.path.as_str(), message),
+                    };
+                    out.push(diagnostic.at_line(Some(import.line)));
+                }
             }
         }
     }
     out
+}
+
+/// Whether the alias `specifier` matches begins with its wildcard, so it
+/// takes library names too.
+fn catch_all(snapshot: &ProjectSnapshot, specifier: &str) -> bool {
+    snapshot
+        .aliases
+        .as_ref()
+        .and_then(|aliases| aliases.expand(specifier))
+        .and_then(|expansion| expansion.pattern)
+        .is_some_and(|pattern| pattern.starts_with('*'))
 }
 
 /// Whether the build checks `specifier`: a relative path, or a name one of

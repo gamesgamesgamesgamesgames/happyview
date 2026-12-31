@@ -14,7 +14,7 @@ pub fn add_default(files: &mut Files) -> Option<String> {
     let (Some(before), _) = aliases::load_files(files) else {
         return None;
     };
-    if before.default_paths || before.declares(DEFAULT_PATTERN) {
+    if before.default_paths || before.declares_none() || before.declares(DEFAULT_PATTERN) {
         return None;
     }
     let file = before.declared_in.clone()?;
@@ -66,10 +66,10 @@ fn insert(text: &str, entry: &str) -> Option<String> {
     let open = paths_object(text)?;
     let after = &text[open + 1..];
     let next = skip_trivia(after);
-    let rest = &after[next..];
-    let edited = if rest.starts_with('}') {
-        format!("{} {entry} {}", &text[..=open], after)
-    } else if after[..next].contains('\n') {
+    if after[next..].starts_with('}') {
+        return None;
+    }
+    let edited = if after[..next].contains('\n') {
         let indent: String = after[..next]
             .rsplit('\n')
             .next()
@@ -232,12 +232,10 @@ mod tests {
     }
 
     #[test]
-    fn empty_paths_get_the_alias_too() {
-        let (_, out) =
-            added(&[("tsconfig.json", r#"{ "compilerOptions": { "paths": {} } }"#)]).unwrap();
+    fn empty_paths_are_an_opt_out_left_alone() {
         assert_eq!(
-            out,
-            r#"{ "compilerOptions": { "paths": { "@/*": ["src/*"] } } }"#
+            added(&[("tsconfig.json", r#"{ "compilerOptions": { "paths": {} } }"#)]),
+            None
         );
     }
 

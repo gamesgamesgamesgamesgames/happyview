@@ -46,8 +46,10 @@ struct Answer<'a> {
 }
 
 /// The served project's aliases as an editor configures them: after
-/// `extends`, relative to the project root, with only the targets an import
-/// can use.
+/// `extends`, with only the targets an import can use. `base_url` and every
+/// target are relative to the project root; targets are root-relative,
+/// independent of `base_url`, so an editor that applies `base_url` rebases
+/// them onto it.
 #[derive(Serialize, PartialEq, Eq, Debug)]
 struct EditorPaths {
     base_url: Option<String>,
@@ -224,6 +226,19 @@ mod tests {
         assert_eq!(
             serde_json::to_string(&paths).unwrap(),
             r#"{"base_url":".","paths":{"~/*":["src/*"],"@/*":["src/*"]},"source":"tsconfig.json"}"#
+        );
+    }
+
+    #[test]
+    fn targets_stay_root_relative_whatever_the_base_url() {
+        let snapshot = served(&[(
+            "tsconfig.json",
+            r#"{"compilerOptions":{"baseUrl":"src","paths":{"@/*":["*"],"~/*":["lib/*"],"out":["../lib/out"]}}}"#,
+        )]);
+        let paths = editor_paths(&snapshot, "typescript").unwrap();
+        assert_eq!(
+            serde_json::to_string(&paths).unwrap(),
+            r#"{"base_url":"src","paths":{"@/*":["src/*"],"~/*":["src/lib/*"]},"source":"tsconfig.json"}"#
         );
     }
 

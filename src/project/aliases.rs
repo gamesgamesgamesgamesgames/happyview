@@ -8,7 +8,7 @@ use serde::Deserialize;
 use serde::de::{Deserializer, MapAccess, Visitor};
 
 use super::deploy::drift::Files;
-use super::diagnostic::Diagnostic;
+use super::diagnostic::{Diagnostic, Severity};
 
 /// Tried in this order at the project root; the first that exists is the
 /// project's, as it is for `tsserver`.
@@ -126,19 +126,23 @@ impl Aliases {
     }
 
     /// Each pattern with the targets an import can use, relative to the
-    /// project root, in the order they are tried.
+    /// project root, in the order they are tried. A pattern with none is
+    /// left out.
     pub fn usable_paths(&self) -> impl Iterator<Item = (&str, Vec<&str>)> {
-        self.paths.iter().map(|mapping| {
-            (
-                mapping.pattern.as_str(),
-                mapping
-                    .targets
-                    .iter()
-                    .map(String::as_str)
-                    .filter(|target| in_src(&target.replace('*', "x")))
-                    .collect(),
-            )
+        self.paths.iter().filter_map(|mapping| {
+            let targets: Vec<&str> = mapping
+                .targets
+                .iter()
+                .map(String::as_str)
+                .filter(|target| in_src(&target.replace('*', "x")))
+                .collect();
+            (!targets.is_empty()).then_some((mapping.pattern.as_str(), targets))
         })
+    }
+
+    /// Whether a config turned the aliases off with an empty `paths`.
+    pub fn declares_none(&self) -> bool {
+        !self.default_paths && self.paths.is_empty()
     }
 
     /// The paths `specifier` may name: the targets of the `paths` pattern it
@@ -247,6 +251,33 @@ pub fn load(root: &Path) -> (Option<Aliases>, Vec<Diagnostic>) {
     load_from(Source::Dir(root))
 }
 
+/// [`load`] for the build that must not fail, the one that serves a project
+/// at boot: every error a warning, and a config that can't be read leaves
+/// the default alias in place, so an instance that served before an upgrade
+/// still serves after it. The next check or deploy still refuses the config.
+pub fn load_lenient(root: &Path) -> (Aliases, Vec<Diagnostic>) {
+    let (aliases, diagnostics) = load(root);
+    let mut diagnostics: Vec<Diagnostic> = diagnostics
+        .into_iter()
+        .map(|d| Diagnostic {
+            severity: Severity::Warning,
+            ..d
+        })
+        .collect();
+    let aliases = aliases.unwrap_or_else(|| {
+        let config = CONFIG_FILES
+            .iter()
+            .find(|name| root.join(name).is_file())
+            .map_or("the config", |name| name);
+        diagnostics.push(Diagnostic::warning(
+            config,
+            format!("can't be used, so imports take the default '{DEFAULT_PATTERN}' alias until it is fixed"),
+        ));
+        Aliases::fallback(None, None)
+    });
+    (aliases, diagnostics)
+}
+
 /// [`load`] over a project's files as a bundle holds them.
 pub fn load_files(files: &Files) -> (Option<Aliases>, Vec<Diagnostic>) {
     load_from(Source::Files(files))
@@ -262,6 +293,8 @@ fn load_from(source: Source<'_>) -> (Option<Aliases>, Vec<Diagnostic>) {
     };
     let mut reader = Reader {
         source,
+        read: std::collections::HashMap::new(),
+        opened: 0,
         stack: Vec::new(),
         diagnostics: Vec::new(),
     };
@@ -307,8 +340,11 @@ fn load_from(source: Source<'_>) -> (Option<Aliases>, Vec<Diagnostic>) {
     )
 }
 
+/// The most config files one load reads, however its `extends` repeat.
+const MAX_CONFIG_FILES: usize = 32;
+
 /// The options one file and everything it extends settle on.
-#[derive(Default)]
+#[derive(Default, Clone)]
 struct Options {
     paths: Option<Declared>,
     /// The directory `baseUrl` names, relative to the project root.
@@ -316,6 +352,7 @@ struct Options {
 }
 
 /// `paths` as one file declared it, its targets as written there.
+#[derive(Clone)]
 struct Declared {
     file: String,
     mappings: Vec<Mapping>,
@@ -348,6 +385,10 @@ impl Source<'_> {
 
 struct Reader<'a> {
     source: Source<'a>,
+    /// Each file already read, so a base extended many times is read once.
+    read: std::collections::HashMap<String, Option<Options>>,
+    /// How many files this load has opened.
+    opened: usize,
     /// The files being read, outermost first, to catch a cycle.
     stack: Vec<String>,
     diagnostics: Vec<Diagnostic>,
@@ -366,6 +407,25 @@ impl Reader<'_> {
             ));
             return None;
         }
+        if let Some(options) = self.read.get(rel) {
+            return options.clone();
+        }
+        if self.opened >= MAX_CONFIG_FILES {
+            self.diagnostics.push(Diagnostic::error(
+                self.stack.last().map_or(rel, String::as_str),
+                format!(
+                    "extends {rel}, past the {MAX_CONFIG_FILES} config files one project may read; merge some of them"
+                ),
+            ));
+            return None;
+        }
+        self.opened += 1;
+        let options = self.read_file(rel);
+        self.read.insert(rel.to_string(), options.clone());
+        options
+    }
+
+    fn read_file(&mut self, rel: &str) -> Option<Options> {
         let text = match self.source.read(rel) {
             Ok(text) => text,
             Err(e) => {
@@ -482,12 +542,7 @@ impl Reader<'_> {
                         "the target '{target}' of the alias '{pattern}' has more than one '*'; a target may have at most one"
                     ));
                 }
-                if target.contains('\\') {
-                    problems.push(format!(
-                        "the target '{target}' of the alias '{pattern}' uses '\\'; module paths are separated with '/' on every platform"
-                    ));
-                }
-                targets.push(target);
+                targets.push(target.replace('\\', "/"));
             }
             out.push(Mapping { pattern, targets });
         }
@@ -761,7 +816,7 @@ mod tests {
     fn usable_paths_leave_out_targets_outside_src() {
         let (aliases, _) = loaded(&[(
             "tsconfig.json",
-            r#"{"compilerOptions":{"paths":{"@/*":["src/*","lib/*"],"~x":["src/x"]}}}"#,
+            r#"{"compilerOptions":{"paths":{"@/*":["src/*","lib/*"],"~out":["lib/*"],"~x":["src/x"]}}}"#,
         )]);
         let aliases = aliases.unwrap();
         let usable: Vec<(&str, Vec<&str>)> = aliases.usable_paths().collect();
@@ -1030,6 +1085,88 @@ mod tests {
                 .all(|d| d.starts_with("tsconfig.json: compilerOptions.paths: ")),
             "{diagnostics:?}"
         );
+    }
+
+    #[test]
+    fn a_backslash_target_is_read_with_slashes_as_typescript_reads_it() {
+        let a = aliases(&[(
+            "tsconfig.json",
+            r#"{"compilerOptions":{"paths":{"@/*":["src\\lib\\*"]}}}"#,
+        )]);
+        assert_eq!(a.expand("@/x").unwrap().inside, ["src/lib/x"]);
+    }
+
+    #[test]
+    fn a_base_extended_many_times_is_read_once() {
+        let mut files = vec![(
+            "tsconfig.json".to_string(),
+            r#"{"extends":["./tsconfig.a.json","./tsconfig.b.json"]}"#.to_string(),
+        )];
+        for name in ["a", "b"] {
+            files.push((
+                format!("tsconfig.{name}.json"),
+                r#"{"extends":["./tsconfig.c.json","./tsconfig.c.json","./tsconfig.pkg.json"]}"#
+                    .to_string(),
+            ));
+        }
+        files.push((
+            "tsconfig.c.json".to_string(),
+            r#"{"extends":"some-package","compilerOptions":{"paths":{"~/*":["./src/*"]}}}"#
+                .to_string(),
+        ));
+        files.push(("tsconfig.pkg.json".to_string(), "{}".to_string()));
+        let refs: Vec<(&str, &str)> = files
+            .iter()
+            .map(|(p, t)| (p.as_str(), t.as_str()))
+            .collect();
+        let (aliases, diagnostics) = loaded(&refs);
+        assert_eq!(aliases.unwrap().expand("~/x").unwrap().inside, ["src/x"]);
+        assert_eq!(diagnostics.len(), 1, "{diagnostics:?}");
+    }
+
+    #[test]
+    fn a_load_reads_at_most_32_config_files() {
+        let mut files: Vec<(String, String)> = (0..40)
+            .map(|i| {
+                (
+                    format!("tsconfig.{i}.json"),
+                    format!(r#"{{"extends":"./tsconfig.{}.json"}}"#, i + 1),
+                )
+            })
+            .collect();
+        files.push(("tsconfig.40.json".to_string(), "{}".to_string()));
+        files.push((
+            "tsconfig.json".to_string(),
+            r#"{"extends":"./tsconfig.0.json"}"#.to_string(),
+        ));
+        let refs: Vec<(&str, &str)> = files
+            .iter()
+            .map(|(p, t)| (p.as_str(), t.as_str()))
+            .collect();
+        let (_, diagnostics) = loaded(&refs);
+        assert_eq!(diagnostics.len(), 1, "{diagnostics:?}");
+        assert!(
+            diagnostics[0].contains("past the 32 config files one project may read"),
+            "{diagnostics:?}"
+        );
+    }
+
+    #[test]
+    fn a_lenient_load_warns_and_keeps_the_default() {
+        let dir = project(&[(
+            "tsconfig.json",
+            r#"{"extends":"./tsconfig.gone.json","compilerOptions":{"paths":{"@/*/*":["src/*"]}}}"#,
+        )]);
+        let (aliases, diagnostics) = load_lenient(dir.path());
+        assert!(!diagnostics.is_empty());
+        assert!(diagnostics.iter().all(|d| !d.is_error()), "{diagnostics:?}");
+        assert!(
+            diagnostics.iter().any(|d| d
+                .to_string()
+                .contains("imports take the default '@/*' alias")),
+            "{diagnostics:?}"
+        );
+        assert_eq!(aliases.expand("@/x").unwrap().inside, ["src/x"]);
     }
 
     #[test]
