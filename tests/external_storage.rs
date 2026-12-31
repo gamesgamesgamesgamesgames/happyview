@@ -1230,6 +1230,24 @@ async fn table_queries_of_record_views_use_the_raw_route() {
 }
 
 #[tokio::test]
+async fn a_raw_read_of_record_views_the_storage_refuses_is_forbidden() {
+    let storage = Arc::new(FakeStorage::claiming_with_raw(&[CLAIMED]).await);
+    let state = instance(Some(storage.clone())).await;
+    state.plugin_registry.register(sql_library()).await;
+    let sql = "SELECT rkey FROM happyview_records";
+    query_raw(&state, sql).await.expect("an admitted read");
+    *storage.refuse_raw.lock().unwrap() = Some("too costly".to_string());
+    let err = query_raw(&state, sql).await.unwrap_err();
+    assert!(err.contains("FORBIDDEN"), "{err}");
+    assert!(err.contains("too costly"), "{err}");
+    // Only reads bound for the raw route are asked about.
+    query_raw(&state, "SELECT val FROM happyview_labels")
+        .await
+        .expect("a local read");
+    assert_eq!(*storage.admitted.lock().unwrap(), [sql, sql]);
+}
+
+#[tokio::test]
 async fn raw_reads_of_local_tables_stay_local() {
     let state = instance(Some(Arc::new(
         FakeStorage::claiming_with_raw(&[CLAIMED]).await,

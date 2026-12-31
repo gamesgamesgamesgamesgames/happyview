@@ -3074,6 +3074,9 @@ async fn host_db_impl(
                 .await;
             }
             Ok(crate::raw_sql_guard::RecordViews::Only) => {
+                if let Err(e) = ext.admit_raw(&sql, &params).await {
+                    return write_guest_response(caller, &error_envelope("FORBIDDEN", e)).await;
+                }
                 let response = match super::run_read_only_query_on(
                     &route.pool,
                     route.backend,

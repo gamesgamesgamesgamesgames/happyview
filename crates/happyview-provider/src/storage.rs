@@ -106,6 +106,14 @@ pub trait RecordStorage: Send + Sync + 'static {
     fn raw_route(&self) -> Option<ReadRoute> {
         None
     }
+    /// Whether read-only raw SQL bound for [`RecordStorage::raw_route`] may
+    /// run there, asked before each such query. `Err` refuses it with the
+    /// reason, which the script receives as a `FORBIDDEN` error: a storage
+    /// can refuse a query that would cost its shared database too much. The
+    /// default admits every query.
+    async fn admit_raw(&self, _sql: &str, _params: &[serde_json::Value]) -> Result<(), String> {
+        Ok(())
+    }
     fn unavailable(&self, e: &sqlx::Error) -> bool {
         crate::db::is_unavailable(e)
     }
