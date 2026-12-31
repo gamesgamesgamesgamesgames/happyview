@@ -106,15 +106,41 @@ impl CollectionKey {
     }
 }
 
-/// The Postgres collection ids each route has answered, one map per
-/// route since the local database and the external storage number their
-/// collections apart. Only found ids are kept: an id never changes once
+/// The Postgres collection ids one database has answered: the local
+/// database and the external storage number their collections apart, so
+/// each has its own. Only found ids are kept: an id never changes once
 /// committed (see [`intern`]), but a collection missing now may be interned
 /// later.
-#[derive(Default)]
-struct CollectionIds {
-    local: std::sync::RwLock<HashMap<String, i64>>,
-    external: std::sync::RwLock<HashMap<String, i64>>,
+#[derive(Clone, Default)]
+pub struct CollectionIds(Arc<std::sync::RwLock<HashMap<String, i64>>>);
+
+impl CollectionIds {
+    /// `nsid`'s key on `pool`, as [`CollectionKey::resolve`], from these ids
+    /// when Postgres has answered it before.
+    pub async fn key(
+        &self,
+        pool: &AnyPool,
+        backend: DatabaseBackend,
+        nsid: &str,
+    ) -> Result<CollectionKey, sqlx::Error> {
+        let cached = self
+            .0
+            .read()
+            .expect("collection id cache poisoned")
+            .get(nsid)
+            .copied();
+        if let Some(id) = cached {
+            return Ok(CollectionKey::Id(id));
+        }
+        let key = CollectionKey::resolve(pool, backend, nsid).await?;
+        if let CollectionKey::Id(id) = key {
+            self.0
+                .write()
+                .expect("collection id cache poisoned")
+                .insert(nsid.to_string(), id);
+        }
+        Ok(key)
+    }
 }
 
 /// `query` with `key` bound to its [`CollectionKey::sql`].
@@ -351,7 +377,8 @@ pub struct RecordStore {
     interner: Arc<Interner>,
     bodies: Arc<compression::BodyCodec>,
     external: Option<Arc<dyn RecordStorage>>,
-    collection_ids: Arc<CollectionIds>,
+    local_ids: CollectionIds,
+    external_ids: CollectionIds,
     /// Makes [`Self::count_collection`] fail, so a test can see what its
     /// callers do without the count.
     #[cfg(test)]
@@ -456,7 +483,8 @@ impl RecordStore {
             interner: Arc::new(Interner::new(DID_CACHE_CAPACITY)),
             bodies: Arc::new(bodies),
             external: None,
-            collection_ids: Arc::default(),
+            local_ids: CollectionIds::default(),
+            external_ids: CollectionIds::default(),
             #[cfg(test)]
             fail_counts: Arc::default(),
         }
@@ -498,24 +526,21 @@ impl RecordStore {
     /// there, from the route's cache when Postgres has answered it before.
     async fn routed(&self, collection: &str) -> Result<(ReadRoute, CollectionKey), sqlx::Error> {
         let (route, ids) = match self.external_route(collection) {
-            Some(ext) => (ext.read_route(collection), &self.collection_ids.external),
-            None => (self.local_route(), &self.collection_ids.local),
+            Some(ext) => (ext.read_route(collection), &self.external_ids),
+            None => (self.local_route(), &self.local_ids),
         };
-        let cached = ids
-            .read()
-            .expect("collection id cache poisoned")
-            .get(collection)
-            .copied();
-        if let Some(id) = cached {
-            return Ok((route, CollectionKey::Id(id)));
-        }
-        let key = CollectionKey::resolve(&route.pool, route.backend, collection).await?;
-        if let CollectionKey::Id(id) = key {
-            ids.write()
-                .expect("collection id cache poisoned")
-                .insert(collection.to_string(), id);
-        }
+        let key = ids.key(&route.pool, route.backend, collection).await?;
         Ok((route, key))
+    }
+
+    /// The collection ids of the instance's own database, or, with
+    /// `external`, of the external storage's.
+    pub fn collection_ids(&self, external: bool) -> &CollectionIds {
+        if external {
+            &self.external_ids
+        } else {
+            &self.local_ids
+        }
     }
 
     /// The store the server shares: on SQLite its codec holds each
@@ -1515,15 +1540,16 @@ impl RecordStore {
     }
 
     /// [`Self::get`] on `route`, unrouted: the plugin query DSL runs it on
-    /// the route it already chose.
+    /// the route it already chose, with that route's `ids`.
     pub(crate) async fn get_on(
         route: &ReadRoute,
+        ids: &CollectionIds,
         uri: &str,
     ) -> Result<Option<StoredRecord>, sqlx::Error> {
         let Some((did, collection, rkey)) = codec::parse_record_uri(uri) else {
             return Ok(None);
         };
-        let key = CollectionKey::resolve(&route.pool, route.backend, collection).await?;
+        let key = ids.key(&route.pool, route.backend, collection).await?;
         Self::get_keyed(route, &key, did, rkey).await
     }
 
@@ -3118,6 +3144,7 @@ mod tests {
             let page = query::backlinks_query(
                 &pool,
                 backend,
+                &CollectionIds::default(),
                 BacklinksQuery {
                     uri: target.clone(),
                     collection: NSID.to_string(),
@@ -3132,6 +3159,7 @@ mod tests {
             let odd = query::backlinks_query(
                 &pool,
                 backend,
+                &CollectionIds::default(),
                 BacklinksQuery {
                     uri: "at://did:plc:odd".to_string(),
                     collection: NSID.to_string(),

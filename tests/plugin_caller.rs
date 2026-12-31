@@ -1019,10 +1019,15 @@ async fn index_put_and_lexicon_get_round_trip() {
         format!("at://{DID}/games.gamesgamesgamesgames.game/abc123")
     );
 
-    let row = happyview::plugin::host::records_get(&app.state.db, app.state.db_backend, &uri)
-        .await
-        .unwrap()
-        .expect("index_put should have made the record readable through records_get");
+    let row = happyview::plugin::host::records_get(
+        &app.state.db,
+        app.state.db_backend,
+        &happyview::record_store::CollectionIds::default(),
+        &uri,
+    )
+    .await
+    .unwrap()
+    .expect("index_put should have made the record readable through records_get");
     assert_eq!(row["record"]["title"], "Indexed");
 }
 
@@ -1031,9 +1036,14 @@ async fn index_put_and_lexicon_get_round_trip() {
 // ---------------------------------------------------------------------------
 
 async fn indexed(app: &TestApp, uri: &str) -> Option<Value> {
-    happyview::plugin::host::records_get(&app.state.db, app.state.db_backend, uri)
-        .await
-        .unwrap()
+    happyview::plugin::host::records_get(
+        &app.state.db,
+        app.state.db_backend,
+        &happyview::record_store::CollectionIds::default(),
+        uri,
+    )
+    .await
+    .unwrap()
 }
 
 async fn ref_targets(app: &TestApp, source_uri: &str) -> Vec<String> {

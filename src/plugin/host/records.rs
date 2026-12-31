@@ -1021,6 +1021,7 @@ mod tests {
         let page = records_query(
             &pool,
             Sqlite,
+            &crate::record_store::CollectionIds::default(),
             RecordsQuery {
                 collection: "c".into(),
                 did: None,
@@ -1038,6 +1039,7 @@ mod tests {
         let next = records_query(
             &pool,
             Sqlite,
+            &crate::record_store::CollectionIds::default(),
             RecordsQuery {
                 collection: "c".into(),
                 did: None,
@@ -1060,6 +1062,7 @@ mod tests {
         let page = records_query(
             &pool,
             Sqlite,
+            &crate::record_store::CollectionIds::default(),
             RecordsQuery {
                 collection: "c".into(),
                 did: Some("did:plc:a".into()),
@@ -1100,15 +1103,21 @@ mod tests {
             "record": {"uri": "at://spoof", "n": "four"},
         });
 
-        let got = records_get(&pool, Sqlite, "at://did:plc:a/c/4")
-            .await
-            .unwrap()
-            .unwrap();
+        let got = records_get(
+            &pool,
+            Sqlite,
+            &crate::record_store::CollectionIds::default(),
+            "at://did:plc:a/c/4",
+        )
+        .await
+        .unwrap()
+        .unwrap();
         assert_eq!(got, expected);
 
         let page = records_query(
             &pool,
             Sqlite,
+            &crate::record_store::CollectionIds::default(),
             RecordsQuery {
                 collection: "c".into(),
                 did: None,
@@ -1125,6 +1134,7 @@ mod tests {
         let found = records_search(
             &pool,
             Sqlite,
+            &crate::record_store::CollectionIds::default(),
             RecordsSearch {
                 collection: "c".into(),
                 field: "n".into(),
@@ -1139,6 +1149,7 @@ mod tests {
         let back = backlinks_query(
             &pool,
             Sqlite,
+            &crate::record_store::CollectionIds::default(),
             BacklinksQuery {
                 uri: "at://did:plc:b/c/3".into(),
                 collection: "c".into(),
@@ -1157,10 +1168,15 @@ mod tests {
     #[tokio::test]
     async fn envelope_reports_a_cid_and_a_null_indexed_at() {
         let pool = seeded_pool().await;
-        let got = records_get(&pool, Sqlite, "at://did:plc:a/c/1")
-            .await
-            .unwrap()
-            .unwrap();
+        let got = records_get(
+            &pool,
+            Sqlite,
+            &crate::record_store::CollectionIds::default(),
+            "at://did:plc:a/c/1",
+        )
+        .await
+        .unwrap()
+        .unwrap();
         assert_eq!(got["cid"], "cid1");
         assert!(got["indexed_at"].is_null(), "{got}");
         assert_eq!(got["record"], json!({"n": "one", "score": 1}));
@@ -1172,6 +1188,7 @@ mod tests {
         let n = records_count(
             &pool,
             Sqlite,
+            &crate::record_store::CollectionIds::default(),
             RecordsCount {
                 collection: "c".into(),
                 did: Some("did:plc:a".into()),
@@ -1181,21 +1198,32 @@ mod tests {
         .await
         .unwrap();
         assert_eq!(n, 2);
-        let got = records_get(&pool, Sqlite, "at://did:plc:a/c/1")
-            .await
-            .unwrap()
-            .unwrap();
+        let got = records_get(
+            &pool,
+            Sqlite,
+            &crate::record_store::CollectionIds::default(),
+            "at://did:plc:a/c/1",
+        )
+        .await
+        .unwrap()
+        .unwrap();
         assert_eq!(got["record"]["n"], "one");
         assert_eq!(got["uri"], "at://did:plc:a/c/1");
         assert!(
-            records_get(&pool, Sqlite, "at://nope")
-                .await
-                .unwrap()
-                .is_none()
+            records_get(
+                &pool,
+                Sqlite,
+                &crate::record_store::CollectionIds::default(),
+                "at://nope"
+            )
+            .await
+            .unwrap()
+            .is_none()
         );
         let found = records_search(
             &pool,
             Sqlite,
+            &crate::record_store::CollectionIds::default(),
             RecordsSearch {
                 collection: "c".into(),
                 field: "n".into(),
@@ -1209,6 +1237,7 @@ mod tests {
         let back = backlinks_query(
             &pool,
             Sqlite,
+            &crate::record_store::CollectionIds::default(),
             BacklinksQuery {
                 uri: "at://did:plc:a/c/1".into(),
                 collection: "c".into(),
@@ -1328,10 +1357,15 @@ mod tests {
         .unwrap();
         assert_eq!(updated.uri, inserted.uri);
 
-        let stored = records_get(&pool, Sqlite, "at://did:plc:a/c/new")
-            .await
-            .unwrap()
-            .unwrap();
+        let stored = records_get(
+            &pool,
+            Sqlite,
+            &crate::record_store::CollectionIds::default(),
+            "at://did:plc:a/c/new",
+        )
+        .await
+        .unwrap()
+        .unwrap();
         assert_eq!(stored["record"]["n"], "second");
 
         let rows: Vec<(i64,)> =
@@ -1394,10 +1428,15 @@ mod tests {
             );
         }
         assert!(
-            records_get(&pool, Sqlite, "at://did:plc:a/c/fresh")
-                .await
-                .unwrap()
-                .is_none()
+            records_get(
+                &pool,
+                Sqlite,
+                &crate::record_store::CollectionIds::default(),
+                "at://did:plc:a/c/fresh"
+            )
+            .await
+            .unwrap()
+            .is_none()
         );
     }
 
@@ -1528,10 +1567,15 @@ mod tests {
         .await
         .unwrap();
 
-        let got = records_get(&pool, Sqlite, "at://did:plc:a/c/fresh")
-            .await
-            .unwrap()
-            .unwrap();
+        let got = records_get(
+            &pool,
+            Sqlite,
+            &crate::record_store::CollectionIds::default(),
+            "at://did:plc:a/c/fresh",
+        )
+        .await
+        .unwrap()
+        .unwrap();
         assert_eq!(got["cid"], "bafyfromthepds");
         assert!(got["indexed_at"].is_null(), "{got}");
         assert_eq!(got["rkey"], "fresh");
@@ -1570,10 +1614,15 @@ mod tests {
         let (cid, indexed_at) = provenance(&pool, "at://did:plc:a/c/2").await;
         assert_eq!(cid.as_deref(), Some("bafyv2"));
         assert_eq!(indexed_at, None, "the identical echo must re-stamp the row");
-        let got = records_get(&pool, Sqlite, "at://did:plc:a/c/2")
-            .await
-            .unwrap()
-            .unwrap();
+        let got = records_get(
+            &pool,
+            Sqlite,
+            &crate::record_store::CollectionIds::default(),
+            "at://did:plc:a/c/2",
+        )
+        .await
+        .unwrap()
+        .unwrap();
         assert_eq!(got["record"], record);
         assert_eq!(
             ref_targets(&pool, "at://did:plc:a/c/2").await,
@@ -1595,10 +1644,15 @@ mod tests {
         .await
         .unwrap();
         assert!(
-            records_get(&pool, Sqlite, "at://did:plc:a/c/2")
-                .await
-                .unwrap()
-                .is_none()
+            records_get(
+                &pool,
+                Sqlite,
+                &crate::record_store::CollectionIds::default(),
+                "at://did:plc:a/c/2"
+            )
+            .await
+            .unwrap()
+            .is_none()
         );
         assert!(ref_targets(&pool, "at://did:plc:a/c/2").await.is_empty());
         mirror_network_delete(
@@ -1650,10 +1704,15 @@ mod tests {
         assert!(matches!(err, MirrorError::Refs(_)), "{err}");
         assert!(err.to_string().starts_with("row written"), "{err}");
         assert!(
-            records_get(&pool, Sqlite, "at://did:plc:a/c/1")
-                .await
-                .unwrap()
-                .is_some(),
+            records_get(
+                &pool,
+                Sqlite,
+                &crate::record_store::CollectionIds::default(),
+                "at://did:plc:a/c/1"
+            )
+            .await
+            .unwrap()
+            .is_some(),
             "the row landed before the refs step failed"
         );
     }
@@ -1690,10 +1749,15 @@ mod tests {
             .unwrap()
         );
         assert!(
-            records_get(&pool, Sqlite, "at://did:plc:a/c/1")
-                .await
-                .unwrap()
-                .is_none()
+            records_get(
+                &pool,
+                Sqlite,
+                &crate::record_store::CollectionIds::default(),
+                "at://did:plc:a/c/1"
+            )
+            .await
+            .unwrap()
+            .is_none()
         );
     }
 
@@ -1797,6 +1861,7 @@ mod tests {
                 records_query(
                     &db,
                     backend,
+                    &crate::record_store::CollectionIds::default(),
                     RecordsQuery {
                         collection: collection.into(),
                         did: None,
@@ -1832,6 +1897,7 @@ mod tests {
             let n = records_count(
                 &db,
                 backend,
+                &crate::record_store::CollectionIds::default(),
                 RecordsCount {
                     collection: collection.into(),
                     did: None,
@@ -1855,6 +1921,7 @@ mod tests {
         records_query(
             db,
             backend,
+            &crate::record_store::CollectionIds::default(),
             RecordsQuery {
                 collection: collection.into(),
                 did: None,
@@ -1882,6 +1949,7 @@ mod tests {
             let found = records_search(
                 &db,
                 backend,
+                &crate::record_store::CollectionIds::default(),
                 RecordsSearch {
                     collection: collection.into(),
                     field: "author.handle".into(),
@@ -2028,6 +2096,7 @@ mod tests {
         let page = records_query(
             db,
             backend,
+            &crate::record_store::CollectionIds::default(),
             RecordsQuery {
                 collection: collection.into(),
                 did: None,
@@ -2088,6 +2157,7 @@ mod tests {
         let page = records_query(
             db,
             backend,
+            &crate::record_store::CollectionIds::default(),
             RecordsQuery {
                 collection: collection.into(),
                 did: None,
@@ -2322,6 +2392,7 @@ mod tests {
                 let page = records_query(
                     &db,
                     backend,
+                    &crate::record_store::CollectionIds::default(),
                     RecordsQuery {
                         collection: collection.into(),
                         did: None,
@@ -2344,6 +2415,7 @@ mod tests {
             let n = records_count(
                 &db,
                 backend,
+                &crate::record_store::CollectionIds::default(),
                 RecordsCount {
                     collection: collection.into(),
                     did: None,
@@ -2433,6 +2505,7 @@ mod tests {
             let err = records_query(
                 &db,
                 backend,
+                &crate::record_store::CollectionIds::default(),
                 RecordsQuery {
                     collection: collection.into(),
                     did: None,

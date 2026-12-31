@@ -15,8 +15,8 @@ use crate::plugin::host::records::{
     filter_sql, invalid, invalid_field, is_text_op, normalize_op, order_by,
 };
 use crate::record_store::{
-    COLLECTION_ID, CollectionKey, DID_ID, RecordStore, StoredRecord, bind_collection,
-    records_relation,
+    COLLECTION_ID, CollectionIds, CollectionKey, DID_ID, RecordStore, StoredRecord,
+    bind_collection, records_relation,
 };
 
 /// Columns `records_query`'s sort accepts bare, as opposed to a JSON path
@@ -301,11 +301,12 @@ pub fn records_query_sql(
 pub async fn records_query(
     db: &sqlx::AnyPool,
     backend: DatabaseBackend,
+    ids: &CollectionIds,
     spec: RecordsQuery,
 ) -> Result<RecordsPage, RecordsError> {
     let limit = clamp_limit(spec.limit);
     let custom_sort = spec.sort.is_some();
-    let collection = CollectionKey::resolve(db, backend, &spec.collection).await?;
+    let collection = ids.key(db, backend, &spec.collection).await?;
     let (sql, binds) = records_query_sql(&spec, &collection, backend)?;
 
     let mut q = crate::db::query_as::<RecordRow>(&sql);
@@ -370,9 +371,10 @@ pub fn records_count_sql(
 pub async fn records_count(
     db: &sqlx::AnyPool,
     backend: DatabaseBackend,
+    ids: &CollectionIds,
     spec: RecordsCount,
 ) -> Result<i64, RecordsError> {
-    let collection = CollectionKey::resolve(db, backend, &spec.collection).await?;
+    let collection = ids.key(db, backend, &spec.collection).await?;
     let (sql, binds) = records_count_sql(&spec, &collection, backend)?;
     let mut q = crate::db::query_as::<(i64,)>(&sql);
     for bind in &binds {
@@ -385,18 +387,22 @@ pub async fn records_count(
 pub async fn records_get(
     db: &sqlx::AnyPool,
     backend: DatabaseBackend,
+    ids: &CollectionIds,
     uri: &str,
 ) -> Result<Option<Value>, RecordsError> {
     let route = happyview_provider::ReadRoute {
         pool: db.clone(),
         backend,
     };
-    Ok(RecordStore::get_on(&route, uri).await?.map(Value::from))
+    Ok(RecordStore::get_on(&route, ids, uri)
+        .await?
+        .map(Value::from))
 }
 
 pub async fn records_search(
     db: &sqlx::AnyPool,
     backend: DatabaseBackend,
+    ids: &CollectionIds,
     spec: RecordsSearch,
 ) -> Result<Vec<Value>, RecordsError> {
     if !is_valid_json_field_path(&spec.field) {
@@ -415,7 +421,7 @@ pub async fn records_search(
     // spell differently, and `normalize_op` already knows which.
     let field = record_field_sql(&spec.field)?;
     let ilike = normalize_op("ilike", backend)?;
-    let collection = CollectionKey::resolve(db, backend, &spec.collection).await?;
+    let collection = ids.key(db, backend, &spec.collection).await?;
     let sql = adapt_sql(
         &format!(
             "SELECT {columns} FROM {} \
@@ -496,10 +502,11 @@ pub fn backlinks_query_sql(
 pub async fn backlinks_query(
     db: &sqlx::AnyPool,
     backend: DatabaseBackend,
+    ids: &CollectionIds,
     spec: BacklinksQuery,
 ) -> Result<RecordsPage, RecordsError> {
     let limit = clamp_limit(spec.limit);
-    let collection = CollectionKey::resolve(db, backend, &spec.collection).await?;
+    let collection = ids.key(db, backend, &spec.collection).await?;
     let (sql, binds) = backlinks_query_sql(&spec, &collection, backend)?;
     let mut q = crate::db::query_as::<RecordRow>(&sql);
     for bind in &binds {
