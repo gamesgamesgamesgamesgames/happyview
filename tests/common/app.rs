@@ -177,6 +177,7 @@ impl TestApp {
             auto_backfill: true,
             script_env_file: None,
             default_plugins: Vec::new(),
+            default_templates: Vec::new(),
         };
 
         let sql = adapt_sql(

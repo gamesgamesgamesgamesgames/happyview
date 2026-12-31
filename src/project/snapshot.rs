@@ -30,6 +30,9 @@ pub struct ProjectSnapshot {
     /// module by this hash, so a run that pinned this snapshot keeps running
     /// the bytes it resolved after a rebuild replaces them.
     pub script_modules: BTreeMap<String, Arc<crate::project::script_module::ScriptModule>>,
+    /// From `tsconfig.json` or `jsconfig.json`, for JavaScript and TypeScript
+    /// imports. `None` when the project has neither, or neither declares any.
+    pub aliases: Option<crate::project::aliases::Aliases>,
 }
 
 impl ProjectSnapshot {
@@ -109,6 +112,7 @@ mod tests {
         assert!(snap.modules.is_empty());
         assert!(snap.tests.is_empty());
         assert!(snap.script_modules.is_empty());
+        assert!(snap.aliases.is_none());
     }
 
     /// What lets a run pin a build: an `Arc` taken before a swap keeps

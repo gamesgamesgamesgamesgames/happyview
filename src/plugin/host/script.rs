@@ -319,7 +319,8 @@ pub async fn wait(
     Ok(())
 }
 
-/// Resolve a relative import against the run's pinned snapshot. A memory
+/// Resolve an import against the run's pinned snapshot: a relative path, or
+/// a name the snapshot's aliases map. A memory
 /// lookup, so a guest may block on it: `require` and a module loader are
 /// synchronous in the languages that call it.
 pub fn module_resolve(
@@ -445,6 +446,50 @@ mod tests {
     fn an_escaping_specifier_is_bad_input() {
         let err = module_resolve(&project_run(None), request("../../../etc/passwd")).unwrap_err();
         assert_eq!(err.code(), "BAD_INPUT", "{err}");
+    }
+
+    /// The codes an interpreter tells an alias's miss from a library's name
+    /// by.
+    #[test]
+    fn an_alias_resolves_misses_as_not_found_and_an_unmapped_name_is_bad_input() {
+        let dir = tempfile::tempdir().unwrap();
+        std::fs::write(
+            dir.path().join("jsconfig.json"),
+            r#"{"compilerOptions":{"paths":{"@/*":["src/*"]}}}"#,
+        )
+        .unwrap();
+        let mut snap = ProjectSnapshot::empty();
+        snap.aliases = crate::project::aliases::load(dir.path()).0;
+        snap.modules.insert(
+            "src/lib/format.js".into(),
+            ProjectModule {
+                id: "src/lib/format.js".into(),
+                path: "src/lib/format.js".into(),
+                language_id: "javascript".into(),
+                source: Arc::from("export default 1"),
+                artifact: None,
+            },
+        );
+        let run = ScriptRun {
+            language_id: "javascript".into(),
+            extensions: vec!["js".into()],
+            modules: ModuleScope::Project(Arc::new(snap)),
+            ..run(None)
+        };
+        let ask = |specifier: &str| {
+            module_resolve(
+                &run,
+                ModuleResolve {
+                    specifier: specifier.into(),
+                    referrer: "src/jobs/tick.js".into(),
+                },
+            )
+        };
+        assert_eq!(ask("@/lib/format").unwrap().id, "src/lib/format.js");
+        let miss = ask("@/lib/nothing").unwrap_err();
+        assert_eq!(miss.code(), "NOT_FOUND", "{miss}");
+        assert!(miss.to_string().contains("jsconfig.json"), "{miss}");
+        assert_eq!(ask("happyview.db").unwrap_err().code(), "BAD_INPUT");
     }
 
     #[test]

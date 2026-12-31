@@ -389,3 +389,321 @@ async fn a_backfill_of_named_accounts_does_not_stand_in_for_the_declared_one() {
     let started = happyview::project::boot::start_declared_backfills(&app.state).await;
     assert_eq!(started, ["com.example.project.named"]);
 }
+
+async fn seed_network(app: &TestApp, nsid: &str, kind: &str) {
+    let main = if kind == "query" {
+        serde_json::json!({"type": "query", "output": {"encoding": "application/json"}})
+    } else {
+        serde_json::json!({"type": "procedure", "input": {"encoding": "application/json"}})
+    };
+    let doc = serde_json::json!({"lexicon": 1, "id": nsid, "defs": {"main": main}});
+    let now = chrono::Utc::now().to_rfc3339();
+    happyview::db::query(&happyview::db::adapt_sql(
+        "INSERT INTO happyview_lexicons (id, lexicon_json, backfill, source, authority_did, last_fetched_at, created_at) \
+         VALUES (?, ?, 0, 'network', 'did:plc:authority', ?, ?)",
+        app.state.db_backend,
+    ))
+    .bind(nsid)
+    .bind(doc.to_string())
+    .bind(&now)
+    .bind(&now)
+    .execute(&app.state.db)
+    .await
+    .unwrap();
+}
+
+#[tokio::test]
+async fn a_declared_network_query_is_served_by_the_script_its_path_names() {
+    common::require_db!();
+    require_fixture!();
+    let app = TestApp::new().await;
+    app.state
+        .plugin_registry
+        .register(echo_interpreter::plugin_with_extensions("echo", &["echo"]))
+        .await;
+    seed_network(&app, "org.other.getStuff", "query").await;
+    seed_network(&app, "org.other.putStuff", "procedure").await;
+    app.state
+        .lexicons
+        .load_from_db(&app.state.db)
+        .await
+        .unwrap();
+
+    let root = tempfile::tempdir().unwrap();
+    let write = |rel: &str, contents: &str| {
+        let path = root.path().join(rel);
+        std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+        std::fs::write(path, contents).unwrap();
+    };
+    write(
+        "happyview.toml",
+        "[network_lexicons]\ninclude = [\"org.other.getStuff\", \"org.other.putStuff\"]\n",
+    );
+    write("src/lexicons/org/other/getStuff.query.echo", "stuff");
+    let report = build_snapshot(&app.state, root.path(), BuildOptions::default())
+        .await
+        .unwrap_or_else(|d| panic!("{d:?}"));
+    install(&app.state, report.snapshot).await;
+
+    let resp = app
+        .router
+        .clone()
+        .oneshot(
+            Request::builder()
+                .uri("/xrpc/org.other.getStuff")
+                .header("x-client-key", "hvc_test")
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(resp.status(), StatusCode::OK);
+    let sent = json_body(resp).await;
+    assert_eq!(echo_interpreter::script_text(&sent), "stuff");
+    assert_eq!(sent["context"]["trigger"], "xrpc.query:org.other.getStuff");
+
+    // The fetched lexicon is a procedure, so a query script for it is refused.
+    write("src/lexicons/org/other/putStuff.query.echo", "wrong");
+    let errors = build_snapshot(&app.state, root.path(), BuildOptions::default())
+        .await
+        .err()
+        .expect("a kind the network lexicon contradicts");
+    assert!(
+        errors.iter().any(|d| d
+            .to_string()
+            .contains("org.other.putStuff is a procedure lexicon on this instance")),
+        "{errors:?}"
+    );
+}
+
+fn writer(root: &Path) -> impl Fn(&str, &str) + '_ {
+    move |rel: &str, contents: &str| {
+        let path = root.join(rel);
+        std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+        std::fs::write(path, contents).unwrap();
+    }
+}
+
+async fn echo_app() -> TestApp {
+    let app = TestApp::new().await;
+    app.state
+        .plugin_registry
+        .register(echo_interpreter::plugin_with_extensions("echo", &["echo"]))
+        .await;
+    app
+}
+
+async fn get(app: &TestApp, nsid: &str) -> StatusCode {
+    app.router
+        .clone()
+        .oneshot(
+            Request::builder()
+                .uri(format!("/xrpc/{nsid}"))
+                .header("x-client-key", "hvc_test")
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap()
+        .status()
+}
+
+fn shown(diagnostics: &[happyview::project::Diagnostic]) -> String {
+    diagnostics
+        .iter()
+        .map(ToString::to_string)
+        .collect::<Vec<_>>()
+        .join("\n")
+}
+
+#[tokio::test]
+async fn a_script_deployed_before_its_network_lexicon_serves_once_it_arrives() {
+    common::require_db!();
+    require_fixture!();
+    let app = echo_app().await;
+    let root = tempfile::tempdir().unwrap();
+    let write = writer(root.path());
+    write(
+        "happyview.toml",
+        "[network_lexicons]\ninclude = [\"org.other.getStuff\"]\n",
+    );
+    write("src/lexicons/org/other/getStuff.query.echo", "stuff");
+    let report = build_snapshot(&app.state, root.path(), BuildOptions::default())
+        .await
+        .unwrap_or_else(|d| panic!("{}", shown(&d)));
+    install(&app.state, report.snapshot).await;
+    assert_ne!(get(&app, "org.other.getStuff").await, StatusCode::OK);
+
+    seed_network(&app, "org.other.getStuff", "query").await;
+    app.state
+        .lexicons
+        .load_from_db(&app.state.db)
+        .await
+        .unwrap();
+    assert_eq!(get(&app, "org.other.getStuff").await, StatusCode::OK);
+}
+
+#[tokio::test]
+async fn the_boot_build_keeps_a_mismatched_or_broken_network_script_as_a_module() {
+    common::require_db!();
+    require_fixture!();
+    let app = echo_app().await;
+    seed_network(&app, "org.other.putStuff", "procedure").await;
+    app.state
+        .lexicons
+        .load_from_db(&app.state.db)
+        .await
+        .unwrap();
+    let root = tempfile::tempdir().unwrap();
+    let write = writer(root.path());
+    write(
+        "happyview.toml",
+        "[network_lexicons]\ninclude = [\"org.other.getStuff\", \"org.other.putStuff\"]\n",
+    );
+    // A procedure on the instance, named for a query.
+    write("src/lexicons/org/other/putStuff.query.echo", "wrong kind");
+    let installed = happyview::project::boot::build_and_install(&app.state, root.path())
+        .await
+        .unwrap_or_else(|d| panic!("{}", shown(&d)));
+    let warnings = shown(&installed.warnings);
+    assert!(
+        warnings.contains("org.other.putStuff is a procedure lexicon on this instance")
+            && warnings.contains("it runs as a module until it's renamed"),
+        "{warnings}"
+    );
+    let served = app.state.project.load();
+    assert!(!served.scripts.contains_key("xrpc.query:org.other.putStuff"));
+    assert!(
+        served
+            .modules
+            .contains_key("src/lexicons/org/other/putStuff.query.echo")
+    );
+
+    // A module from before the NSID named a script has no `handle`.
+    std::fs::remove_file(
+        root.path()
+            .join("src/lexicons/org/other/putStuff.query.echo"),
+    )
+    .unwrap();
+    write(
+        "src/lexicons/org/other/getStuff.query.echo",
+        "no-handle, a module",
+    );
+    let errors = build_snapshot(&app.state, root.path(), BuildOptions::default())
+        .await
+        .err()
+        .expect("a deploy refuses a script without a handle");
+    assert!(!errors.is_empty());
+    let installed = happyview::project::boot::build_and_install(&app.state, root.path())
+        .await
+        .unwrap_or_else(|d| panic!("{}", shown(&d)));
+    let warnings = shown(&installed.warnings);
+    assert!(
+        warnings.contains("src/lexicons/org/other/getStuff.query.echo did not build as scripts"),
+        "{warnings}"
+    );
+    let served = app.state.project.load();
+    assert!(!served.scripts.contains_key("xrpc.query:org.other.getStuff"));
+    assert!(
+        served
+            .modules
+            .contains_key("src/lexicons/org/other/getStuff.query.echo")
+    );
+}
+
+#[tokio::test]
+async fn declaring_a_network_lexicon_turns_its_module_into_a_script_and_says_so() {
+    common::require_db!();
+    require_fixture!();
+    let app = echo_app().await;
+    let root = tempfile::tempdir().unwrap();
+    let write = writer(root.path());
+    write("happyview.toml", "");
+    write("src/lexicons/org/other/getStuff.query.echo", "stuff");
+    let report = build_snapshot(&app.state, root.path(), BuildOptions::default())
+        .await
+        .unwrap_or_else(|d| panic!("{}", shown(&d)));
+    assert!(
+        shown(&report.warnings).contains(
+            "is a module; declare org.other.getStuff in [network_lexicons] include to make it a script"
+        ),
+        "{}",
+        shown(&report.warnings)
+    );
+    install(&app.state, report.snapshot).await;
+
+    write(
+        "happyview.toml",
+        "[network_lexicons]\ninclude = [\"org.other.getStuff\"]\n",
+    );
+    let report = build_snapshot(&app.state, root.path(), BuildOptions::default())
+        .await
+        .unwrap_or_else(|d| panic!("{}", shown(&d)));
+    assert!(
+        shown(&report.warnings)
+            .contains("was a module and now runs as the xrpc.query:org.other.getStuff script"),
+        "{}",
+        shown(&report.warnings)
+    );
+}
+
+#[tokio::test]
+async fn the_boot_build_demotes_every_network_script_when_the_named_ones_are_not_enough() {
+    common::require_db!();
+    require_fixture!();
+    let app = echo_app().await;
+    let root = tempfile::tempdir().unwrap();
+    let write = writer(root.path());
+    write(
+        "happyview.toml",
+        "[network_lexicons]\ninclude = [\"org.other.getStuff\", \"org.other.putStuff\"]\n",
+    );
+    // A module other files import, which the declaration turned into a
+    // script: the error is on the importer, not on it.
+    write("src/lexicons/org/other/putStuff.procedure.echo", "shared");
+    write(
+        "src/lib/use.echo",
+        "import ../lexicons/org/other/putStuff.procedure",
+    );
+    let strict = happyview::project::boot::build_and_install_with(
+        &app.state,
+        root.path(),
+        happyview::project::lexicons::Leniency::Strict,
+    )
+    .await;
+    assert!(strict.is_err(), "a dev save refuses it");
+    let installed = happyview::project::boot::build_and_install(&app.state, root.path())
+        .await
+        .unwrap_or_else(|d| panic!("{}", shown(&d)));
+    assert!(
+        shown(&installed.warnings)
+            .contains("src/lexicons/org/other/putStuff.procedure.echo did not build as scripts"),
+        "{}",
+        shown(&installed.warnings)
+    );
+
+    // Mixed: one network script fails on its own, and once it's a module,
+    // the other's importer fails, so only demoting both builds.
+    write(
+        "src/lexicons/org/other/getStuff.query.echo",
+        "no-handle, a module",
+    );
+    let installed = happyview::project::boot::build_and_install(&app.state, root.path())
+        .await
+        .unwrap_or_else(|d| panic!("{}", shown(&d)));
+    let warnings = shown(&installed.warnings);
+    assert!(
+        warnings.contains(
+            "src/lexicons/org/other/getStuff.query.echo, src/lexicons/org/other/putStuff.procedure.echo did not build as scripts"
+        ),
+        "{warnings}"
+    );
+    let served = app.state.project.load();
+    assert!(served.scripts.keys().all(|k| !k.starts_with("xrpc.")));
+    for path in [
+        "src/lexicons/org/other/getStuff.query.echo",
+        "src/lexicons/org/other/putStuff.procedure.echo",
+    ] {
+        assert!(served.modules.contains_key(path), "{path}");
+    }
+}

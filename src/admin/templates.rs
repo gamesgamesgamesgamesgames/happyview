@@ -20,6 +20,8 @@ use crate::error::AppError;
 use crate::event_log::{EventLog, Severity, log_event};
 use crate::lexicon::compat;
 use crate::plugin::consent::{Accepted, PreviewDigest};
+use crate::plugin::publisher::Pick;
+use crate::plugin::registry_source::LATEST;
 use crate::project::deploy::changes::Changes;
 use crate::project::deploy::drift::Files;
 use crate::project::deploy::edit::EditError;
@@ -30,7 +32,7 @@ use crate::template::merge::{
     Resolution, Source,
 };
 use crate::template::package::{self, Package};
-use crate::template::{local, store};
+use crate::template::{local, registry, store};
 
 use super::auth::UserAuth;
 use super::permissions::Permission;
@@ -40,17 +42,23 @@ use super::types::{PluginPreviewResponse, RegistryProjectRef};
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
 pub(super) struct PreviewBody {
-    url: String,
+    #[serde(default)]
+    url: Option<String>,
     #[serde(default)]
     sha256: Option<String>,
+    #[serde(default)]
+    registry: Option<RegistryProjectRef>,
 }
 
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
 pub(super) struct InstallBody {
-    url: String,
+    #[serde(default)]
+    url: Option<String>,
     #[serde(default)]
     sha256: Option<String>,
+    #[serde(default)]
+    registry: Option<RegistryProjectRef>,
     preview_digest: TemplateDigest,
     /// Consent for each plugin the preview would install, by requirement.
     #[serde(default)]
@@ -170,7 +178,10 @@ pub(super) struct TemplatePreview {
     name: String,
     version: String,
     sha256: String,
-    url: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    url: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    registry: Option<RegistryVersion>,
     happyview: String,
     step: Step,
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -184,7 +195,8 @@ pub(super) struct TemplatePreview {
     /// `happyview.toml` settings that keep the operator's value over the
     /// template's.
     settings_kept: Vec<String>,
-    /// For an upgrade from another URL than the installed one, that URL.
+    /// For an upgrade from another source than the installed one, that
+    /// source: its URL, or `<did>/<name>` for a registry install.
     #[serde(skip_serializing_if = "Option::is_none")]
     source_changed_from: Option<String>,
     /// Installed templates whose package couldn't be read, so files shared
@@ -200,6 +212,19 @@ pub(super) struct TemplatePreview {
     preview_digest: TemplateDigest,
 }
 
+/// The registry version a package was resolved to.
+#[derive(Debug, Clone, Serialize)]
+struct RegistryVersion {
+    did: String,
+    name: String,
+    version: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    channel: Option<String>,
+    version_uri: String,
+    /// The package blob's CID, which the fetched bytes matched.
+    cid: String,
+}
+
 #[derive(Serialize)]
 pub(super) struct InstalledSummary {
     id: String,
@@ -210,7 +235,11 @@ pub(super) struct InstalledSummary {
     #[serde(skip_serializing_if = "Option::is_none")]
     did: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
+    name: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
     channel: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    cid: Option<String>,
     detached: Vec<String>,
 }
 
@@ -266,17 +295,30 @@ async fn base(state: &AppState, id: &str, entry: &InstalledTemplate) -> Result<P
     let stored = store::get(&state.db, state.db_backend, &entry.sha256)
         .await
         .map_err(|e| AppError::Internal(format!("could not read the template package: {e}")))?;
-    let package = match (stored, &entry.url) {
-        (Some(bytes), _) => package::read_archive(&bytes).map_err(|p| {
+    let package = match (stored, &entry.url, &entry.cid) {
+        (Some(bytes), _, _) => package::read_archive(&bytes).map_err(|p| {
             AppError::Internal(format!(
                 "the stored package of '{id}' can't be read: {}",
                 describe(&p)
             ))
         })?,
-        (None, Some(url)) => fetch(state, url, Some(&entry.sha256)).await?,
-        (None, None) => {
+        (None, Some(url), _) => fetch(state, url, Some(&entry.sha256)).await?,
+        (None, None, Some(cid)) => {
+            let bytes = registry::fetch_package(&state.http, plugins::registry_source(state)?, cid)
+                .await
+                .map_err(|e| {
+                    AppError::BadGateway(format!("the installed package of '{id}': {e}"))
+                })?;
+            package::read_archive(&bytes).map_err(|p| {
+                AppError::Internal(format!(
+                    "the installed package of '{id}' can't be read: {}",
+                    describe(&p)
+                ))
+            })?
+        }
+        (None, None, None) => {
             return Err(AppError::Conflict(format!(
-                "the installed package of '{id}' ({}) isn't stored here and names no URL to fetch it from",
+                "the installed package of '{id}' ({}) isn't stored here and names no URL or CID to fetch it from",
                 entry.sha256
             )));
         }
@@ -421,6 +463,8 @@ fn merge_error(e: merge::MergeError) -> AppError {
 /// deployed project as it is now.
 struct Planned {
     package: Package,
+    source: Source,
+    registry: Option<RegistryVersion>,
     step: Step,
     installed: Option<InstalledTemplate>,
     base: Option<Package>,
@@ -437,11 +481,162 @@ fn source(url: &str) -> Source {
     }
 }
 
+/// Where a package comes from: a URL, or a registry project.
+pub(super) enum Origin<'a> {
+    Url {
+        url: &'a str,
+        sha256: Option<&'a str>,
+    },
+    Registry(&'a RegistryProjectRef),
+}
+
+fn origin<'a>(
+    url: &'a Option<String>,
+    sha256: &'a Option<String>,
+    registry: &'a Option<RegistryProjectRef>,
+) -> Result<Origin<'a>, AppError> {
+    match (url, registry) {
+        (Some(url), None) => Ok(Origin::Url {
+            url,
+            sha256: sha256.as_deref(),
+        }),
+        (None, Some(_)) if sha256.is_some() => Err(AppError::BadRequest(
+            "a registry template is checked by its CID; send sha256 only with url".into(),
+        )),
+        (None, Some(project)) => Ok(Origin::Registry(project)),
+        _ => Err(AppError::BadRequest(
+            "name a template by its url or by its registry project, one of the two".into(),
+        )),
+    }
+}
+
+/// Where an installed template or a package came from, as one string: its
+/// URL, or `<did>/<name>` for a registry install.
+fn described(url: Option<&str>, did: Option<&str>, name: Option<&str>) -> Option<String> {
+    match (url, did, name) {
+        (Some(url), _, _) => Some(url.to_string()),
+        (None, Some(did), Some(name)) => Some(format!("{did}/{name}")),
+        _ => None,
+    }
+}
+
+/// A package, and where it came from.
+struct Fetched {
+    package: Package,
+    source: Source,
+    registry: Option<RegistryVersion>,
+}
+
+async fn fetch_origin(state: &AppState, origin: &Origin<'_>) -> Result<Fetched, AppError> {
+    match origin {
+        Origin::Url { url, sha256 } => Ok(Fetched {
+            package: fetch(state, url, *sha256).await?,
+            source: source(url),
+            registry: None,
+        }),
+        Origin::Registry(project) => fetch_registry(state, project).await,
+    }
+}
+
+/// The template version `project` names, its package fetched from the
+/// registry and checked against the CID the version names. A version that
+/// may not be installed is refused, as is a package for another template or
+/// version.
+async fn fetch_registry(
+    state: &AppState,
+    project: &RegistryProjectRef,
+) -> Result<Fetched, AppError> {
+    let selector = project.selector();
+    plugins::check_selector(&selector)?;
+    let source = plugins::registry_source(state)?;
+    let (did, name) = (&project.did, &project.name);
+    let pick = match &selector.version {
+        Some(version) => Pick::Version(version.clone()),
+        None => Pick::Channel(selector.channel.as_deref().unwrap_or(LATEST).to_string()),
+    };
+    let view = source
+        .template_version(&state.http, did, name, &pick)
+        .await
+        .map_err(|e| AppError::BadGateway(e.to_string()))?
+        .ok_or_else(|| {
+            AppError::NotFound(match &pick {
+                Pick::Version(version) => {
+                    format!("{did} has published no version {version} of the template {name}")
+                }
+                Pick::Channel(channel) => {
+                    format!("{did} has published no template {name} on the {channel} channel")
+                }
+            })
+        })?;
+    if &view.did != did || &view.name != name {
+        return Err(AppError::BadGateway(format!(
+            "the registry answered for {}'s {} when asked for {did}'s {name}",
+            view.did, view.name
+        )));
+    }
+    if let Some(expected) = &selector.expected_version
+        && expected != &view.version
+    {
+        return Err(AppError::Conflict(format!(
+            "{name} resolved to {} where {expected} was previewed; the channel moved, so \
+             preview it again",
+            view.version
+        )));
+    }
+    if let Some(why) = plugins::not_installable_because(&view) {
+        return Err(AppError::BadRequest(why));
+    }
+    let cid = view.artifact.package.cid().to_owned();
+    let bytes = registry::fetch_package(&state.http, source, &cid)
+        .await
+        .map_err(|e| AppError::BadGateway(format!("{name} {}: {e}", view.version)))?;
+    let package = package::read_archive(&bytes).map_err(|p| {
+        AppError::BadRequest(format!(
+            "{name} {} is not a valid template: {}",
+            view.version,
+            describe(&p)
+        ))
+    })?;
+    if package.id() != name {
+        return Err(AppError::BadRequest(format!(
+            "{name} {}'s package is the template '{}', not '{name}'",
+            view.version,
+            package.id()
+        )));
+    }
+    let packaged = package.manifest.template.version.to_string();
+    if packaged != view.version {
+        return Err(AppError::BadRequest(format!(
+            "{name} {}'s package says it is version {packaged}",
+            view.version
+        )));
+    }
+    let channel = pick.channel();
+    Ok(Fetched {
+        package,
+        source: Source {
+            did: Some(view.did.clone()),
+            name: Some(view.name.clone()),
+            channel: channel.clone(),
+            cid: Some(cid.clone()),
+            url: None,
+        },
+        registry: Some(RegistryVersion {
+            did: view.did,
+            name: view.name,
+            version: view.version,
+            channel,
+            version_uri: view.uri,
+            cid,
+        }),
+    })
+}
+
 fn run_merge(
     project: &Files,
     planned_package: &Package,
     base: Option<&Package>,
-    url: &str,
+    source: &Source,
     others: &Others,
     resolutions: &BTreeMap<String, Resolution>,
     occupied: &BTreeMap<String, Occupied>,
@@ -452,20 +647,23 @@ fn run_merge(
         occupied,
     };
     match base {
-        None => merge::add(project, planned_package, &source(url), others, &opts),
-        Some(base) => merge::upgrade(project, base, planned_package, &source(url), others, &opts),
+        None => merge::add(project, planned_package, source, others, &opts),
+        Some(base) => merge::upgrade(project, base, planned_package, source, others, &opts),
     }
 }
 
 async fn plan(
     state: &AppState,
     project: &Project,
-    url: &str,
-    sha256: Option<&str>,
+    fetched: Fetched,
     resolutions: &BTreeMap<String, Resolution>,
     may_backfill: bool,
 ) -> Result<Planned, AppError> {
-    let package = fetch(state, url, sha256).await?;
+    let Fetched {
+        package,
+        source,
+        registry,
+    } = fetched;
     crate::plugin::compat::check_here(Some(&package.manifest.template.happyview.to_string()))
         .map_err(|e| AppError::BadRequest(format!("this template {e}")))?;
     let id = package.id().to_string();
@@ -480,7 +678,7 @@ async fn plan(
         &project.files,
         &package,
         base.as_ref(),
-        url,
+        &source,
         &others,
         resolutions,
         &occupied,
@@ -493,7 +691,7 @@ async fn plan(
             &project.files,
             &package,
             base.as_ref(),
-            url,
+            &source,
             &others,
             resolutions,
             &occupied,
@@ -509,6 +707,8 @@ async fn plan(
             Step::Install
         },
         package,
+        source,
+        registry,
         installed,
         base,
         others,
@@ -690,12 +890,12 @@ fn digest(preview: &TemplatePreview) -> TemplateDigest {
 async fn preview_for(
     state: &AppState,
     project: &Project,
-    url: &str,
-    sha256: Option<&str>,
+    origin: &Origin<'_>,
     resolutions: &BTreeMap<String, Resolution>,
     may_backfill: bool,
 ) -> Result<(Planned, TemplatePreview), AppError> {
-    let planned = plan(state, project, url, sha256, resolutions, may_backfill).await?;
+    let fetched = fetch_origin(state, origin).await?;
+    let planned = plan(state, project, fetched, resolutions, may_backfill).await?;
     let build = if planned
         .plugins
         .iter()
@@ -726,7 +926,8 @@ async fn preview_for(
         name: package.manifest.template.name.clone(),
         version: package.manifest.template.version.to_string(),
         sha256: package.sha256.clone(),
-        url: url.to_string(),
+        url: planned.source.url.clone(),
+        registry: planned.registry.clone(),
         happyview: package.manifest.template.happyview.to_string(),
         step: planned.step,
         installed_version: planned.installed.as_ref().map(|e| e.version.clone()),
@@ -740,8 +941,17 @@ async fn preview_for(
         source_changed_from: planned
             .installed
             .as_ref()
-            .and_then(|e| e.url.clone())
-            .filter(|installed| installed != url),
+            .and_then(|e| described(e.url.as_deref(), e.did.as_deref(), e.name.as_deref()))
+            .filter(|installed| {
+                let source = &planned.source;
+                Some(installed)
+                    != described(
+                        source.url.as_deref(),
+                        source.did.as_deref(),
+                        source.name.as_deref(),
+                    )
+                    .as_ref()
+            }),
         unreadable_templates: planned.others.unreadable.iter().cloned().collect(),
         backfill: backfill_choices(package),
         build,
@@ -779,7 +989,9 @@ pub(super) async fn list(
                 sha256: e.sha256,
                 url: e.url,
                 did: e.did,
+                name: e.name,
                 channel: e.channel,
+                cid: e.cid,
                 detached: e.detached,
             })
             .collect(),
@@ -794,12 +1006,12 @@ pub(super) async fn preview(
 ) -> Result<Json<TemplatePreview>, AppError> {
     auth.require(Permission::ProjectDeploy).await?;
     refuse_from_file(&state)?;
+    let origin = origin(&body.url, &body.sha256, &body.registry)?;
     let project = project(&state).await?;
     let (_, preview) = preview_for(
         &state,
         &project,
-        &body.url,
-        body.sha256.as_deref(),
+        &origin,
         &BTreeMap::new(),
         auth.has(Permission::BackfillCreate),
     )
@@ -864,7 +1076,6 @@ struct NamedPlugin {
 fn revised(
     files: &Files,
     planned: &Planned,
-    url: &str,
     resolutions: &BTreeMap<String, Resolution>,
     backfill: &BTreeMap<String, bool>,
     plugins: &[NamedPlugin],
@@ -873,7 +1084,7 @@ fn revised(
         files,
         &planned.package,
         planned.base.as_ref(),
-        url,
+        &planned.source,
         &planned.others,
         resolutions,
         &planned.occupied,
@@ -904,6 +1115,95 @@ fn revised(
     Ok((out, plan))
 }
 
+/// Who an install is for: a signed-in user, whose permissions and consent
+/// it checks, or the operator, through `HAPPYVIEW_DEFAULT_TEMPLATES`. The
+/// operator's configuration is consent to the template, and to the plugins
+/// it installs only when `plugins` names them: the `(did, name)` of each
+/// registry reference in `HAPPYVIEW_DEFAULT_PLUGINS`.
+pub(super) enum Installer<'a> {
+    User(&'a UserAuth),
+    Operator { plugins: &'a [(String, String)] },
+}
+
+/// Who the revision and the backfills an operator install starts name.
+pub(super) const OPERATOR: &str = "HAPPYVIEW_DEFAULT_TEMPLATES";
+
+impl Installer<'_> {
+    async fn require(&self, permission: Permission) -> Result<(), AppError> {
+        match self {
+            Installer::User(auth) => auth.require(permission).await,
+            Installer::Operator { .. } => Ok(()),
+        }
+    }
+
+    fn has(&self, permission: Permission) -> bool {
+        match self {
+            Installer::User(auth) => auth.has(permission),
+            Installer::Operator { .. } => true,
+        }
+    }
+
+    fn user_did(&self) -> Option<&str> {
+        match self {
+            Installer::User(auth) => Some(&auth.did),
+            Installer::Operator { .. } => None,
+        }
+    }
+
+    fn by(&self) -> &str {
+        self.user_did().unwrap_or(OPERATOR)
+    }
+}
+
+/// What to install, and the choices made in its preview. An operator
+/// install makes none: it has no digest, consents, variables, backfill
+/// choices, or resolutions.
+pub(super) struct InstallRequest<'a> {
+    pub(super) origin: Origin<'a>,
+    pub(super) preview_digest: Option<&'a TemplateDigest>,
+    pub(super) plugins: &'a BTreeMap<String, PluginConsent>,
+    pub(super) variables: &'a BTreeMap<String, String>,
+    pub(super) backfill: &'a BTreeMap<String, bool>,
+    pub(super) resolutions: &'a BTreeMap<String, Resolution>,
+    pub(super) accept_breaking: bool,
+    /// Leave a template already installed under the same id alone, rather
+    /// than upgrading it.
+    pub(super) if_absent: bool,
+}
+
+pub(super) enum InstallOutcome {
+    Installed(Value),
+    AlreadyInstalled(String),
+}
+
+/// The variables `preview` reports unset, not given, and with a default,
+/// each with its default.
+fn unset_defaults<'a>(
+    preview: &'a TemplatePreview,
+    given: &BTreeMap<String, String>,
+) -> Vec<(&'a String, &'a String)> {
+    preview
+        .variables
+        .iter()
+        .filter(|v| !v.set && !given.contains_key(&v.name))
+        .filter_map(|v| v.default.as_ref().map(|d| (&v.name, d)))
+        .collect()
+}
+
+/// Store each of `variables`, returning the names that failed.
+async fn write_variables(state: &AppState, variables: &[(&String, &String)]) -> Vec<String> {
+    let mut unset = Vec::new();
+    for (name, value) in variables {
+        if super::script_variables::put(state, name, value)
+            .await
+            .is_err()
+        {
+            unset.push((*name).clone());
+        }
+    }
+    unset
+}
+
 /// POST /admin/templates: install, or upgrade when installed.
 pub(super) async fn install(
     State(state): State<AppState>,
@@ -911,19 +1211,57 @@ pub(super) async fn install(
     Json(body): Json<InstallBody>,
 ) -> Result<Json<Value>, AppError> {
     auth.require(Permission::ProjectDeploy).await?;
-    refuse_from_file(&state)?;
-    let may_backfill = auth.has(Permission::BackfillCreate);
-    let project = project(&state).await?;
+    let request = InstallRequest {
+        origin: origin(&body.url, &body.sha256, &body.registry)?,
+        preview_digest: Some(&body.preview_digest),
+        plugins: &body.plugins,
+        variables: &body.variables,
+        backfill: &body.backfill,
+        resolutions: &body.resolutions,
+        accept_breaking: body.accept_breaking,
+        if_absent: false,
+    };
+    match install_as(&state, Installer::User(&auth), request).await? {
+        InstallOutcome::Installed(response) => Ok(Json(response)),
+        InstallOutcome::AlreadyInstalled(id) => Err(AppError::Internal(format!(
+            "'{id}' is installed, and the install left it alone"
+        ))),
+    }
+}
+
+/// Install or upgrade the template `request` names, for `installer`.
+pub(super) async fn install_as(
+    state: &AppState,
+    installer: Installer<'_>,
+    request: InstallRequest<'_>,
+) -> Result<InstallOutcome, AppError> {
+    refuse_from_file(state)?;
+    let may_backfill = installer.has(Permission::BackfillCreate);
+    let project = project(state).await?;
     let (planned, preview) = preview_for(
-        &state,
+        state,
         &project,
-        &body.url,
-        body.sha256.as_deref(),
+        &request.origin,
         &BTreeMap::new(),
         may_backfill,
     )
     .await?;
-    if preview.preview_digest != body.preview_digest {
+    if request.if_absent && preview.step == Step::Upgrade {
+        // An install cut short after its revision may not have written its
+        // variables' defaults; writing them now finishes it.
+        let unset = write_variables(state, &unset_defaults(&preview, request.variables)).await;
+        if !unset.is_empty() {
+            return Err(AppError::Internal(format!(
+                "'{}' is installed, and its variables {} could not be set to their defaults",
+                preview.id,
+                unset.join(", ")
+            )));
+        }
+        return Ok(InstallOutcome::AlreadyInstalled(preview.id));
+    }
+    if let Some(digest) = request.preview_digest
+        && &preview.preview_digest != digest
+    {
         return Err(AppError::Conflict(
             "the template, the plugins it needs, or the project changed since the preview; preview it again".into(),
         ));
@@ -932,7 +1270,7 @@ pub(super) async fn install(
     if !package.bundled_lexicons().is_empty()
         || !package.fragment_config.network_lexicons.include.is_empty()
     {
-        auth.require(Permission::LexiconsCreate).await?;
+        installer.require(Permission::LexiconsCreate).await?;
     }
     let installing: Vec<&PluginPlan> = preview
         .plugins
@@ -940,7 +1278,7 @@ pub(super) async fn install(
         .filter(|p| p.status == PluginStatus::Install)
         .collect();
     if !installing.is_empty() {
-        auth.require(Permission::PluginsCreate).await?;
+        installer.require(Permission::PluginsCreate).await?;
     }
     if let Some(p) = preview
         .plugins
@@ -954,25 +1292,50 @@ pub(super) async fn install(
             p.installed_version.as_deref().unwrap_or_default()
         )));
     }
-    if body.backfill.values().any(|on| *on) {
-        auth.require(Permission::BackfillCreate).await?;
+    if let Installer::Operator { plugins } = installer {
+        let unnamed: Vec<String> = installing
+            .iter()
+            .filter(|p| {
+                !plugins
+                    .iter()
+                    .any(|(did, name)| *did == p.did && *name == p.name)
+            })
+            .map(|p| format!("'{}' from {}", p.name, p.did))
+            .collect();
+        if !unnamed.is_empty() {
+            return Err(AppError::Conflict(format!(
+                "this template would install {}, which HAPPYVIEW_DEFAULT_PLUGINS doesn't name; name them there to consent to them",
+                unnamed.join(", ")
+            )));
+        }
     }
-    check_backfill(package, &body.backfill)?;
-    check_variables(
-        &package.manifest.variables,
-        &preview.variables,
-        &body.variables,
-    )?;
-    let defaults: Vec<(&String, &String)> = preview
-        .variables
-        .iter()
-        .filter(|v| !v.set && !body.variables.contains_key(&v.name))
-        .filter_map(|v| v.default.as_ref().map(|d| (&v.name, d)))
-        .collect();
-    if !body.variables.is_empty() || !defaults.is_empty() {
-        auth.require(Permission::ScriptVariablesCreate).await?;
+    if request.backfill.values().any(|on| *on) {
+        installer.require(Permission::BackfillCreate).await?;
     }
-    if !body.accept_breaking && preview.breaking.iter().any(|b| b.records > 0) {
+    check_backfill(package, request.backfill)?;
+    match installer {
+        Installer::User(_) => check_variables(
+            &package.manifest.variables,
+            &preview.variables,
+            request.variables,
+        )?,
+        Installer::Operator { .. } => {
+            let needed: Vec<&str> = preview
+                .variables
+                .iter()
+                .filter(|v| v.required && !v.set && v.default.is_none())
+                .map(|v| v.name.as_str())
+                .collect();
+            if !needed.is_empty() {
+                tracing::warn!(template = %preview.id, variables = %needed.join(", "), "a default template needs variables set before its scripts run");
+            }
+        }
+    }
+    let defaults = unset_defaults(&preview, request.variables);
+    if !request.variables.is_empty() || !defaults.is_empty() {
+        installer.require(Permission::ScriptVariablesCreate).await?;
+    }
+    if !request.accept_breaking && preview.breaking.iter().any(|b| b.records > 0) {
         return Err(AppError::Conflict(format!(
             "this upgrade changes {} incompatibly, and records stored under it may no longer validate; confirm with accept_breaking",
             preview
@@ -987,7 +1350,7 @@ pub(super) async fn install(
     let unsettled: Vec<&Conflict> = preview
         .conflicts
         .iter()
-        .filter(|c| !body.resolutions.contains_key(&c.path))
+        .filter(|c| !request.resolutions.contains_key(&c.path))
         .collect();
     if !unsettled.is_empty() {
         return Err(AppError::Conflict(format!(
@@ -1004,22 +1367,43 @@ pub(super) async fn install(
         &project.files,
         package,
         planned.base.as_ref(),
-        &body.url,
+        &planned.source,
         &planned.others,
-        &body.resolutions,
+        request.resolutions,
         &planned.occupied,
     )
     .map_err(merge_error)?;
-    refuse_breaking_claims(&state, &project.files, &settled.files).await?;
+    refuse_breaking_claims(state, &project.files, &settled.files).await?;
 
     let mut added_plugins: Vec<String> = Vec::new();
     for p in &installing {
-        let consent = body.plugins.get(&p.name).ok_or_else(|| {
-            AppError::BadRequest(format!(
-                "accept the capabilities of '{}' in plugins.{}",
-                p.name, p.name
-            ))
-        })?;
+        let (preview_digest, consent) = match installer {
+            Installer::User(_) => {
+                let consent = request.plugins.get(&p.name).ok_or_else(|| {
+                    AppError::BadRequest(format!(
+                        "accept the capabilities of '{}' in plugins.{}",
+                        p.name, p.name
+                    ))
+                })?;
+                (
+                    Some(&consent.preview_digest),
+                    Consent::Accepted(&consent.accepted),
+                )
+            }
+            Installer::Operator { .. } => {
+                if let Some(plugin) = &p.preview {
+                    tracing::info!(
+                        template = %preview.id,
+                        plugin = %p.name,
+                        publisher = %p.did,
+                        version = %plugin.version,
+                        capabilities = %serde_json::to_string(&plugin.capabilities.declared).unwrap_or_default(),
+                        "HAPPYVIEW_DEFAULT_PLUGINS consents to a plugin a default template installs"
+                    );
+                }
+                (None, Consent::Operator)
+            }
+        };
         let version = p.preview.as_ref().map(|v| v.version.clone());
         let reference = registry_ref(
             &p.name,
@@ -1030,17 +1414,17 @@ pub(super) async fn install(
             version.as_deref(),
         );
         let result = plugins::install(
-            &state,
+            state,
             Install {
                 origin: plugins::Origin::Registry(&reference),
                 sha256: None,
-                preview_digest: Some(&consent.preview_digest),
-                consent: Consent::Accepted(&consent.accepted),
+                preview_digest,
+                consent,
                 update_lexicons: &[],
-                actor_did: Some(&auth.did),
-                if_absent: false,
-                backfill_as: may_backfill.then_some(auth.did.as_str()),
-                may_track_network: auth.has(Permission::LexiconsCreate),
+                actor_did: installer.user_did(),
+                if_absent: matches!(installer, Installer::Operator { .. }),
+                backfill_as: may_backfill.then_some(installer.by()),
+                may_track_network: installer.has(Permission::LexiconsCreate),
             },
         )
         .await;
@@ -1066,16 +1450,11 @@ pub(super) async fn install(
 
     let mut planned = planned;
     if !installing.is_empty() {
-        let scripts = occupied_scripts(
-            &state,
-            &project.files,
-            &planned.package,
-            &planned.plan.files,
-        )
-        .await?;
+        let scripts =
+            occupied_scripts(state, &project.files, &planned.package, &planned.plan.files).await?;
         let new: Vec<&String> = scripts
             .keys()
-            .filter(|p| !planned.occupied.contains_key(*p) && !body.resolutions.contains_key(*p))
+            .filter(|p| !planned.occupied.contains_key(*p) && !request.resolutions.contains_key(*p))
             .collect();
         if !new.is_empty() {
             return Err(AppError::Conflict(format!(
@@ -1087,7 +1466,7 @@ pub(super) async fn install(
             )));
         }
         planned.occupied.extend(scripts);
-        refuse_breaking_claims(&state, &project.files, &settled.files)
+        refuse_breaking_claims(state, &project.files, &settled.files)
             .await
             .map_err(|e| naming_installed(e, &added_plugins))?;
     }
@@ -1121,34 +1500,23 @@ pub(super) async fn install(
     .map_err(|e| AppError::Internal(format!("could not store the template package: {e}")))?;
 
     let id = planned.package.id().to_string();
-    let result = revision::revise(&state, &id, &auth.did, may_backfill, |files| {
+    let result = revision::revise(state, &id, installer.by(), may_backfill, |files| {
         revised(
             files,
             &planned,
-            &body.url,
-            &body.resolutions,
-            &body.backfill,
+            request.resolutions,
+            request.backfill,
             &named,
         )
     })
     .await
     .map_err(|e| naming_installed(e.into(), &added_plugins))?;
 
-    let mut unset: Vec<String> = Vec::new();
-    for (name, value) in body
-        .variables
-        .iter()
-        .chain(defaults.iter().map(|(n, v)| (*n, *v)))
-    {
-        if super::script_variables::put(&state, name, value)
-            .await
-            .is_err()
-        {
-            unset.push(name.clone());
-        }
-    }
+    let given: Vec<(&String, &String)> = request.variables.iter().collect();
+    let mut unset = write_variables(state, &given).await;
+    unset.extend(write_variables(state, &defaults).await);
 
-    prune(&state).await;
+    prune(state).await;
     let step = preview.step;
     log_event(
         &state.db,
@@ -1159,20 +1527,22 @@ pub(super) async fn install(
             }
             .to_string(),
             severity: Severity::Info,
-            actor_did: Some(auth.did.clone()),
+            actor_did: installer.user_did().map(String::from),
             subject: Some(id.clone()),
             detail: json!({
                 "version": preview.version,
                 "sha256": preview.sha256,
-                "url": body.url,
+                "url": preview.url,
+                "registry": preview.registry,
                 "plugins": added_plugins,
+                "by": installer.by(),
             }),
         },
         state.db_backend,
     )
     .await;
 
-    Ok(Json(json!({
+    Ok(InstallOutcome::Installed(json!({
         "id": id,
         "version": preview.version,
         "step": step,

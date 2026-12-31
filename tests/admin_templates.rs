@@ -1114,3 +1114,60 @@ async fn an_oversized_package_is_refused() {
         );
     }
 }
+
+#[tokio::test]
+async fn a_template_script_for_a_declared_network_query_is_served_once_installed() {
+    if !common::echo_interpreter::is_built() {
+        happyview::test_support::unavailable(common::echo_interpreter::BUILD);
+        return;
+    }
+    let _lock = common::db::acquire_test_lock().await;
+    for (pool, backend) in happyview::test_support::test_pools().await {
+        let label = format!("{backend:?}");
+        happyview::db::migrate(&pool, backend).await;
+        let app = app(pool.clone(), backend, None).await;
+        seed(&app).await;
+        app.state
+            .plugin_registry
+            .register(common::echo_interpreter::plugin_with_extensions(
+                "lua",
+                &["lua"],
+            ))
+            .await;
+        let remote = "org.other.getStuff";
+        let doc = json!({"lexicon": 1, "id": remote, "defs": {"main": {
+            "type": "query", "output": {"encoding": "application/json"}
+        }}});
+        let now = happyview::db::now_rfc3339();
+        app.exec(
+            "INSERT INTO happyview_lexicons (id, lexicon_json, backfill, source, authority_did, last_fetched_at, created_at) VALUES (?, ?, 0, 'network', ?, ?, ?)",
+            &[remote, &doc.to_string(), "did:plc:authority", &now, &now],
+        )
+        .await;
+        app.state
+            .lexicons
+            .load_from_db(&app.state.db)
+            .await
+            .unwrap();
+
+        let script = "src/lexicons/org/other/getStuff.query.lua";
+        let url = app.serve(
+            "network.tar.gz",
+            package_with(
+                "1.0.0",
+                "",
+                &format!("[network_lexicons]\ninclude = [\"{remote}\"]\n"),
+                &[(script, "stuff")],
+            ),
+        );
+        let reply = app.install(&url, json!({})).await;
+        assert_eq!(reply.status, 200, "{label}: {}", reply.body);
+        assert!(app.files().await.contains_key(script), "{label}");
+        let served = app.state.project.load();
+        let handler = served
+            .scripts
+            .get(&format!("xrpc.query:{remote}"))
+            .unwrap_or_else(|| panic!("{label}: {:?}", served.scripts.keys()));
+        assert_eq!(handler.path, std::path::PathBuf::from(script), "{label}");
+    }
+}

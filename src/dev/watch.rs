@@ -95,7 +95,11 @@ pub fn classify(root: &Path, plugins: Option<&Path>, path: &Path) -> Option<Chan
     if rel == Path::new("src") {
         return Some(Change::SrcDir);
     }
-    if rel.starts_with("src") {
+    if rel.starts_with("src")
+        || rel
+            .to_str()
+            .is_some_and(crate::project::aliases::is_root_config)
+    {
         return Some(Change::Source);
     }
     let build = Path::new(".happyview").join("build");
@@ -141,10 +145,16 @@ async fn next_batch(rx: &mut UnboundedReceiver<Change>) -> Option<Batch> {
 }
 
 /// One build of the project at `root`, installed if it succeeds, and the
-/// line that reports it either way.
-pub async fn rebuild(state: &AppState, root: &Path) -> String {
+/// line that reports it either way. A save is built strictly; a change of
+/// interpreters, which no one saved, is built as boot builds.
+pub async fn rebuild(state: &AppState, root: &Path, interpreters_changed: bool) -> String {
     let started = Instant::now();
-    match crate::project::prepare::rebuild(state, root).await {
+    let built = if interpreters_changed {
+        crate::project::prepare::rebuild(state, root).await
+    } else {
+        crate::project::prepare::rebuild_strict(state, root).await
+    };
+    match built {
         Ok(installed) => {
             // Idempotent per collection, and a no-op unless [dev] backfill
             // is on, so a lexicon declared since boot gets its backfill now.
@@ -479,7 +489,7 @@ async fn handle_batch<W: Watch>(
         )
         .await;
     }
-    lines.push(rebuild(state, &session.root).await);
+    lines.push(rebuild(state, &session.root, batch.plugins).await);
     lines
 }
 
@@ -536,6 +546,15 @@ mod tests {
             None
         );
         assert_eq!(classify(root, None, Path::new("/p/.env")), None);
+        assert_eq!(
+            classify(root, None, Path::new("/p/tsconfig.json")),
+            Some(Change::Source)
+        );
+        assert_eq!(
+            classify(root, None, Path::new("/p/jsconfig.base.json")),
+            Some(Change::Source)
+        );
+        assert_eq!(classify(root, None, Path::new("/p/package.json")), None);
         assert_eq!(
             classify(root, None, Path::new("/p/.env.test")),
             Some(Change::TestEnv)

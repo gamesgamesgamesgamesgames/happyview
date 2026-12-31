@@ -170,7 +170,9 @@ pub(crate) fn define_host_functions(
                     "host_records_query",
                     req_ptr,
                     req_len,
-                    |db, backend, spec| async move { super::records_query(&db, backend, spec).await },
+                    |db, backend, ids, spec| async move {
+                        super::records_query(&db, backend, &ids, spec).await
+                    },
                 )
                 .await
             })
@@ -186,7 +188,9 @@ pub(crate) fn define_host_functions(
                     "host_records_count",
                     req_ptr,
                     req_len,
-                    |db, backend, spec| async move { super::records_count(&db, backend, spec).await },
+                    |db, backend, ids, spec| async move {
+                        super::records_count(&db, backend, &ids, spec).await
+                    },
                 )
                 .await
             })
@@ -202,8 +206,8 @@ pub(crate) fn define_host_functions(
                     "host_records_get",
                     req_ptr,
                     req_len,
-                    |db, backend, spec: GetSpec| async move {
-                        super::records_get(&db, backend, &spec.uri).await
+                    |db, backend, ids, spec: GetSpec| async move {
+                        super::records_get(&db, backend, &ids, &spec.uri).await
                     },
                 )
                 .await
@@ -220,7 +224,9 @@ pub(crate) fn define_host_functions(
                     "host_records_search",
                     req_ptr,
                     req_len,
-                    |db, backend, spec| async move { super::records_search(&db, backend, spec).await },
+                    |db, backend, ids, spec| async move {
+                        super::records_search(&db, backend, &ids, spec).await
+                    },
                 )
                 .await
             })
@@ -236,7 +242,7 @@ pub(crate) fn define_host_functions(
                     "host_table_query",
                     req_ptr,
                     req_len,
-                    |db, backend, spec| async move { super::table_query(&db, backend, spec).await },
+                    |db, backend, _, spec| async move { super::table_query(&db, backend, spec).await },
                 )
                 .await
             })
@@ -252,7 +258,9 @@ pub(crate) fn define_host_functions(
                     "host_backlinks_query",
                     req_ptr,
                     req_len,
-                    |db, backend, spec| async move { super::backlinks_query(&db, backend, spec).await },
+                    |db, backend, ids, spec| async move {
+                        super::backlinks_query(&db, backend, &ids, spec).await
+                    },
                 )
                 .await
             })
@@ -1092,7 +1100,7 @@ pub(crate) fn define_host_functions(
                     "host_records_index_put",
                     req_ptr,
                     req_len,
-                    |db, backend, spec: happyview_plugin_sdk::wire::IndexPut| async move {
+                    |db, backend, _, spec: happyview_plugin_sdk::wire::IndexPut| async move {
                         if let Some(app) = &app {
                             crate::lexicon::record_key::check(
                                 app,
@@ -1124,7 +1132,7 @@ pub(crate) fn define_host_functions(
                     "host_records_index_delete",
                     req_ptr,
                     req_len,
-                    |db, backend, spec: happyview_plugin_sdk::wire::IndexDelete| async move {
+                    |db, backend, _, spec: happyview_plugin_sdk::wire::IndexDelete| async move {
                         let store = shared
                             .unwrap_or_else(|| crate::record_store::RecordStore::new(db, backend));
                         super::index_delete(&store, &spec.uri).await
@@ -2413,7 +2421,12 @@ async fn host_spec_impl<S, R, F, Fut>(
 where
     S: serde::de::DeserializeOwned + SpecCollection,
     R: serde::Serialize,
-    F: FnOnce(sqlx::AnyPool, crate::db::DatabaseBackend, S) -> Fut,
+    F: FnOnce(
+        sqlx::AnyPool,
+        crate::db::DatabaseBackend,
+        crate::record_store::CollectionIds,
+        S,
+    ) -> Fut,
     Fut: std::future::Future<Output = Result<R, super::RecordsError>>,
 {
     // A free import has no row in the requirements table and nothing to gate
@@ -2448,11 +2461,17 @@ where
             .external_route(collection)
             .map(|ext| (ext.clone(), ext.read_route(collection)))
     });
+    let ids = caller
+        .data()
+        .app_state
+        .as_ref()
+        .map(|app| app.records.collection_ids(external.is_some()).clone())
+        .unwrap_or_default();
     let (db, backend) = match &external {
         Some((_, route)) => (route.pool.clone(), route.backend),
         None => (db, backend),
     };
-    let response = match run(db, backend, spec).await {
+    let response = match run(db, backend, ids, spec).await {
         Ok(value) => serde_json::to_vec(&serde_json::json!({"ok": value})).unwrap_or_default(),
         Err(super::RecordsError::InvalidSpec(msg)) => error_envelope("INVALID_SPEC", msg),
         // The claiming storage is down: a code of its own, so a script that

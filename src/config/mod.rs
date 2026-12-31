@@ -238,11 +238,11 @@ pub fn parse_job_worker_concurrency(raw: Option<&str>) -> usize {
         .unwrap_or(1)
 }
 
-/// Parse `HAPPYVIEW_DEFAULT_PLUGINS`: plugin sources separated by commas,
-/// each anything `POST /admin/plugins` takes as a `url`. Blank entries are
-/// dropped and a repeated source is kept once, in its first place. Unset or
-/// blank lists none.
-pub fn parse_default_plugins(raw: Option<&str>) -> Vec<String> {
+/// Parse `HAPPYVIEW_DEFAULT_PLUGINS` or `HAPPYVIEW_DEFAULT_TEMPLATES`:
+/// sources separated by commas, each a URL or a registry reference. Blank
+/// entries are dropped and a repeated source is kept once, in its first
+/// place. Unset or blank lists none.
+pub fn parse_default_sources(raw: Option<&str>) -> Vec<String> {
     let mut sources: Vec<String> = Vec::new();
     for source in raw.unwrap_or_default().split(',').map(str::trim) {
         if !source.is_empty() && !sources.iter().any(|s| s == source) {
@@ -418,6 +418,12 @@ pub struct Config {
     /// Plugin sources from `HAPPYVIEW_DEFAULT_PLUGINS`, each installed once
     /// on the first boot that sees it (see `admin::default_plugins`).
     pub default_plugins: Vec<String>,
+    /// Template sources from `HAPPYVIEW_DEFAULT_TEMPLATES`, each installed
+    /// once on the first boot that sees it (see `admin::default_templates`).
+    /// A template that would install a plugin is installed only when
+    /// `HAPPYVIEW_DEFAULT_PLUGINS` names that plugin by a registry reference
+    /// to the same publisher and project.
+    pub default_templates: Vec<String>,
 }
 
 /// `PLUGIN_CACHE_DIR` when set; otherwise a `plugin-cache` directory beside
@@ -734,7 +740,8 @@ impl Config {
             script_env_file: var("HAPPYVIEW_SCRIPT_ENV_FILE")
                 .filter(|s| !s.is_empty())
                 .map(PathBuf::from),
-            default_plugins: parse_default_plugins(var("HAPPYVIEW_DEFAULT_PLUGINS").as_deref()),
+            default_plugins: parse_default_sources(var("HAPPYVIEW_DEFAULT_PLUGINS").as_deref()),
+            default_templates: parse_default_sources(var("HAPPYVIEW_DEFAULT_TEMPLATES").as_deref()),
         }
     }
 
@@ -860,11 +867,11 @@ mod tests {
 
     #[test]
     fn default_plugins_are_a_comma_separated_list() {
-        assert!(parse_default_plugins(None).is_empty());
-        assert!(parse_default_plugins(Some("")).is_empty());
-        assert!(parse_default_plugins(Some(" , ,")).is_empty());
+        assert!(parse_default_sources(None).is_empty());
+        assert!(parse_default_sources(Some("")).is_empty());
+        assert!(parse_default_sources(Some(" , ,")).is_empty());
         assert_eq!(
-            parse_default_plugins(Some(
+            parse_default_sources(Some(
                 " https://a.example/manifest.json ,https://b.example/x.wasm,,https://a.example/manifest.json"
             )),
             [
@@ -1044,6 +1051,7 @@ mod tests {
             auto_backfill: true,
             script_env_file: None,
             default_plugins: Vec::new(),
+            default_templates: Vec::new(),
         };
         assert_eq!(
             config.listen_addr(),
@@ -1509,6 +1517,7 @@ mod tests {
             auto_backfill: true,
             script_env_file: None,
             default_plugins: Vec::new(),
+            default_templates: Vec::new(),
         };
         assert_eq!(config.effective_public_url(), "https://example.com");
     }
@@ -1557,6 +1566,7 @@ mod tests {
             auto_backfill: true,
             script_env_file: None,
             default_plugins: Vec::new(),
+            default_templates: Vec::new(),
         };
         assert_eq!(config.effective_public_url(), "https://example.com/hv");
     }
@@ -1605,6 +1615,7 @@ mod tests {
             auto_backfill: true,
             script_env_file: None,
             default_plugins: Vec::new(),
+            default_templates: Vec::new(),
         };
         assert_eq!(config.effective_public_url(), "https://example.com/hv");
     }
@@ -1653,6 +1664,7 @@ mod tests {
             auto_backfill: true,
             script_env_file: None,
             default_plugins: Vec::new(),
+            default_templates: Vec::new(),
         };
         assert_eq!(
             config.url_with_base_path("https://otherdomain.com"),
@@ -1731,6 +1743,7 @@ mod tests {
             auto_backfill: true,
             script_env_file: None,
             default_plugins: Vec::new(),
+            default_templates: Vec::new(),
         };
         assert_eq!(
             config.url_with_base_path("https://otherdomain.com"),
